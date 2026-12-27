@@ -11,6 +11,8 @@ import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /** Platform-neutral key-value preference store (SharedPreferences on Android, file-backed on Desktop). */
 interface PrefStore {
@@ -154,7 +156,33 @@ object SonivaRuntime {
 
     fun uptimeMs(): Long = System.nanoTime() / 1_000_000L
 
+    private val uiScheduler by lazy {
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "soniva-ui-sched").apply { isDaemon = true }
+        }
+    }
+    private val scheduledUiTasks = ConcurrentHashMap<Runnable, ScheduledFuture<*>>()
+
     fun ui(r: () -> Unit) = platform.runOnUi(r)
+
+    fun postDelayed(r: Runnable, delayMs: Long) {
+        removeCallbacks(r)
+        val future = uiScheduler.schedule({
+            scheduledUiTasks.remove(r)
+            platform.runOnUi { r.run() }
+        }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+        scheduledUiTasks[r] = future
+    }
+
+    fun postDelayed(delayMs: Long, block: () -> Unit): Runnable {
+        val r = Runnable { block() }
+        postDelayed(r, delayMs)
+        return r
+    }
+
+    fun removeCallbacks(r: Runnable) {
+        scheduledUiTasks.remove(r)?.cancel(false)
+    }
 
     fun <T> bg(work: () -> T, done: (Result<T>) -> Unit) {
         io.execute {

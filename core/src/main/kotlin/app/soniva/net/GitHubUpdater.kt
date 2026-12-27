@@ -173,7 +173,7 @@ object GitHubUpdater {
     fun pickBestDesktopAsset(assets: List<AssetInfo>, osName: String = System.getProperty("os.name", "")): AssetInfo? {
         val os = osName.lowercase()
         val exts = when {
-            "win" in os -> listOf(".msi", ".exe", ".zip")
+            "win" in os -> listOf("-setup.exe", ".exe", ".zip")
             "mac" in os -> listOf(".dmg", ".pkg", ".zip")
             else -> listOf(".appimage", ".deb", ".tar.gz")
         }

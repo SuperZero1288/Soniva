@@ -52,87 +52,13 @@ object Blur {
 
     /** True when Material theme has blur disabled on a non-gradient surface — top/bottom edge gradients (fadeEdge != 0) always stay smooth gradients. */
     fun shouldRenderOpaqueMaterial(materialAppWeight: Float, blurEnabled: Boolean, blurMix: Float, fadeEdge: Int = 0): Boolean =
-        fadeEdge == 0 && materialAppWeight > 0.5f && !blurEnabled && blurMix <= 0.01f
+        BlurMath.shouldRenderOpaqueMaterial(materialAppWeight, blurEnabled, blurMix, fadeEdge)
 
-    internal fun blurPremultipliedPixels(px: IntArray, tmp: IntArray, w: Int, h: Int, radius: Int, passes: Int = 3) {
-        if (radius < 1 || w <= 1 || h <= 1) return
-        val n = w * h
-        for (i in 0 until n) {
-            val p = px[i]
-            val a = p ushr 24
-            if (a == 0) {
-                px[i] = 0
-            } else if (a < 255) {
-                val r = (((p shr 16) and 0xFF) * a + 127) / 255
-                val g = (((p shr 8) and 0xFF) * a + 127) / 255
-                val b = ((p and 0xFF) * a + 127) / 255
-                px[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
-            }
-        }
-        blurPixels(px, tmp, w, h, radius, passes)
-        for (i in 0 until n) {
-            val p = px[i]
-            val a = p ushr 24
-            if (a == 0) {
-                px[i] = 0
-            } else if (a < 255) {
-                val half = a ushr 1
-                val r = ((((p shr 16) and 0xFF) * 255 + half) / a).coerceIn(0, 255)
-                val g = ((((p shr 8) and 0xFF) * 255 + half) / a).coerceIn(0, 255)
-                val b = (((p and 0xFF) * 255 + half) / a).coerceIn(0, 255)
-                px[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
-            }
-        }
-    }
+    internal fun blurPremultipliedPixels(px: IntArray, tmp: IntArray, w: Int, h: Int, radius: Int, passes: Int = 3) =
+        BlurMath.blurPremultipliedPixels(px, tmp, w, h, radius, passes)
 
-    internal fun blurPixels(px: IntArray, tmp: IntArray, w: Int, h: Int, radius: Int, passes: Int = 3) {
-        if (radius < 1 || w <= 1 || h <= 1) return
-        repeat(passes) {
-            boxH(px, tmp, w, h, radius)
-            boxV(tmp, px, w, h, radius)
-        }
-    }
-
-    private fun boxH(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
-        val div = r * 2 + 1
-        for (y in 0 until h) {
-            val row = y * w
-            var a = 0; var rr = 0; var g = 0; var b = 0
-            for (i in -r..r) {
-                val p = src[row + i.coerceIn(0, w - 1)]
-                a += p ushr 24; rr += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF
-            }
-            for (x in 0 until w) {
-                dst[row + x] = ((a / div) shl 24) or ((rr / div) shl 16) or ((g / div) shl 8) or (b / div)
-                val pOut = src[row + (x - r).coerceIn(0, w - 1)]
-                val pIn = src[row + (x + r + 1).coerceIn(0, w - 1)]
-                a += (pIn ushr 24) - (pOut ushr 24)
-                rr += ((pIn shr 16) and 0xFF) - ((pOut shr 16) and 0xFF)
-                g += ((pIn shr 8) and 0xFF) - ((pOut shr 8) and 0xFF)
-                b += (pIn and 0xFF) - (pOut and 0xFF)
-            }
-        }
-    }
-
-    private fun boxV(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
-        val div = r * 2 + 1
-        for (x in 0 until w) {
-            var a = 0; var rr = 0; var g = 0; var b = 0
-            for (i in -r..r) {
-                val p = src[i.coerceIn(0, h - 1) * w + x]
-                a += p ushr 24; rr += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF
-            }
-            for (y in 0 until h) {
-                dst[y * w + x] = ((a / div) shl 24) or ((rr / div) shl 16) or ((g / div) shl 8) or (b / div)
-                val pOut = src[(y - r).coerceIn(0, h - 1) * w + x]
-                val pIn = src[(y + r + 1).coerceIn(0, h - 1) * w + x]
-                a += (pIn ushr 24) - (pOut ushr 24)
-                rr += ((pIn shr 16) and 0xFF) - ((pOut shr 16) and 0xFF)
-                g += ((pIn shr 8) and 0xFF) - ((pOut shr 8) and 0xFF)
-                b += (pIn and 0xFF) - (pOut and 0xFF)
-            }
-        }
-    }
+    internal fun blurPixels(px: IntArray, tmp: IntArray, w: Int, h: Int, radius: Int, passes: Int = 3) =
+        BlurMath.blurPixels(px, tmp, w, h, radius, passes)
 
     /** Heavily blurred, small copy of an artwork – used for player / header backdrops. */
     fun backdrop(src: Bitmap, size: Int = 40, radius: Int = 5): Bitmap? = try {
@@ -145,16 +71,10 @@ object Blur {
     } catch (_: Throwable) { null }
 
     /** Alpha multiplier for edge-fade gradient (fadeTop=false: 1 at top -> 0 at bottom; fadeTop=true: 0 at top -> 1 at bottom). */
-    fun edgeFadeFactor(y: Int, h: Int, fadeTop: Boolean = false): Float {
-        if (h <= 1) return 1f
-        val raw = (y.toFloat() / (h - 1)).coerceIn(0f, 1f)
-        val t = if (fadeTop) 1f - raw else raw
-        if (t <= 0.35f) return 1f
-        val u = (t - 0.35f) / 0.65f
-        return (1f - u) * (1f - u)
-    }
+    fun edgeFadeFactor(y: Int, h: Int, fadeTop: Boolean = false): Float =
+        BlurMath.edgeFadeFactor(y, h, fadeTop)
 
-    fun bottomFadeFactor(y: Int, h: Int): Float = edgeFadeFactor(y, h, false)
+    fun bottomFadeFactor(y: Int, h: Int): Float = BlurMath.bottomFadeFactor(y, h)
 
     /** Softly fades a bitmap's alpha toward top or bottom edge (API 14+ safe, zero saveLayer). */
     fun applyEdgeFade(bmp: Bitmap, fadeTop: Boolean, pxBuf: IntArray? = null) {
@@ -163,17 +83,7 @@ object Blur {
         val n = w * h
         val px = if (pxBuf != null && pxBuf.size >= n) pxBuf else IntArray(n)
         bmp.getPixels(px, 0, w, 0, 0, w, h)
-        for (y in 0 until h) {
-            val fade = edgeFadeFactor(y, h, fadeTop)
-            val row = y * w
-            if (fade < 0.999f) {
-                for (x in 0 until w) {
-                    val p = px[row + x]
-                    val a = ((p ushr 24) * fade).toInt()
-                    px[row + x] = (a shl 24) or (p and 0x00FFFFFF)
-                }
-            }
-        }
+        BlurMath.applyEdgeFadePixels(px, w, h, fadeTop)
         bmp.setPixels(px, 0, w, 0, 0, w, h)
     }
 

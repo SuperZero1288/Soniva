@@ -1,26 +1,7 @@
-package app.soniva.player
+﻿package app.soniva.player
 
-import android.annotation.TargetApi
-import android.content.Context
-import android.content.Intent
-import android.media.AudioDeviceInfo
-import android.media.AudioManager
-import android.media.MediaCodec
-import android.media.MediaDataSource
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaPlayer
-import android.media.PlaybackParams
-import android.media.audiofx.Equalizer
-import android.media.audiofx.LoudnessEnhancer
-import android.net.ConnectivityManager
-import android.net.wifi.WifiManager
-import android.os.Build
-import android.os.PowerManager
-import android.os.SystemClock
-import android.util.Log
-import app.soniva.App
 import app.soniva.Prefs
+import app.soniva.SonivaRuntime
 import app.soniva.model.MixEq
 import app.soniva.model.MixFx
 import app.soniva.model.MixStyle
@@ -36,18 +17,15 @@ import app.soniva.net.LyricsProvider
 import app.soniva.net.LyricsResult
 import app.soniva.net.SoundCloud
 import app.soniva.net.YTM
-import app.soniva.ui.Theme
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
-import java.nio.ByteOrder
-import kotlin.math.log10
-import kotlin.math.sqrt
-
 /** Playback engine: queue, AudioDeck (Real-Time PCM DSEE + MediaPlayer fallback), stream resolving and audio focus. Lives as a process singleton. */
-object Player : AudioManager.OnAudioFocusChangeListener {
+object Player {
     private const val TAG = "Player"
-    private val ctx: Context get() = App.instance
+    private const val MEDIA_INFO_BUFFERING_START = 701
+    private const val MEDIA_INFO_BUFFERING_END = 702
+
+    @Volatile private var host: PlayerHost = DefaultPlayerHost
+    fun installHost(h: PlayerHost) { host = h }
 
     val queue = ArrayList<Song>()
     private var original: List<Song>? = null
@@ -72,7 +50,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var radioMode = false
     private var loadingMore = false
 
-    private var mp: AndroidAudioDeck? = null
+    private var mp: AudioDeck? = null
     private var prepared = false
     private var playWhenReady = true
     private var adts = false
@@ -91,7 +69,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var stream: Stream? = null
 
     // Dual-deck crossfade state (preloaded next deck + fading-out outgoing deck)
-    private var nextMp: AndroidAudioDeck? = null
+    private var nextMp: AudioDeck? = null
     private var nextPrepared = false
     private var nextPrepToken = -1
     private var nextIndex = -1
@@ -106,8 +84,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var nextInStartMs = 0L
     private var nextLocalFile: File? = null
 
-    private var outMp: AndroidAudioDeck? = null
-    private var outLoudnessFx: Any? = null
+    private var outMp: AudioDeck? = null
     private var outStream: Stream? = null
     private var outGain = 0f
     private var crossfading = false
@@ -116,8 +93,8 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var crossfadeCurveActive = 0
     private var crossfadeEqActive = MixEq.OFF
     private var crossfadeFxActive = MixFx.OFF
-    private var outEqFx: Equalizer? = null
-    private var inEqFx: Equalizer? = null
+    private var outEqFx: Any? = null
+    private var inEqFx: Any? = null
     private var activeTempoPlan: BpmMath.TempoMatchPlan? = null
     private var tempoTickCount = 0
     private var nextBpmPrefetchedKey = ""
@@ -143,11 +120,13 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var focus = false
     private var duckVolume = 1f
     private var fadeVolume = 1f
-    private var loudnessFx: Any? = null
     @Volatile private var outroTrimMs = -1L
     @Volatile private var userSoughtPastTrim = false
     private var outroSkippedToken = -1
-    private var wifiLock: WifiManager.WifiLock? = null
+    var preferredOutputName: String? = null
+        private set
+    var masterVolume: Float = 1f
+        private set
     var likedIds = HashSet<String>()
 
     val current: Song? get() = queue.getOrNull(index)
@@ -156,14 +135,13 @@ object Player : AudioManager.OnAudioFocusChangeListener {
 
     fun addListener(l: PlayerListener) { if (!listeners.contains(l)) listeners.add(l) }
     fun removeListener(l: PlayerListener) { listeners.remove(l) }
-    private fun notifyState() = App.ui {
+    private fun notifyState() = SonivaRuntime.ui {
         listeners.toList().forEach { it.onPlayerState() }
-        PlaybackService.update()
-        if (PlaybackService.instance == null) app.soniva.widget.JacketWidget.refresh(ctx)
+        host.onNotifyState()
     }
-    private fun notifyQueue() = App.ui { listeners.toList().forEach { it.onQueueChanged() }; saveQueue() }
+    private fun notifyQueue() = SonivaRuntime.ui { listeners.toList().forEach { it.onQueueChanged() }; saveQueue() }
 
-    val useAdts: Boolean get() = forceAdtsFallback || when (Prefs.streamMode) { 1 -> false; 2 -> true; else -> Build.VERSION.SDK_INT < 21 }
+    val useAdts: Boolean get() = forceAdtsFallback || when (Prefs.streamMode) { 1 -> false; 2 -> true; else -> host.preferAdtsByDefault() }
 
     // ---------------- queue API ----------------
 
@@ -227,7 +205,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         title: String? = null,
         fallbackQueue: List<Song> = emptyList(),
     ) {
-        if (LocalMusic.isLocal(song.videoId)) {
+        if (LocalTrackMeta.isLocal(song.videoId)) {
             val list = if (fallbackQueue.isNotEmpty()) {
                 if (fallbackQueue.any { it.videoId == song.videoId }) fallbackQueue else listOf(song) + fallbackQueue
             } else listOf(song)
@@ -246,7 +224,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             if (extra.isNotEmpty()) { queue.addAll(extra); notifyQueue() }
         }
         if (SoundCloud.isTrack(vid)) {
-            App.bg({ SoundCloud.related(SoundCloud.trackId(vid)) }) { r ->
+            SonivaRuntime.bg({ SoundCloud.related(SoundCloud.trackId(vid)) }) { r ->
                 if (current?.videoId != vid) return@bg
                 r.onSuccess { rel ->
                     val known = queue.map { it.videoId }.toHashSet()
@@ -261,7 +239,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             }
             return
         }
-        App.bg({ YTM.next(vid, playlistId ?: song.playlistId ?: "RDAMVM$vid", params ?: song.params) }) { r ->
+        SonivaRuntime.bg({ YTM.next(vid, playlistId ?: song.playlistId ?: "RDAMVM$vid", params ?: song.params) }) { r ->
             if (current?.videoId != vid) return@bg
             r.onSuccess { q ->
                 val known = queue.map { it.videoId }.toHashSet()
@@ -285,7 +263,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     /** Play a playlist / mix by id through the `next` endpoint (used for mixes & shuffle). */
     fun playPlaylistId(playlistId: String, params: String? = null, title: String = "") {
         state = PState.LOADING; notifyState()
-        App.bg({ YTM.next(null, playlistId, params) }) { r ->
+        SonivaRuntime.bg({ YTM.next(null, playlistId, params) }) { r ->
             r.onSuccess { q -> if (q.songs.isNotEmpty()) { playQueue(q.songs, 0, title, q.playlistId); radioContinuation = q.continuation } else failed("曲が見つかりません") }
             r.onFailure { failed(it.message ?: "読み込みに失敗しました") }
         }
@@ -359,11 +337,11 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var lyricsToken = 0
 
     private fun isMetered(): Boolean =
-        if (Build.VERSION.SDK_INT >= 16) Api16Net.isMetered(ctx) else false
+        SonivaRuntime.platform.isMeteredNetwork()
 
     fun playAt(i: Int, startMs: Long = 0, autoPlay: Boolean = true, fromAutoSkip: Boolean = false) {
         if (i !in queue.indices) return
-        autoSkipTask?.let { App.main.removeCallbacks(it) }; autoSkipTask = null
+        autoSkipTask?.let { SonivaRuntime.removeCallbacks(it) }; autoSkipTask = null
         if (!fromAutoSkip) consecutiveErrors = 0
         reportFinalWatchtimeIfNeeded()
         index = i
@@ -378,7 +356,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         bufferedFraction = 0f
         baseOffset = 0; pendingSeek = -1
         lastValidPos = startMs.coerceAtLeast(0L)
-        lastPosAtMs = SystemClock.uptimeMillis()
+        lastPosAtMs = SonivaRuntime.uptimeMs()
         seekGraceUntilMs = if (startMs > 0L) lastPosAtMs + 4_000L else 0L
         trackPreparedAt = 0L; outroConfirm = 0
         playCpn = newCpn(); historyReportedToken = -1
@@ -390,9 +368,9 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         currentBpm = BpmProvider.getCached(song.videoId)
         currentLocalFile = null; currentLocalDurMs = 0L
         currentWaveform = if (Prefs.seekWaveform) WaveformProvider.getCached(song.videoId) else null
-        Theme.setMonochromeAdaptive(ctx, currentLyrics?.subeanaStyle == true)
+        host.onMonochromeAdaptive(currentLyrics?.subeanaStyle == true)
         notifyState(); notifyQueue()
-        PlaybackService.ensureStarted(ctx)
+        host.onPlaybackStarted()
         History.add(song)
         resolveAndPlay(song, myToken, startMs)
         resolveBpmForCurrent(song, myToken)
@@ -404,7 +382,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     }
 
     private fun fetchTrackMetadata(song: Song, myToken: Int) {
-        if (LocalMusic.isLocal(song.videoId)) {
+        if (LocalTrackMeta.isLocal(song.videoId)) {
             if (!lyricsResolved) resolveLyrics(song, null, myToken)
             return
         }
@@ -413,7 +391,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             if (!lyricsResolved) resolveLyrics(song, null, myToken)
             return
         }
-        App.bg({ YTM.next(song.videoId, null) }) { r ->
+        SonivaRuntime.bg({ YTM.next(song.videoId, null) }) { r ->
             if (myToken != token) return@bg
             var targetSong = song
             r.onSuccess { q ->
@@ -431,10 +409,10 @@ object Player : AudioManager.OnAudioFocusChangeListener {
 
     private fun resolveBpmForCurrent(song: Song, myToken: Int) {
         if (currentBpm == null || (currentBpm?.source == app.soniva.net.BpmSource.OSU && currentBpm?.timelineChecked == false)) {
-            val localF = if (LocalMusic.isLocal(song.videoId)) LocalMusic.readableFile(song.videoId) else null
+            val localF = if (LocalTrackMeta.isLocal(song.videoId)) host.resolveLocalSource(song.videoId)?.file else null
             BpmProvider.resolveAsync(song, localFile = localF) { res ->
                 if (res != null && myToken == token && current?.videoId == song.videoId) {
-                    App.ui {
+                    SonivaRuntime.ui {
                         if (myToken == token) {
                             currentBpm = res
                             notifyState()
@@ -449,18 +427,18 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         if (nxt != null && BpmProvider.getCached(nxt.videoId) == null) {
             nextBpmPrefetchedKey = "$myToken:${nxt.videoId}"
             BpmProvider.resolveAsync(nxt) { res ->
-                if (res != null && myToken == token) App.ui { notifyState() }
+                if (res != null && myToken == token) SonivaRuntime.ui { notifyState() }
             }
         }
     }
 
     private fun resolveLyrics(song: Song, lyricsId: String?, myToken: Int) {
         val lt = ++lyricsToken
-        App.bg({ LyricsProvider.resolve(song, lyricsId) }) { r ->
+        SonivaRuntime.bg({ LyricsProvider.resolve(song, lyricsId) }) { r ->
             if (myToken != token || lt != lyricsToken) return@bg
             currentLyrics = r.getOrNull()
             lyricsResolved = true
-            Theme.setMonochromeAdaptive(ctx, currentLyrics?.subeanaStyle == true)
+            host.onMonochromeAdaptive(currentLyrics?.subeanaStyle == true)
             notifyState()
         }
     }
@@ -481,12 +459,12 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             ++lyricsToken
             currentLyrics = local
             lyricsResolved = true
-            Theme.setMonochromeAdaptive(ctx, local.subeanaStyle)
+            host.onMonochromeAdaptive(local.subeanaStyle)
             notifyState()
         } else {
             currentLyrics = null
             lyricsResolved = false
-            Theme.setMonochromeAdaptive(ctx, false)
+            host.onMonochromeAdaptive(false)
             notifyState()
             resolveLyrics(song, currentLyricsId, token)
         }
@@ -499,15 +477,15 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     }
 
     private fun resolveAndPlay(song: Song, myToken: Int, startMs: Long) {
-        if (LocalMusic.isLocal(song.videoId)) {
-            val uri = LocalMusic.resolveAudioUri(song.videoId)
-            if (uri == null) {
+        if (LocalTrackMeta.isLocal(song.videoId)) {
+            val loc = host.resolveLocalSource(song.videoId)
+            if (loc == null) {
                 failed("ローカル音源が見つかりません")
                 return
             }
-            val directFile = LocalMusic.readableFile(song.videoId)
+            val directFile = loc.file
             val s = Stream(
-                url = uri.toString(),
+                url = loc.uriString,
                 itag = 0,
                 mime = "audio/*",
                 contentLength = directFile?.length() ?: 0L,
@@ -520,14 +498,14 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 expiresAt = Long.MAX_VALUE,
             )
             stream = s
-            startStream(s, startMs, null, null, myToken, directFile = directFile, contentUri = uri)
+            startStream(s, startMs, null, null, myToken, directFile = directFile, platformUri = loc.platformUri)
             return
         }
         if (SoundCloud.isTrack(song.videoId)) {
             val metered = isMetered()
-            App.playBg({
+            SonivaRuntime.playBg({
                 SoundCloud.resolveForPlayback(
-                    cacheDir = ctx.cacheDir,
+                    cacheDir = SonivaRuntime.cacheDir,
                     trackId = SoundCloud.trackId(song.videoId),
                     videoId = song.videoId,
                     metered = metered,
@@ -560,18 +538,18 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             return
         }
         val metered = isMetered()
-        App.playBg({
+        SonivaRuntime.playBg({
             val cached = synchronized(streamCache) { streamCache[song.videoId] }
             var playerSong: Song? = null
             var s = if (cached != null && cached.expiresAt > System.currentTimeMillis() + 60_000 && (!useAdts || cached.mime.contains("mp4"))) cached
             else YTM.stream(song.videoId, !useAdts).also { playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
             val localAdts = if (useAdts && s.mime.contains("mp4")) {
                 try {
-                    AdtsCache.prepare(ctx.cacheDir, song.videoId, s, startMs)
+                    AdtsCache.prepare(SonivaRuntime.cacheDir, song.videoId, s, startMs)
                 } catch (e: StreamGoneException) {
                     synchronized(streamCache) { streamCache.remove(song.videoId) }
                     s = YTM.stream(song.videoId, !useAdts, excludeClient = s.client).also { if (playerSong == null) playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
-                    AdtsCache.prepare(ctx.cacheDir, song.videoId, s, startMs)
+                    AdtsCache.prepare(SonivaRuntime.cacheDir, song.videoId, s, startMs)
                 }
             } else null
             val progTrack = if (!useAdts && (s.mime.contains("mp4") || s.mime.contains("webm"))) {
@@ -606,13 +584,13 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         progTrack: StreamProxy.ProgressiveTrack? = null,
         myToken: Int = token,
         directFile: File? = null,
-        contentUri: android.net.Uri? = null,
+        platformUri: Any? = null,
         hlsTrack: StreamProxy.HlsTrack? = null,
     ) {
-        adts = directFile == null && contentUri == null && hlsTrack == null && useAdts && s.mime.contains("mp4")
+        adts = directFile == null && platformUri == null && hlsTrack == null && useAdts && s.mime.contains("mp4")
         if (adts && prebuilt == null) {
             val vid = current?.videoId ?: "x"
-            App.bg({ AdtsCache.prepare(ctx.cacheDir, vid, s, startMs) }) { r ->
+            SonivaRuntime.bg({ AdtsCache.prepare(SonivaRuntime.cacheDir, vid, s, startMs) }) { r ->
                 if (myToken != token) return@bg
                 r.onSuccess { startStream(s, startMs, it, null, myToken) }
                 r.onFailure { failed(it.message ?: "AAC 変換に失敗しました") }
@@ -620,7 +598,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             return
         }
         StreamProxy.stopAll(keepVideoId = progTrack?.videoId ?: hlsTrack?.videoId)
-        val p = AudioDecks.create(ctx)
+        val p = host.createDeck()
         mp = p
         prepared = false
         try {
@@ -642,8 +620,8 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             }
             p.setOnInfoListener { _, what, _ ->
                 when (what) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> if (state == PState.PLAYING) { state = PState.LOADING; notifyState() }
-                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> if (state == PState.LOADING && prepared) { state = if (p.isPlaying) PState.PLAYING else PState.PAUSED; notifyState() }
+                    MEDIA_INFO_BUFFERING_START -> if (state == PState.PLAYING) { state = PState.LOADING; notifyState() }
+                    MEDIA_INFO_BUFFERING_END -> if (state == PState.LOADING && prepared) { state = if (p.isPlaying) PState.PLAYING else PState.PAUSED; notifyState() }
                 }
                 false
             }
@@ -655,13 +633,13 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 pendingSeek = if (startMs > 0) startMs else -1
                 p.setDataSourceFile(directFile)
                 scheduleDeferredMediaAnalysis(current?.videoId, directFile, s.durationMs, myToken, includeOutro = true)
-            } else if (contentUri != null) {
+            } else if (platformUri != null) {
                 adtsFullTrack = true
                 adtsNextWindowMs = -1L
                 baseOffset = 0
                 bufferedFraction = 1f
                 pendingSeek = if (startMs > 0) startMs else -1
-                p.setDataSourceUri(contentUri)
+                host.attachPlatformUri(p, platformUri)
             } else if (hlsTrack != null && hlsTrack.finished && hlsTrack.target.exists()) {
                 adtsFullTrack = true
                 adtsNextWindowMs = -1L
@@ -704,7 +682,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 pendingSeek = if (startMs > 0) startMs else -1
                 p.setDataSourceFile(progTrack.target)
                 scheduleDeferredMediaAnalysis(current?.videoId, progTrack.target, s.durationMs, myToken, includeOutro = true)
-            } else if (progTrack != null && Build.VERSION.SDK_INT >= 23) {
+            } else if (progTrack != null && host.supportsDirectProgressive()) {
                 // Direct progressive MediaDataSource: starts after 256 KB head with zero NuPlayer HTTP buffer stalls
                 adtsFullTrack = true
                 activeProgTrack = progTrack
@@ -727,29 +705,29 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 p.setDataSourceUrl(url)
             }
             p.prepareAsync()
-            if (contentUri == null) acquireWifi()
+            if (platformUri == null) host.acquireNetworkLock()
         } catch (t: Throwable) {
-            Log.w(TAG, "start failed", t); failed("プレーヤーの初期化に失敗しました")
+            SonivaRuntime.logW(TAG, "start failed", t); failed("プレーヤーの初期化に失敗しました")
         }
     }
 
     private fun scheduleDeferredMediaAnalysis(videoId: String?, file: File, durMs: Long, myToken: Int, includeOutro: Boolean = true) {
         // Defer secondary MediaCodec scanners by 1.8s so track start & Now Playing animations get 100% uncontested CPU/IO on legacy devices!
-        App.main.postDelayed({
+        SonivaRuntime.postDelayed(1800L) {
             if (myToken != token || state == PState.IDLE || state == PState.ERROR) return@postDelayed
             if (includeOutro) scheduleOutroScan(file, durMs, myToken)
             if (currentBpm == null) scheduleLocalBpmFallback(videoId, file, durMs, myToken)
             scheduleWaveformExtraction(videoId, file, durMs, myToken)
-        }, 1800L)
+        }
     }
 
     private val prefetchTask = Runnable { prefetchNext() }
 
     private fun scheduleLocalBpmFallback(videoId: String?, file: File, durMs: Long, myToken: Int) {
-        if (videoId.isNullOrEmpty() || Build.VERSION.SDK_INT < 16 || currentBpm != null) return
+        if (videoId.isNullOrEmpty() || currentBpm != null) return
         BpmProvider.analyzeLocalFallbackAsync(videoId, file, durMs) { res ->
             if (res != null && myToken == token && current?.videoId == videoId) {
-                App.ui {
+                SonivaRuntime.ui {
                     if (myToken == token) {
                         currentBpm = res
                         notifyState()
@@ -762,7 +740,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private fun resolveSoundCloudWaveform(videoId: String, myToken: Int) {
         WaveformProvider.resolveSoundCloudAsync(videoId) { peaks ->
             if (peaks != null && myToken == token && current?.videoId == videoId) {
-                App.ui {
+                SonivaRuntime.ui {
                     if (myToken == token) {
                         currentWaveform = peaks
                         notifyState()
@@ -778,10 +756,10 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             currentLocalFile = file
             currentLocalDurMs = durMs
         }
-        if (!Prefs.seekWaveform || Build.VERSION.SDK_INT < 16) return
+        if (!Prefs.seekWaveform) return
         WaveformProvider.analyzeLocalAsync(videoId, file, durMs) { peaks ->
             if (peaks != null && myToken == token && current?.videoId == videoId) {
-                App.ui {
+                SonivaRuntime.ui {
                     if (myToken == token) {
                         currentWaveform = peaks
                         notifyState()
@@ -852,13 +830,13 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         if (p != null) {
             try { p.setOnPreparedListener(null); p.setOnSeekCompleteListener(null); p.setOnCompletionListener(null); p.setOnErrorListener(null) } catch (_: Throwable) { }
             try { p.stop() } catch (_: Throwable) { }
-            App.playIo.execute { try { p.reset(); p.release() } catch (_: Throwable) { } }
+            SonivaRuntime.playIo.execute { try { p.reset(); p.release() } catch (_: Throwable) { } }
         }
     }
 
     private fun releaseOutgoingDeck(notify: Boolean = false) {
         val wasCrossfading = crossfading
-        App.main.removeCallbacks(crossfadeTicker)
+        SonivaRuntime.removeCallbacks(crossfadeTicker)
         crossfading = false
         crossfadeProgress = 0f
         activeTempoPlan = null
@@ -866,10 +844,8 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         outgoingSong = null
         outgoingBpm = null
         outGain = 0f
-        val fx = outLoudnessFx; outLoudnessFx = null
-        if (fx != null && Build.VERSION.SDK_INT >= 19) Api19Loudness.release(fx)
-        try { outEqFx?.release() } catch (_: Throwable) { }; outEqFx = null
-        try { inEqFx?.release() } catch (_: Throwable) { }; inEqFx = null
+        host.releaseMixEq(outEqFx); outEqFx = null
+        host.releaseMixEq(inEqFx); inEqFx = null
         crossfadeEqActive = MixEq.OFF; crossfadeFxActive = MixFx.OFF
         val p = outMp
         outMp = null
@@ -877,9 +853,9 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         if (p != null) {
             try { p.setOnPreparedListener(null); p.setOnCompletionListener(null); p.setOnErrorListener(null) } catch (_: Throwable) { }
             try { p.stop() } catch (_: Throwable) { }
-            App.playIo.execute { try { p.reset(); p.release() } catch (_: Throwable) { } }
+            SonivaRuntime.playIo.execute { try { p.reset(); p.release() } catch (_: Throwable) { } }
         }
-        if (Build.VERSION.SDK_INT >= 23) mp?.resetSpeedIfPlaying()
+        if (host.supportsTempoMatch()) mp?.resetSpeedIfPlaying()
         fadeVolume = 1f
         applyVolume()
         if (notify && wasCrossfading) notifyState()
@@ -888,7 +864,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private val crossfadeTicker = object : Runnable {
         override fun run() {
             if (!crossfading || state != PState.PLAYING) return
-            val elapsed = (SystemClock.uptimeMillis() - crossfadeStartMs).coerceAtLeast(0L)
+            val elapsed = (SonivaRuntime.uptimeMs() - crossfadeStartMs).coerceAtLeast(0L)
             val t = (elapsed.toFloat() / crossfadeDurMs.coerceAtLeast(250L).toFloat()).coerceIn(0f, 1f)
             crossfadeProgress = t
             val (og, ig) = MixStyle.computeGains(t, crossfadeCurveActive)
@@ -898,7 +874,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             val plan = activeTempoPlan
             val eqOn = crossfadeEqActive != MixEq.OFF || crossfadeFxActive != MixFx.OFF
             if ((plan != null || eqOn) && (++tempoTickCount % 3 == 0 || t >= 1f)) {
-                if (plan != null && Build.VERSION.SDK_INT >= 23) {
+                if (plan != null && host.supportsTempoMatch()) {
                     val (outSpd, inSpd) = BpmMath.speedsAtProgress(plan, t)
                     outMp?.setSpeedIfPlaying(outSpd)
                     mp?.setSpeedIfPlaying(inSpd)
@@ -906,17 +882,17 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 if (eqOn) {
                     val (outLow, inLow) = MixEq.levelsAt(t, crossfadeEqActive)
                     val (outHigh, inHigh) = MixFx.levelsAt(t, crossfadeFxActive)
-                    applyMixEq(outEqFx, outLow, outHigh)
-                    applyMixEq(inEqFx, inLow, inHigh)
+                    host.applyMixEq(outEqFx, outLow, outHigh)
+                    host.applyMixEq(inEqFx, inLow, inHigh)
                 }
             }
             if (t >= 1f || outMp == null) {
                 releaseOutgoingDeck(notify = true)
                 scheduleOutroWatcher()
-                App.main.removeCallbacks(prefetchTask)
-                App.main.postDelayed(prefetchTask, 900L)
+                SonivaRuntime.removeCallbacks(prefetchTask)
+                SonivaRuntime.postDelayed(prefetchTask, 900L)
             } else {
-                App.main.postDelayed(this, 40L)
+                SonivaRuntime.postDelayed(this, 40L)
             }
         }
     }
@@ -929,12 +905,12 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         nextSong = song
         nextInStartMs = inStartMs.coerceAtLeast(0L)
         val metered = isMetered()
-        App.playBg({
-            if (LocalMusic.isLocal(song.videoId)) {
-                val uri = LocalMusic.resolveAudioUri(song.videoId) ?: throw IllegalStateException("Local URI missing")
-                val directFile = LocalMusic.readableFile(song.videoId)
+        SonivaRuntime.playBg({
+            if (LocalTrackMeta.isLocal(song.videoId)) {
+                val loc = host.resolveLocalSource(song.videoId) ?: throw IllegalStateException("Local source missing")
+                val directFile = loc.file
                 val s = Stream(
-                    url = uri.toString(),
+                    url = loc.uriString,
                     itag = 0,
                     mime = "audio/*",
                     contentLength = directFile?.length() ?: 0L,
@@ -946,10 +922,10 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                     client = "LOCAL",
                     expiresAt = Long.MAX_VALUE,
                 )
-                Triple(s, null as AdtsCache.LocalAdts?, Triple(null as StreamProxy.ProgressiveTrack?, directFile, uri))
+                Triple(s, null as AdtsCache.LocalAdts?, Triple(null as StreamProxy.ProgressiveTrack?, directFile, loc.platformUri))
             } else if (SoundCloud.isTrack(song.videoId)) {
                 when (val src = SoundCloud.resolveForPlayback(
-                    cacheDir = ctx.cacheDir,
+                    cacheDir = SonivaRuntime.cacheDir,
                     trackId = SoundCloud.trackId(song.videoId),
                     videoId = song.videoId,
                     metered = metered,
@@ -968,7 +944,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 var s = if (cached != null && cached.expiresAt > System.currentTimeMillis() + 60_000 && (!useAdts || cached.mime.contains("mp4"))) cached
                 else YTM.stream(song.videoId, !useAdts).stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
                 val localAdts = if (useAdts && s.mime.contains("mp4")) {
-                    try { AdtsCache.prepare(ctx.cacheDir, song.videoId, s, nextInStartMs) } catch (_: Throwable) { null }
+                    try { AdtsCache.prepare(SonivaRuntime.cacheDir, song.videoId, s, nextInStartMs) } catch (_: Throwable) { null }
                 } else null
                 val progTrack = if (!useAdts && (s.mime.contains("mp4") || s.mime.contains("webm"))) {
                     try { StreamProxy.prepareProgressive(song.videoId, s, metered, isCancelled = { myToken != token }) } catch (_: Throwable) { null }
@@ -980,11 +956,11 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             r.onFailure { releaseNextDeck() }
             r.onSuccess { (s, localAdts, pf) ->
                 val (progTrack, directFile, extraSrc) = pf
-                val contentUri = extraSrc as? android.net.Uri
+                val platformUri = if (extraSrc !is StreamProxy.HlsTrack) extraSrc else null
                 val hlsTrack = extraSrc as? StreamProxy.HlsTrack
-                val useAdtsNext = directFile == null && contentUri == null && hlsTrack == null && useAdts && s.mime.contains("mp4")
+                val useAdtsNext = directFile == null && platformUri == null && hlsTrack == null && useAdts && s.mime.contains("mp4")
                 if (useAdtsNext && localAdts == null) { releaseNextDeck(); return@onSuccess }
-                val p = AudioDecks.create(ctx)
+                val p = host.createDeck()
                 nextMp = p
                 nextStream = s
                 nextAdts = useAdtsNext
@@ -1001,7 +977,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                                 if (sought === nextMp && myToken == token) nextPrepared = true
                             }
                             mpRef.seekTo(wantSeek)
-                            App.main.postDelayed({ if (mpRef === nextMp && myToken == token) nextPrepared = true }, 450L)
+                            SonivaRuntime.postDelayed(450L) { if (mpRef === nextMp && myToken == token) nextPrepared = true }
                         } else {
                             nextPrepared = true
                         }
@@ -1015,9 +991,9 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                             nextAdtsFullTrack = true; nextAdtsNextWindowMs = -1L; nextBaseOffset = 0L; nextLocalFile = directFile
                             p.setDataSourceFile(directFile)
                         }
-                        contentUri != null -> {
+                        platformUri != null -> {
                             nextAdtsFullTrack = true; nextAdtsNextWindowMs = -1L; nextBaseOffset = 0L
-                            p.setDataSourceUri(contentUri)
+                            host.attachPlatformUri(p, platformUri)
                         }
                         hlsTrack != null && hlsTrack.finished && hlsTrack.target.exists() -> {
                             nextAdtsFullTrack = true; nextAdtsNextWindowMs = -1L; nextBaseOffset = 0L; nextLocalFile = hlsTrack.target
@@ -1038,7 +1014,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                             nextAdtsFullTrack = true; nextAdtsNextWindowMs = -1L; nextBaseOffset = 0L; nextLocalFile = progTrack.target
                             p.setDataSourceFile(progTrack.target)
                         }
-                        progTrack != null && Build.VERSION.SDK_INT >= 23 -> {
+                        progTrack != null && host.supportsDirectProgressive() -> {
                             nextAdtsFullTrack = true; nextAdtsNextWindowMs = -1L; nextBaseOffset = 0L; nextProgTrack = progTrack
                             p.setDataSourceProgressive(progTrack)
                         }
@@ -1073,7 +1049,6 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         // 1) Move active deck -> outgoing fading deck
         val oldMp = mp
         outMp = oldMp
-        outLoudnessFx = loudnessFx; loudnessFx = null
         outStream = stream
         outgoingSong = oldSong
         outgoingBpm = oldBpm
@@ -1116,7 +1091,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         error = null
         baseOffset = incomingBaseOff
         pendingSeek = -1L
-        val now = SystemClock.uptimeMillis()
+        val now = SonivaRuntime.uptimeMs()
         lastValidPos = incomingStartPos
         lastPosAtMs = now
         trackPreparedAt = now
@@ -1135,8 +1110,8 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         incomingMp.setOnErrorListener { d, w, e -> onDeckError(d, w, e) }
         incomingMp.setOnInfoListener { _, what, _ ->
             when (what) {
-                MediaPlayer.MEDIA_INFO_BUFFERING_START -> if (state == PState.PLAYING) { state = PState.LOADING; notifyState() }
-                MediaPlayer.MEDIA_INFO_BUFFERING_END -> if (state == PState.LOADING && prepared) { state = if (incomingMp.isPlaying) PState.PLAYING else PState.PAUSED; notifyState() }
+                MEDIA_INFO_BUFFERING_START -> if (state == PState.PLAYING) { state = PState.LOADING; notifyState() }
+                MEDIA_INFO_BUFFERING_END -> if (state == PState.LOADING && prepared) { state = if (incomingMp.isPlaying) PState.PLAYING else PState.PAUSED; notifyState() }
             }
             false
         }
@@ -1152,14 +1127,14 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         crossfadeEqActive = tr.eqMode
         crossfadeFxActive = tr.fxMode
         if (tr.eqMode != MixEq.OFF || tr.fxMode != MixFx.OFF) {
-            outEqFx = oldMp?.let { createMixEq(it.audioSessionId) }
-            inEqFx = createMixEq(incomingMp.audioSessionId)
+            outEqFx = oldMp?.let { host.createMixEq(it) }
+            inEqFx = host.createMixEq(incomingMp)
             val (oL, iL) = MixEq.levelsAt(0f, tr.eqMode)
             val (oH, iH) = MixFx.levelsAt(0f, tr.fxMode)
-            applyMixEq(outEqFx, oL, oH)
-            applyMixEq(inEqFx, iL, iH)
+            host.applyMixEq(outEqFx, oL, oH)
+            host.applyMixEq(inEqFx, iL, iH)
         }
-        val plan = if (Build.VERSION.SDK_INT >= 23) {
+        val plan = if (host.supportsTempoMatch()) {
             BpmMath.resolveMixTempoPlan(
                 oldBpm?.bpmAt(oldSwitchPos),
                 incomingBpm?.bpmAt(incomingStartPos),
@@ -1175,14 +1150,14 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         try {
             incomingMp.start()
             state = PState.PLAYING
-            if (plan != null && Build.VERSION.SDK_INT >= 23) {
+            if (plan != null && host.supportsTempoMatch()) {
                 if (!incomingMp.setSpeedIfPlaying(plan.inStartSpeed)) {
                     activeTempoPlan = null
                     isTempoMatched = false
                 }
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "setlist crossfade start failed", t)
+            SonivaRuntime.logW(TAG, "setlist crossfade start failed", t)
             releaseOutgoingDeck()
             playAt(incomingIdx, startMs = incomingStartPos)
             return
@@ -1194,7 +1169,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         currentLyrics = if (hit) cachedLyr else null
         lyricsResolved = hit
         currentBpm = incomingBpm
-        Theme.setMonochromeAdaptive(ctx, currentLyrics?.subeanaStyle == true)
+        host.onMonochromeAdaptive(currentLyrics?.subeanaStyle == true)
         History.add(incomingSong)
         reportYouTubeHistoryIfNeeded()
         resolveBpmForCurrent(incomingSong, newToken)
@@ -1209,8 +1184,8 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             }
         }
         notifyState(); notifyQueue()
-        App.main.removeCallbacks(outroWatcher)
-        App.main.postDelayed(crossfadeTicker, 40L)
+        SonivaRuntime.removeCallbacks(outroWatcher)
+        SonivaRuntime.postDelayed(crossfadeTicker, 40L)
     }
 
     private val outroWatcher = object : Runnable {
@@ -1218,7 +1193,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             if (state != PState.PLAYING) return
             val dur = duration
             val pos = position
-            val sincePrepared = SystemClock.uptimeMillis() - trackPreparedAt
+            val sincePrepared = SonivaRuntime.uptimeMs() - trackPreparedAt
             val trim = outroTrimMs
             val effectiveEnd = if (Prefs.skipOutroSilence && trim > 0L && !userSoughtPastTrim) trim else dur
 
@@ -1237,7 +1212,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                             if (BpmProvider.getCached(nxt.videoId) == null) {
                                 val tok = token
                                 BpmProvider.resolveAsync(nxt) { res ->
-                                    if (res != null && tok == token) App.ui { notifyState() }
+                                    if (res != null && tok == token) SonivaRuntime.ui { notifyState() }
                                 }
                             }
                         }
@@ -1250,7 +1225,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                     beginSetlistCrossfade(tr)
                     return
                 }
-                App.main.postDelayed(this, if (untilTrigger <= 12_000L) 120L else 350L)
+                SonivaRuntime.postDelayed(this, if (untilTrigger <= 12_000L) 120L else 350L)
                 return
             }
 
@@ -1262,40 +1237,40 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                         outroSkippedToken = tok
                         outroConfirm = 0
                         fadeVolume = 0.45f; applyVolume()
-                        App.main.postDelayed({
+                        SonivaRuntime.postDelayed(90L) {
                             if (token == tok && state == PState.PLAYING) {
                                 fadeVolume = 0.15f; applyVolume()
-                                App.main.postDelayed({
+                                SonivaRuntime.postDelayed(90L) {
                                     if (token == tok && state == PState.PLAYING) advanceAfterTrackEnd()
-                                }, 90L)
+                                }
                             }
-                        }, 90L)
+                        }
                         return
                     }
                 } else {
                     outroConfirm = 0
                 }
             }
-            App.main.postDelayed(this, 350L)
+            SonivaRuntime.postDelayed(this, 350L)
         }
     }
 
     private fun scheduleOutroWatcher() {
-        App.main.removeCallbacks(outroWatcher)
+        SonivaRuntime.removeCallbacks(outroWatcher)
         val needOutro = Prefs.skipOutroSilence && outroTrimMs > 0L && !userSoughtPastTrim
         val needSetlist = activeSetlistTransition() != null
         if (state == PState.PLAYING && (needOutro || needSetlist)) {
-            App.main.postDelayed(outroWatcher, if (needSetlist) 120L else 350L)
+            SonivaRuntime.postDelayed(outroWatcher, if (needSetlist) 120L else 350L)
         }
     }
 
     private fun scheduleOutroScan(file: File, durMs: Long, myToken: Int) {
-        if (!Prefs.skipOutroSilence || Build.VERSION.SDK_INT < 16 || durMs < 25_000L) return
-        App.mediaScanIo.execute {
-            val trim = try { Api16OutroScan.analyze(file, durMs) } catch (_: Throwable) { null }
+        if (!Prefs.skipOutroSilence || durMs < 25_000L) return
+        SonivaRuntime.mediaScanIo.execute {
+            val trim = try { host.analyzeOutroSilence(file, durMs) } catch (_: Throwable) { null }
             if (trim != null && myToken == token) {
                 outroTrimMs = trim
-                App.ui { scheduleOutroWatcher() }
+                SonivaRuntime.ui { scheduleOutroWatcher() }
             }
         }
     }
@@ -1308,7 +1283,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         if (p !== mp) return
         prepared = true
         consecutiveErrors = 0
-        val now = SystemClock.uptimeMillis()
+        val now = SonivaRuntime.uptimeMs()
         trackPreparedAt = now
         lastPosAtMs = now
         outroConfirm = 0
@@ -1322,21 +1297,21 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         }
         fadeVolume = 1f
         applyVolume()
-        if (playWhenReady && requestFocus()) {
+        if (playWhenReady && host.requestAudioFocus()) {
             p.start(); state = PState.PLAYING
             scheduleOutroWatcher()
             reportYouTubeHistoryIfNeeded()
         } else state = PState.PAUSED
         notifyState()
-        App.main.removeCallbacks(prefetchTask)
-        App.main.postDelayed(prefetchTask, 1200L)
+        SonivaRuntime.removeCallbacks(prefetchTask)
+        SonivaRuntime.postDelayed(prefetchTask, 1200L)
     }
 
     private var finalWatchReportedToken = -1
 
     private fun reportYouTubeHistoryIfNeeded() {
         val song = current ?: return
-        if (!Prefs.loggedIn || SoundCloud.isTrack(song.videoId) || LocalMusic.isLocal(song.videoId) || historyReportedToken == token) return
+        if (!Prefs.loggedIn || SoundCloud.isTrack(song.videoId) || LocalTrackMeta.isLocal(song.videoId) || historyReportedToken == token) return
         val tok = token
         val vid = song.videoId
         val st = stream
@@ -1344,21 +1319,21 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         val durSec = (duration / 1000L).toInt().coerceAtLeast(song.durationSec)
         historyReportedToken = tok
         finalWatchReportedToken = -1
-        App.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, 0, isInitial = true, durationSec = durSec) }
-        watchtimeTask?.let { App.main.removeCallbacks(it) }
+        SonivaRuntime.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, 0, isInitial = true, durationSec = durSec) }
+        watchtimeTask?.let { SonivaRuntime.removeCallbacks(it) }
         val wt = Runnable {
             if (token == tok && state == PState.PLAYING && current?.videoId == vid) {
                 val sec = (position / 1000L).toInt().coerceAtLeast(10)
-                App.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, sec, isInitial = false, durationSec = durSec) }
+                SonivaRuntime.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, sec, isInitial = false, durationSec = durSec) }
             }
         }
         watchtimeTask = wt
-        App.main.postDelayed(wt, 10_000L)
+        SonivaRuntime.postDelayed(wt, 10_000L)
     }
 
     private fun reportFinalWatchtimeIfNeeded() {
         val song = current ?: return
-        if (!Prefs.loggedIn || SoundCloud.isTrack(song.videoId) || LocalMusic.isLocal(song.videoId)) return
+        if (!Prefs.loggedIn || SoundCloud.isTrack(song.videoId) || LocalTrackMeta.isLocal(song.videoId)) return
         if (historyReportedToken != token || finalWatchReportedToken == token) return
         val sec = (position / 1000L).toInt()
         if (sec < 5) return
@@ -1367,13 +1342,13 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         val st = stream
         val cpn = playCpn
         val durSec = (duration / 1000L).toInt().coerceAtLeast(song.durationSec)
-        App.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, sec, isInitial = false, durationSec = durSec, isFinal = true) }
+        SonivaRuntime.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, sec, isInitial = false, durationSec = durSec, isFinal = true) }
     }
 
     /** Hydrates likedIds from YouTube Music so heart icons reflect account state across restarts/switches. */
     fun syncLikedIds() {
         if (!Prefs.loggedIn) return
-        App.bg({ YTM.likedVideoIds() }) { r ->
+        SonivaRuntime.bg({ YTM.likedVideoIds() }) { r ->
             r.onSuccess { ids ->
                 if (ids.isNotEmpty()) {
                     likedIds.clear()
@@ -1395,7 +1370,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         val pos = position
         val fullyCached = adtsFullTrack && (activeProgTrack == null || activeProgTrack!!.finished) && (activeHlsTrack == null || activeHlsTrack!!.finished)
         if (!fullyCached && dur > 0 && pos < dur - 5_000L) {
-            Log.w(TAG, "early completion at $pos/$dur (progFinished=${activeProgTrack?.finished}, hlsFinished=${activeHlsTrack?.finished}), resuming")
+            SonivaRuntime.logW(TAG, "early completion at $pos/$dur (progFinished=${activeProgTrack?.finished}, hlsFinished=${activeHlsTrack?.finished}), resuming")
             val hls = activeHlsTrack
             if (hls != null && !hls.cancelled && hls.error == null) restartHlsAt(hls, pos, true) else playAt(index, pos, true)
             return
@@ -1418,11 +1393,11 @@ object Player : AudioManager.OnAudioFocusChangeListener {
 
     private fun onDeckError(p: AudioDeck, what: Int, extra: Int): Boolean {
         if (p !== mp) return true
-        Log.w(TAG, "MediaPlayer error $what/$extra (${StreamProxy.lastError?.message})")
+        SonivaRuntime.logW(TAG, "MediaPlayer error $what/$extra (${StreamProxy.lastError?.message})")
         val pos = position
         if (!retried) {
             retried = true
-            if (!adts && activeHlsTrack == null) forceAdtsFallback = true
+            if (!adts && activeHlsTrack == null && host.allowAdtsErrorFallback()) forceAdtsFallback = true
             current?.let { synchronized(streamCache) { streamCache.remove(it.videoId) } }
             val myToken = ++token
             releasePlayer()
@@ -1436,7 +1411,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var consecutiveErrors = 0
 
     private fun failed(msg: String) {
-        autoSkipTask?.let { App.main.removeCallbacks(it) }; autoSkipTask = null
+        autoSkipTask?.let { SonivaRuntime.removeCallbacks(it) }; autoSkipTask = null
         error = msg
         state = PState.ERROR
         releasePlayer()
@@ -1450,7 +1425,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 }
             }
             autoSkipTask = task
-            App.main.postDelayed(task, 2500)
+            SonivaRuntime.postDelayed(task, 2500)
         }
     }
 
@@ -1463,20 +1438,20 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             if (current != null && state != PState.LOADING) playAt(index, position) else playWhenReady = true
             return
         }
-        if (!requestFocus()) return
+        if (!host.requestAudioFocus()) return
         fadeVolume = 1f; applyVolume()
         p.start(); state = PState.PLAYING
-        if (Build.VERSION.SDK_INT >= 23 && !crossfading) p.resetSpeedIfPlaying()
+        if (host.supportsTempoMatch() && !crossfading) p.resetSpeedIfPlaying()
         notifyState()
         scheduleOutroWatcher()
-        PlaybackService.ensureStarted(ctx)
+        host.onPlaybackStarted()
     }
 
     fun pause() {
-        autoSkipTask?.let { App.main.removeCallbacks(it) }; autoSkipTask = null
+        autoSkipTask?.let { SonivaRuntime.removeCallbacks(it) }; autoSkipTask = null
         reportFinalWatchtimeIfNeeded()
         playWhenReady = false
-        App.main.removeCallbacks(outroWatcher)
+        SonivaRuntime.removeCallbacks(outroWatcher)
         if (crossfading) releaseOutgoingDeck(notify = false)
         val p = mp
         if (p != null && prepared && p.isPlaying) p.pause()
@@ -1500,7 +1475,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         if (outroTrimMs > 0L && target >= outroTrimMs - 1000L) userSoughtPastTrim = true
         outroConfirm = 0
         lastValidPos = target
-        val now = SystemClock.uptimeMillis()
+        val now = SonivaRuntime.uptimeMs()
         lastPosAtMs = now
         seekGraceUntilMs = now + 2_500L
         val p = mp
@@ -1542,13 +1517,13 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         state = PState.LOADING
         baseOffset = target
         lastValidPos = target
-        val now = SystemClock.uptimeMillis()
+        val now = SonivaRuntime.uptimeMs()
         lastPosAtMs = now
         seekGraceUntilMs = now + 3_500L
         bufferedFraction = hls.bufferedFractionFrom()
         notifyState()
         val metered = isMetered()
-        App.playBg({
+        SonivaRuntime.playBg({
             val ok = hls.prepareFrom(
                 startMs = target,
                 metered = metered,
@@ -1585,7 +1560,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             return try {
                 if (p != null && prepared) {
                     val raw = baseOffset + p.currentPosition.toLong()
-                    val now = SystemClock.uptimeMillis()
+                    val now = SonivaRuntime.uptimeMs()
                     val dur = duration
                     val elapsed = if (lastPosAtMs > 0L) (now - lastPosAtMs).coerceAtLeast(0L) else 0L
                     val afterSeek = now < seekGraceUntilMs
@@ -1610,14 +1585,12 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         }
 
     private fun releasePlayer(keepVideoId: String? = null) {
-        App.main.removeCallbacks(prefetchTask)
-        App.main.removeCallbacks(outroWatcher)
-        App.main.removeCallbacks(crossfadeTicker)
-        watchtimeTask?.let { App.main.removeCallbacks(it) }; watchtimeTask = null
+        SonivaRuntime.removeCallbacks(prefetchTask)
+        SonivaRuntime.removeCallbacks(outroWatcher)
+        SonivaRuntime.removeCallbacks(crossfadeTicker)
+        watchtimeTask?.let { SonivaRuntime.removeCallbacks(it) }; watchtimeTask = null
         releaseNextDeck()
         releaseOutgoingDeck()
-        val fx = loudnessFx; loudnessFx = null
-        if (fx != null && Build.VERSION.SDK_INT >= 19) Api19Loudness.release(fx)
         val p = mp
         mp = null
         prepared = false
@@ -1626,33 +1599,33 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         if (p != null) {
             try { p.setOnPreparedListener(null); p.setOnCompletionListener(null); p.setOnErrorListener(null) } catch (_: Throwable) { }
             try { p.stop() } catch (_: Throwable) { }
-            App.playIo.execute { try { p.reset(); p.release() } catch (_: Throwable) { } }
+            SonivaRuntime.playIo.execute { try { p.reset(); p.release() } catch (_: Throwable) { } }
         }
         StreamProxy.stopAll(keepVideoId)
-        releaseWifi()
+        host.releaseNetworkLock()
     }
 
     fun stop() {
-        autoSkipTask?.let { App.main.removeCallbacks(it) }; autoSkipTask = null
+        autoSkipTask?.let { SonivaRuntime.removeCallbacks(it) }; autoSkipTask = null
         consecutiveErrors = 0
         token++
         releasePlayer()
         state = PState.IDLE
-        abandonFocus()
+        host.abandonAudioFocus()
         notifyState()
     }
 
     private fun prefetchNext() {
         val n = queue.getOrNull(index + 1) ?: return
-        if (SoundCloud.isTrack(n.videoId) || LocalMusic.isLocal(n.videoId)) return
+        if (SoundCloud.isTrack(n.videoId) || LocalTrackMeta.isLocal(n.videoId)) return
         val headOnly = isMetered()
-        App.io.execute {
+        SonivaRuntime.io.execute {
             try {
                 val cached = synchronized(streamCache) { streamCache[n.videoId] }
                 val s = if (cached != null && cached.expiresAt > System.currentTimeMillis() + 600_000) cached
                 else YTM.stream(n.videoId, !useAdts).stream.also { synchronized(streamCache) { streamCache[n.videoId] = it } }
                 if (useAdts && s.mime.contains("mp4")) {
-                    if (!headOnly) AdtsCache.prepare(ctx.cacheDir, n.videoId, s, 0)
+                    if (!headOnly) AdtsCache.prepare(SonivaRuntime.cacheDir, n.videoId, s, 0)
                 } else {
                     StreamProxy.prefetch(n.videoId, s, headOnly)
                 }
@@ -1664,11 +1637,11 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         if (!radioMode || loadingMore || index < queue.size - 3) return
         val c = radioContinuation
         val seed = queue.lastOrNull() ?: current ?: return
-        if (LocalMusic.isLocal(seed.videoId)) return
+        if (LocalTrackMeta.isLocal(seed.videoId)) return
         val myToken = token
         loadingMore = true
         if (c != null) {
-            App.bg({ YTM.next(null, radioPlaylistId, null, c) }) { r ->
+            SonivaRuntime.bg({ YTM.next(null, radioPlaylistId, null, c) }) { r ->
                 loadingMore = false
                 if (myToken != token) return@bg
                 r.onSuccess { q ->
@@ -1679,7 +1652,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 }
             }
         } else if (SoundCloud.isTrack(seed.videoId)) {
-            App.bg({ SoundCloud.related(SoundCloud.trackId(seed.videoId)) }) { r ->
+            SonivaRuntime.bg({ SoundCloud.related(SoundCloud.trackId(seed.videoId)) }) { r ->
                 loadingMore = false
                 if (myToken != token) return@bg
                 r.onSuccess { rel ->
@@ -1689,7 +1662,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 }
             }
         } else {
-            App.bg({ YTM.next(seed.videoId, "RDAMVM${seed.videoId}") }) { r ->
+            SonivaRuntime.bg({ YTM.next(seed.videoId, "RDAMVM${seed.videoId}") }) { r ->
                 loadingMore = false
                 if (myToken != token) return@bg
                 r.onSuccess { q ->
@@ -1706,29 +1679,17 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         }
     }
 
-    // ---------------- audio focus ----------------
+    // ---------------- focus, routing & volume ----------------
 
-    private val am: AudioManager get() = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-
-    @Suppress("DEPRECATION")
-    private fun requestFocus(): Boolean {
-        if (focus) return true
-        val r = am.requestAudioFocus(this, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
-        focus = r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        return focus
+    fun onFocusDuck(factor: Float) {
+        duckVolume = factor.coerceIn(0f, 1f)
+        applyVolume()
     }
 
-    @Suppress("DEPRECATION")
-    private fun abandonFocus() { am.abandonAudioFocus(this); focus = false }
-
-    private var resumeOnGain = false
-    override fun onAudioFocusChange(change: Int) {
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS -> { focus = false; resumeOnGain = false; pause() }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> { resumeOnGain = isPlaying; pause() }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> { duckVolume = 0.25f; applyVolume() }
-            AudioManager.AUDIOFOCUS_GAIN -> { focus = true; duckVolume = 1f; applyVolume(); if (resumeOnGain) { resumeOnGain = false; play() } }
-        }
+    fun setMasterVolume(vol: Float) {
+        masterVolume = vol.coerceIn(0f, 1f)
+        applyVolume()
+        notifyState()
     }
 
     private val blockedRouteIds = HashSet<Int>()
@@ -1748,41 +1709,36 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     fun onAudioDevicesChanged() {
         clearBlockedRoutes()
         val id = preferredDeviceId
-        if (id != null && Build.VERSION.SDK_INT >= 23) {
-            val devs = Api23Routing.listOutputTypes(am)
-            val has35mm = devs.any { it.second == 3 || it.second == 4 }
-            val match = devs.firstOrNull { it.first == id }
-            if (match == null || (has35mm && match.second == 2)) {
-                setPreferredOutputDevice(null)
-                return
-            }
+        if (id != null && !host.isRouteDeviceAvailable(id)) {
+            setPreferredOutputDevice(null)
+            return
         }
         notifyState()
     }
 
-    /** Routes playback to a specific Android AudioDeviceInfo id (API 23+ on AudioTrack, API 28+ on MediaPlayer), or null for system auto routing. */
     fun setPreferredOutputDevice(deviceId: Int?): Boolean {
         preferredDeviceId = deviceId
-        val ok = if (Build.VERSION.SDK_INT >= 23) {
-            val info = if (deviceId != null) Api23Routing.findById(am, deviceId) else null
-            if (deviceId != null && info == null) {
-                preferredDeviceId = null
-                false
-            } else {
-                var applied = true
-                mp?.let { if (!it.setPreferredOutput(info)) applied = false }
-                nextMp?.setPreferredOutput(info)
-                outMp?.setPreferredOutput(info)
-                applied
-            }
-        } else false
+        var applied = true
+        mp?.let { if (!host.applyPreferredRoute(it, deviceId, preferredOutputName)) applied = false }
+        nextMp?.let { host.applyPreferredRoute(it, deviceId, preferredOutputName) }
+        outMp?.let { host.applyPreferredRoute(it, deviceId, preferredOutputName) }
+        if (deviceId != null && !applied) preferredDeviceId = null
         notifyState()
-        return ok
+        return applied
     }
 
-    /** Attempts an in-app output route switch and verifies actual AudioFlinger hardware routing so restricted HAL routes never fake-switch. */
+    fun setPreferredOutputName(name: String?): Boolean {
+        preferredOutputName = name?.takeIf { it.isNotBlank() }
+        var applied = true
+        mp?.let { if (!host.applyPreferredRoute(it, preferredDeviceId, preferredOutputName)) applied = false }
+        nextMp?.let { host.applyPreferredRoute(it, preferredDeviceId, preferredOutputName) }
+        outMp?.let { host.applyPreferredRoute(it, preferredDeviceId, preferredOutputName) }
+        notifyState()
+        return applied
+    }
+
     fun switchOutputDevice(targetDeviceId: Int, isSystemDefault: Boolean, onResult: (Boolean) -> Unit) {
-        if (Build.VERSION.SDK_INT < 23 || targetDeviceId <= 0) {
+        if (targetDeviceId <= 0) {
             onResult(false)
             return
         }
@@ -1795,7 +1751,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             return
         }
         if (isPlaying) {
-            App.main.postDelayed({
+            SonivaRuntime.postDelayed(130L) {
                 val routed = actualRoutedDeviceId
                 if (routed > 0 && routed != targetDeviceId) {
                     if (!isSystemDefault) markRouteBlocked(targetDeviceId)
@@ -1805,37 +1761,18 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                     notifyState()
                     onResult(true)
                 }
-            }, 130L)
+            }
         } else {
             onResult(true)
         }
     }
 
-    private fun applyPreferredRoute(p: AndroidAudioDeck) {
-        val id = preferredDeviceId ?: return
-        if (Build.VERSION.SDK_INT >= 23) {
-            val info = Api23Routing.findById(am, id)
-            if (info != null) p.setPreferredOutput(info) else preferredDeviceId = null
+    private fun applyPreferredRoute(p: AudioDeck) {
+        if (preferredDeviceId != null || preferredOutputName != null) {
+            if (!host.applyPreferredRoute(p, preferredDeviceId, preferredOutputName) && preferredDeviceId != null) {
+                preferredDeviceId = null
+            }
         }
-    }
-
-    private fun createMixEq(sessionId: Int): Equalizer? = try {
-        if (sessionId <= 0) null else Equalizer(0, sessionId).apply { enabled = true }
-    } catch (_: Throwable) { null }
-
-    private fun applyMixEq(eq: Equalizer?, lowLevel: Float, highLevel: Float) {
-        if (eq == null) return
-        try {
-            val bands = eq.numberOfBands.toInt()
-            if (bands < 2) return
-            val range = eq.bandLevelRange
-            val minMb = range[0].toInt()
-            val lowMb = (minMb * (1f - lowLevel.coerceIn(0f, 1f))).toInt().coerceIn(minMb, 0).toShort()
-            val highMb = (minMb * (1f - highLevel.coerceIn(0f, 1f))).toInt().coerceIn(minMb, 0).toShort()
-            eq.setBandLevel(0, lowMb)
-            if (bands >= 3) eq.setBandLevel(1, (lowMb / 2).toShort())
-            eq.setBandLevel((bands - 1).toShort(), highMb)
-        } catch (_: Throwable) { }
     }
 
     fun refreshAudioEffects() {
@@ -1848,31 +1785,13 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         notifyState()
     }
 
-    /**
-     * Applies updated DSEE / Equalizer settings immediately and returns estimated total propagation latency (ms)
-     * before the newly processed audio physically reaches the output hardware (AudioTrack queue + OS HAL / Bluetooth sink).
-     */
     fun refreshAudioEffectsAndEstimateDelayMs(): Long {
         refreshAudioEffects()
         val p = mp ?: return 0L
         if (!isPlaying) return 0L
         val swMs = p.estimatedEffectApplyMs()
-        val btActive = if (Build.VERSION.SDK_INT >= 23) {
-            val devs = Api23Routing.listOutputTypes(am)
-            val routed = p.routedDeviceId
-            if (routed > 0) {
-                val t = devs.firstOrNull { it.first == routed }?.second ?: 0
-                t == 7 || t == 8 || t == 26 || t == 27
-            } else {
-                val hasWired = devs.any { it.second == 3 || it.second == 4 || it.second == 11 || it.second == 22 }
-                !hasWired && devs.any { it.second == 7 || it.second == 8 || it.second == 26 || it.second == 27 }
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            try { am.isBluetoothA2dpOn } catch (_: Throwable) { false }
-        }
-        val hwSinkMs = if (btActive) 430L else 120L
-        return (swMs + hwSinkMs).coerceIn(180L, 2600L)
+        val hwSinkMs = host.estimateHardwareSinkLatencyMs(p)
+        return (swMs + hwSinkMs).coerceIn(60L, 2600L)
     }
 
     fun clearStreamCache() = synchronized(streamCache) { streamCache.clear() }
@@ -1880,42 +1799,32 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private fun applyVolume() {
         val p = mp
         if (p != null) {
-            // Pure-linear floating-point ReplayGain inside MasterAudioChain (NEVER use Android's LoudnessEnhancer DRC compressor!)
-            if (loudnessFx != null && Build.VERSION.SDK_INT >= 19) {
-                Api19Loudness.release(loudnessFx)
-                loudnessFx = null
-            }
-            val normGain = AudioNorm.computeLinearGain(stream?.loudnessDb ?: 0.0, Prefs.normalizeAudio, allowLinearBoost = p is PcmDseeDeck)
-            val vol = (duckVolume * fadeVolume * normGain).coerceIn(0f, 1.55f)
+            val normGain = AudioNorm.computeLinearGain(
+                stream?.loudnessDb ?: 0.0,
+                Prefs.normalizeAudio,
+                allowLinearBoost = host.supportsLinearMakeupBoost(p),
+            )
+            val vol = (masterVolume * duckVolume * fadeVolume * normGain).coerceIn(0f, 1.55f)
             try { p.setVolume(vol, vol) } catch (_: Throwable) { }
         }
         val op = outMp
         if (op != null && crossfading) {
-            val oNorm = AudioNorm.computeLinearGain(outStream?.loudnessDb ?: 0.0, Prefs.normalizeAudio, allowLinearBoost = op is PcmDseeDeck)
-            val oVol = (duckVolume * outGain * oNorm).coerceIn(0f, 1.55f)
+            val oNorm = AudioNorm.computeLinearGain(
+                outStream?.loudnessDb ?: 0.0,
+                Prefs.normalizeAudio,
+                allowLinearBoost = host.supportsLinearMakeupBoost(op),
+            )
+            val oVol = (masterVolume * duckVolume * outGain * oNorm).coerceIn(0f, 1.55f)
             try { op.setVolume(oVol, oVol) } catch (_: Throwable) { }
         }
     }
-
-    @Suppress("DEPRECATION")
-    private fun acquireWifi() {
-        if (wifiLock == null) {
-            val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL, "soniva:stream").apply { setReferenceCounted(false) }
-        }
-        try { wifiLock?.acquire() } catch (_: Throwable) { }
-    }
-
-    private fun releaseWifi() { try { wifiLock?.release() } catch (_: Throwable) { } }
-
-    // ---------------- persistence ----------------
 
     private fun saveQueue() {
         // Keep cold launch player empty per user specification
     }
 
     fun restore() {
-        App.io.execute { YTM.warmup() }
+        SonivaRuntime.io.execute { YTM.warmup() }
         syncLikedIds()
         if (queue.isNotEmpty()) return
         if (Prefs.lastQueue.isNotEmpty()) Prefs.lastQueue = ""
@@ -1930,7 +1839,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             ACTION_PREV -> previous()
             ACTION_SHUFFLE -> toggleShuffle()
             ACTION_REPEAT -> cycleRepeat()
-            ACTION_STOP -> { pause(); PlaybackService.stop(ctx) }
+            ACTION_STOP -> host.onCommandStop()
         }
     }
 
@@ -1942,186 +1851,8 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     const val ACTION_SHUFFLE = "app.soniva.SHUFFLE"
     const val ACTION_REPEAT = "app.soniva.REPEAT"
     const val ACTION_STOP = "app.soniva.STOP"
-
-    fun intent(action: String) = Intent(ctx, PlaybackService::class.java).setAction(action)
 }
 
-@TargetApi(16)
-private object Api16Net {
-    fun isMetered(ctx: Context): Boolean = try {
-        (ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.isActiveNetworkMetered == true
-    } catch (_: Throwable) { false }
-}
-
-@TargetApi(23)
-private object Api23MediaSource {
-    fun attach(mp: MediaPlayer, track: StreamProxy.ProgressiveTrack) {
-        mp.setDataSource(object : MediaDataSource() {
-            override fun getSize(): Long = track.total
-            override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
-                track.readAt(position, buffer, offset, size)
-            override fun close() { track.closeReader() }
-        })
-    }
-}
-
-@TargetApi(23)
-private object Api23Tempo {
-    /** Safely adjusts pitch-preserved playback speed on Android 6.0+ while playing (OEM HAL resilient). */
-    fun setSpeedIfPlaying(mp: MediaPlayer, speed: Float): Boolean = try {
-        if (!mp.isPlaying) false
-        else {
-            val clamped = speed.coerceIn(0.50f, 2.00f)
-            val params = PlaybackParams().setSpeed(clamped).setPitch(1.0f)
-            mp.playbackParams = params
-            true
-        }
-    } catch (_: Throwable) { false }
-
-    fun resetIfPlaying(mp: MediaPlayer) {
-        try {
-            if (!mp.isPlaying) return
-            val cur = mp.playbackParams.speed
-            if (kotlin.math.abs(cur - 1.0f) > 0.002f) {
-                mp.playbackParams = PlaybackParams().setSpeed(1.0f).setPitch(1.0f)
-            }
-        } catch (_: Throwable) { }
-    }
-}
-
-@TargetApi(23)
-private object Api23Routing {
-    fun findById(am: AudioManager, id: Int): AudioDeviceInfo? = try {
-        am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.id == id }
-    } catch (_: Throwable) { null }
-
-    fun listOutputTypes(am: AudioManager): List<Pair<Int, Int>> = try {
-        am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.id to it.type }
-    } catch (_: Throwable) { emptyList() }
-}
-
-@TargetApi(26)
-private object Api26Seek {
-    fun seekExact(mp: MediaPlayer, ms: Long) {
-        mp.seekTo(ms, MediaPlayer.SEEK_CLOSEST)
-    }
-}
-
-@TargetApi(19)
-private object Api19Loudness {
-    fun apply(sessionId: Int, existing: Any?, boostMb: Int): Any? {
-        if (sessionId <= 0) return existing
-        return try {
-            if (boostMb <= 0) {
-                (existing as? LoudnessEnhancer)?.let { it.setTargetGain(0); it.enabled = false }
-                existing
-            } else {
-                val fx = (existing as? LoudnessEnhancer) ?: LoudnessEnhancer(sessionId)
-                fx.setTargetGain(boostMb)
-                fx.enabled = true
-                fx
-            }
-        } catch (_: Throwable) { existing }
-    }
-
-    fun release(fx: Any?) {
-        try { (fx as? LoudnessEnhancer)?.release() } catch (_: Throwable) { }
-    }
-}
-
-@TargetApi(16)
-private object Api16OutroScan {
-    @Suppress("DEPRECATION")
-    fun analyze(file: File, totalDurationMs: Long): Long? {
-        if (!file.exists() || totalDurationMs < 25_000L) return null
-        val ex = MediaExtractor()
-        var codec: MediaCodec? = null
-        try {
-            ex.setDataSource(file.absolutePath)
-            var trackIdx = -1
-            var fmt: MediaFormat? = null
-            for (i in 0 until ex.trackCount) {
-                val f = ex.getTrackFormat(i)
-                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
-                    trackIdx = i; fmt = f; break
-                }
-            }
-            if (trackIdx < 0 || fmt == null) return null
-            ex.selectTrack(trackIdx)
-            val mime = fmt.getString(MediaFormat.KEY_MIME) ?: return null
-            val sampleRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 44100
-            val channels = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
-            val scanLenMs = minOf(25_000L, totalDurationMs - 10_000L)
-            val startMs = (totalDurationMs - scanLenMs).coerceAtLeast(0L)
-            ex.seekTo(startMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            val actualStartMs = (ex.sampleTime / 1000L).coerceAtLeast(0L)
-
-            codec = MediaCodec.createDecoderByType(mime)
-            codec.configure(fmt, null, null, 0)
-            codec.start()
-
-            val windowMs = 100L
-            val samplesPerWin = ((sampleRate * channels * windowMs) / 1000L).toInt().coerceAtLeast(1)
-            val buckets = ArrayList<Float>(300)
-            var sumSq = 0.0
-            var count = 0
-
-            val info = MediaCodec.BufferInfo()
-            var inputDone = false
-            var outputDone = false
-            val inBufs = codec.inputBuffers
-            var outBufs = codec.outputBuffers
-            var loops = 0
-            while (!outputDone && loops++ < 6000) {
-                if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(5000)
-                    if (inIdx >= 0) {
-                        val ib = inBufs[inIdx]
-                        val n = ex.readSampleData(ib, 0)
-                        if (n < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            codec.queueInputBuffer(inIdx, 0, n, ex.sampleTime, 0)
-                            ex.advance()
-                        }
-                    }
-                }
-                val outIdx = codec.dequeueOutputBuffer(info, 5000)
-                when {
-                    outIdx >= 0 -> {
-                        if (info.size > 0) {
-                            val ob = outBufs[outIdx]
-                            ob.position(info.offset)
-                            ob.limit(info.offset + info.size)
-                            val sb = ob.slice().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                            val nShorts = sb.remaining()
-                            for (k in 0 until nShorts) {
-                                val v = sb.get(k) / 32768.0
-                                sumSq += v * v
-                                count++
-                                if (count >= samplesPerWin) {
-                                    val rms = sqrt(sumSq / count)
-                                    val db = if (rms <= 1e-6) -100f else (20.0 * log10(rms)).toFloat()
-                                    buckets.add(db)
-                                    sumSq = 0.0; count = 0
-                                }
-                            }
-                        }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                    }
-                    outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> outBufs = codec.outputBuffers
-                }
-            }
-            if (count > 0) {
-                val rms = sqrt(sumSq / count)
-                buckets.add(if (rms <= 1e-6) -100f else (20.0 * log10(rms)).toFloat())
-            }
-            return OutroTrim.findTrimEndMs(buckets.toFloatArray(), actualStartMs, windowMs, totalDurationMs)
-        } finally {
-            try { codec?.stop(); codec?.release() } catch (_: Throwable) { }
-            try { ex.release() } catch (_: Throwable) { }
-        }
-    }
+private object DefaultPlayerHost : PlayerHost {
+    override fun createDeck(): AudioDeck = throw IllegalStateException("PlayerHost not installed")
 }

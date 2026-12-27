@@ -42,6 +42,8 @@ class App : Application() {
         val sp = getSharedPreferences("soniva", Context.MODE_PRIVATE)
         androidSp = sp
         SonivaRuntime.init(AndroidPlatformBridge(this), AndroidPrefStore(sp))
+        app.soniva.ui.AndroidTicker.install()
+        app.soniva.player.Player.installHost(app.soniva.player.AndroidPlayerHost(this))
         app.soniva.player.CustomEqStore.initAndSyncActive()
         LauncherMode.syncComponent(this)
         AppIconStyle.syncComponent(this)

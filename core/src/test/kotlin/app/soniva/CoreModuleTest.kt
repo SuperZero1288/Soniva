@@ -7,10 +7,14 @@ import app.soniva.player.EqPresets
 import app.soniva.player.LocalTrackMeta
 import app.soniva.player.MasterAudioChain
 import app.soniva.player.SpectrumMath
+import app.soniva.ui.BlurMath
 import app.soniva.ui.ColorMath
 import app.soniva.ui.Ic
 import app.soniva.ui.ImageUrls
+import app.soniva.ui.Motion
+import app.soniva.ui.QrCode
 import app.soniva.ui.Scheme
+import app.soniva.ui.Spring
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -106,13 +110,32 @@ class CoreModuleTest {
         val base = "https://github.com/SuperZero1288/Soniva/releases/download/FORM-00.02.000-beta.1/"
         val assets = listOf(
             GitHubUpdater.AssetInfo("Soniva-FORM-00.02.000-beta.1.apk", "${base}Soniva.apk", 8_000_000),
-            GitHubUpdater.AssetInfo("Soniva-FORM-00.02.000-beta.1.msi", "${base}Soniva.msi", 32_000_000),
+            GitHubUpdater.AssetInfo("Soniva-FORM-00.02.000-beta.1-setup.exe", "${base}Soniva-setup.exe", 28_000_000),
             GitHubUpdater.AssetInfo("Soniva-FORM-00.02.000-beta.1.dmg", "${base}Soniva.dmg", 33_000_000),
             GitHubUpdater.AssetInfo("Soniva-FORM-00.02.000-beta.1.AppImage", "${base}Soniva.AppImage", 34_000_000),
         )
-        assertEquals("Soniva-FORM-00.02.000-beta.1.msi", GitHubUpdater.pickBestDesktopAsset(assets, "Windows 11")?.name)
+        assertEquals("Soniva-FORM-00.02.000-beta.1-setup.exe", GitHubUpdater.pickBestDesktopAsset(assets, "Windows 11")?.name)
         assertEquals("Soniva-FORM-00.02.000-beta.1.dmg", GitHubUpdater.pickBestDesktopAsset(assets, "Mac OS X")?.name)
         assertEquals("Soniva-FORM-00.02.000-beta.1.AppImage", GitHubUpdater.pickBestDesktopAsset(assets, "Linux")?.name)
+    }
+
+    @Test
+    fun qrCodeSpringAndBlurMathWorkOnPureJvm() {
+        val qr = QrCode.encode("https://www.google.com/device?user_code=ABCD-EFGH")
+        assertTrue(qr.size >= 21 && qr.size == qr[0].size)
+
+        var lastVal = 0f
+        val sp = Spring(0f, Motion.spatialDefault) { lastVal = it }
+        sp.animateTo(1f)
+        repeat(120) { if (sp.isRunning) sp.stepDt(0.016f) }
+        assertEquals(1f, lastVal, 0.01f)
+
+        val px = IntArray(16 * 16) { 0xFF8040C0.toInt() }
+        val tmp = IntArray(16 * 16)
+        BlurMath.blurPremultipliedPixels(px, tmp, 16, 16, radius = 2)
+        assertEquals(0xFF8040C0.toInt(), px[8 * 16 + 8])
+        assertEquals(1f, BlurMath.bottomFadeFactor(0, 16), 0.001f)
+        assertEquals(0f, BlurMath.bottomFadeFactor(15, 16), 0.001f)
     }
 
     @Test
