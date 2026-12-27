@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "Soniva"
-include(":app")
+include(":core", ":app", ":desktop")

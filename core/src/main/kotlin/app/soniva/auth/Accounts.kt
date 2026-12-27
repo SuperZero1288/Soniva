@@ -1,6 +1,6 @@
-package app.soniva.auth
+﻿package app.soniva.auth
 
-import app.soniva.App
+import app.soniva.SonivaRuntime
 import app.soniva.Prefs
 import app.soniva.discord.DiscordRpc
 import app.soniva.net.SoundCloud
@@ -308,7 +308,7 @@ object Accounts {
             done(Result.failure(RuntimeException("Cookie に SAPISID が含まれていません")))
             return
         }
-        App.bg({ YTM.fetchChannels(cookie = c, oauthBearer = null) }) { r ->
+        SonivaRuntime.bg({ YTM.fetchChannels(cookie = c, oauthBearer = null) }) { r ->
             r.onSuccess { list ->
                 if (list.isEmpty()) done(Result.failure(RuntimeException("アカウント情報を取得できませんでした")))
                 else done(Result.success(list))
@@ -319,7 +319,7 @@ object Accounts {
 
     /** Probes all YouTube channels for a TV OAuth token WITHOUT mutating [Prefs]. */
     fun probeOAuthChannels(access: String, refresh: String, expiresInSec: Int, done: (Result<List<YtmChannel>>) -> Unit) {
-        App.bg({ YTM.fetchChannels(cookie = "", oauthBearer = access) }) { r ->
+        SonivaRuntime.bg({ YTM.fetchChannels(cookie = "", oauthBearer = access) }) { r ->
             val list = r.getOrNull().orEmpty()
             if (list.isNotEmpty()) {
                 done(Result.success(list))
@@ -338,7 +338,7 @@ object Accounts {
         }
         val cookie = Prefs.ytCookie
         val useCookie = cookie.contains("SAPISID")
-        App.bg({
+        SonivaRuntime.bg({
             val bearer = if (!useCookie) TvAuth.ensureAccessToken() ?: TvAuth.ensureAccessToken(forceRefresh = true) else null
             YTM.fetchChannels(cookie = if (useCookie) cookie else "", oauthBearer = bearer)
         }) { r ->
@@ -441,10 +441,7 @@ object Accounts {
     private fun clearActiveOnly() {
         Prefs.ytCookie = ""; Prefs.ytOAuthAccess = ""; Prefs.ytOAuthRefresh = ""; Prefs.ytOAuthExpiry = 0L
         Prefs.ytName = ""; Prefs.ytHandle = ""; Prefs.ytPhoto = ""; Prefs.ytPageId = ""; Prefs.ytEmail = ""; Prefs.visitorData = ""
-        try {
-            val cm = android.webkit.CookieManager.getInstance()
-            if (App.sdk >= 21) cm.removeAllCookies(null) else @Suppress("DEPRECATION") cm.removeAllCookie()
-        } catch (_: Throwable) { }
+        SonivaRuntime.platform.clearWebCookies()
     }
 
     fun signOutGoogle() {
@@ -458,7 +455,7 @@ object Accounts {
     fun applyDiscordToken(token: String, done: (Result<String>) -> Unit) {
         val t = token.trim().trim('"')
         if (t.length < 20) { done(Result.failure(RuntimeException("トークンが短すぎます"))); return }
-        App.bg({ DiscordRpc.fetchUser(t) }) { r ->
+        SonivaRuntime.bg({ DiscordRpc.fetchUser(t) }) { r ->
             r.onSuccess { (name, avatar) ->
                 Prefs.discordToken = t; Prefs.discordName = name; Prefs.discordAvatar = avatar ?: ""
                 DiscordRpc.onPlayback()
@@ -580,7 +577,7 @@ object Accounts {
         val t = token.trim().trim('"').removePrefix("OAuth ").removePrefix("oauth_token=").trim()
         if (t.length < 16) { done(Result.failure(RuntimeException("SoundCloud トークンが短すぎます"))); return }
         saveCurrentScToList()
-        App.bg({ SoundCloud.me(t) }) { r ->
+        SonivaRuntime.bg({ SoundCloud.me(t) }) { r ->
             r.onSuccess { (uid, acc) ->
                 Prefs.scToken = t; Prefs.scUserId = uid; Prefs.scName = acc.name; Prefs.scAvatar = acc.photo ?: ""
                 SoundCloud.clearAuthState()
@@ -650,7 +647,7 @@ class PairServer(private val onData: (cookie: String?, discord: String?) -> Unit
                 val form = String(body, 0, read, Charsets.UTF_8).split("&").associate {
                     URLDecoder.decode(it.substringBefore("="), "UTF-8") to URLDecoder.decode(it.substringAfter("=", ""), "UTF-8")
                 }
-                App.main.post { onData(form["cookie"]?.trim()?.ifEmpty { null }, form["discord"]?.trim()?.ifEmpty { null }) }
+                SonivaRuntime.ui { onData(form["cookie"]?.trim()?.ifEmpty { null }, form["discord"]?.trim()?.ifEmpty { null }) }
                 respond(out, "<h2>✅ 送信しました</h2><p>端末の画面を確認してください。このページは閉じて構いません。</p>")
             } else respond(out, FORM)
         } catch (_: Throwable) { } finally { try { sock.close() } catch (_: IOException) { } }

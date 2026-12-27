@@ -1,8 +1,6 @@
-package app.soniva.net
+﻿package app.soniva.net
 
-import android.content.Context
-import android.util.Base64
-import android.util.Log
+import app.soniva.SonivaRuntime
 import app.soniva.model.Song
 import okhttp3.Request
 import org.json.JSONArray
@@ -760,9 +758,7 @@ object LocalLyricsStore {
     const val MAX_BYTES = 512 * 1024
     @Volatile private var dir: File? = null
 
-    fun init(ctx: Context) { initDir(File(ctx.filesDir, "local_lrc")) }
-
-    internal fun initDir(target: File) { dir = target }
+    fun initDir(target: File) { dir = target }
 
     private fun fileFor(videoId: String): File? {
         val d = dir ?: return null
@@ -893,9 +889,9 @@ object LyricsProvider {
 
     fun resolve(song: Song, lyricsBrowseId: String?): LyricsResult? {
         LocalLyricsStore.load(song.videoId)?.let { return it }
-        val isLocal = app.soniva.player.LocalMusic.isLocal(song.videoId)
+        val isLocal = app.soniva.player.LocalTrackMeta.isLocal(song.videoId)
         if (isLocal) {
-            app.soniva.player.LocalMusic.loadSidecarLyrics(song)?.let { return putCache(song.videoId, it) }
+            app.soniva.player.LocalTrackMeta.loadSidecarLyrics(song)?.let { return putCache(song.videoId, it) }
         }
         synchronized(cache) {
             if (cache.containsKey(song.videoId)) return cache[song.videoId]
@@ -913,7 +909,7 @@ object LyricsProvider {
         val subekashiUrl = if (isLocal) null else LrcParser.subekashiUrlQuery(song.videoId, song.extra)
         val fSubekashi: Future<String?>? = if (subekashiUrl != null) {
             pool.submit(Callable {
-                try { fetchSubekashi(subekashiUrl) } catch (t: Throwable) { Log.d(TAG, "Subekashi: ${t.message}"); null }
+                try { fetchSubekashi(subekashiUrl) } catch (t: Throwable) { SonivaRuntime.logD(TAG, "Subekashi: ${t.message}"); null }
             })
         } else null
 
@@ -933,7 +929,7 @@ object LyricsProvider {
                 }
             } catch (t: Throwable) {
                 hadNetworkError = true
-                Log.d(TAG, "YTM timed lyrics failed: ${t.message}")
+                SonivaRuntime.logD(TAG, "YTM timed lyrics failed: ${t.message}")
             }
         }
 
@@ -946,10 +942,10 @@ object LyricsProvider {
         val (title, artist) = candidates.firstOrNull() ?: ("" to "")
         var lrclibPlain: String? = null
 
-        val fLrc = if (title.isNotEmpty()) pool.submit(Callable { try { fetchLrclib(title, artist, song.durationSec, strictArtist = isLocal) } catch (t: Throwable) { Log.d(TAG, "LRCLIB: ${t.message}"); null } }) else null
-        val fLplus = if (title.isNotEmpty()) pool.submit(Callable { try { fetchLyricsPlus(title, artist, song.durationSec, strictArtist = isLocal) } catch (t: Throwable) { Log.d(TAG, "LyricsPlus: ${t.message}"); null } }) else null
-        val fKugou = if (title.isNotEmpty()) pool.submit(Callable { try { fetchKugou(title, artist, song.durationSec, strictArtist = isLocal) } catch (t: Throwable) { Log.d(TAG, "KuGou: ${t.message}"); null } }) else null
-        val fNetease = if (title.isNotEmpty()) pool.submit(Callable { try { fetchNetease(title, artist, song.durationSec, strictArtist = isLocal) } catch (t: Throwable) { Log.d(TAG, "NetEase: ${t.message}"); null } }) else null
+        val fLrc = if (title.isNotEmpty()) pool.submit(Callable { try { fetchLrclib(title, artist, song.durationSec, strictArtist = isLocal) } catch (t: Throwable) { SonivaRuntime.logD(TAG, "LRCLIB: ${t.message}"); null } }) else null
+        val fLplus = if (title.isNotEmpty()) pool.submit(Callable { try { fetchLyricsPlus(title, artist, song.durationSec, strictArtist = isLocal) } catch (t: Throwable) { SonivaRuntime.logD(TAG, "LyricsPlus: ${t.message}"); null } }) else null
+        val fKugou = if (title.isNotEmpty()) pool.submit(Callable { try { fetchKugou(title, artist, song.durationSec, strictArtist = isLocal) } catch (t: Throwable) { SonivaRuntime.logD(TAG, "KuGou: ${t.message}"); null } }) else null
+        val fNetease = if (title.isNotEmpty()) pool.submit(Callable { try { fetchNetease(title, artist, song.durationSec, strictArtist = isLocal) } catch (t: Throwable) { SonivaRuntime.logD(TAG, "NetEase: ${t.message}"); null } }) else null
 
         fun cancelRemaining(vararg fs: Future<*>?) { fs.forEach { it?.cancel(true) } }
 
@@ -1011,7 +1007,7 @@ object LyricsProvider {
                     scCrossPlain = cross.second
                 }
             } catch (t: Throwable) {
-                Log.d(TAG, "SC/Local->YTM cross lookup failed: ${t.message}")
+                SonivaRuntime.logD(TAG, "SC/Local->YTM cross lookup failed: ${t.message}")
             }
         }
 
@@ -1030,7 +1026,7 @@ object LyricsProvider {
                 }
             } catch (t: Throwable) {
                 hadNetworkError = true
-                Log.d(TAG, "YTM plain lyrics failed: ${t.message}")
+                SonivaRuntime.logD(TAG, "YTM plain lyrics failed: ${t.message}")
             }
         } else if (scCrossPlain != null && scCrossPlain.first.isNotBlank()) {
             return putCache(song.videoId, LyricsResult(LyricsSource.YTM_PLAIN, emptyList(), scCrossPlain.first, scCrossPlain.second))
@@ -1068,7 +1064,7 @@ object LyricsProvider {
                     return putCache(song.videoId, LyricsResult(LyricsSource.SC_DESC_PLAIN, emptyList(), descLyrics, "SoundCloud 概要欄より抽出"))
                 }
             } catch (t: Throwable) {
-                Log.d(TAG, "SC desc lyrics failed: ${t.message}")
+                SonivaRuntime.logD(TAG, "SC desc lyrics failed: ${t.message}")
             }
         } else if (!isLocal) {
             try {
@@ -1078,7 +1074,7 @@ object LyricsProvider {
                     return putCache(song.videoId, LyricsResult(LyricsSource.YT_DESC_PLAIN, emptyList(), descLyrics, "YouTube 概要欄より抽出"))
                 }
             } catch (t: Throwable) {
-                Log.d(TAG, "YT desc lyrics failed: ${t.message}")
+                SonivaRuntime.logD(TAG, "YT desc lyrics failed: ${t.message}")
             }
         }
 
@@ -1158,7 +1154,7 @@ object LyricsProvider {
             val mTitle = meta.optStr("title")
             val mArtist = meta.optStr("artist")
             if (strictArtist) {
-                if (!app.soniva.player.LocalMusic.isTitleArtistMatch(mTitle, mArtist, title, artist)) return null
+                if (!app.soniva.player.LocalTrackMeta.isTitleArtistMatch(mTitle, mArtist, title, artist)) return null
             } else {
                 if (mTitle.isNotEmpty() && !fuzzyMatch(mTitle, title)) return null
                 if (artist.isNotEmpty() && mArtist.isNotEmpty() && !fuzzyMatch(mArtist, artist) && !fuzzyMatch(mTitle, artist)) {
@@ -1218,7 +1214,7 @@ object LyricsProvider {
             val sb = StringBuilder("https://lrclib.net/api/get?track_name=${enc(title)}&artist_name=${enc(artist)}")
             if (durationSec > 0) sb.append("&duration=$durationSec")
             httpJsonObj(sb.toString(), "Soniva/1.1.0 (Android)")?.let { j ->
-                val ok = !strictArtist || app.soniva.player.LocalMusic.isTitleArtistMatch(j.optStr("trackName"), j.optStr("artistName"), title, artist)
+                val ok = !strictArtist || app.soniva.player.LocalTrackMeta.isTitleArtistMatch(j.optStr("trackName"), j.optStr("artistName"), title, artist)
                 if (ok && !j.optBoolean("instrumental", false)) {
                     val synced = LrcParser.parse(j.optStr("syncedLyrics"))
                     val plain = j.optStr("plainLyrics")
@@ -1241,7 +1237,7 @@ object LyricsProvider {
                 if (durationSec > 0 && candDur > 0 && diff > 12) continue
                 val candArtist = o.optStr("artistName")
                 val candTitle = o.optStr("trackName")
-                if (strictArtist && !app.soniva.player.LocalMusic.isTitleArtistMatch(candTitle, candArtist, title, artist)) continue
+                if (strictArtist && !app.soniva.player.LocalTrackMeta.isTitleArtistMatch(candTitle, candArtist, title, artist)) continue
                 val titleMatch = fuzzyMatch(candTitle, title)
                 if (!titleMatch) continue
                 val artistMatch = if (strictArtist) true else (artist.isEmpty() || fuzzyMatch(candArtist, artist))
@@ -1283,7 +1279,7 @@ object LyricsProvider {
             val cSong = o.optStr("song")
             val cSinger = o.optStr("singer")
             if (strictArtist) {
-                if (!app.soniva.player.LocalMusic.isTitleArtistMatch(cSong, cSinger, title, artist)) continue
+                if (!app.soniva.player.LocalTrackMeta.isTitleArtistMatch(cSong, cSinger, title, artist)) continue
             } else if (cSong.isNotEmpty() && !fuzzyMatch(cSong, title)) continue
             val aMatch = if (strictArtist) true else (artist.isEmpty() || cSinger.isEmpty() || fuzzyMatch(cSinger, artist) || fuzzyMatch(cSong, artist))
             val score = o.optInt("score", 0)
@@ -1297,7 +1293,7 @@ object LyricsProvider {
             ) ?: continue
             val b64 = dl.optStr("content")
             if (b64.isEmpty()) continue
-            val text = try { String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8) } catch (_: Throwable) { continue }
+            val text = try { String((okio.ByteString.decodeBase64(b64)?.toByteArray() ?: continue), Charsets.UTF_8) } catch (_: Throwable) { continue }
             val lines = LrcParser.parse(text)
             if (lines.size >= 3 && !LrcParser.isGarbageLyrics(lines)) return lines
         }
@@ -1325,7 +1321,7 @@ object LyricsProvider {
             if (durationSec > 0 && cDurSec > 0 && diff > 12) continue
             val arts = o.optJSONArray("artists").objs().map { it.optString("name") }
             if (strictArtist) {
-                if (!app.soniva.player.LocalMusic.isTitleArtistMatch(name, arts.joinToString(", "), title, artist)) continue
+                if (!app.soniva.player.LocalTrackMeta.isTitleArtistMatch(name, arts.joinToString(", "), title, artist)) continue
             } else if (!fuzzyMatch(name, title)) continue
             val artistMatch = if (strictArtist) true else (artist.isEmpty() || arts.any { fuzzyMatch(it, artist) })
             val penalty = (if (artistMatch) 0 else 25) + diff
@@ -1350,7 +1346,7 @@ object LyricsProvider {
     private fun fetchVocaDbFamily(baseUrl: String, song: Song, title: String, artist: String, strictArtist: Boolean = false): String? {
         if (strictArtist && (title.isBlank() || artist.isBlank())) return null
         // 1) Exact PV match first (zero false positives; skipped for local files)
-        val pvUrl = if (app.soniva.player.LocalMusic.isLocal(song.videoId)) {
+        val pvUrl = if (app.soniva.player.LocalTrackMeta.isLocal(song.videoId)) {
             null
         } else if (SoundCloud.isTrack(song.videoId)) {
             LrcParser.vocaDbSoundCloudPvId(SoundCloud.trackId(song.videoId), song.extra)?.let {
@@ -1376,7 +1372,7 @@ object LyricsProvider {
             val name = o.optStr("defaultName").ifEmpty { o.optStr("name") }
             val arts = o.optStr("artistString")
             if (strictArtist) {
-                if (!app.soniva.player.LocalMusic.isTitleArtistMatch(name, arts, title, artist)) continue
+                if (!app.soniva.player.LocalTrackMeta.isTitleArtistMatch(name, arts, title, artist)) continue
             } else {
                 if (!fuzzyMatch(name, title)) continue
                 val cDur = o.optInt("lengthSeconds", 0)
@@ -1409,7 +1405,7 @@ object LyricsProvider {
         val match = items.firstOrNull { cand ->
             val durOk = durationSec <= 0 || cand.durationSec <= 0 || abs(cand.durationSec - durationSec) <= 8
             if (strictArtist) {
-                durOk && app.soniva.player.LocalMusic.isTitleArtistMatch(cand.title, cand.artistText, title, artist)
+                durOk && app.soniva.player.LocalTrackMeta.isTitleArtistMatch(cand.title, cand.artistText, title, artist)
             } else {
                 val tOk = fuzzyMatch(cand.title, title)
                 val aOk = artist.isEmpty() || fuzzyMatch(cand.artistText, artist)

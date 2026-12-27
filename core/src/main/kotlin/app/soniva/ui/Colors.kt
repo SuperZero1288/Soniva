@@ -1,7 +1,5 @@
-package app.soniva.ui
+﻿package app.soniva.ui
 
-import android.graphics.Bitmap
-import android.graphics.Color
 import kotlin.math.atan2
 import kotlin.math.cbrt
 import kotlin.math.cos
@@ -78,11 +76,11 @@ object ColorMath {
 
     /** HCT-like solve: keep hue & tone, reduce chroma until in sRGB gamut. */
     fun fromHct(hue: Double, chroma: Double, tone: Double): Int {
-        if (tone <= 0.0) return Color.BLACK
-        if (tone >= 100.0) return Color.WHITE
+        if (tone <= 0.0) return 0xFF000000.toInt()
+        if (tone >= 100.0) return 0xFFFFFFFF.toInt()
         lchToRgbOrNull(tone, chroma, hue)?.let { return it }
         var lo = 0.0; var hi = chroma
-        var best = lchToRgbOrNull(tone, 0.0, hue) ?: Color.GRAY
+        var best = lchToRgbOrNull(tone, 0.0, hue) ?: 0xFF888888.toInt()
         repeat(14) {
             val mid = (lo + hi) / 2
             val c = lchToRgbOrNull(tone, mid, hue)
@@ -104,12 +102,8 @@ object ColorMath {
     fun withAlpha(c: Int, a: Float): Int = (c and 0x00FFFFFF) or ((a.coerceIn(0f, 1f) * 255).toInt() shl 24)
 
     /** Simple "quantize + score" seed extraction from an image, similar in spirit to Material's Score. */
-    fun seedFromBitmap(bmp: Bitmap?): Int? {
-        if (bmp == null || bmp.isRecycled) return null
-        val small = try { Bitmap.createScaledBitmap(bmp, 48, 48, true) } catch (e: Throwable) { return null }
-        val px = IntArray(48 * 48)
-        small.getPixels(px, 0, 48, 0, 0, 48, 48)
-        if (small != bmp) small.recycle()
+    fun seedFromPixels(px: IntArray): Int? {
+        if (px.isEmpty()) return null
         // hue histogram in 36 buckets weighted by chroma
         val weight = DoubleArray(36); val sumC = DoubleArray(36); val sumL = DoubleArray(36); val count = IntArray(36)
         for (p in px) {
@@ -130,9 +124,9 @@ object ColorMath {
         if (best < 0 || count[best] < 12) {
             // mostly grey artwork – fall back to average colour hue with low chroma
             var r = 0L; var g = 0L; var b = 0L
-            for (p in px) { r += Color.red(p); g += Color.green(p); b += Color.blue(p) }
+            for (p in px) { r += chR(p); g += chG(p); b += chB(p) }
             val n = px.size
-            return Color.rgb((r / n).toInt(), (g / n).toInt(), (b / n).toInt())
+            return packArgb(255, (r / n).toInt(), (g / n).toInt(), (b / n).toInt())
         }
         val avgC = sumC[best] / count[best]
         val hue = best * 10 + 5.0
@@ -188,7 +182,7 @@ class Scheme private constructor(
     val inverseSurface: Int,
     val inverseOnSurface: Int,
 ) {
-    val scrim = Color.BLACK
+    val scrim = 0xFF000000.toInt()
 
     companion object {
         operator fun invoke(seed: Int, dark: Boolean, vibrant: Boolean = true): Scheme {
@@ -240,13 +234,13 @@ class Scheme private constructor(
             val neutralVariantP = TonalPalette(240.0, 2.5)
             val errorP = TonalPalette(25.0, 84.0)
             val prim = if (dark) primaryP.tone(64) else primaryP.tone(48)
-            val onPrim = Color.WHITE
-            val primCont = if (dark) ColorMath.blend(0xFF1C1C1E.toInt(), prim, 0.24f) else ColorMath.blend(Color.WHITE, prim, 0.13f)
+            val onPrim = 0xFFFFFFFF.toInt()
+            val primCont = if (dark) ColorMath.blend(0xFF1C1C1E.toInt(), prim, 0.24f) else ColorMath.blend(0xFFFFFFFF.toInt(), prim, 0.13f)
             val onPrimCont = prim
             val secCont = if (dark) 0xFF2C2C2E.toInt() else 0xFFE5E5EA.toInt()
             val onSecCont = if (dark) 0xFFF2F2F7.toInt() else 0xFF1C1C1E.toInt()
             val tert = if (dark) tertiaryP.tone(66) else tertiaryP.tone(50)
-            val tertCont = if (dark) ColorMath.blend(0xFF1C1C1E.toInt(), tert, 0.22f) else ColorMath.blend(Color.WHITE, tert, 0.13f)
+            val tertCont = if (dark) ColorMath.blend(0xFF1C1C1E.toInt(), tert, 0.22f) else ColorMath.blend(0xFFFFFFFF.toInt(), tert, 0.13f)
             return Scheme(
                 seed, dark, hue, primaryP, secondaryP, tertiaryP, neutralP, neutralVariantP, errorP,
                 primary = prim,
@@ -264,7 +258,7 @@ class Scheme private constructor(
                 tertiaryContainer = tertCont,
                 onTertiaryContainer = tert,
                 error = if (dark) 0xFFFF453A.toInt() else 0xFFFF3B30.toInt(),
-                onError = Color.WHITE,
+                onError = 0xFFFFFFFF.toInt(),
                 errorContainer = if (dark) 0xFF3A1A1A.toInt() else 0xFFFFE5E5.toInt(),
                 surface = if (dark) 0xFF000000.toInt() else 0xFFF2F2F7.toInt(),
                 surfaceDim = if (dark) 0xFF000000.toInt() else 0xFFE5E5EA.toInt(),
@@ -336,7 +330,7 @@ class Scheme private constructor(
                 tertiaryContainer = if (dark) 0xFF1F1F1F.toInt() else 0xFFE5E5E5.toInt(),
                 onTertiaryContainer = if (dark) 0xFFEDEDED.toInt() else 0xFF1C1C1C.toInt(),
                 error = NOTHING_RED,
-                onError = Color.WHITE,
+                onError = 0xFFFFFFFF.toInt(),
                 errorContainer = if (dark) 0xFF2A0D0F.toInt() else 0xFFFDE8E9.toInt(),
                 // Exact monochrome neutral ladder: bg (#000 / #F2F2F2) -> card (#0E0E0E / #FFF) -> raised (#171717 / #EDEDED)
                 surface = if (dark) 0xFF000000.toInt() else 0xFFF2F2F2.toInt(),
@@ -402,7 +396,7 @@ class Scheme private constructor(
                 tertiaryContainer = tertCont,
                 onTertiaryContainer = if (dark) tertiaryP.tone(80) else tertiaryP.tone(38),
                 error = if (dark) 0xFFE57373.toInt() else 0xFFC64747.toInt(),
-                onError = Color.WHITE,
+                onError = 0xFFFFFFFF.toInt(),
                 errorContainer = if (dark) 0xFF2E181A.toInt() else 0xFFF7E7E7.toInt(),
                 surface = if (dark) 0xFF0A0A0A.toInt() else 0xFFF4F4F4.toInt(),
                 surfaceDim = if (dark) 0xFF0A0A0A.toInt() else 0xFFE8E8E8.toInt(),

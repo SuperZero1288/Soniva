@@ -105,7 +105,7 @@ tasks.register("printSonivaReleaseInfo") {
 }
 
 dependencies {
-    implementation("com.squareup.okhttp3:okhttp:3.12.13")
+    implementation(project(":core"))
     implementation("org.conscrypt:conscrypt-android:2.5.2")
     testImplementation("junit:junit:4.13.2")
 }

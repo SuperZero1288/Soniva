@@ -1,29 +1,15 @@
 package app.soniva.net
 
-import android.annotation.TargetApi
-import android.app.Activity
-import android.content.ContentProvider
-import android.content.ContentValues
-import android.content.Context
-import android.content.Intent
-import android.database.Cursor
-import android.database.MatrixCursor
-import android.net.Uri
-import android.os.Build
-import android.os.ParcelFileDescriptor
-import android.provider.OpenableColumns
-import android.provider.Settings
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 
 /**
- * Checks GitHub Releases for SuperZero1288/Soniva and downloads/launches attached release APKs.
- * Pure-Kotlin version comparison, JSON parsing, and asset selection are directly JVM-testable.
+ * Checks GitHub Releases for SuperZero1288/Soniva and downloads attached release binaries.
+ * Pure-Kotlin FORM 1.0 version comparison, JSON parsing, and asset selection shared across Android and Desktop.
  */
 object GitHubUpdater {
     const val REPOSITORY = "SuperZero1288/Soniva"
@@ -31,7 +17,7 @@ object GitHubUpdater {
     private const val API_RELEASES_URL = "https://api.github.com/repos/$REPOSITORY/releases?per_page=15"
     private const val TRUSTED_DOWNLOAD_PREFIX = "https://github.com/$REPOSITORY/releases/download/"
     private const val MAX_JSON_BYTES = 512 * 1024
-    internal const val AUTHORITY = "app.soniva.apkprovider"
+    const val AUTHORITY = "app.soniva.apkprovider"
 
     sealed class UpdateResult {
         data class Available(
@@ -110,7 +96,7 @@ object GitHubUpdater {
     }
 
     /**
-     * Parses either an Android FORM display string (`FORM 00.01.000-beta.1`), a padded FORM GitHub
+     * Parses either a FORM display string (`FORM 00.01.000-beta.1`), a padded FORM GitHub
      * tag (`FORM-00.01.000-beta.1`), or a canonical SemVer release tag (`0.1.0-beta.1`, `v0.1.0-beta.1`).
      * Enforces FORM 1.0 rules: 2+/2+/3+ widths with `FORM ` / `FORM-`, no leading zeroes in canonical
      * SemVer, and N >= 1 for prerelease identifiers (`dev.N`, `alpha.N`, `beta.N`, `rc.N`).
@@ -184,6 +170,21 @@ object GitHubUpdater {
         }
     }
 
+    fun pickBestDesktopAsset(assets: List<AssetInfo>, osName: String = System.getProperty("os.name", "")): AssetInfo? {
+        val os = osName.lowercase()
+        val exts = when {
+            "win" in os -> listOf(".msi", ".exe", ".zip")
+            "mac" in os -> listOf(".dmg", ".pkg", ".zip")
+            else -> listOf(".appimage", ".deb", ".tar.gz")
+        }
+        val trusted = assets.filter { isTrustedDownloadUrl(it.downloadUrl) }
+        for (ext in exts) {
+            val hit = trusted.firstOrNull { it.name.lowercase().endsWith(ext) }
+            if (hit != null) return hit
+        }
+        return null
+    }
+
     fun parseReleasesJson(json: String): List<ReleaseInfo> {
         val trimmed = json.trim()
         if (trimmed.isEmpty()) return emptyList()
@@ -215,7 +216,11 @@ object GitHubUpdater {
         return out
     }
 
-    fun evaluateReleases(installedVersion: String, releases: List<ReleaseInfo>): UpdateResult {
+    fun evaluateReleases(
+        installedVersion: String,
+        releases: List<ReleaseInfo>,
+        assetPicker: (List<AssetInfo>) -> AssetInfo? = ::pickBestApkAsset,
+    ): UpdateResult {
         val useForm = installedVersion.trim().startsWith("FORM ")
         val local = parseVersion(installedVersion) ?: return UpdateResult.Failed("現在のバージョン形式を解析できませんでした")
         val published = releases.filterNot { it.draft }
@@ -241,7 +246,7 @@ object GitHubUpdater {
         if (latestVer <= local) {
             return UpdateResult.UpToDate(local.display(useForm), latestVer.display(useForm))
         }
-        val apk = pickBestApkAsset(latestRel.assets)
+        val asset = assetPicker(latestRel.assets)
         val safeTag = java.net.URLEncoder.encode(latestRel.tag, "UTF-8").replace("+", "%20")
         return UpdateResult.Available(
             version = latestVer.display(useForm),
@@ -249,23 +254,27 @@ object GitHubUpdater {
             title = latestRel.title,
             notes = latestRel.body,
             htmlUrl = "https://github.com/$REPOSITORY/releases/tag/$safeTag",
-            apkUrl = apk?.downloadUrl,
-            apkName = apk?.name,
-            apkSizeBytes = apk?.sizeBytes ?: 0L,
+            apkUrl = asset?.downloadUrl,
+            apkName = asset?.name,
+            apkSizeBytes = asset?.sizeBytes ?: 0L,
         )
     }
 
-    internal fun mapHttpFailure(code: Int, remaining: String?, retryAfter: String?): UpdateResult = when {
+    fun mapHttpFailure(code: Int, remaining: String?, retryAfter: String?): UpdateResult = when {
         code == 404 -> UpdateResult.NoReleases
         code == 429 || (code == 403 && (remaining == "0" || retryAfter != null)) -> UpdateResult.RateLimited
         else -> UpdateResult.Failed("HTTP $code")
     }
 
-    /** Blocking network check. Call from a background thread (App.io). */
-    fun checkForUpdate(installedVersion: String): UpdateResult = try {
+    /** Blocking network check. Call from a background thread (SonivaRuntime.io). */
+    fun checkForUpdate(
+        installedVersion: String,
+        userAgent: String = "Soniva/$installedVersion",
+        assetPicker: (List<AssetInfo>) -> AssetInfo? = ::pickBestApkAsset,
+    ): UpdateResult = try {
         val req = Request.Builder()
             .url(API_RELEASES_URL)
-            .header("User-Agent", "Soniva-Android/$installedVersion")
+            .header("User-Agent", userAgent)
             .header("Accept", "application/vnd.github+json")
             .header("Cache-Control", "no-cache")
             .build()
@@ -277,31 +286,29 @@ object GitHubUpdater {
             val bodyBytes = resp.body()?.bytes() ?: return UpdateResult.Failed("空のレスポンス")
             if (bodyBytes.size > MAX_JSON_BYTES) return UpdateResult.Failed("レスポンスが大きすぎます")
             val releases = parseReleasesJson(String(bodyBytes, Charsets.UTF_8))
-            evaluateReleases(installedVersion, releases)
+            evaluateReleases(installedVersion, releases, assetPicker)
         }
     } catch (t: Throwable) {
         UpdateResult.Failed(t.message ?: "ネットワークエラー")
     }
 
-    /** Blocking APK download to cacheDir/updates with progress callback & cancellation. */
-    fun downloadApk(
-        ctx: Context,
-        apkUrl: String,
-        apkName: String,
+    /** Blocking trusted release asset download to [destDir] with progress callback & cancellation. */
+    fun downloadAsset(
+        destDir: File,
+        assetUrl: String,
+        fileName: String,
         onProgress: (downloaded: Long, total: Long) -> Unit,
         isCancelled: () -> Boolean,
     ): File {
-        if (!isTrustedDownloadUrl(apkUrl)) throw IOException("許可されていないダウンロード URL です")
-        val safeName = apkName.replace(Regex("[^A-Za-z0-9._-]"), "_").let {
-            if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk"
-        }
-        val dir = updatesDir(ctx)
-        dir.listFiles()?.forEach { f -> if (f.isFile) f.delete() }
-        val tmp = File(dir, "$safeName.part")
-        val outFile = File(dir, safeName)
+        if (!isTrustedDownloadUrl(assetUrl)) throw IOException("許可されていないダウンロード URL です")
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        destDir.mkdirs()
+        destDir.listFiles()?.forEach { f -> if (f.isFile) f.delete() }
+        val tmp = File(destDir, "$safeName.part")
+        val outFile = File(destDir, safeName)
         val req = Request.Builder()
-            .url(apkUrl)
-            .header("User-Agent", "Soniva-Android")
+            .url(assetUrl)
+            .header("User-Agent", "Soniva")
             .header("Accept", "application/octet-stream")
             .build()
         Http.streamClient.newCall(req).execute().use { resp ->
@@ -331,110 +338,4 @@ object GitHubUpdater {
         }
         return outFile
     }
-
-    /**
-     * Launches Android's system package installer for [apkFile].
-     * Returns false if Android 8+ "Install unknown apps" permission needs to be granted first (opens system settings).
-     */
-    fun launchInstaller(act: Activity, apkFile: File): Boolean {
-        if (Build.VERSION.SDK_INT >= 26 && !Api26InstallPerm.canInstall(act)) {
-            Api26InstallPerm.openSettings(act)
-            return false
-        }
-        val uri: Uri = if (Build.VERSION.SDK_INT >= 24) {
-            Uri.Builder()
-                .scheme("content")
-                .authority(AUTHORITY)
-                .appendPath(apkFile.name)
-                .build()
-        } else {
-            // Legacy API 14–23 package installer requires a world-readable file URI in external cache when available.
-            val extDir = act.externalCacheDir
-            val target = if (extDir != null) {
-                val copy = File(extDir, apkFile.name)
-                try {
-                    apkFile.copyTo(copy, overwrite = true)
-                    copy.setReadable(true, false)
-                    copy
-                } catch (_: Throwable) {
-                    apkFile.setReadable(true, false)
-                    apkFile
-                }
-            } else {
-                apkFile.setReadable(true, false)
-                apkFile
-            }
-            Uri.fromFile(target)
-        }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        act.startActivity(intent)
-        return true
-    }
-
-    internal fun updatesDir(ctx: Context): File = File(ctx.cacheDir, "updates").apply { mkdirs() }
-}
-
-@TargetApi(26)
-private object Api26InstallPerm {
-    fun canInstall(act: Activity): Boolean = act.packageManager.canRequestPackageInstalls()
-    fun openSettings(act: Activity) {
-        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-            data = Uri.parse("package:${act.packageName}")
-        }
-        act.startActivity(intent)
-    }
-}
-
-/** Minimal zero-AndroidX read-only ContentProvider serving downloaded APK files strictly from cacheDir/updates. */
-class ApkFileProvider : ContentProvider() {
-    override fun onCreate(): Boolean = true
-
-    private fun resolveFile(uri: Uri): File {
-        val ctx = context ?: throw FileNotFoundException("No context")
-        val name = uri.lastPathSegment ?: throw FileNotFoundException("Missing file name")
-        if (name.contains('/') || name.contains('\\') || name.contains("..") || !name.endsWith(".apk", ignoreCase = true)) {
-            throw FileNotFoundException("Invalid APK path")
-        }
-        val baseDir = GitHubUpdater.updatesDir(ctx).canonicalFile
-        val file = File(baseDir, name).canonicalFile
-        if (!file.path.startsWith(baseDir.path + File.separator) || !file.isFile) {
-            throw FileNotFoundException("APK not found")
-        }
-        return file
-    }
-
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        if (mode != "r") throw SecurityException("Read-only provider")
-        return ParcelFileDescriptor.open(resolveFile(uri), ParcelFileDescriptor.MODE_READ_ONLY)
-    }
-
-    override fun getType(uri: Uri): String = "application/vnd.android.package-archive"
-
-    override fun query(
-        uri: Uri,
-        projection: Array<out String>?,
-        selection: String?,
-        selectionArgs: Array<out String>?,
-        sortOrder: String?,
-    ): Cursor {
-        val file = resolveFile(uri)
-        val cols = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
-        val outCols = ArrayList<String>(cols.size)
-        val outVals = ArrayList<Any?>(cols.size)
-        for (c in cols) {
-            when (c) {
-                OpenableColumns.DISPLAY_NAME -> { outCols.add(c); outVals.add(file.name) }
-                OpenableColumns.SIZE -> { outCols.add(c); outVals.add(file.length()) }
-            }
-        }
-        return MatrixCursor(outCols.toTypedArray(), 1).apply { addRow(outVals.toTypedArray()) }
-    }
-
-    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
-    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
-    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
 }

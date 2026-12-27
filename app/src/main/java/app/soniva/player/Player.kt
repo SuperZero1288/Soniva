@@ -44,14 +44,6 @@ import java.nio.ByteOrder
 import kotlin.math.log10
 import kotlin.math.sqrt
 
-enum class PState { IDLE, LOADING, PLAYING, PAUSED, ERROR }
-enum class Repeat { OFF, ALL, ONE }
-
-interface PlayerListener {
-    fun onPlayerState() {}
-    fun onQueueChanged() {}
-}
-
 /** Playback engine: queue, AudioDeck (Real-Time PCM DSEE + MediaPlayer fallback), stream resolving and audio focus. Lives as a process singleton. */
 object Player : AudioManager.OnAudioFocusChangeListener {
     private const val TAG = "Player"
@@ -80,7 +72,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var radioMode = false
     private var loadingMore = false
 
-    private var mp: AudioDeck? = null
+    private var mp: AndroidAudioDeck? = null
     private var prepared = false
     private var playWhenReady = true
     private var adts = false
@@ -99,7 +91,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var stream: Stream? = null
 
     // Dual-deck crossfade state (preloaded next deck + fading-out outgoing deck)
-    private var nextMp: AudioDeck? = null
+    private var nextMp: AndroidAudioDeck? = null
     private var nextPrepared = false
     private var nextPrepToken = -1
     private var nextIndex = -1
@@ -114,7 +106,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var nextInStartMs = 0L
     private var nextLocalFile: File? = null
 
-    private var outMp: AudioDeck? = null
+    private var outMp: AndroidAudioDeck? = null
     private var outLoudnessFx: Any? = null
     private var outStream: Stream? = null
     private var outGain = 0f
@@ -535,7 +527,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             val metered = isMetered()
             App.playBg({
                 SoundCloud.resolveForPlayback(
-                    ctx = ctx,
+                    cacheDir = ctx.cacheDir,
                     trackId = SoundCloud.trackId(song.videoId),
                     videoId = song.videoId,
                     metered = metered,
@@ -575,11 +567,11 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             else YTM.stream(song.videoId, !useAdts).also { playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
             val localAdts = if (useAdts && s.mime.contains("mp4")) {
                 try {
-                    AdtsCache.prepare(ctx, song.videoId, s, startMs)
+                    AdtsCache.prepare(ctx.cacheDir, song.videoId, s, startMs)
                 } catch (e: StreamGoneException) {
                     synchronized(streamCache) { streamCache.remove(song.videoId) }
                     s = YTM.stream(song.videoId, !useAdts, excludeClient = s.client).also { if (playerSong == null) playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
-                    AdtsCache.prepare(ctx, song.videoId, s, startMs)
+                    AdtsCache.prepare(ctx.cacheDir, song.videoId, s, startMs)
                 }
             } else null
             val progTrack = if (!useAdts && (s.mime.contains("mp4") || s.mime.contains("webm"))) {
@@ -620,7 +612,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         adts = directFile == null && contentUri == null && hlsTrack == null && useAdts && s.mime.contains("mp4")
         if (adts && prebuilt == null) {
             val vid = current?.videoId ?: "x"
-            App.bg({ AdtsCache.prepare(ctx, vid, s, startMs) }) { r ->
+            App.bg({ AdtsCache.prepare(ctx.cacheDir, vid, s, startMs) }) { r ->
                 if (myToken != token) return@bg
                 r.onSuccess { startStream(s, startMs, it, null, myToken) }
                 r.onFailure { failed(it.message ?: "AAC 変換に失敗しました") }
@@ -957,7 +949,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 Triple(s, null as AdtsCache.LocalAdts?, Triple(null as StreamProxy.ProgressiveTrack?, directFile, uri))
             } else if (SoundCloud.isTrack(song.videoId)) {
                 when (val src = SoundCloud.resolveForPlayback(
-                    ctx = ctx,
+                    cacheDir = ctx.cacheDir,
                     trackId = SoundCloud.trackId(song.videoId),
                     videoId = song.videoId,
                     metered = metered,
@@ -976,7 +968,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 var s = if (cached != null && cached.expiresAt > System.currentTimeMillis() + 60_000 && (!useAdts || cached.mime.contains("mp4"))) cached
                 else YTM.stream(song.videoId, !useAdts).stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
                 val localAdts = if (useAdts && s.mime.contains("mp4")) {
-                    try { AdtsCache.prepare(ctx, song.videoId, s, nextInStartMs) } catch (_: Throwable) { null }
+                    try { AdtsCache.prepare(ctx.cacheDir, song.videoId, s, nextInStartMs) } catch (_: Throwable) { null }
                 } else null
                 val progTrack = if (!useAdts && (s.mime.contains("mp4") || s.mime.contains("webm"))) {
                     try { StreamProxy.prepareProgressive(song.videoId, s, metered, isCancelled = { myToken != token }) } catch (_: Throwable) { null }
@@ -1660,7 +1652,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
                 val s = if (cached != null && cached.expiresAt > System.currentTimeMillis() + 600_000) cached
                 else YTM.stream(n.videoId, !useAdts).stream.also { synchronized(streamCache) { streamCache[n.videoId] = it } }
                 if (useAdts && s.mime.contains("mp4")) {
-                    if (!headOnly) AdtsCache.prepare(ctx, n.videoId, s, 0)
+                    if (!headOnly) AdtsCache.prepare(ctx.cacheDir, n.videoId, s, 0)
                 } else {
                     StreamProxy.prefetch(n.videoId, s, headOnly)
                 }
@@ -1819,7 +1811,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         }
     }
 
-    private fun applyPreferredRoute(p: AudioDeck) {
+    private fun applyPreferredRoute(p: AndroidAudioDeck) {
         val id = preferredDeviceId ?: return
         if (Build.VERSION.SDK_INT >= 23) {
             val info = Api23Routing.findById(am, id)
@@ -1954,23 +1946,6 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     fun intent(action: String) = Intent(ctx, PlaybackService::class.java).setAction(action)
 }
 
-object History {
-    fun list(): List<Song> = try {
-        val a = JSONArray(Prefs.history); (0 until a.length()).map { Song.fromJson(a.getJSONObject(it)) }
-    } catch (_: Throwable) { emptyList() }
-
-    fun add(s: Song) {
-        val l = list().filter { it.videoId != s.videoId }.toMutableList()
-        l.add(0, s)
-        val a = JSONArray(); l.take(60).forEach { a.put(it.toJson()) }
-        Prefs.history = a.toString()
-    }
-
-    fun clear() {
-        Prefs.history = "[]"
-    }
-}
-
 @TargetApi(16)
 private object Api16Net {
     fun isMetered(ctx: Context): Boolean = try {
@@ -2032,33 +2007,6 @@ private object Api26Seek {
     }
 }
 
-/** Pure-Kotlin lossless-transparent ReplayGain loudness normalization math (ref -14 LUFS, zero DRC pumping, unit-tested on JVM). */
-object AudioNorm {
-    /** Pure linear floating-point ReplayGain multiplier (attenuates loud masters; applies up to +3.5 dB linear makeup on quiet tracks when protected by lookahead true-peak ceiling). */
-    fun computeLinearGain(loudnessDb: Double, enabled: Boolean, allowLinearBoost: Boolean = true): Float {
-        if (!enabled || !loudnessDb.isFinite()) return 1f
-        return if (loudnessDb >= 0.0) {
-            Math.pow(10.0, -loudnessDb / 20.0).toFloat().coerceIn(0.20f, 1f)
-        } else if (allowLinearBoost) {
-            val makeupDb = (-loudnessDb).coerceIn(0.0, 3.5)
-            Math.pow(10.0, makeupDb / 20.0).toFloat().coerceIn(1f, 1.50f)
-        } else {
-            1f
-        }
-    }
-
-    fun compute(loudnessDb: Double, enabled: Boolean): Pair<Float, Int> {
-        if (!enabled || !loudnessDb.isFinite()) return 1f to 0
-        return if (loudnessDb > 0.0) {
-            val gain = Math.pow(10.0, -loudnessDb / 20.0).toFloat().coerceIn(0.20f, 1f)
-            gain to 0
-        } else {
-            val boostMb = ((-loudnessDb) * 100.0).toInt().coerceIn(0, 600)
-            1f to boostMb
-        }
-    }
-}
-
 @TargetApi(19)
 private object Api19Loudness {
     fun apply(sessionId: Int, existing: Any?, boostMb: Int): Any? {
@@ -2078,25 +2026,6 @@ private object Api19Loudness {
 
     fun release(fx: Any?) {
         try { (fx as? LoudnessEnhancer)?.release() } catch (_: Throwable) { }
-    }
-}
-
-/** Pure-Kotlin outro trailing-silence detector math (unit-tested on JVM). */
-object OutroTrim {
-    const val SILENCE_THRESHOLD_DB = -46f
-    const val TAIL_MARGIN_MS = 700L
-    const val MIN_SKIP_MS = 2500L
-
-    fun findTrimEndMs(windowRmsDb: FloatArray, startMs: Long, windowMs: Long, totalDurationMs: Long): Long? {
-        if (windowRmsDb.isEmpty() || totalDurationMs < 25_000L) return null
-        var lastAudible = -1
-        for (i in windowRmsDb.lastIndex downTo 0) {
-            if (windowRmsDb[i] > SILENCE_THRESHOLD_DB) { lastAudible = i; break }
-        }
-        if (lastAudible < 0) return null
-        val trimEnd = startMs + (lastAudible + 1L) * windowMs + TAIL_MARGIN_MS
-        if (trimEnd <= 15_000L) return null
-        return if (totalDurationMs - trimEnd >= MIN_SKIP_MS) trimEnd else null
     }
 }
 
@@ -2194,18 +2123,5 @@ private object Api16OutroScan {
             try { codec?.stop(); codec?.release() } catch (_: Throwable) { }
             try { ex.release() } catch (_: Throwable) { }
         }
-    }
-}
-
-internal object PosSanitizer {
-    /** Rejects transient NuPlayer getCurrentPosition() clock glitches (e.g. ~2.5h spikes on poor mobile networks). */
-    fun sanitize(rawMs: Long, lastValidMs: Long, durationMs: Long, elapsedSinceReadMs: Long, afterSeek: Boolean): Long {
-        val safeLast = lastValidMs.coerceAtLeast(0L)
-        if (rawMs < 0L) return safeLast
-        if (durationMs > 0L && rawMs > durationMs + 3_000L) return safeLast.coerceAtMost(durationMs)
-        if (!afterSeek && elapsedSinceReadMs >= 0L && rawMs > safeLast + elapsedSinceReadMs + 15_000L) {
-            return if (durationMs > 0L) safeLast.coerceAtMost(durationMs) else safeLast
-        }
-        return if (durationMs > 0L) rawMs.coerceAtMost(durationMs) else rawMs
     }
 }

@@ -1,6 +1,5 @@
-package app.soniva.model
+﻿package app.soniva.model
 
-import android.content.Context
 import app.soniva.Prefs
 import app.soniva.net.BpmMath
 import org.json.JSONArray
@@ -589,11 +588,11 @@ object SetlistStore {
     private val lock = Any()
     private var cache: MutableList<Setlist>? = null
 
-    fun init(ctx: Context) {
-        initFile(File(ctx.filesDir, "setlists.json"))
+    fun init(filesDir: File) {
+        initFile(File(filesDir, "setlists.json"))
     }
 
-    internal fun initFile(file: File) {
+    fun initFile(file: File) {
         synchronized(lock) {
             storeFile = file
             cache = null
@@ -727,7 +726,7 @@ data class PinnedItem(
 }
 
 object PinnedStore {
-    internal fun parseJson(raw: String): MutableList<PinnedItem> {
+    fun parseJson(raw: String): MutableList<PinnedItem> {
         val out = ArrayList<PinnedItem>()
         try {
             val arr = JSONArray(raw)
@@ -741,7 +740,7 @@ object PinnedStore {
         return out
     }
 
-    internal fun toJson(items: List<PinnedItem>): String =
+    fun toJson(items: List<PinnedItem>): String =
         JSONArray().apply { items.forEach { put(it.toJson()) } }.toString()
 
     fun list(): List<PinnedItem> = parseJson(Prefs.pinnedItemsJson)

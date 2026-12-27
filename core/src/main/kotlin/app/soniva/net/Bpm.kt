@@ -1,16 +1,7 @@
-package app.soniva.net
+﻿package app.soniva.net
 
-import android.annotation.TargetApi
-import android.content.Context
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.net.ConnectivityManager
-import android.os.Build
-import android.util.JsonReader
-import android.util.JsonToken
-import android.util.Log
 import app.soniva.Prefs
+import app.soniva.SonivaRuntime
 import app.soniva.model.Song
 import okhttp3.Request
 import org.json.JSONArray
@@ -19,7 +10,6 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.net.URLEncoder
-import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -471,8 +461,6 @@ object BpmProvider {
         "オンゲキ" to "https://dp4p6x0xfi5o9.cloudfront.net/ongeki/data.json",
     )
     private const val TAIKO_ALL_URL = "https://taiko.wiki/api/v1/song/all"
-
-    @Volatile private var appCtx: Context? = null
     @Volatile private var cacheFile: File? = null
     @Volatile private var arcadeIndexFile: File? = null
     @Volatile private var arcadeLoaded = false
@@ -497,10 +485,9 @@ object BpmProvider {
             .build()
     }
 
-    fun init(ctx: Context) {
-        appCtx = ctx.applicationContext
-        cacheFile = File(ctx.filesDir, "bpm_cache.tsv")
-        arcadeIndexFile = File(ctx.filesDir, "bpm_arcade_idx.tsv")
+    fun init(filesDir: File) {
+        cacheFile = File(filesDir, "bpm_cache.tsv")
+        arcadeIndexFile = File(filesDir, "bpm_arcade_idx.tsv")
         pool.execute {
             loadPersistedCache()
         }
@@ -521,20 +508,19 @@ object BpmProvider {
 
     fun resolveAsync(song: Song, localFile: File? = null, onDone: ((BpmResult?) -> Unit)? = null) {
         pool.execute {
-            val res = try { resolve(song, localFile) } catch (t: Throwable) { Log.d(TAG, "resolve: ${t.message}"); null }
+            val res = try { resolve(song, localFile) } catch (t: Throwable) { SonivaRuntime.logD(TAG, "resolve: ${t.message}"); null }
             onDone?.invoke(res)
         }
     }
 
     /** Triggers lightweight local PCM fallback once a song's audio file finishes caching, strictly if no external BPM source exists. */
     fun analyzeLocalFallbackAsync(videoId: String, file: File, durationMs: Long, onDone: ((BpmResult?) -> Unit)? = null) {
-        if (Build.VERSION.SDK_INT < 16) return
-        val existing = getCached(videoId)
+                val existing = getCached(videoId)
         if (existing != null && existing.source != BpmSource.LOCAL_ANALYSIS) return
-        app.soniva.App.mediaScanIo.execute {
+        SonivaRuntime.mediaScanIo.execute {
             val cur = getCached(videoId)
             if (cur != null) return@execute
-            val bpm = try { Api16LocalBpm.analyze(file, durationMs) } catch (_: Throwable) { null }
+            val bpm = try { SonivaRuntime.platform.analyzeLocalBpm(file, durationMs) } catch (_: Throwable) { null }
             if (bpm != null) {
                 val res = BpmResult(bpm, BpmSource.LOCAL_ANALYSIS)
                 val stored = synchronized(memCache) {
@@ -605,10 +591,10 @@ object BpmProvider {
             memCache[song.videoId]?.let { return it }
         }
 
-        // 4) Local PCM onset-autocorrelation fallback (API 16+, ONLY when all external sources missed)
-        if (Build.VERSION.SDK_INT >= 16 && localFile != null && localFile.isFile) {
+        // 4) Local PCM onset-autocorrelation fallback (ONLY when all external sources missed)
+        if (localFile != null && localFile.isFile) {
             val durMs = (song.durationSec * 1000L).coerceAtLeast(30_000L)
-            val bpm = try { Api16LocalBpm.analyze(localFile, durMs) } catch (_: Throwable) { null }
+            val bpm = try { SonivaRuntime.platform.analyzeLocalBpm(localFile, durMs) } catch (_: Throwable) { null }
             if (bpm != null) {
                 return putCache(song.videoId, BpmResult(bpm, BpmSource.LOCAL_ANALYSIS))
             }
@@ -684,7 +670,7 @@ object BpmProvider {
                 } else emptyList()
                 return BpmResult(picked.bpm, BpmSource.OSU, timeline = timeline, timelineChecked = true)
             } catch (t: Throwable) {
-                Log.d(TAG, "osu mirror failed: ${t.message}")
+                SonivaRuntime.logD(TAG, "osu mirror failed: ${t.message}")
             }
         }
         return null
@@ -744,14 +730,7 @@ object BpmProvider {
         return synchronized(arcadeIndex) { arcadeIndex[k] }
     }
 
-    private fun isUnmeteredWifi(): Boolean {
-        val c = appCtx ?: return false
-        return try {
-            val cm = c.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-            if (Build.VERSION.SDK_INT >= 16) !Api16Metered.isMetered(cm)
-            else @Suppress("DEPRECATION") (cm.activeNetworkInfo?.type == ConnectivityManager.TYPE_WIFI)
-        } catch (_: Throwable) { false }
-    }
+    private fun isUnmeteredWifi(): Boolean = !SonivaRuntime.platform.isMeteredNetwork()
 
     fun maybeScheduleArcadeRefresh(force: Boolean = false) {
         if (arcadeRefreshing) return
@@ -764,7 +743,7 @@ object BpmProvider {
             try {
                 refreshArcadeIndexStreaming(f)
             } catch (t: Throwable) {
-                Log.d(TAG, "arcade index refresh failed: ${t.message}")
+                SonivaRuntime.logD(TAG, "arcade index refresh failed: ${t.message}")
             } finally {
                 arcadeRefreshing = false
             }
@@ -785,38 +764,10 @@ object BpmProvider {
                 streamHttp.newCall(req).execute().use { r ->
                     if (!r.isSuccessful) return@use
                     val ins = r.body()?.byteStream() ?: return@use
-                    JsonReader(InputStreamReader(ins, Charsets.UTF_8)).use { jr ->
-                        jr.beginObject()
-                        while (jr.hasNext()) {
-                            if (jr.nextName() == "songs" && jr.peek() == JsonToken.BEGIN_ARRAY) {
-                                jr.beginArray()
-                                while (jr.hasNext()) {
-                                    var t = ""
-                                    var bpm = 0f
-                                    jr.beginObject()
-                                    while (jr.hasNext()) {
-                                        when (jr.nextName()) {
-                                            "title" -> t = if (jr.peek() == JsonToken.STRING) jr.nextString() else { jr.skipValue(); "" }
-                                            "bpm" -> bpm = if (jr.peek() == JsonToken.NUMBER) jr.nextDouble().toFloat() else { jr.skipValue(); 0f }
-                                            else -> jr.skipValue()
-                                        }
-                                    }
-                                    jr.endObject()
-                                    if (t.isNotEmpty() && bpm in 40f..320f) {
-                                        val k = BpmMath.normalizeKey(t)
-                                        if (k.length >= 2 && !fresh.containsKey(k)) fresh[k] = bpm to game
-                                    }
-                                }
-                                jr.endArray()
-                            } else {
-                                jr.skipValue()
-                            }
-                        }
-                        jr.endObject()
-                    }
+                    SonivaRuntime.platform.parseArcadeSongsStream(ins, game, fresh)
                 }
             } catch (t: Throwable) {
-                Log.d(TAG, "arcade-songs $game failed: ${t.message}")
+                SonivaRuntime.logD(TAG, "arcade-songs $game failed: ${t.message}")
             }
         }
 
@@ -827,43 +778,12 @@ object BpmProvider {
                 if (r.isSuccessful) {
                     val ins = r.body()?.byteStream()
                     if (ins != null) {
-                        JsonReader(InputStreamReader(ins, Charsets.UTF_8)).use { jr ->
-                            if (jr.peek() == JsonToken.BEGIN_ARRAY) {
-                                jr.beginArray()
-                                while (jr.hasNext()) {
-                                    var t = ""
-                                    var bpmMax = 0f
-                                    jr.beginObject()
-                                    while (jr.hasNext()) {
-                                        when (jr.nextName()) {
-                                            "title" -> t = if (jr.peek() == JsonToken.STRING) jr.nextString() else { jr.skipValue(); "" }
-                                            "bpm" -> if (jr.peek() == JsonToken.BEGIN_OBJECT) {
-                                                jr.beginObject()
-                                                while (jr.hasNext()) {
-                                                    when (jr.nextName()) {
-                                                        "max" -> bpmMax = if (jr.peek() == JsonToken.NUMBER) jr.nextDouble().toFloat() else { jr.skipValue(); 0f }
-                                                        else -> jr.skipValue()
-                                                    }
-                                                }
-                                                jr.endObject()
-                                            } else jr.skipValue()
-                                            else -> jr.skipValue()
-                                        }
-                                    }
-                                    jr.endObject()
-                                    if (t.isNotEmpty() && bpmMax in 40f..320f) {
-                                        val k = BpmMath.normalizeKey(t)
-                                        if (k.length >= 2 && !fresh.containsKey(k)) fresh[k] = bpmMax to "太鼓"
-                                    }
-                                }
-                                jr.endArray()
-                            }
-                        }
+                        SonivaRuntime.platform.parseTaikoSongsStream(ins, fresh)
                     }
                 }
             }
         } catch (t: Throwable) {
-            Log.d(TAG, "taiko.wiki stream failed: ${t.message}")
+            SonivaRuntime.logD(TAG, "taiko.wiki stream failed: ${t.message}")
         }
 
         if (fresh.isNotEmpty()) {
@@ -1012,107 +932,5 @@ object BpmProvider {
                 r.body()?.string()
             }
         } catch (_: Throwable) { null }
-    }
-}
-
-@TargetApi(16)
-private object Api16Metered {
-    fun isMetered(cm: ConnectivityManager): Boolean = cm.isActiveNetworkMetered
-}
-
-/** Lightweight on-device PCM onset-envelope BPM analyzer (API 16+ fallback, decodes ~18s from middle of track). */
-@TargetApi(16)
-internal object Api16LocalBpm {
-    @Suppress("DEPRECATION")
-    fun analyze(file: File, totalDurationMs: Long): Float? {
-        if (!file.isFile || totalDurationMs < 20_000L) return null
-        val ex = MediaExtractor()
-        var codec: MediaCodec? = null
-        try {
-            ex.setDataSource(file.absolutePath)
-            var trackIdx = -1
-            var fmt: MediaFormat? = null
-            for (i in 0 until ex.trackCount) {
-                val f = ex.getTrackFormat(i)
-                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
-                    trackIdx = i; fmt = f; break
-                }
-            }
-            if (trackIdx < 0 || fmt == null) return null
-            ex.selectTrack(trackIdx)
-            val mime = fmt.getString(MediaFormat.KEY_MIME) ?: return null
-            val sr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 44100
-            val ch = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
-
-            // Sample ~18s starting at 30% into the song (avoids quiet intros/outros)
-            val startUs = ((totalDurationMs * 0.30).toLong().coerceAtLeast(5_000L)) * 1000L
-            val endUs = startUs + 18_000_000L
-            ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-
-            codec = MediaCodec.createDecoderByType(mime)
-            codec.configure(fmt, null, null, 0)
-            codec.start()
-
-            val hopMs = 20L
-            val samplesPerHop = ((sr * ch * hopMs) / 1000L).toInt().coerceAtLeast(1)
-            val onset = ArrayList<Float>(1000)
-            var sumSq = 0.0
-            var count = 0
-            var prevRms = 0.0
-
-            val info = MediaCodec.BufferInfo()
-            var inputDone = false
-            var outputDone = false
-            val inBufs = codec.inputBuffers
-            var outBufs = codec.outputBuffers
-            var loops = 0
-            while (!outputDone && loops++ < 4500 && onset.size < 950) {
-                if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(4000)
-                    if (inIdx >= 0) {
-                        val sampleUs = ex.sampleTime
-                        val n = if (sampleUs >= 0L && sampleUs > endUs) -1 else ex.readSampleData(inBufs[inIdx], 0)
-                        if (n < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            codec.queueInputBuffer(inIdx, 0, n, sampleUs, 0)
-                            ex.advance()
-                        }
-                    }
-                }
-                val outIdx = codec.dequeueOutputBuffer(info, 4000)
-                when {
-                    outIdx >= 0 -> {
-                        if (info.size > 0) {
-                            val ob = outBufs[outIdx]
-                            ob.position(info.offset)
-                            ob.limit(info.offset + info.size)
-                            val sb = ob.slice().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                            val nShorts = sb.remaining()
-                            for (k in 0 until nShorts) {
-                                val v = sb.get(k) / 32768.0
-                                sumSq += v * v
-                                count++
-                                if (count >= samplesPerHop) {
-                                    val rms = sqrt(sumSq / count)
-                                    val flux = (rms - prevRms).coerceAtLeast(0.0).toFloat()
-                                    onset.add(flux)
-                                    prevRms = rms
-                                    sumSq = 0.0; count = 0
-                                }
-                            }
-                        }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                    }
-                    outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> outBufs = codec.outputBuffers
-                }
-            }
-            return BpmMath.estimateBpmFromEnvelope(onset.toFloatArray(), hopSec = hopMs / 1000f)
-        } finally {
-            try { codec?.stop(); codec?.release() } catch (_: Throwable) { }
-            try { ex.release() } catch (_: Throwable) { }
-        }
     }
 }

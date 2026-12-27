@@ -28,12 +28,14 @@ import app.soniva.App
 import app.soniva.MainActivity
 import app.soniva.PlayerTheme
 import app.soniva.Prefs
+import app.soniva.raw
 import app.soniva.R
 import app.soniva.player.MediaButtonReceiver
 import app.soniva.player.PState
 import app.soniva.player.Player
 import app.soniva.ui.SolidBleed
 import app.soniva.ui.ColorMath
+import app.soniva.ui.seedFromBitmap
 import app.soniva.ui.Ic
 import app.soniva.ui.IconDrawable
 import app.soniva.ui.ImageLoader

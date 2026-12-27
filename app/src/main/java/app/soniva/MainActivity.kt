@@ -53,6 +53,7 @@ import app.soniva.screens.SetlistScreen
 import app.soniva.ui.ArtView
 import app.soniva.ui.BackDispatcher
 import app.soniva.ui.ColorMath
+import app.soniva.ui.seedFromBitmap
 import app.soniva.ui.GlassLayout
 import app.soniva.ui.IconDrawable
 import app.soniva.ui.Ic
@@ -817,8 +818,11 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         when (item) {
             is Song -> if (context != null && context.size > 1) Player.playQueue(context, index, "") else Player.playRadio(item)
             is Album -> push(BrowseScreen(this, item.browseId, null, item.title, item.thumb))
-            is Playlist -> if (item.isMix && item.watchPlaylistId != null) Player.playPlaylistId(item.watchPlaylistId, null, item.title)
-                           else push(BrowseScreen(this, item.browseId, null, item.title, item.thumb))
+            is Playlist -> {
+                val mixId = item.watchPlaylistId
+                if (item.isMix && mixId != null) Player.playPlaylistId(mixId, null, item.title)
+                else push(BrowseScreen(this, item.browseId, null, item.title, item.thumb))
+            }
             is Artist -> push(BrowseScreen(this, item.browseId, null, item.title, item.thumb))
             is Category -> push(BrowseScreen(this, item.browseId, item.params, item.title, null))
         }
@@ -896,7 +900,7 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
                 }
                 if (!isSc && !isLocal) {
                     item.artists.firstOrNull { it.id != null }?.let { a -> actions.add(Triple(Ic.ARTIST, "アーティストへ移動") { collapsePlayer(); openArtist(a.id!!, a.name) }) }
-                    item.album?.id?.let { id -> actions.add(Triple(Ic.ALBUM, "アルバムへ移動") { collapsePlayer(); openAlbum(id, item.album.name) }) }
+                    item.album?.let { alb -> alb.id?.let { id -> actions.add(Triple(Ic.ALBUM, "アルバムへ移動") { collapsePlayer(); openAlbum(id, alb.name) }) } }
                 } else if (isLocal && item.artistText.isNotBlank()) {
                     actions.add(Triple(Ic.ARTIST, "アーティストを検索") { collapsePlayer(); openArtistForSong(item) })
                 }

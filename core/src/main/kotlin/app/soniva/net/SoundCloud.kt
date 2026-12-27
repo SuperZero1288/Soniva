@@ -1,7 +1,6 @@
-package app.soniva.net
+﻿package app.soniva.net
 
-import android.content.Context
-import android.util.Log
+import app.soniva.SonivaRuntime
 import app.soniva.Prefs
 import app.soniva.model.Account
 import app.soniva.model.BrowsePage
@@ -74,7 +73,7 @@ object SoundCloud {
         synchronized(secretTokenCache) { secretTokenCache[trackId] = t }
     }
 
-    internal fun secretTokenFromPermalink(url: String?): String? {
+    fun secretTokenFromPermalink(url: String?): String? {
         if (url.isNullOrBlank()) return null
         val path = url.substringBefore('?').substringBefore('#').trimEnd('/')
         val seg = path.substringAfterLast('/', "")
@@ -131,7 +130,7 @@ object SoundCloud {
     }
 
     /** Parses an HLS .m3u8 manifest with `#EXTINF` durations into (optional `#EXT-X-MAP` init URI, timed segments). */
-    internal fun parseM3u8Timed(raw: String, fallbackTotalMs: Long = 0L): Pair<String?, List<StreamProxy.HlsSegment>> {
+    fun parseM3u8Timed(raw: String, fallbackTotalMs: Long = 0L): Pair<String?, List<StreamProxy.HlsSegment>> {
         var initUri: String? = null
         val urls = ArrayList<String>()
         val durs = ArrayList<Long>()
@@ -165,13 +164,13 @@ object SoundCloud {
     }
 
     /** Parses an HLS .m3u8 manifest into (optional #EXT-X-MAP init URI, ordered segment URIs). */
-    internal fun parseM3u8(raw: String): Pair<String?, List<String>> {
+    fun parseM3u8(raw: String): Pair<String?, List<String>> {
         val (initUri, segs) = parseM3u8Timed(raw)
         return initUri to segs.map { it.url }
     }
 
     /** Extracts all SoundCloud asset script URLs (preserving order; normalizes protocol-relative URLs). */
-    internal fun extractScriptUrls(html: String): List<String> {
+    fun extractScriptUrls(html: String): List<String> {
         val rx = Regex("""(?:https?:)?//a-v2\.sndcdn\.com/assets/[^"'\s<>]+\.js""")
         val out = LinkedHashSet<String>()
         for (m in rx.findAll(html)) {
@@ -182,7 +181,7 @@ object SoundCloud {
     }
 
     /** Extracts candidate SoundCloud client_id tokens from JS source, prioritizing standard 32-char alphanumeric IDs. */
-    internal fun extractClientIds(js: String): List<String> {
+    fun extractClientIds(js: String): List<String> {
         val seen = LinkedHashSet<String>()
         val propRx = Regex("""["']?client_id["']?\s*:\s*["']([A-Za-z0-9_-]{20,40})["']""")
         val queryRx = Regex("""[?&]client_id=([A-Za-z0-9_-]{20,40})""")
@@ -194,7 +193,7 @@ object SoundCloud {
         }
     }
 
-    internal data class ApiHttpResult(val code: Int, val body: String)
+    data class ApiHttpResult(val code: Int, val body: String)
 
     /**
      * Pure-Kotlin 401/403 recovery engine for SoundCloud API v2 (unit-tested on JVM):
@@ -206,7 +205,7 @@ object SoundCloud {
      * 3) Auth-required endpoints (`requireAuth == true`): refreshes client_id once, then surfaces a clear re-login error
      *    if still 401 instead of leaking anonymous results.
      */
-    internal fun executeApiWithRecovery(
+    fun executeApiWithRecovery(
         rawToken: String?,
         requireAuth: Boolean,
         isTokenKnownDead: (String) -> Boolean,
@@ -399,7 +398,7 @@ object SoundCloud {
         return id to Account(name, handle, avatar)
     }
 
-    internal fun parseTrack(o: JSONObject?): Song? {
+    fun parseTrack(o: JSONObject?): Song? {
         if (o == null) return null
         val id = o.optLong("id", 0L)
         if (id <= 0L) return null
@@ -480,7 +479,7 @@ object SoundCloud {
             try {
                 val arr = JSONArray(apiGet("/tracks?ids=${chunk.joinToString(",")}"))
                 arr.objs().forEach { o -> parseTrack(o)?.let { parsedById[o.optLong("id")] = it } }
-            } catch (e: Throwable) { Log.w(TAG, "hydrate tracks", e) }
+            } catch (e: Throwable) { SonivaRuntime.logW(TAG, "hydrate tracks", e) }
         }
         val songs = orderedIds.mapNotNull { parsedById[it] }
         return BrowsePage(
@@ -504,7 +503,7 @@ object SoundCloud {
         try {
             val trending = trendingTracks(limit = if (compact) 12 else 20)
             if (trending.isNotEmpty()) out.add(Shelf("SoundCloud トレンド", trending, "注目のトラック", listStyle = true))
-        } catch (e: Throwable) { Log.w(TAG, "SC trending failed", e) }
+        } catch (e: Throwable) { SonivaRuntime.logW(TAG, "SC trending failed", e) }
 
         if (Prefs.scLoggedIn && !compact) {
             try {
@@ -540,7 +539,7 @@ object SoundCloud {
                 }
                 if (items.isNotEmpty()) out.add(Shelf(title, items, desc))
             }
-        } catch (e: Throwable) { Log.w(TAG, "SC selections failed", e) }
+        } catch (e: Throwable) { SonivaRuntime.logW(TAG, "SC selections failed", e) }
         return out
     }
 
@@ -571,7 +570,7 @@ object SoundCloud {
         }
     }
 
-    internal data class TranscodingMeta(
+    data class TranscodingMeta(
         val protocol: String,
         val mimeType: String,
         val quality: String,
@@ -579,7 +578,7 @@ object SoundCloud {
     )
 
     /** Ranks playable SoundCloud transcoding indices: HQ (256k AAC) > AAC fMP4 > progressive MP3 > HLS MP3, avoiding snipped previews when full tracks exist. */
-    internal fun orderTranscodingIndices(transcodings: List<TranscodingMeta>, lowQuality: Boolean): List<Int> {
+    fun orderTranscodingIndices(transcodings: List<TranscodingMeta>, lowQuality: Boolean): List<Int> {
         val supported = transcodings.indices.filter { idx ->
             val tc = transcodings[idx]
             (tc.protocol == "progressive" || tc.protocol == "hls") &&
@@ -644,7 +643,7 @@ object SoundCloud {
      *   [startMs] (~0.25s even for 1–2 hour mixes!), downloads ahead in background, and re-targets instantly on seek.
      */
     fun resolveForPlayback(
-        ctx: Context,
+        cacheDir: File = SonivaRuntime.cacheDir,
         trackId: String,
         videoId: String,
         metered: Boolean,
@@ -654,7 +653,7 @@ object SoundCloud {
         onProgress: (Float) -> Unit,
         isCancelled: () -> Boolean,
     ): PlaybackSource {
-        val dir = File(ctx.cacheDir, "stream").apply { mkdirs() }
+        val dir = File(cacheDir, "stream").apply { mkdirs() }
         // Fast path: play complete local cache immediately with zero network dependency (works even offline or on API errors)
         val cachedAac = File(dir, "sc_${trackId}.aac").takeIf { it.exists() && it.length() > 4096L }
         if (cachedAac != null) {
@@ -757,7 +756,7 @@ object SoundCloud {
                 return PlaybackSource.Hls(s, hlsTrack)
             } catch (e: Throwable) {
                 lastErr = e
-                Log.w(TAG, "SC transcoding failed", e)
+                SonivaRuntime.logW(TAG, "SC transcoding failed", e)
             }
         }
         throw RuntimeException(lastErr?.message ?: "SoundCloud の曲を再生できませんでした")

@@ -1,17 +1,13 @@
 package app.soniva.discord
 
-import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
-import android.util.Log
-import app.soniva.App
 import app.soniva.Prefs
+import app.soniva.SonivaRuntime
 import app.soniva.model.Song
 import app.soniva.net.Http
 import app.soniva.net.SoundCloud
+import app.soniva.player.LocalTrackMeta
 import app.soniva.player.PState
-import app.soniva.player.Player
-import app.soniva.ui.ImageLoader
+import app.soniva.ui.ImageUrls
 import okhttp3.MediaType
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -20,9 +16,12 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
- * Discord Rich Presence over the Gateway (there is no local IPC on Android).
+ * Discord Rich Presence over the Gateway (cross-platform JVM: Android + Windows/macOS/Linux).
  * Shows "Listening to …" with title, artist, album art and a progress bar.
  */
 object DiscordRpc {
@@ -33,8 +32,13 @@ object DiscordRpc {
     const val ACT_MODE_ARTIST_TITLE = 1
     const val ACT_MODE_CUSTOM = 2
 
-    private val thread by lazy { HandlerThread("discord").apply { start() } }
-    private val h by lazy { Handler(thread.looper) }
+    private val sched = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "discord").apply { isDaemon = true }
+    }
+    private var updateTask: ScheduledFuture<*>? = null
+    private var heartbeatTask: ScheduledFuture<*>? = null
+    private var reconnectTask: ScheduledFuture<*>? = null
+
     private var ws: WebSocket? = null
     private var connected = false
     private var ready = false
@@ -51,38 +55,43 @@ object DiscordRpc {
         private set
     val statusListeners = ArrayList<() -> Unit>()
 
-    private fun setStatus(s: String) { status = s; App.ui { statusListeners.toList().forEach { it() } } }
+    private fun setStatus(s: String) {
+        status = s
+        SonivaRuntime.ui { statusListeners.toList().forEach { it() } }
+    }
 
     val enabled get() = Prefs.discordRpc && Prefs.discordToken.isNotEmpty()
 
-    /** Called by the playback service or settings whenever playback/RPC preferences change. */
+    /** Called by playback service or settings whenever playback/RPC preferences change. */
     fun onPlayback(forceRefresh: Boolean = false) {
         if (!enabled) { if (connected) disconnect(); return }
-        val song = Player.current
-        val st = Player.state
-        val pos = Player.position
-        val dur = Player.duration
-        h.removeCallbacksAndMessages(TOKEN_UPDATE)
-        h.postAtTime({
-            if (forceRefresh) lastPayload = null
-            buildAndSend(song, st, pos, dur)
-        }, TOKEN_UPDATE, android.os.SystemClock.uptimeMillis() + if (forceRefresh) 150 else 600)
+        val snap = SonivaRuntime.platform.discordPlaybackSnapshot()
+        val song = snap?.song
+        val st = snap?.state ?: PState.IDLE
+        val pos = snap?.positionMs ?: 0L
+        val dur = snap?.durationMs ?: 0L
+        val delayMs = if (forceRefresh) 150L else 600L
+        sched.execute {
+            updateTask?.cancel(false)
+            updateTask = sched.schedule({
+                if (forceRefresh) lastPayload = null
+                buildAndSend(song, st, pos, dur)
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
     }
 
-    private val TOKEN_UPDATE = Any()
+    fun clear() { sched.execute { sendPresence(null) } }
 
-    fun clear() { h.post { sendPresence(null) } }
-
-    internal fun effectiveAppId(configured: String = Prefs.discordAppId): String =
+    fun effectiveAppId(configured: String = Prefs.discordAppId): String =
         configured.trim().ifEmpty { DEFAULT_APP_ID }
 
-    internal fun resolveActivityName(
+    fun resolveActivityName(
         song: Song,
         mode: Int = Prefs.discordActivityMode,
         customName: String = Prefs.discordActivityName,
     ): String {
         val isSc = SoundCloud.isTrack(song.videoId)
-        val isLocal = app.soniva.player.LocalMusic.isLocal(song.videoId)
+        val isLocal = LocalTrackMeta.isLocal(song.videoId)
         val srcTag = when {
             isLocal -> "Soniva・ローカル"
             isSc -> "Soniva・SC"
@@ -101,7 +110,7 @@ object DiscordRpc {
     }
 
     /** Builds up to 2 Discord activity buttons: source ("YTMで聴く"/"SCで聴く") and optional future Soniva button. */
-    internal fun resolveButtons(
+    fun resolveButtons(
         song: Song,
         btnYtm: Boolean = Prefs.discordBtnYtm,
         btnSc: Boolean = Prefs.discordBtnSc,
@@ -112,7 +121,7 @@ object DiscordRpc {
     ): List<Pair<String, String>> {
         val out = ArrayList<Pair<String, String>>(2)
         val isSc = SoundCloud.isTrack(song.videoId)
-        val isLocal = app.soniva.player.LocalMusic.isLocal(song.videoId)
+        val isLocal = LocalTrackMeta.isLocal(song.videoId)
         if (isSc && btnSc) {
             out.add("SoundCloudで聴く" to song.extra.ifEmpty { "https://soundcloud.com" })
         } else if (!isSc && !isLocal && btnYtm) {
@@ -129,16 +138,16 @@ object DiscordRpc {
     }
 
     /** Returns true when another Discord session (PC/game/Spotify) currently displays a non-custom-status activity. */
-    internal fun hasOtherRichPresence(sessions: List<Pair<String, List<Int>>>, ownSessionId: String?): Boolean =
+    fun hasOtherRichPresence(sessions: List<Pair<String, List<Int>>>, ownSessionId: String?): Boolean =
         sessions.any { (sid, types) -> (ownSessionId == null || sid != ownSessionId) && types.any { it != 4 } }
 
-    internal fun artworkUrls(song: Song): List<String> = buildList {
-        if (app.soniva.player.LocalMusic.isLocal(song.videoId)) {
-            app.soniva.player.LocalMusic.cachedOnlineArtUrl(song.videoId)?.let { add(it) }
+    fun artworkUrls(song: Song): List<String> = buildList {
+        if (LocalTrackMeta.isLocal(song.videoId)) {
+            LocalTrackMeta.cachedOnlineArtUrl(song.videoId)?.let { add(it) }
             return@buildList
         }
         song.thumb?.takeIf { it.isNotBlank() }?.let { raw ->
-            val big = ImageLoader.sized(raw, 512)
+            val big = ImageUrls.sized(raw, 512)
             add(big)
             if (big != raw) add(raw)
         }
@@ -201,12 +210,12 @@ object DiscordRpc {
                 .build()
             Http.client.newCall(req).execute().use { r ->
                 val t = r.body()?.string() ?: return null
-                if (!r.isSuccessful) { Log.w(TAG, "external-assets ${r.code()} $t"); return null }
+                if (!r.isSuccessful) { SonivaRuntime.logW(TAG, "external-assets ${r.code()} $t"); return null }
                 val path = JSONArray(t).optJSONObject(0)?.optString("external_asset_path")?.takeIf { it.isNotEmpty() && it != "null" } ?: return null
                 val mp = if (path.startsWith("mp:")) path else "mp:$path"
                 mp.also { assetCache[key] = it }
             }
-        } catch (e: Throwable) { Log.w(TAG, "asset", e); null }
+        } catch (e: Throwable) { SonivaRuntime.logW(TAG, "asset", e); null }
     }
 
     private fun sendPresence(activity: JSONObject?) {
@@ -238,11 +247,11 @@ object DiscordRpc {
             .header("User-Agent", Http.desktopUA)
             .build()
         ws = Http.client.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) { h.post { connected = true } }
-            override fun onMessage(webSocket: WebSocket, text: String) { h.post { handle(webSocket, text) } }
+            override fun onOpen(webSocket: WebSocket, response: Response) { sched.execute { connected = true } }
+            override fun onMessage(webSocket: WebSocket, text: String) { sched.execute { handle(webSocket, text) } }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { h.post { closed(webSocket, code, reason) } }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { h.post { closed(webSocket, -1, t.message ?: "error") } }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { sched.execute { closed(webSocket, code, reason) } }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { sched.execute { closed(webSocket, -1, t.message ?: "error") } }
         })
     }
 
@@ -264,10 +273,11 @@ object DiscordRpc {
         val wasOther = otherActivityActive
         otherActivityActive = hasOtherRichPresence(parsed, mySessionId)
         if (!enabled) return
+        val snap = SonivaRuntime.platform.discordPlaybackSnapshot()
         if (!Prefs.discordForcePriority) {
             if (otherActivityActive != wasOther) onPlayback(forceRefresh = true)
-        } else if (otherActivityActive && Player.current != null && Player.state == PState.PLAYING) {
-            val now = android.os.SystemClock.uptimeMillis()
+        } else if (otherActivityActive && snap?.song != null && snap.state == PState.PLAYING) {
+            val now = SonivaRuntime.uptimeMs()
             if (now - lastForcePushAt >= 6_000L) {
                 lastForcePushAt = now
                 onPlayback(forceRefresh = true)
@@ -275,30 +285,36 @@ object DiscordRpc {
         }
     }
 
-    private fun closed(socket: WebSocket, code: Int, reason: String) {
-        if (socket !== ws) return
-        Log.w(TAG, "gateway closed $code $reason")
-        ws = null; connected = false; ready = false; mySessionId = null; otherActivityActive = false; lastPayload = null
-        h.removeCallbacks(heartbeat)
-        if (code == 4004) { setStatus("トークンが無効です"); return }
-        setStatus("再接続待ち")
-        if (enabled && pending != null) { h.postDelayed({ connect() }, backoff); backoff = minOf(backoff * 2, 60_000) }
+    private fun scheduleHeartbeat(delayMs: Long) {
+        heartbeatTask?.cancel(false)
+        heartbeatTask = sched.schedule({
+            ws?.send(JSONObject().put("op", 1).put("d", seq ?: JSONObject.NULL).toString())
+            scheduleHeartbeat(heartbeatMs)
+        }, delayMs, TimeUnit.MILLISECONDS)
     }
 
-    private val heartbeat = object : Runnable {
-        override fun run() {
-            ws?.send(JSONObject().put("op", 1).put("d", seq ?: JSONObject.NULL).toString())
-            h.postDelayed(this, heartbeatMs)
+    private fun closed(socket: WebSocket, code: Int, reason: String) {
+        if (socket !== ws) return
+        SonivaRuntime.logW(TAG, "gateway closed $code $reason")
+        ws = null; connected = false; ready = false; mySessionId = null; otherActivityActive = false; lastPayload = null
+        heartbeatTask?.cancel(false); heartbeatTask = null
+        if (code == 4004) { setStatus("トークンが無効です"); return }
+        setStatus("再接続待ち")
+        if (enabled && pending != null) {
+            reconnectTask?.cancel(false)
+            val delay = backoff
+            backoff = minOf(backoff * 2, 60_000)
+            reconnectTask = sched.schedule({ connect() }, delay, TimeUnit.MILLISECONDS)
         }
     }
 
     private fun handle(socket: WebSocket, text: String) {
-        val j = try { JSONObject(text) } catch (e: Throwable) { return }
+        val j = try { JSONObject(text) } catch (_: Throwable) { return }
         if (j.has("s") && !j.isNull("s")) seq = j.optInt("s")
         when (j.optInt("op")) {
             10 -> {
                 heartbeatMs = j.optJSONObject("d")?.optLong("heartbeat_interval", 41250) ?: 41250
-                h.removeCallbacks(heartbeat); h.postDelayed(heartbeat, (heartbeatMs * 0.5).toLong())
+                scheduleHeartbeat((heartbeatMs * 0.5).toLong())
                 val props = JSONObject()
                     .put("os", "Windows")
                     .put("browser", "Chrome")
@@ -343,10 +359,11 @@ object DiscordRpc {
     }
 
     fun disconnect() {
-        h.post {
+        sched.execute {
             pending = null
+            reconnectTask?.cancel(false); reconnectTask = null
             ws?.close(1000, "bye"); ws = null; connected = false; ready = false; lastPayload = null
-            h.removeCallbacks(heartbeat)
+            heartbeatTask?.cancel(false); heartbeatTask = null
             setStatus("未接続")
         }
     }

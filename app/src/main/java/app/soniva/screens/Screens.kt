@@ -53,6 +53,7 @@ import app.soniva.player.Player
 import app.soniva.ui.ArtView
 import app.soniva.ui.Blur
 import app.soniva.ui.BtnSize
+import app.soniva.ui.SeasonDecorDrawable
 import app.soniva.ui.BtnStyle
 import app.soniva.ui.Chip
 import app.soniva.ui.ColorMath
@@ -890,11 +891,11 @@ class HomeScreen(main: MainActivity) : ScrollScreen(main) {
                 if (useSeasonBg) {
                     val secSeason = season!!
                     var lastDark = Theme.scheme.dark
-                    bgd = SeasonStyle.SeasonDecorDrawable(secSeason, lastDark, dpf(cardRadDp))
+                    bgd = SeasonDecorDrawable(secSeason, lastDark, dpf(cardRadDp))
                     themeBind { sch ->
                         if (sch.dark != lastDark) {
                             lastDark = sch.dark
-                            bgd = SeasonStyle.SeasonDecorDrawable(secSeason, lastDark, dpf(cardRadDp))
+                            bgd = SeasonDecorDrawable(secSeason, lastDark, dpf(cardRadDp))
                         }
                     }
                 } else {
@@ -3629,7 +3630,7 @@ class BrowseScreen(main: MainActivity, val browseId: String, val params: String?
                 addView(ctx.vbox {
                     addView(ctx.text(p.title.ifEmpty { title }, Type.HeadlineMediumE, s.onSurface, 2).themeBind { sch -> setTextColor(sch.onSurface) })
                     if (p.subtitle.isNotEmpty()) addView(ctx.text(p.subtitle, Type.BodyMedium, if (sol && p.artistRef?.id != null) s.primary else s.onSurfaceVariant, 2) {
-                        p.artistRef?.id?.let { id -> setOnClickListener { main.openArtist(id, p.artistRef.name) } }
+                        p.artistRef?.let { ar -> ar.id?.let { id -> setOnClickListener { main.openArtist(id, ar.name) } } }
                     }.themeBind { sch -> setTextColor(if (AppTheme.isSolid() && p.artistRef?.id != null) sch.primary else sch.onSurfaceVariant) }, lp(t = dp(4)))
                     if (p.secondSubtitle.isNotEmpty()) addView(ctx.text(p.secondSubtitle, Type.BodySmall, s.onSurfaceVariant).themeBind { sch -> setTextColor(sch.onSurfaceVariant) }, lp(t = dp(2)))
                     addView(btns, lp(t = dp(14)))
@@ -3647,7 +3648,7 @@ class BrowseScreen(main: MainActivity, val browseId: String, val params: String?
             body.addView(ctx.text(p.title.ifEmpty { title }, Type.HeadlineMediumE, s.onSurface, 2) { gravity = Gravity.CENTER }.themeBind { sch -> setTextColor(sch.onSurface) }, lp(l = dp(24), r = dp(24)))
             if (p.subtitle.isNotEmpty()) body.addView(ctx.text(p.subtitle, Type.BodyMedium, if (sol && p.artistRef?.id != null) s.primary else s.onSurfaceVariant, 2) {
                 gravity = Gravity.CENTER
-                p.artistRef?.id?.let { id -> setOnClickListener { main.openArtist(id, p.artistRef.name) } }
+                p.artistRef?.let { ar -> ar.id?.let { id -> setOnClickListener { main.openArtist(id, ar.name) } } }
             }.themeBind { sch -> setTextColor(if (AppTheme.isSolid() && p.artistRef?.id != null) sch.primary else sch.onSurfaceVariant) }, lp(l = dp(24), r = dp(24), t = dp(6)))
             if (p.secondSubtitle.isNotEmpty()) body.addView(ctx.text(p.secondSubtitle, Type.BodySmall, s.onSurfaceVariant) { gravity = Gravity.CENTER }.themeBind { sch -> setTextColor(sch.onSurfaceVariant) }, lp(t = dp(4)))
             body.addView(btns, lp(l = dp(mDp), r = dp(mDp), t = dp(20), b = dp(12)))

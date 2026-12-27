@@ -34,25 +34,18 @@ import java.util.concurrent.ConcurrentHashMap
  * and strict title + artist/composer matcher (API 14 - 37, zero AndroidX).
  */
 object LocalMusic {
-    const val PREFIX = "local:"
+    const val PREFIX = LocalTrackMeta.PREFIX
     private const val MS_PREFIX = "local:ms:"
     private const val URI_PREFIX = "local:uri:"
-    const val ART_SCHEME = "localart://"
+    const val ART_SCHEME = LocalTrackMeta.ART_SCHEME
     private const val PREF_PICKED = "local_picked_tracks"
-
-    private val AUDIO_EXT_RE = Regex("\\.(?:mp3|flac|m4a|aac|wav|ogg|oga|opus|wma|alac|aiff?)$", RegexOption.IGNORE_CASE)
-    private val LEADING_TRACK_NO_RE = Regex("^\\s*\\d{1,3}(?:\\s*[-._)]\\s+|\\s+)(?=\\S)")
-    private val ARTIST_SPLIT_RE = Regex("\\s*(?:,|&|/|×|\\bx\\b|\\bfeat\\.?\\b|\\bft\\.?\\b|\\bwith\\b|\\bcv\\.?\\b|、)\\s*", RegexOption.IGNORE_CASE)
-    private val UNKNOWN_TOKENS = setOf("<unknown>", "unknown", "unknown artist", "unknown album", "不明", "不明なアーティスト", "不明なアルバム")
 
     /** Cache of verified online HTTPS cover URLs by local videoId (reused by Discord Rich Presence & ImageLoader). */
     private val onlineArtUrlCache = ConcurrentHashMap<String, String>()
     /** File paths indexed by local videoId (kept out of Song.extra so untagged tracks have blank artistText). */
     private val filePathCache = ConcurrentHashMap<String, String>()
 
-    data class ParsedMeta(val title: String, val artist: String, val album: String)
-
-    fun isLocal(videoId: String): Boolean = videoId.startsWith(PREFIX)
+    fun isLocal(videoId: String): Boolean = LocalTrackMeta.isLocal(videoId)
 
     fun cachedOnlineArtUrl(videoId: String): String? = onlineArtUrlCache[videoId]?.takeIf { it.isNotEmpty() }
 
@@ -77,91 +70,27 @@ object LocalMusic {
         return null
     }
 
-    /** Normalizes MediaStore / ID3 / filename tags into clean (title, artist, album). Pure JVM-testable. */
+    /** Normalizes MediaStore / ID3 / filename tags into clean (title, artist, album). Delegates to :core [LocalTrackMeta]. */
     fun parseMetadata(
         rawTitle: String?,
         rawArtist: String?,
         rawAlbum: String?,
         displayName: String?,
-    ): ParsedMeta {
-        fun cleanTag(s: String?): String {
-            val t = s?.trim().orEmpty()
-            return if (t.isEmpty() || t.lowercase() in UNKNOWN_TOKENS) "" else t
-        }
-        val fileStem = displayName?.trim().orEmpty().replace(AUDIO_EXT_RE, "").trim()
-        var title = cleanTag(rawTitle).replace(AUDIO_EXT_RE, "").trim()
-        if (title.isEmpty()) title = fileStem
-        var artist = cleanTag(rawArtist)
-        val album = cleanTag(rawAlbum)
+    ): LocalTrackMeta.ParsedMeta = LocalTrackMeta.parseMetadata(rawTitle, rawArtist, rawAlbum, displayName)
 
-        // When artist tag is missing, recover "Artist - Title" (optionally preceded by track number "01 - Artist - Title")
-        if (artist.isEmpty()) {
-            val candidate = if (fileStem.contains(" - ") || fileStem.contains(" – ") || fileStem.contains(" — ")) fileStem else title
-            val stripped = candidate.replace(LEADING_TRACK_NO_RE, "").trim().ifEmpty { candidate }
-            val sep = listOf(" - ", " – ", " — ").firstOrNull { stripped.contains(it) }
-            if (sep != null) {
-                val left = stripped.substringBefore(sep).trim()
-                val right = stripped.substringAfter(sep).trim()
-                if (left.isNotEmpty() && right.isNotEmpty()) {
-                    artist = left
-                    title = right
-                }
-            } else if (title == fileStem) {
-                val noNum = stripped
-                if (noNum.length >= 2) title = noNum
-            }
-        }
-        if (title.isEmpty()) title = "不明な曲"
-        return ParsedMeta(title = title, artist = artist, album = album)
-    }
-
-    /**
-     * Strict matcher for local music online lyrics & cover art:
-     * returns true ONLY when BOTH title AND artist/composer are non-empty and match!
-     */
+    /** Strict matcher for local music online lyrics & cover art. Delegates to :core [LocalTrackMeta]. */
     fun isTitleArtistMatch(
         candTitle: String,
         candArtist: String,
         queryTitle: String,
         queryArtist: String,
-    ): Boolean {
-        val qt = LrcParser.cleanTitle(queryTitle)
-        val qa = LrcParser.cleanArtist(queryArtist)
-        val ct = LrcParser.cleanTitle(candTitle)
-        val ca = LrcParser.cleanArtist(candArtist)
-        if (qt.isEmpty() || qa.isEmpty() || ct.isEmpty() || ca.isEmpty()) return false
-        if (qa.lowercase() in UNKNOWN_TOKENS || ca.lowercase() in UNKNOWN_TOKENS) return false
-
-        val titleOk = LrcParser.fuzzyMatch(ct, qt) || LrcParser.fuzzyMatch(candTitle.trim(), queryTitle.trim())
-        if (!titleOk) return false
-
-        if (LrcParser.fuzzyMatch(ca, qa) || LrcParser.fuzzyMatch(candArtist.trim(), queryArtist.trim())) return true
-        val candTokens = candArtist.split(ARTIST_SPLIT_RE).map { LrcParser.cleanArtist(it) }.filter { it.isNotEmpty() }
-        val queryTokens = queryArtist.split(ARTIST_SPLIT_RE).map { LrcParser.cleanArtist(it) }.filter { it.isNotEmpty() }
-        return candTokens.any { c -> queryTokens.any { q -> LrcParser.fuzzyMatch(c, q) } }
-    }
+    ): Boolean = LocalTrackMeta.isTitleArtistMatch(candTitle, candArtist, queryTitle, queryArtist)
 
     fun buildArtThumbUrl(videoId: String, title: String, artist: String): String =
-        "${ART_SCHEME}track?v=${enc(videoId)}&t=${enc(title)}&a=${enc(artist)}"
+        LocalTrackMeta.buildArtThumbUrl(videoId, title, artist)
 
-    internal fun parseArtThumbQuery(url: String): Triple<String, String, String>? {
-        if (!url.startsWith(ART_SCHEME)) return null
-        val q = url.substringAfter('?', "")
-        if (q.isEmpty()) return null
-        var vid = ""
-        var title = ""
-        var artist = ""
-        for (part in q.split('&')) {
-            val k = part.substringBefore('=')
-            val v = dec(part.substringAfter('=', ""))
-            when (k) {
-                "v" -> vid = v
-                "t" -> title = v
-                "a" -> artist = v
-            }
-        }
-        return if (vid.isNotEmpty()) Triple(vid, title, artist) else null
-    }
+    internal fun parseArtThumbQuery(url: String): Triple<String, String, String>? =
+        LocalTrackMeta.parseArtThumbQuery(url)
 
     fun requiredPermission(): String =
         if (Build.VERSION.SDK_INT >= 33) "android.permission.READ_MEDIA_AUDIO"

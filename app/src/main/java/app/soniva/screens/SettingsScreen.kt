@@ -41,6 +41,8 @@ import app.soniva.discord.DiscordRpc
 import app.soniva.model.Ref
 import app.soniva.model.Song
 import app.soniva.net.SoundCloud
+import app.soniva.net.downloadApk
+import app.soniva.net.launchInstaller
 import app.soniva.player.CustomEqStore
 import app.soniva.player.EqPresets
 import app.soniva.player.Player

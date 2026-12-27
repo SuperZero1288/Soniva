@@ -1,8 +1,6 @@
-package app.soniva.player
+﻿package app.soniva.player
 
-import android.content.Context
-import android.util.Log
-import app.soniva.App
+import app.soniva.SonivaRuntime
 import app.soniva.model.Stream
 import app.soniva.net.Http
 import okhttp3.Call
@@ -382,7 +380,7 @@ object StreamProxy {
             synchronized(lock) {
                 meteredHint = metered
                 if (finished || cancelled || segments.size <= 1) return
-                val want = if (android.os.Build.VERSION.SDK_INT <= 28) 2 else 2
+                val want = if (SonivaRuntime.platform.lowMemoryDevice) 2 else 2
                 if (workersStarted && activeWorkers >= want) {
                     lock.notifyAll()
                     return
@@ -709,7 +707,7 @@ object StreamProxy {
                 if (finished || cancelled) return
                 val targetWorkers = when {
                     blockCount <= headBlocks -> 0
-                    metered || android.os.Build.VERSION.SDK_INT <= 28 -> 2
+                    metered || SonivaRuntime.platform.lowMemoryDevice -> 2
                     else -> 3
                 }
                 if (fullWorkersStarted && activeWorkers > 0) return
@@ -994,7 +992,7 @@ object StreamProxy {
         }
     }
 
-    private fun cacheDir(): File = File(App.instance.cacheDir, "stream").apply { mkdirs() }
+    private fun cacheDir(): File = File(SonivaRuntime.cacheDir, "stream").apply { mkdirs() }
 
     private fun isProgressiveMime(mime: String): Boolean = mime.contains("mp4") || mime.contains("webm") || mime.contains("mpeg")
     private fun extFor(mime: String): String = when {
@@ -1110,11 +1108,11 @@ object StreamProxy {
         generation.incrementAndGet()
         for (sock in active.keys.toList()) {
             active.remove(sock)?.abort()
-            App.playIo.execute { try { sock.close() } catch (_: Throwable) { } }
+            SonivaRuntime.playIo.execute { try { sock.close() } catch (_: Throwable) { } }
         }
         for (sock in activeSocks.keys.toList()) {
             activeSocks.remove(sock)
-            App.playIo.execute { try { sock.close() } catch (_: Throwable) { } }
+            SonivaRuntime.playIo.execute { try { sock.close() } catch (_: Throwable) { } }
         }
         for ((k, pt) in tracks.entries.toList()) {
             if (keepVideoId != null && pt.videoId == keepVideoId && !pt.cancelled && pt.error == null) continue
@@ -1130,9 +1128,7 @@ object StreamProxy {
         }
     }
 
-    fun trimMemory() {
-        val activeId = Player.current?.videoId
-        val nextId = Player.queue.getOrNull(Player.index + 1)?.videoId
+    fun trimMemory(activeId: String? = null, nextId: String? = null) {
         for ((k, pt) in tracks.entries.toList()) {
             if (pt.videoId == activeId || pt.videoId == nextId) continue
             if (pt.finished) {
@@ -1179,7 +1175,7 @@ object StreamProxy {
             } else servePass(sock, out, key, stream, headers["range"], isHead, gen)
         } catch (e: Throwable) {
             if (e is StreamGoneException) lastError = e
-            Log.d(TAG, "conn ended: ${e.message}")
+            SonivaRuntime.logD(TAG, "conn ended: ${e.message}")
         } finally {
             active.remove(sock)
             activeSocks.remove(sock)
@@ -1514,8 +1510,8 @@ object AdtsCache {
     private const val WINDOW_BYTES = 1536L * 1024
     private const val MAX_CACHE_BYTES = 48L * 1024 * 1024
 
-    fun prepare(ctx: Context, videoId: String, s: Stream, startMs: Long): LocalAdts {
-        val dir = File(ctx.cacheDir, "adts").apply { mkdirs() }
+    fun prepare(cacheDir: File, videoId: String, s: Stream, startMs: Long): LocalAdts {
+        val dir = File(cacheDir, "adts").apply { mkdirs() }
         val safeId = videoId.replace(Regex("[^A-Za-z0-9_-]"), "_")
         val fullFile = File(dir, "${safeId}_${s.itag}.aac")
         if (fullFile.exists() && fullFile.length() > 256) {

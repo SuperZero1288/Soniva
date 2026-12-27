@@ -1,7 +1,6 @@
-package app.soniva.net
+﻿package app.soniva.net
 
-import android.graphics.Color
-import android.util.Log
+import app.soniva.SonivaRuntime
 import app.soniva.Prefs
 import app.soniva.model.Account
 import app.soniva.model.Album
@@ -114,7 +113,7 @@ object YTM {
                 vd
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "sw.js_data failed", t)
+            SonivaRuntime.logW(TAG, "sw.js_data failed", t)
             Prefs.visitorData
         }
     }
@@ -230,12 +229,12 @@ object YTM {
         return parts.joinToString(" ")
     }
 
-    internal fun isWriteAuthEndpoint(endpoint: String): Boolean =
+    fun isWriteAuthEndpoint(endpoint: String): Boolean =
         endpoint.startsWith("like/") || endpoint == "playlist/create" || endpoint == "browse/edit_playlist"
 
-    internal data class TvRoute(val useTv: Boolean, val mappedBrowseId: String? = null)
+    data class TvRoute(val useTv: Boolean, val mappedBrowseId: String? = null)
 
-    internal fun resolveTvRoute(endpoint: String, browseId: String): TvRoute = when {
+    fun resolveTvRoute(endpoint: String, browseId: String): TvRoute = when {
         endpoint == "account/account_menu" || endpoint == "account/accounts_list" || endpoint.startsWith("like/") ||
             endpoint == "playlist/create" || endpoint == "browse/edit_playlist" ||
             endpoint == "player" -> TvRoute(true)
@@ -344,7 +343,7 @@ object YTM {
         }
     }
 
-    internal fun postTv(
+    fun postTv(
         endpoint: String,
         body: JSONObject,
         query: String,
@@ -745,7 +744,7 @@ object YTM {
             Http.client.newCall(rb.build()).execute().use { r ->
                 val raw = r.body()?.string() ?: ""
                 if (!r.isSuccessful) {
-                    Log.w(TAG, "fetchChannels[$host/getAccountSwitcherEndpoint]: HTTP ${r.code()}")
+                    SonivaRuntime.logW(TAG, "fetchChannels[$host/getAccountSwitcherEndpoint]: HTTP ${r.code()}")
                     return emptyList()
                 }
                 val clean = stripXssiPrefix(raw)
@@ -753,16 +752,16 @@ object YTM {
                     clean.startsWith("{") -> JSONObject(clean)
                     clean.startsWith("[") -> JSONObject().put("items", JSONArray(clean))
                     else -> {
-                        Log.w(TAG, "fetchChannels[$host/getAccountSwitcherEndpoint]: non-JSON (${clean.take(40)})")
+                        SonivaRuntime.logW(TAG, "fetchChannels[$host/getAccountSwitcherEndpoint]: non-JSON (${clean.take(40)})")
                         return emptyList()
                     }
                 }
                 val parsed = parseChannelsList(root)
-                Log.i(TAG, "fetchChannels[$host/getAccountSwitcherEndpoint]: count=${parsed.size}")
+                SonivaRuntime.logI(TAG, "fetchChannels[$host/getAccountSwitcherEndpoint]: count=${parsed.size}")
                 parsed
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "fetchChannels[$host/getAccountSwitcherEndpoint] failed: ${t.message}")
+            SonivaRuntime.logW(TAG, "fetchChannels[$host/getAccountSwitcherEndpoint] failed: ${t.message}")
             emptyList()
         }
     }
@@ -790,15 +789,15 @@ object YTM {
             Http.client.newCall(rb.build()).execute().use { r ->
                 val raw = r.body()?.string() ?: ""
                 if (!r.isSuccessful) {
-                    Log.w(TAG, "fetchChannels[WEB/accounts_list]: HTTP ${r.code()}")
+                    SonivaRuntime.logW(TAG, "fetchChannels[WEB/accounts_list]: HTTP ${r.code()}")
                     return emptyList()
                 }
                 val parsed = parseChannelsList(JSONObject(raw))
-                Log.i(TAG, "fetchChannels[WEB/accounts_list]: count=${parsed.size}")
+                SonivaRuntime.logI(TAG, "fetchChannels[WEB/accounts_list]: count=${parsed.size}")
                 parsed
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "fetchChannels[WEB/accounts_list] failed: ${t.message}")
+            SonivaRuntime.logW(TAG, "fetchChannels[WEB/accounts_list] failed: ${t.message}")
             emptyList()
         }
     }
@@ -826,10 +825,10 @@ object YTM {
                 try {
                     val j = postWebRemix("account/accounts_list", JSONObject(), "", useCookie = true, cookie = cookie, bearer = null, pageId = "", persistCookies = false)
                     val parsed = parseChannelsList(j)
-                    Log.i(TAG, "fetchChannels[WEB_REMIX/accounts_list]: count=${parsed.size}")
+                    SonivaRuntime.logI(TAG, "fetchChannels[WEB_REMIX/accounts_list]: count=${parsed.size}")
                     consider(parsed)
                 } catch (t: Throwable) {
-                    Log.w(TAG, "fetchChannels[WEB_REMIX/accounts_list] failed: ${t.message}")
+                    SonivaRuntime.logW(TAG, "fetchChannels[WEB_REMIX/accounts_list] failed: ${t.message}")
                 }
             }
             if (best.size < 2) consider(fetchWebAccountsList(cookie))
@@ -838,19 +837,19 @@ object YTM {
             try {
                 val j = postTv("account/accounts_list", JSONObject(), "", bearer = bearer!!, pageId = "")
                 val parsed = parseChannelsList(j)
-                Log.i(TAG, "fetchChannels[TVHTML5/accounts_list]: count=${parsed.size}")
+                SonivaRuntime.logI(TAG, "fetchChannels[TVHTML5/accounts_list]: count=${parsed.size}")
                 consider(parsed)
             } catch (t: Throwable) {
-                Log.w(TAG, "fetchChannels[TVHTML5/accounts_list] failed: ${t.message}")
+                SonivaRuntime.logW(TAG, "fetchChannels[TVHTML5/accounts_list] failed: ${t.message}")
             }
             if (best.size < 2) {
                 try {
                     val j = postTv("account/accounts_list", JSONObject().put("callCircumstance", "SWITCHING_USERS_FULL"), "", bearer = bearer!!, pageId = "")
                     val parsed = parseChannelsList(j)
-                    Log.i(TAG, "fetchChannels[TVHTML5/accounts_list/switch]: count=${parsed.size}")
+                    SonivaRuntime.logI(TAG, "fetchChannels[TVHTML5/accounts_list/switch]: count=${parsed.size}")
                     consider(parsed)
                 } catch (t: Throwable) {
-                    Log.w(TAG, "fetchChannels[TVHTML5/accounts_list/switch] failed: ${t.message}")
+                    SonivaRuntime.logW(TAG, "fetchChannels[TVHTML5/accounts_list/switch] failed: ${t.message}")
                 }
             }
             if (best.isNotEmpty()) return best
@@ -864,7 +863,7 @@ object YTM {
             }
             extractChannelFromMenu(j)
         } catch (t: Throwable) {
-            Log.w(TAG, "fetchChannels[account_menu] failed: ${t.message}")
+            SonivaRuntime.logW(TAG, "fetchChannels[account_menu] failed: ${t.message}")
             null
         }
         return if (menuCh != null) listOf(menuCh) else emptyList()
@@ -905,7 +904,7 @@ object YTM {
         }
     }
 
-    internal data class LocalPlaylist(
+    data class LocalPlaylist(
         val playlistId: String,
         val title: String,
         val privacy: String,
@@ -925,7 +924,7 @@ object YTM {
     }
 
     /** Pure merge of recently created local playlists ahead of server items (deduplicated by normalized playlistId). */
-    internal fun mergeLocalPlaylists(serverItems: List<Item>, locals: List<LocalPlaylist>): List<Item> {
+    fun mergeLocalPlaylists(serverItems: List<Item>, locals: List<LocalPlaylist>): List<Item> {
         if (locals.isEmpty()) return serverItems
         val serverIds = HashSet<String>()
         for (it in serverItems) {
@@ -1098,7 +1097,7 @@ object YTM {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String?, String?>>?): Boolean = size > 16
     }
 
-    internal fun buildTrackingUrl(
+    fun buildTrackingUrl(
         baseUrl: String?,
         videoId: String,
         cpn: String,
@@ -1162,7 +1161,7 @@ object YTM {
             val wt = pbTrack?.obj("videostatsWatchtimeUrl")?.optString("baseUrl")?.ifEmpty { null }
             if (pb != null || wt != null) pb to wt else fallbackPb to fallbackWt
         } catch (t: Throwable) {
-            Log.d(TAG, "auth player tracking lookup fallback: ${t.message}")
+            SonivaRuntime.logD(TAG, "auth player tracking lookup fallback: ${t.message}")
             fallbackPb to fallbackWt
         }
         synchronized(authTrackingCache) { authTrackingCache[key] = resolved }
@@ -1212,10 +1211,10 @@ object YTM {
                 if (Prefs.ytPageId.isNotEmpty()) rb.header("X-Goog-PageId", Prefs.ytPageId)
             }
             Http.client.newCall(rb.build()).execute().use { r ->
-                if (!r.isSuccessful) Log.w(TAG, "history ping HTTP ${r.code()}")
+                if (!r.isSuccessful) SonivaRuntime.logW(TAG, "history ping HTTP ${r.code()}")
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "history ping failed", t)
+            SonivaRuntime.logW(TAG, "history ping failed", t)
         }
     }
 
@@ -1274,7 +1273,7 @@ object YTM {
 
     data class PlayerResult(val stream: Stream, val song: Song?)
 
-    internal data class AudioFormatMeta(
+    data class AudioFormatMeta(
         val itag: Int,
         val mimeType: String,
         val bitrate: Int,
@@ -1287,7 +1286,7 @@ object YTM {
      * Picks the index of the highest perceived-quality audio stream: prefers original (non-dubbed), non-DRC tracks,
      * ranking 256k Opus/AAC (774/141) > 160k VBR Opus (251, matching official YTM) > 128k AAC (140) > highest bitrate.
      */
-    internal fun pickBestAudioIndex(formats: List<AudioFormatMeta>, allowWebm: Boolean, lowQuality: Boolean): Int {
+    fun pickBestAudioIndex(formats: List<AudioFormatMeta>, allowWebm: Boolean, lowQuality: Boolean): Int {
         val eligible = formats.indices.filter { idx ->
             val f = formats[idx]
             f.hasUrl && f.mimeType.startsWith("audio/") && (allowWebm || f.mimeType.contains("mp4"))
@@ -1394,7 +1393,7 @@ object YTM {
                         watchtimeUrl = wtUrl,
                     ), song)
                 } catch (t: Throwable) {
-                    Log.w(TAG, "player ${cl.name} failed", t); lastErr = t.message ?: lastErr
+                    SonivaRuntime.logW(TAG, "player ${cl.name} failed", t); lastErr = t.message ?: lastErr
                 }
             }
         }
@@ -1437,7 +1436,7 @@ object YTM {
     }
 
     /** True when InnerTube identifies a track as a YouTube video (UGC/OMV) rather than a YTM-distributed Art Track (ATV). */
-    internal fun isVideoType(we: JSONObject?, thumb: String? = null): Boolean {
+    fun isVideoType(we: JSONObject?, thumb: String? = null): Boolean {
         val t = we.str("watchEndpointMusicSupportedConfigs", "watchEndpointMusicConfig", "musicVideoType")
         if (!t.isNullOrEmpty()) return t != "MUSIC_VIDEO_TYPE_ATV"
         return thumb?.contains("ytimg.com", ignoreCase = true) == true
@@ -1810,7 +1809,7 @@ object YTM {
         )
     }
 
-    fun colorOf(argb: Long) = Color.argb(255, ((argb shr 16) and 0xFF).toInt(), ((argb shr 8) and 0xFF).toInt(), (argb and 0xFF).toInt())
+    fun colorOf(argb: Long) = (0xFF shl 24) or (argb.toInt() and 0x00FFFFFF)
 }
 
 /** YouTube TV OAuth 2.0 Device Code flow: completes sign-in in-app without launching a browser/WebView. */
@@ -1945,7 +1944,7 @@ object TvAuth {
                 tok
             }
         } catch (t: Throwable) {
-            Log.w("TvAuth", "refresh failed", t)
+            SonivaRuntime.logW("TvAuth", "refresh failed", t)
             null
         }
     }
