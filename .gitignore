@@ -1,0 +1,25 @@
+# Build outputs & Gradle caches
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+*.apk
+*.aab
+*.ap_
+
+# Local machine & IDE config
+local.properties
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Signing keys & credentials (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.dpapi

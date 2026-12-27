@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="id" name="tag_springs" />
+    <item type="id" name="tag_image" />
+    <item type="id" name="tag_press" />
+    <item type="id" name="tag_type" />
+    <item type="id" name="tag_theme_bind" />
+</resources>

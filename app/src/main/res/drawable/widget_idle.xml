@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Jacket placeholder: Material grey with a centred note -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <size android:width="160dp" android:height="160dp" />
+            <solid android:color="#FF36343B" />
+            <corners android:radius="20dp" />
+        </shape>
+    </item>
+    <item android:drawable="@drawable/ic_n_note" android:left="50dp" android:top="50dp" android:right="50dp" android:bottom="50dp" />
+</layer-list>

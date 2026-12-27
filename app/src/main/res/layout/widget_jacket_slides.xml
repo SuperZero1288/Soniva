@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- While idle: Speed Dial jackets, flipped by the launcher itself (only while visible) -->
+<ViewFlipper xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/w_slides"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:autoStart="true"
+    android:contentDescription="Soniva"
+    android:flipInterval="5000"
+    android:inAnimation="@anim/widget_slide_in"
+    android:outAnimation="@anim/widget_slide_out" />
