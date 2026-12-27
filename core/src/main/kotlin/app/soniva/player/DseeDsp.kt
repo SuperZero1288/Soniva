@@ -1408,13 +1408,28 @@ class MasterAudioChain(sampleRate: Int = 48000) {
     ) {
         val n = min(sampleCount, min(inPcm.size - offset, outFloat.size))
         if (n <= 0) return
-        if (dryScratch.size < n) dryScratch = FloatArray(n + 256)
         val inv = 1f / 32768f
-        for (k in 0 until n) {
-            val v = inPcm[offset + k] * inv
-            dryScratch[k] = v
-            outFloat[k] = v
-        }
+        for (k in 0 until n) outFloat[k] = inPcm[offset + k] * inv
+        processFloatInPlace(outFloat, n, channels, eqEnabled, eqPresetId, eqCustomRaw, dseeEnabled, dseeMode, gainL, gainR)
+    }
+
+    /** Processes [sampleCount] interleaved 32-bit IEEE float samples in-place through EQ -> DSEE -> Gain -> Lookahead Limiter. */
+    fun processFloatInPlace(
+        outFloat: FloatArray,
+        sampleCount: Int,
+        channels: Int,
+        eqEnabled: Boolean,
+        eqPresetId: Int,
+        eqCustomRaw: String,
+        dseeEnabled: Boolean,
+        dseeMode: Int,
+        gainL: Float = 1f,
+        gainR: Float = 1f,
+    ) {
+        val n = min(sampleCount, outFloat.size)
+        if (n <= 0) return
+        if (dryScratch.size < n) dryScratch = FloatArray(n + 256)
+        System.arraycopy(outFloat, 0, dryScratch, 0, n)
 
         // 1) 64-bit Double 10-band Equalizer (modifies outFloat; dryScratch stays clean for DSEE seed extraction)
         eq.processFloatInPlace(outFloat, n, channels, eqEnabled, eqPresetId, eqCustomRaw)

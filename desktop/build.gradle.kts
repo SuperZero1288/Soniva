@@ -19,8 +19,9 @@ tasks.withType<KotlinCompile>().configureEach {
 
 sourceSets {
     main {
-        // Reuse Android's bundled fonts (Geist / GenZenGothicKai) directly with zero file duplication.
+        // Reuse Android's bundled fonts (Geist / GenZenGothicKai) & SUPERNOVA lettering directly with zero file duplication.
         resources.srcDir("../app/src/main/assets")
+        resources.srcDir("../app/src/main/res/drawable-nodpi")
     }
 }
 

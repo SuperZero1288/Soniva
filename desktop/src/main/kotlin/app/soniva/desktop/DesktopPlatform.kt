@@ -11,7 +11,9 @@ import app.soniva.net.Http
 import app.soniva.net.LocalLyricsStore
 import app.soniva.net.LyricsResult
 import app.soniva.player.CustomEqStore
+import app.soniva.player.Player
 import app.soniva.player.WaveformProvider
+import app.soniva.ui.Ticker
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
@@ -21,6 +23,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import javax.swing.SwingUtilities
+import javax.swing.Timer
 
 /** Cross-platform OS-standard config/data & cache directories (Windows / macOS / Linux). */
 object DesktopPaths {
@@ -170,11 +173,35 @@ class DesktopPlatformBridge(
         }
     }
 
-    override fun localSidecarLyrics(song: Song): LyricsResult? = DesktopPlayer.loadSidecarLyrics(song)
-    override fun localCachedOnlineArtUrl(videoId: String): String? = null
+    override fun localSidecarLyrics(song: Song): LyricsResult? = DesktopLocalLibrary.loadSidecarLyrics(song)
+    override fun localCachedOnlineArtUrl(videoId: String): String? = DesktopLocalLibrary.cachedOnlineArtUrl(videoId)
+    override fun analyzeLocalBpm(file: File, durationMs: Long): Float? = DesktopMediaProbe.analyzeLocalBpm(file, durationMs)
+    override fun extractLocalWaveform(file: File, durationMs: Long, bins: Int): FloatArray? =
+        DesktopMediaProbe.extractWaveform(file, durationMs, bins)
 
     override fun discordPlaybackSnapshot(): DiscordPlaybackSnapshot =
-        DiscordPlaybackSnapshot(DesktopPlayer.current, DesktopPlayer.state, DesktopPlayer.position, DesktopPlayer.duration)
+        DiscordPlaybackSnapshot(Player.current, Player.state, Player.position, Player.duration)
+}
+
+object DesktopTicker {
+    @Volatile private var pending: (() -> Unit)? = null
+    private val timer = Timer(16) {
+        val r = pending
+        pending = null
+        if (r != null) r()
+    }.apply { isRepeats = false }
+
+    fun install(headless: Boolean) {
+        if (headless) return
+        Ticker.frameScheduler = { step ->
+            pending = step
+            if (SwingUtilities.isEventDispatchThread()) {
+                timer.restart()
+            } else {
+                SwingUtilities.invokeLater { timer.restart() }
+            }
+        }
+    }
 }
 
 object DesktopBootstrap {
@@ -186,11 +213,14 @@ object DesktopBootstrap {
         filesDir: File = DesktopPaths.filesDir(),
         cacheDir: File = DesktopPaths.cacheDir(),
         headless: Boolean = false,
+        onMonochromeChanged: ((Boolean) -> Unit)? = null,
     ) {
         if (initialized) return
         val store = FilePrefStore(File(filesDir, "prefs.json"))
         prefStore = store
         SonivaRuntime.init(DesktopPlatformBridge(filesDir, cacheDir, headless), store)
+        DesktopTicker.install(headless)
+        Player.installHost(DesktopPlayerHost(DesktopMasterMixer.shared, onMonochromeChanged))
         CustomEqStore.initAndSyncActive()
         Http.init(cacheDir)
         LocalLyricsStore.initDir(File(filesDir, "local_lrc"))
@@ -198,7 +228,9 @@ object DesktopBootstrap {
         WaveformProvider.init(filesDir)
         SetlistStore.init(filesDir)
         Runtime.getRuntime().addShutdownHook(Thread {
-            try { DesktopPlayer.stop() } catch (_: Throwable) { }
+            try { Player.stop() } catch (_: Throwable) { }
+            try { DesktopDiscordIpc.disconnect() } catch (_: Throwable) { }
+            try { DesktopMasterMixer.shared.shutdown() } catch (_: Throwable) { }
             try { store.flushSync() } catch (_: Throwable) { }
         })
         initialized = true

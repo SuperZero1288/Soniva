@@ -1,4 +1,4 @@
-﻿package app.soniva.player
+package app.soniva.player
 
 import app.soniva.Prefs
 import app.soniva.SonivaRuntime
@@ -696,7 +696,14 @@ object Player {
                 p.setDataSourceProgressive(progTrack)
             } else {
                 adtsFullTrack = false
+                activeProgTrack = progTrack
                 adtsNextWindowMs = -1L
+                if (progTrack != null) {
+                    bufferedFraction = progTrack.bufferedFraction
+                    progTrack.onCommitted = { f ->
+                        scheduleDeferredMediaAnalysis(current?.videoId, f, s.durationMs, myToken, includeOutro = true)
+                    }
+                }
                 val key = (current?.videoId ?: "x") + "_" + token
                 StreamProxy.register(key, s)
                 val url = StreamProxy.url(key, false, 0)

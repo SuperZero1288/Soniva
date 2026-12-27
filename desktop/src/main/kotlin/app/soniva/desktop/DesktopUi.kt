@@ -13,6 +13,7 @@ import app.soniva.net.YTM
 import app.soniva.player.DseeMode
 import app.soniva.player.EqPresets
 import app.soniva.player.PState
+import app.soniva.player.Player
 import app.soniva.player.PlayerListener
 import app.soniva.player.Repeat
 import app.soniva.player.SpectrumMath
@@ -123,14 +124,14 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
         refreshOutputList()
         updateFfmpegStatus()
 
-        DesktopPlayer.addListener(this)
+        Player.addListener(this)
         if (Prefs.spectrumEnabled) SpectrumTap.activeReaders++
         addWindowListener(object : WindowAdapter() {
             override fun windowClosing(e: WindowEvent?) {
                 uiTimer.stop()
                 if (Prefs.spectrumEnabled) SpectrumTap.activeReaders = (SpectrumTap.activeReaders - 1).coerceAtLeast(0)
-                DesktopPlayer.removeListener(this@SonivaDesktopWindow)
-                DesktopPlayer.stop()
+                Player.removeListener(this@SonivaDesktopWindow)
+                Player.stop()
                 DesktopBootstrap.flushPrefs()
             }
         })
@@ -270,37 +271,37 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
                 if (e.clickCount == 2) playSelectedTrack()
             }
         })
-        prevBtn.addActionListener { DesktopPlayer.previous() }
+        prevBtn.addActionListener { Player.previous() }
         playBtn.addActionListener {
-            if (DesktopPlayer.current == null && trackModel.size > 0) playSelectedTrack()
-            else DesktopPlayer.toggle()
+            if (Player.current == null && trackModel.size > 0) playSelectedTrack()
+            else Player.toggle()
         }
-        nextBtn.addActionListener { DesktopPlayer.next() }
-        shuffleBtn.addActionListener { DesktopPlayer.toggleShuffle() }
-        repeatBtn.addActionListener { DesktopPlayer.cycleRepeat() }
+        nextBtn.addActionListener { Player.next() }
+        shuffleBtn.addActionListener { Player.toggleShuffle() }
+        repeatBtn.addActionListener { Player.cycleRepeat() }
         volumeSlider.addChangeListener {
-            DesktopPlayer.setVolume(volumeSlider.value / 100f)
+            Player.setMasterVolume(volumeSlider.value / 100f)
         }
 
         dseeCheck.addActionListener {
             if (syncingUi) return@addActionListener
             Prefs.dseeEnabled = dseeCheck.isSelected
-            DesktopPlayer.refreshAudioEffects()
+            Player.refreshAudioEffects()
         }
         dseeModeCombo.addActionListener {
             if (syncingUi) return@addActionListener
             Prefs.dseeMode = dseeModeCombo.selectedIndex
-            DesktopPlayer.refreshAudioEffects()
+            Player.refreshAudioEffects()
         }
         eqCheck.addActionListener {
             if (syncingUi) return@addActionListener
             Prefs.eqEnabled = eqCheck.isSelected
-            DesktopPlayer.refreshAudioEffects()
+            Player.refreshAudioEffects()
         }
         eqPresetCombo.addActionListener {
             if (syncingUi) return@addActionListener
             Prefs.eqPreset = eqPresetCombo.selectedIndex
-            DesktopPlayer.refreshAudioEffects()
+            Player.refreshAudioEffects()
         }
         specCheck.addActionListener {
             if (syncingUi) return@addActionListener
@@ -313,7 +314,7 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
         outputCombo.addActionListener {
             if (syncingUi) return@addActionListener
             val idx = outputCombo.selectedIndex
-            DesktopPlayer.setOutputDevice(if (idx <= 0) null else outputCombo.selectedItem as? String)
+            Player.setPreferredOutputName(if (idx <= 0) null else outputCombo.selectedItem as? String)
         }
 
         themeBtn.addActionListener {
@@ -393,13 +394,13 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
         }
         if (fc.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) return
         val target = fc.selectedFile ?: return
-        val songs = if (target.isDirectory) DesktopPlayer.scanLocalDirectory(target) else listOf(DesktopPlayer.registerLocalFile(target))
+        val songs = if (target.isDirectory) DesktopLocalLibrary.scanDirectory(target) else listOf(DesktopLocalLibrary.registerFile(target))
         if (songs.isEmpty()) {
             statusLabel.text = "対応音声ファイルが見つかりませんでした"
             return
         }
         setTracks(songs)
-        DesktopPlayer.playQueue(songs, 0, target.name)
+        Player.playQueue(songs, 0, target.name)
         statusLabel.text = "ローカル: ${songs.size} 曲"
     }
 
@@ -412,7 +413,7 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
         val idx = trackList.selectedIndex.coerceAtLeast(0)
         if (idx !in 0 until trackModel.size) return
         val songs = (0 until trackModel.size).map { trackModel.getElementAt(it) }
-        DesktopPlayer.playQueue(songs, idx, "デスクトップ")
+        Player.playQueue(songs, idx, "デスクトップ")
     }
 
     private fun showLoginDialog() {
@@ -487,24 +488,24 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
     }
 
     override fun onPlayerState() {
-        val song = DesktopPlayer.current
+        val song = Player.current
         nowTitle.text = song?.title ?: "再生していません"
         nowSub.text = when {
-            DesktopPlayer.state == PState.ERROR -> "エラー: ${DesktopPlayer.error ?: "再生失敗"}"
-            DesktopPlayer.state == PState.LOADING -> "読み込み中… (${(DesktopPlayer.bufferedFraction * 100).roundToInt()}%)"
+            Player.state == PState.ERROR -> "エラー: ${Player.error ?: "再生失敗"}"
+            Player.state == PState.LOADING -> "読み込み中… (${(Player.bufferedFraction * 100).roundToInt()}%)"
             song != null -> song.artistText.ifBlank { TrackSource.playerChipLabel(song) }
             else -> "検索またはローカルファイルを開いて再生"
         }
-        playBtn.icon = VectorIcon(if (DesktopPlayer.isPlaying) Ic.PAUSE else Ic.PLAY, 24, scheme.onPrimary.toAwtColor())
-        val bpm = DesktopPlayer.currentBpm
-        bpmLabel.text = if (bpm != null) "BPM: ${bpm.bpmAt(DesktopPlayer.position).roundToInt()} (${bpm.source.label})" else "BPM: —"
+        playBtn.icon = VectorIcon(if (Player.state == PState.PLAYING) Ic.PAUSE else Ic.PLAY, 24, scheme.onPrimary.toAwtColor())
+        val bpm = Player.currentBpm
+        bpmLabel.text = if (bpm != null) "BPM: ${bpm.bpmAt(Player.position).roundToInt()} (${bpm.source.label})" else "BPM: —"
         updateLyricsView()
         repaint()
     }
 
     private var lastLyricsRef: Any? = null
     private fun updateLyricsView() {
-        val lyr = DesktopPlayer.currentLyrics
+        val lyr = Player.currentLyrics
         if (lyr === lastLyricsRef) return
         lastLyricsRef = lyr
         lyricsArea.text = when {
@@ -517,10 +518,10 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
     }
 
     private fun tickUi() {
-        val pos = DesktopPlayer.position
-        val dur = DesktopPlayer.duration
+        val pos = Player.position
+        val dur = Player.duration
         timeLabel.text = "${fmtTime(pos)} / ${fmtTime(dur)}"
-        seekBar.updateProgress(pos, dur, DesktopPlayer.bufferedFraction)
+        seekBar.updateProgress(pos, dur, Player.bufferedFraction)
         if (Prefs.spectrumEnabled) {
             spectrumBar.stepSpectrum()
         }
@@ -564,7 +565,7 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
         }
         playBtn.background = prim
         playBtn.foreground = onPrim
-        playBtn.icon = VectorIcon(if (DesktopPlayer.isPlaying) Ic.PAUSE else Ic.PLAY, 24, onPrim)
+        playBtn.icon = VectorIcon(if (Player.state == PState.PLAYING) Ic.PAUSE else Ic.PLAY, 24, onPrim)
         listOf(prevBtn, nextBtn, shuffleBtn, repeatBtn).forEach { b ->
             b.background = surfCont
             (b.icon as? VectorIcon)?.setColor(onSurf)
@@ -593,7 +594,7 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
             val s = value as? Song
             val chip = if (s != null) TrackSource.listChipLabel(s) else ""
             val dur = if (s != null && s.durationSec > 0) fmtTime(s.durationSec * 1000L) else ""
-            val isCur = s != null && DesktopPlayer.current?.videoId == s.videoId
+            val isCur = s != null && Player.current?.videoId == s.videoId
             val label = super.getListCellRendererComponent(list, "", index, isSelected, cellHasFocus) as JLabel
             label.border = BorderFactory.createEmptyBorder(6, 14, 6, 14)
             label.font = if (isCur) DesktopFonts.semiBold(13f) else DesktopFonts.regular(13f)
@@ -624,7 +625,7 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
                 override fun mousePressed(e: MouseEvent) {
                     if (durMs <= 0L || width <= 0) return
                     val f = (e.x.toFloat() / width).coerceIn(0f, 1f)
-                    DesktopPlayer.seekTo((durMs * f).toLong())
+                    Player.seekTo((durMs * f).toLong())
                 }
             })
         }
@@ -674,7 +675,7 @@ class SonivaDesktopWindow : JFrame("Soniva Desktop"), PlayerListener {
             val dt = ((now - lastTickNs) / 1e9f).coerceIn(0.004f, 0.08f)
             lastTickNs = now
             val sr = SpectrumTap.readSpeakerWindow(pcm, SpectrumMath.FFT_SIZE)
-            if (sr > 0 && DesktopPlayer.isPlaying) {
+            if (sr > 0 && Player.state == PState.PLAYING) {
                 SpectrumMath.fftLogBands(pcm, sr, re, im, logBands, logBands.size)
                 SpectrumMath.arrangeLayout(logBands, Prefs.spectrumLayout, target, target.size)
             } else {

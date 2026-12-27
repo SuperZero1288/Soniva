@@ -11,14 +11,19 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioInputStream
 import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.DataLine
-import javax.sound.sampled.Mixer
 import javax.sound.sampled.SourceDataLine
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /** Discovers available OS audio output devices (Windows / macOS / Linux) via JDK Sound API. */
 object DesktopAudioOutputs {
@@ -59,11 +64,9 @@ object FfmpegLocator {
         val isWin = System.getProperty("os.name", "").lowercase().contains("win")
         val exe = if (isWin) "ffmpeg.exe" else "ffmpeg"
 
-        // 1) Explicit env override
         System.getenv("SONIVA_FFMPEG")?.trim()?.takeIf { it.isNotEmpty() }?.let { p ->
             if (File(p).isFile) { cached = p; return p }
         }
-        // 2) Bundled beside app jar/distribution or in Soniva filesDir/bin
         val localCandidates = listOf(
             File(SonivaRuntime.filesDir, "bin/$exe"),
             File("bin/$exe"),
@@ -72,14 +75,12 @@ object FfmpegLocator {
         for (f in localCandidates) {
             if (f.isFile && f.canExecute()) { cached = f.absolutePath; return cached }
         }
-        // 3) PATH scan
         val pathEnv = System.getenv("PATH").orEmpty()
         for (dir in pathEnv.split(File.pathSeparatorChar)) {
             if (dir.isBlank()) continue
             val f = File(dir, exe)
             if (f.isFile && f.canExecute()) { cached = f.absolutePath; return cached }
         }
-        // 4) Common OS install locations
         val osCandidates = if (isWin) listOf(
             "C:\\ffmpeg\\bin\\ffmpeg.exe",
             "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
@@ -127,17 +128,334 @@ private class SourceDataLineSink(private val line: SourceDataLine, private val f
 }
 
 /**
+ * Per-deck 64-bit Double 2-band shelf filter for Setlist Mix crossfade Bass Swap (Low 220 Hz)
+ * and High Filter (High 2600 Hz). Zero allocation, bypassed cleanly when both levels are unity.
+ */
+internal class DeckMixEq(private val sampleRate: Double = DesktopMasterMixer.MASTER_SR.toDouble()) {
+    private class Shelf {
+        var b0 = 1.0; var b1 = 0.0; var b2 = 0.0; var a1 = 0.0; var a2 = 0.0
+        var z1L = 0.0; var z2L = 0.0; var z1R = 0.0; var z2R = 0.0
+        fun reset() { z1L = 0.0; z2L = 0.0; z1R = 0.0; z2R = 0.0 }
+        fun setLowShelf(fs: Double, fc: Double, gainDb: Double) {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * PI * fc / fs
+            val cw = cos(w0); val sw = sin(w0)
+            val alpha = sw / sqrt(2.0)
+            val t = 2.0 * sqrt(a) * alpha
+            val a0 = (a + 1.0) + (a - 1.0) * cw + t
+            b0 = (a * ((a + 1.0) - (a - 1.0) * cw + t)) / a0
+            b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cw)) / a0
+            b2 = (a * ((a + 1.0) - (a - 1.0) * cw - t)) / a0
+            a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cw)) / a0
+            a2 = ((a + 1.0) + (a - 1.0) * cw - t) / a0
+        }
+        fun setHighShelf(fs: Double, fc: Double, gainDb: Double) {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * PI * fc / fs
+            val cw = cos(w0); val sw = sin(w0)
+            val alpha = sw / sqrt(2.0)
+            val t = 2.0 * sqrt(a) * alpha
+            val a0 = (a + 1.0) - (a - 1.0) * cw + t
+            b0 = (a * ((a + 1.0) + (a - 1.0) * cw + t)) / a0
+            b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cw)) / a0
+            b2 = (a * ((a + 1.0) + (a - 1.0) * cw - t)) / a0
+            a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cw)) / a0
+            a2 = ((a + 1.0) - (a - 1.0) * cw - t) / a0
+        }
+        fun procL(x: Double): Double {
+            val y = b0 * x + z1L
+            z1L = b1 * x - a1 * y + z2L
+            z2L = b2 * x - a2 * y
+            return y
+        }
+        fun procR(x: Double): Double {
+            val y = b0 * x + z1R
+            z1R = b1 * x - a1 * y + z2R
+            z2R = b2 * x - a2 * y
+            return y
+        }
+    }
+
+    private val low = Shelf()
+    private val high = Shelf()
+    private var curLow = 1f
+    private var curHigh = 1f
+    @Volatile var targetLow = 1f
+    @Volatile var targetHigh = 1f
+
+    fun setLevels(lowLevel: Float, highLevel: Float) {
+        targetLow = lowLevel.coerceIn(0f, 1f)
+        targetHigh = highLevel.coerceIn(0f, 1f)
+    }
+
+    fun reset() {
+        curLow = 1f; curHigh = 1f
+        targetLow = 1f; targetHigh = 1f
+        low.reset(); high.reset()
+    }
+
+    fun isActive(): Boolean = curLow < 0.995f || curHigh < 0.995f || targetLow < 0.995f || targetHigh < 0.995f
+
+    /** Updates shelf coefficients smoothly once per mix block (~10.7 ms) and processes stereo pairs in place. */
+    fun processStereoInPlace(interleaved: FloatArray, frames: Int) {
+        val nl = curLow + (targetLow - curLow) * 0.35f
+        val nh = curHigh + (targetHigh - curHigh) * 0.35f
+        val lowChanged = abs(nl - curLow) > 0.002f
+        val highChanged = abs(nh - curHigh) > 0.002f
+        curLow = if (abs(nl - targetLow) < 0.002f) targetLow else nl
+        curHigh = if (abs(nh - targetHigh) < 0.002f) targetHigh else nh
+        if (curLow >= 0.995f && curHigh >= 0.995f) return
+
+        if (lowChanged || curLow < 0.995f) low.setLowShelf(sampleRate, 220.0, levelToDb(curLow))
+        if (highChanged || curHigh < 0.995f) high.setHighShelf(sampleRate, 2600.0, levelToDb(curHigh))
+        val useLow = curLow < 0.995f
+        val useHigh = curHigh < 0.995f
+        var idx = 0
+        for (f in 0 until frames) {
+            var l = interleaved[idx].toDouble()
+            var r = interleaved[idx + 1].toDouble()
+            if (useLow) { l = low.procL(l); r = low.procR(r) }
+            if (useHigh) { l = high.procL(l); r = high.procR(r) }
+            interleaved[idx] = l.toFloat()
+            interleaved[idx + 1] = r.toFloat()
+            idx += 2
+        }
+    }
+
+    private fun levelToDb(lvl: Float): Double {
+        // Maps 1.0 -> 0 dB, 0.0 -> -36 dB smoothly
+        return -36.0 * (1.0 - lvl.coerceIn(0f, 1f).toDouble()).pow(1.35)
+    }
+}
+
+/**
+ * Single shared 48 kHz stereo float master mixer for Soniva Desktop:
+ *  - Sums simultaneous dual-deck playback (incoming + outgoing crossfade / Setlist Mix) in 32-bit float
+ *  - Runs :core [MasterAudioChain] (64-bit 10-band EQ + DSEE + 64-frame Lookahead Limiter + TPDF dither) ONCE on the master bus
+ *  - Feeds [SpectrumTap] with post-master audio synced to the hardware output buffer
+ *  - Supports live OS audio device switching and releases the OS line automatically when idle
+ */
+class DesktopMasterMixer(
+    private val sinkFactory: ((AudioFormat, String?, Int) -> PcmAudioSink)? = null,
+) {
+    companion object {
+        const val MASTER_SR = 48000
+        const val CHANNELS = 2
+        const val BLOCK_FRAMES = 512 // ~10.67 ms per mix block -> ultra-snappy crossfade, EQ & DSEE response
+        val shared = DesktopMasterMixer()
+    }
+
+    private val lock = Object()
+    private val decks = CopyOnWriteArrayList<JvmPcmDseeDeck>()
+    @Volatile private var preferredOutputName: String? = null
+    @Volatile private var rebuildSink = false
+    @Volatile private var shutdownRequested = false
+    @Volatile var queuedFrames: Long = 0L
+        private set
+    private var worker: Thread? = null
+
+    fun attach(deck: JvmPcmDseeDeck) {
+        if (!decks.contains(deck)) decks.add(deck)
+        ensureStarted()
+        signalStateChanged()
+    }
+
+    fun detach(deck: JvmPcmDseeDeck) {
+        decks.remove(deck)
+        signalStateChanged()
+    }
+
+    fun setPreferredOutputName(name: String?): Boolean {
+        preferredOutputName = name
+        rebuildSink = true
+        signalStateChanged()
+        return true
+    }
+
+    fun signalStateChanged() {
+        synchronized(lock) { lock.notifyAll() }
+    }
+
+    fun shutdown() {
+        shutdownRequested = true
+        synchronized(lock) { lock.notifyAll() }
+        val w = worker
+        worker = null
+        if (w != null && w !== Thread.currentThread()) {
+            try { w.join(400L) } catch (_: Throwable) { }
+        }
+    }
+
+    private fun ensureStarted() {
+        synchronized(lock) {
+            if (shutdownRequested) return
+            if (worker != null && worker!!.isAlive) return
+            val t = Thread({ mixLoop() }, "soniva-master-mixer").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY - 1
+            }
+            worker = t
+            t.start()
+        }
+    }
+
+    private fun openSink(): PcmAudioSink {
+        val fmt = AudioFormat(MASTER_SR.toFloat(), 16, CHANNELS, true, false)
+        val frameBytes = CHANNELS * 2
+        // ~85 ms hardware ring buffer: rock-solid across Win/macOS/Linux while keeping DSEE/EQ toggles snappy
+        val bufBytes = (((MASTER_SR * 85L) / 1000L).toInt().coerceAtLeast(1024)) * frameBytes
+        val custom = sinkFactory
+        if (custom != null) return custom(fmt, preferredOutputName, bufBytes)
+        val line = DesktopAudioOutputs.openLine(fmt, preferredOutputName, bufBytes)
+        return SourceDataLineSink(line, frameBytes)
+    }
+
+    private fun mixLoop() {
+        var sink: PcmAudioSink? = null
+        val chain = MasterAudioChain(MASTER_SR)
+        val mixFloat = FloatArray(BLOCK_FRAMES * CHANNELS)
+        val deckScratch = FloatArray(BLOCK_FRAMES * CHANNELS)
+        val outShorts = ShortArray(BLOCK_FRAMES * CHANNELS)
+        val outBytes = ByteArray(BLOCK_FRAMES * CHANNELS * 2)
+        var idleSinceMs = 0L
+
+        try {
+            while (!shutdownRequested) {
+                if (rebuildSink) {
+                    rebuildSink = false
+                    try { sink?.close() } catch (_: Throwable) { }
+                    sink = null
+                    decks.forEach { it.notifyRouteChanged() }
+                }
+
+                // Snapshot playing decks
+                var anyPlaying = false
+                var anyRenderable = false
+                for (d in decks) {
+                    if (d.isMixActive()) {
+                        anyPlaying = true
+                        if (d.hasRenderableFramesOrEof()) anyRenderable = true
+                    }
+                }
+
+                if (!anyPlaying) {
+                    if (sink != null) {
+                        val now = System.currentTimeMillis()
+                        if (idleSinceMs == 0L) {
+                            idleSinceMs = now
+                            try { sink.pause(); sink.flush() } catch (_: Throwable) { }
+                            queuedFrames = 0L
+                        } else if (now - idleSinceMs > 1500L) {
+                            // Release OS audio device after 1.5s of silence so Bluetooth / OS sleep works cleanly
+                            try { sink.close() } catch (_: Throwable) { }
+                            sink = null
+                            chain.reset()
+                            queuedFrames = 0L
+                        }
+                    }
+                    synchronized(lock) {
+                        if (!shutdownRequested) {
+                            try { lock.wait(if (sink != null) 250L else 1000L) } catch (_: InterruptedException) { }
+                        }
+                    }
+                    continue
+                }
+                idleSinceMs = 0L
+
+                if (!anyRenderable) {
+                    synchronized(lock) {
+                        if (!shutdownRequested) {
+                            try { lock.wait(5L) } catch (_: InterruptedException) { }
+                        }
+                    }
+                    continue
+                }
+
+                val activeSink = sink ?: try {
+                    openSink().also {
+                        it.start()
+                        sink = it
+                    }
+                } catch (t: Throwable) {
+                    SonivaRuntime.logW("DesktopMasterMixer", "Failed to open audio output", t)
+                    decks.forEach { d -> if (d.isMixActive()) d.failFromMixer() }
+                    synchronized(lock) {
+                        try { lock.wait(250L) } catch (_: InterruptedException) { }
+                    }
+                    continue
+                }
+                if (idleSinceMs == 0L) {
+                    try { activeSink.start() } catch (_: Throwable) { }
+                }
+
+                mixFloat.fill(0f)
+                var maxFramesRendered = 0
+                val sinkQ = activeSink.queuedFrames.toLong()
+                queuedFrames = sinkQ
+
+                for (d in decks) {
+                    if (!d.isMixActive()) continue
+                    val n = d.renderBlock(deckScratch, BLOCK_FRAMES, MASTER_SR, sinkQ)
+                    if (n > 0) {
+                        val samples = n * CHANNELS
+                        for (i in 0 until samples) mixFloat[i] += deckScratch[i]
+                        if (n > maxFramesRendered) maxFramesRendered = n
+                    }
+                }
+
+                if (maxFramesRendered <= 0) continue
+                val sampleCount = maxFramesRendered * CHANNELS
+
+                chain.processFloatInPlace(
+                    outFloat = mixFloat,
+                    sampleCount = sampleCount,
+                    channels = CHANNELS,
+                    eqEnabled = Prefs.rtEqEnabled,
+                    eqPresetId = Prefs.rtEqPreset,
+                    eqCustomRaw = Prefs.rtEqCustomBands,
+                    dseeEnabled = Prefs.rtDseeEnabled,
+                    dseeMode = Prefs.rtDseeMode,
+                    gainL = 1f,
+                    gainR = 1f,
+                )
+                chain.quantizeWithDither(mixFloat, outShorts, 0, sampleCount)
+
+                var ob = 0
+                for (i in 0 until sampleCount) {
+                    val s = outShorts[i].toInt()
+                    outBytes[ob] = (s and 0xFF).toByte()
+                    outBytes[ob + 1] = ((s ushr 8) and 0xFF).toByte()
+                    ob += 2
+                }
+
+                val writtenBytes = activeSink.writePcm16LE(outBytes, 0, sampleCount * 2)
+                if (writtenBytes > 0) {
+                    val qFrames = activeSink.queuedFrames.toLong()
+                    queuedFrames = qFrames
+                    if (SpectrumTap.shouldCapture()) {
+                        SpectrumTap.pushInterleaved(mixFloat, writtenBytes ushr 1, CHANNELS, MASTER_SR, qFrames)
+                    }
+                }
+            }
+        } finally {
+            try { sink?.close() } catch (_: Throwable) { }
+            queuedFrames = 0L
+        }
+    }
+}
+
+/**
  * Cross-platform Desktop PCM deck implementing :core [AudioDeck]:
  *  - Decodes WAV/AIFF directly via JDK AudioSystem, and all compressed formats (Opus/WebM, AAC/fMP4, MP3, FLAC, OGG, HLS)
- *    via FFmpeg pipe (serving [StreamProxy.ProgressiveTrack] through StreamProxy's loopback HTTP server).
- *  - Runs the EXACT same :core [MasterAudioChain] (64-bit 10-band EQ + DSEE + 64-frame Lookahead Limiter + TPDF dither)
- *    and feeds [SpectrumTap] for 60fps audio spectrum sync.
- *  - Outputs directly to JDK [SourceDataLine] (Windows / macOS / Linux) with live device switching.
+ *    via FFmpeg pipe into a lock-synchronized stereo float ring buffer.
+ *  - Renders into [DesktopMasterMixer] through a fractional-phase resampler (handling both SRC & smooth live BPM tempo-match),
+ *    per-deck [DeckMixEq] (Bass Swap / High Filter), and smooth per-sample volume ramping for true dual-deck crossfades!
  *
- * shortcut: FFmpeg runs as a subprocess for compressed formats; upgrade to in-process libavcodec via Java FFM API when sub-5ms seek or zero-spawn gapless crossfade is needed.
+ * shortcut: linear resampler shifts pitch slightly with live tempo during DJ crossfades; upgrade to WSOLA/SoundTouch if pitch-preserved tempo-match is required.
  */
 class JvmPcmDseeDeck(
-    private val sinkFactory: ((AudioFormat, String?, Int) -> PcmAudioSink)? = null,
+    mixer: DesktopMasterMixer? = null,
+    sinkFactory: ((AudioFormat, String?, Int) -> PcmAudioSink)? = null,
 ) : AudioDeck {
     private sealed class SourceSpec {
         class LocalFile(val file: File) : SourceSpec()
@@ -152,8 +470,22 @@ class JvmPcmDseeDeck(
         val input: InputStream
     }
 
-    private val lock = Object()
+    private val ownsMixer = mixer == null && sinkFactory != null
+    private val masterMixer: DesktopMasterMixer = mixer ?: if (sinkFactory != null) DesktopMasterMixer(sinkFactory) else DesktopMasterMixer.shared
+
+    private val decLock = Object()
+    private val ringLock = Object()
+    private val ringCapFrames = 16384 // ~341 ms stereo float ring buffer
+    private val ringL = FloatArray(ringCapFrames)
+    private val ringR = FloatArray(ringCapFrames)
+    private var ringRead: Long = 0L
+    private var ringWrite: Long = 0L
+    private var resampFrac: Double = 0.0
+    private var prevL = 0f
+    private var prevR = 0f
+
     private var sourceSpec: SourceSpec? = null
+    private val mixEq = DeckMixEq(DesktopMasterMixer.MASTER_SR.toDouble())
 
     @Volatile private var onPrep: ((AudioDeck) -> Unit)? = null
     @Volatile private var onComp: ((AudioDeck) -> Unit)? = null
@@ -167,20 +499,23 @@ class JvmPcmDseeDeck(
     @Volatile private var playing = false
     @Volatile private var stopped = false
     @Volatile private var released = false
-    @Volatile private var volL = 1f
-    @Volatile private var volR = 1f
+    @Volatile private var streamEof = false
+    @Volatile private var completionDispatched = false
+    @Volatile private var targetVolL = 1f
+    @Volatile private var targetVolR = 1f
+    private var curVolL = 1f
+    private var curVolR = 1f
+
     @Volatile private var curPosMs = 0
     @Volatile private var durMs = 0
+    @Volatile private var baseTimeMs = 0L
+    @Volatile private var srcSampleRate = 48000
     @Volatile private var pendingSeekMs = -1L
     @Volatile private var currentSpeed = 1f
-    @Volatile private var preferredOutputName: String? = null
-    @Volatile private var activeSampleRate = 48000
-    @Volatile private var activeQueuedFrames = 0L
     @Volatile private var activeProcess: Process? = null
-    @Volatile private var activeSink: PcmAudioSink? = null
-    @Volatile private var rebuildOutputRequested = false
+    private var consumedSrcFrames = 0.0
 
-    private var worker: Thread? = null
+    private var decoderThread: Thread? = null
 
     override val isPlaying: Boolean get() = prepared && playing && !stopped && !released
     override val currentPosition: Int get() = curPosMs
@@ -200,25 +535,24 @@ class JvmPcmDseeDeck(
     override fun setDataSourceProgressive(track: StreamProxy.ProgressiveTrack) { sourceSpec = SourceSpec.Progressive(track) }
 
     override fun setVolume(left: Float, right: Float) {
-        volL = left.coerceIn(0f, 1.80f)
-        volR = right.coerceIn(0f, 1.80f)
+        targetVolL = left.coerceIn(0f, 1.80f)
+        targetVolR = right.coerceIn(0f, 1.80f)
     }
 
-    override fun setPreferredOutputName(name: String?): Boolean {
-        preferredOutputName = name
-        rebuildOutputRequested = true
-        synchronized(lock) { lock.notifyAll() }
-        return true
+    override fun setMixEqLevels(lowLevel: Float, highLevel: Float) {
+        mixEq.setLevels(lowLevel, highLevel)
     }
+
+    override fun setPreferredOutputName(name: String?): Boolean =
+        masterMixer.setPreferredOutputName(name)
 
     override fun refreshDseeSettings() {
-        synchronized(lock) { lock.notifyAll() }
+        masterMixer.signalStateChanged()
     }
 
     override fun estimatedEffectApplyMs(): Long {
         if (!isPlaying) return 0L
-        val sr = activeSampleRate.coerceAtLeast(16000)
-        return ((activeQueuedFrames.coerceAtLeast(0L) * 1000L) / sr + 20L).coerceIn(25L, 1200L)
+        return ((masterMixer.queuedFrames.coerceAtLeast(0L) * 1000L) / DesktopMasterMixer.MASTER_SR + 18L).coerceIn(20L, 1200L)
     }
 
     override fun prepareAsync() {
@@ -227,39 +561,45 @@ class JvmPcmDseeDeck(
             return
         }
         stopped = false
-        val t = Thread({ runPipeline(spec) }, "soniva-desktop-pcm").apply {
+        streamEof = false
+        completionDispatched = false
+        clearRing()
+        masterMixer.attach(this)
+        val t = Thread({ runDecoder(spec) }, "soniva-deck-dec").apply {
             isDaemon = true
-            priority = Thread.MAX_PRIORITY - 1
+            priority = Thread.NORM_PRIORITY + 1
         }
-        worker = t
+        decoderThread = t
         t.start()
     }
 
     override fun start() {
         if (released || !prepared) return
-        synchronized(lock) {
+        synchronized(decLock) {
             playing = true
-            try { activeSink?.start() } catch (_: Throwable) { }
-            lock.notifyAll()
+            completionDispatched = false
+            decLock.notifyAll()
         }
+        masterMixer.signalStateChanged()
     }
 
     override fun pause() {
-        synchronized(lock) {
+        synchronized(decLock) {
             playing = false
-            try { activeSink?.pause() } catch (_: Throwable) { }
-            lock.notifyAll()
+            decLock.notifyAll()
         }
+        masterMixer.signalStateChanged()
     }
 
     override fun stop() {
-        synchronized(lock) {
+        synchronized(decLock) {
             playing = false
             stopped = true
-            try { activeSink?.pause(); activeSink?.flush() } catch (_: Throwable) { }
             killActiveProcess()
-            lock.notifyAll()
+            decLock.notifyAll()
         }
+        clearRing()
+        masterMixer.detach(this)
     }
 
     override fun reset() {
@@ -267,40 +607,157 @@ class JvmPcmDseeDeck(
         prepared = false
         curPosMs = 0
         durMs = 0
+        baseTimeMs = 0L
         pendingSeekMs = -1L
+        currentSpeed = 1f
+        mixEq.reset()
         sourceSpec = null
     }
 
     override fun release() {
         released = true
         stop()
-        val w = worker
-        worker = null
+        val w = decoderThread
+        decoderThread = null
         if (w != null && w !== Thread.currentThread()) {
             try { w.join(400L) } catch (_: Throwable) { }
         }
+        if (ownsMixer) masterMixer.shutdown()
     }
 
     override fun seekTo(ms: Long) {
         val clamped = ms.coerceAtLeast(0L)
-        synchronized(lock) {
+        synchronized(decLock) {
             pendingSeekMs = clamped
             curPosMs = clamped.toInt()
-            try { activeSink?.flush() } catch (_: Throwable) { }
+            streamEof = false
+            completionDispatched = false
             killActiveProcess()
-            lock.notifyAll()
+            clearRing()
+            mixEq.reset()
+            decLock.notifyAll()
         }
+        masterMixer.signalStateChanged()
     }
 
     override fun setSpeedIfPlaying(speed: Float): Boolean {
-        val c = speed.coerceIn(0.50f, 2.00f)
-        if (abs(c - currentSpeed) < 0.002f) return true
-        currentSpeed = c
+        currentSpeed = speed.coerceIn(0.50f, 2.00f)
         return true
     }
 
     override fun resetSpeedIfPlaying() {
         currentSpeed = 1f
+    }
+
+    internal fun isMixActive(): Boolean = prepared && playing && !stopped && !released && !completionDispatched
+
+    internal fun hasRenderableFramesOrEof(): Boolean = synchronized(ringLock) {
+        val avail = ringWrite - ringRead
+        avail >= 2L || streamEof
+    }
+
+    internal fun notifyRouteChanged() {
+        SonivaRuntime.ui { if (!released) onRoute?.invoke() }
+    }
+
+    internal fun failFromMixer() {
+        playing = false
+        SonivaRuntime.ui { if (!released && !stopped) onErr?.invoke(this, 1, -1004) }
+    }
+
+    /** Called strictly from [DesktopMasterMixer]'s single mixer thread. Renders up to [maxFrames] stereo samples at [masterSr]. */
+    internal fun renderBlock(outStereo: FloatArray, maxFrames: Int, masterSr: Int, sinkQueuedFrames: Long): Int {
+        val step = (srcSampleRate.toDouble() / masterSr.toDouble()) * currentSpeed.toDouble()
+        var produced = 0
+        var reachedEnd = false
+
+        synchronized(ringLock) {
+            val mask = ringCapFrames - 1
+            while (produced < maxFrames) {
+                val avail = ringWrite - ringRead
+                val need = if (resampFrac > 0.0) 2L else 1L
+                if (avail < need) {
+                    if (streamEof) {
+                        if (avail == 1L) {
+                            val idx0 = (ringRead and mask.toLong()).toInt()
+                            outStereo[produced * 2] = ringL[idx0]
+                            outStereo[produced * 2 + 1] = ringR[idx0]
+                            ringRead++
+                            produced++
+                        }
+                        reachedEnd = true
+                    }
+                    break
+                }
+                val i0 = (ringRead and mask.toLong()).toInt()
+                val s0L = ringL[i0]; val s0R = ringR[i0]
+                val frac = resampFrac.toFloat()
+                if (frac <= 0.0001f || avail < 2L) {
+                    outStereo[produced * 2] = s0L
+                    outStereo[produced * 2 + 1] = s0R
+                    prevL = s0L; prevR = s0R
+                } else {
+                    val i1 = ((ringRead + 1L) and mask.toLong()).toInt()
+                    val s1L = ringL[i1]; val s1R = ringR[i1]
+                    val l = s0L + (s1L - s0L) * frac
+                    val r = s0R + (s1R - s0R) * frac
+                    outStereo[produced * 2] = l
+                    outStereo[produced * 2 + 1] = r
+                    prevL = l; prevR = r
+                }
+                produced++
+                resampFrac += step
+                val adv = resampFrac.toLong()
+                if (adv > 0L) {
+                    val actualAdv = min(adv, avail)
+                    ringRead += actualAdv
+                    resampFrac -= actualAdv.toDouble()
+                }
+                consumedSrcFrames += step
+            }
+            if (produced > 0) ringLock.notifyAll()
+        }
+
+        if (produced > 0) {
+            if (mixEq.isActive()) {
+                mixEq.processStereoInPlace(outStereo, produced)
+            }
+            // Smooth per-sample linear volume ramp across block (click-free crossfades & pause fades)
+            val tL = targetVolL; val tR = targetVolR
+            var gL = curVolL; var gR = curVolR
+            val dL = (tL - gL) / produced
+            val dR = (tR - gR) / produced
+            var bi = 0
+            for (f in 0 until produced) {
+                gL += dL; gR += dR
+                outStereo[bi] *= gL
+                outStereo[bi + 1] *= gR
+                bi += 2
+            }
+            curVolL = tL; curVolR = tR
+
+            val queuedSrcEquiv = sinkQueuedFrames.toDouble() * step
+            val playedSrc = (consumedSrcFrames - queuedSrcEquiv).coerceAtLeast(0.0)
+            curPosMs = (baseTimeMs + ((playedSrc * 1000.0) / srcSampleRate.coerceAtLeast(8000))).toInt()
+        }
+
+        if (reachedEnd && !completionDispatched && !stopped && !released) {
+            completionDispatched = true
+            playing = false
+            SonivaRuntime.ui { if (!released && !stopped) onComp?.invoke(this) }
+        }
+        return produced
+    }
+
+    private fun clearRing() {
+        synchronized(ringLock) {
+            ringRead = 0L
+            ringWrite = 0L
+            resampFrac = 0.0
+            consumedSrcFrames = 0.0
+            prevL = 0f; prevR = 0f
+            ringLock.notifyAll()
+        }
     }
 
     private fun killActiveProcess() {
@@ -311,20 +768,8 @@ class JvmPcmDseeDeck(
         }
     }
 
-    private fun openSink(sampleRate: Int, channels: Int): PcmAudioSink {
-        val fmt = AudioFormat(sampleRate.toFloat(), 16, channels, true, false)
-        val frameBytes = channels * 2
-        // ~90ms hardware buffer: low latency for instant DSEE/EQ toggles while underrun-free across Win/macOS/Linux
-        val bufBytes = (((sampleRate * 90L) / 1000L).toInt().coerceAtLeast(1024)) * frameBytes
-        val custom = sinkFactory
-        if (custom != null) return custom(fmt, preferredOutputName, bufBytes)
-        val line = DesktopAudioOutputs.openLine(fmt, preferredOutputName, bufBytes)
-        return SourceDataLineSink(line, frameBytes)
-    }
-
-    private fun openStream(spec: SourceSpec, startMs: Long, speed: Float): PcmStream {
-        // Native JDK AudioSystem fast-path for uncompressed WAV / AIFF / AU local files (zero external binaries needed)
-        if (spec is SourceSpec.LocalFile && abs(speed - 1f) < 0.002f) {
+    private fun openStream(spec: SourceSpec, startMs: Long): PcmStream {
+        if (spec is SourceSpec.LocalFile) {
             val ext = spec.file.extension.lowercase(Locale.US)
             if (ext == "wav" || ext == "aif" || ext == "aiff" || ext == "au") {
                 return openNativePcmStream(spec.file, startMs)
@@ -339,7 +784,7 @@ class JvmPcmDseeDeck(
                 else throw IOException("Progressive track must be served via StreamProxy loopback URL on Desktop")
             }
         }
-        return openFfmpegStream(inputTarget, startMs, speed, durMs)
+        return openFfmpegStream(inputTarget, startMs, durMs)
     }
 
     private fun openNativePcmStream(file: File, startMs: Long): PcmStream {
@@ -381,10 +826,10 @@ class JvmPcmDseeDeck(
         }
     }
 
-    private fun openFfmpegStream(target: String, startMs: Long, speed: Float, hintDurMs: Int): PcmStream {
+    private fun openFfmpegStream(target: String, startMs: Long, hintDurMs: Int): PcmStream {
         val ffmpeg = FfmpegLocator.find()
             ?: throw IOException("FFmpeg が見つかりません。PATH または SONIVA_FFMPEG に ffmpeg を配置してください。")
-        val sr = 48000
+        val sr = DesktopMasterMixer.MASTER_SR
         val ch = 2
         val cmd = ArrayList<String>(16).apply {
             add(ffmpeg)
@@ -400,9 +845,6 @@ class JvmPcmDseeDeck(
             }
             add("-i"); add(target)
             add("-vn")
-            if (abs(speed - 1f) > 0.002f) {
-                add("-af"); add(String.format(Locale.US, "atempo=%.4f", speed.coerceIn(0.5f, 2.0f)))
-            }
             add("-f"); add("s16le")
             add("-acodec"); add("pcm_s16le")
             add("-ar"); add(sr.toString())
@@ -411,14 +853,8 @@ class JvmPcmDseeDeck(
         }
         val proc = ProcessBuilder(cmd).start()
         activeProcess = proc
-        // Drain stderr asynchronously so FFmpeg can never stall on a full pipe buffer
-        val errBuf = StringBuilder()
         Thread({
-            try {
-                proc.errorStream.bufferedReader().useLines { lines ->
-                    lines.take(8).forEach { if (errBuf.length < 512) errBuf.append(it).append('\n') }
-                }
-            } catch (_: Throwable) { }
+            try { proc.errorStream.bufferedReader().useLines { lines -> lines.take(8).forEach { } } } catch (_: Throwable) { }
         }, "soniva-ffmpeg-err").apply { isDaemon = true }.start()
 
         val bis = BufferedInputStream(proc.inputStream, 32768)
@@ -435,150 +871,102 @@ class JvmPcmDseeDeck(
         }
     }
 
-    private fun runPipeline(spec: SourceSpec) {
+    private fun runDecoder(spec: SourceSpec) {
         var stream: PcmStream? = null
-        var sink: PcmAudioSink? = null
         try {
-            var baseTimeMs = 0L
-            stream = openStream(spec, 0L, currentSpeed)
-            val sr = stream.sampleRate
-            val ch = stream.channels
-            activeSampleRate = sr
+            stream = openStream(spec, 0L)
+            srcSampleRate = stream.sampleRate
             if (stream.durationMs > 0) durMs = stream.durationMs
-
-            sink = openSink(sr, ch)
-            activeSink = sink
-            val chain = MasterAudioChain(sr)
-
-            val sliceFrames = 1024 // ~21.3 ms at 48 kHz
-            val sliceSamples = sliceFrames * ch
-            val rawBytes = ByteArray(sliceSamples * 2)
-            val pcmShorts = ShortArray(sliceSamples)
-            val floatBuf = FloatArray(sliceSamples)
-            val outBytes = ByteArray(sliceSamples * 2)
-            var framesEmitted = 0L
+            baseTimeMs = 0L
+            curVolL = targetVolL
+            curVolR = targetVolR
 
             prepared = true
             SonivaRuntime.ui { if (!released) onPrep?.invoke(this) }
 
+            val rawBuf = ByteArray(4096)
+            val inv16 = 1f / 32768f
+
             while (!released && !stopped) {
                 var seekTarget = -1L
-                synchronized(lock) {
-                    while (!playing && pendingSeekMs < 0L && !released && !stopped) {
-                        try { lock.wait(200L) } catch (_: InterruptedException) { }
-                    }
+                synchronized(decLock) {
                     if (pendingSeekMs >= 0L) {
                         seekTarget = pendingSeekMs
                         pendingSeekMs = -1L
+                    } else if (streamEof && !released && !stopped) {
+                        try { decLock.wait(250L) } catch (_: InterruptedException) { }
+                        continue
                     }
                 }
                 if (released || stopped) break
 
-                if (rebuildOutputRequested) {
-                    rebuildOutputRequested = false
-                    try { sink?.close() } catch (_: Throwable) { }
-                    sink = openSink(sr, ch)
-                    activeSink = sink
-                    if (playing) sink.start()
-                    SonivaRuntime.ui { if (!released) onRoute?.invoke() }
-                }
-
                 if (seekTarget >= 0L) {
                     try { stream?.close() } catch (_: Throwable) { }
-                    stream = openStream(spec, seekTarget, currentSpeed)
-                    chain.reset()
-                    sink?.flush()
+                    stream = openStream(spec, seekTarget)
+                    srcSampleRate = stream.sampleRate
+                    clearRing()
                     baseTimeMs = seekTarget
-                    framesEmitted = 0L
                     curPosMs = seekTarget.toInt()
+                    streamEof = false
                     SonivaRuntime.ui { if (!released) onSeek?.invoke(this) }
+                    masterMixer.signalStateChanged()
                     continue
                 }
 
-                val inp = stream?.input ?: break
+                val st = stream ?: break
+                val ch = st.channels
                 val frameBytes = ch * 2
-                var got = 0
-                while (got < rawBytes.size && playing && pendingSeekMs < 0L && !released && !stopped) {
-                    val n = inp.read(rawBytes, got, rawBytes.size - got)
-                    if (n < 0) break
-                    got += n
-                    if (got >= frameBytes * 256) break // low-latency early emit
+                val n = try {
+                    st.input.read(rawBuf, 0, rawBuf.size - (rawBuf.size % frameBytes))
+                } catch (_: IOException) {
+                    if (pendingSeekMs >= 0L || stopped || released) continue else -1
                 }
                 if (released || stopped) break
                 if (pendingSeekMs >= 0L) continue
 
-                if (got < frameBytes) {
-                    // End of stream: drain remaining hardware buffer then notify completion
-                    try { sink?.drain() } catch (_: Throwable) { }
-                    synchronized(lock) { playing = false }
-                    if (!released && !stopped) {
-                        SonivaRuntime.ui { if (!released && !stopped) onComp?.invoke(this) }
-                    }
-                    synchronized(lock) {
-                        while (!playing && pendingSeekMs < 0L && !released && !stopped) {
-                            try { lock.wait(250L) } catch (_: InterruptedException) { }
-                        }
-                    }
+                if (n <= 0) {
+                    synchronized(ringLock) { streamEof = true }
+                    masterMixer.signalStateChanged()
                     continue
                 }
 
-                val alignedBytes = got - (got % frameBytes)
-                val nSamples = alignedBytes ushr 1
-                var bi = 0
-                for (si in 0 until nSamples) {
-                    val lo = rawBytes[bi].toInt() and 0xFF
-                    val hi = rawBytes[bi + 1].toInt()
-                    pcmShorts[si] = ((hi shl 8) or lo).toShort()
-                    bi += 2
-                }
-
-                chain.processToFloat(
-                    inPcm = pcmShorts,
-                    offset = 0,
-                    sampleCount = nSamples,
-                    outFloat = floatBuf,
-                    channels = ch,
-                    eqEnabled = Prefs.rtEqEnabled,
-                    eqPresetId = Prefs.rtEqPreset,
-                    eqCustomRaw = Prefs.rtEqCustomBands,
-                    dseeEnabled = Prefs.rtDseeEnabled,
-                    dseeMode = Prefs.rtDseeMode,
-                    gainL = volL,
-                    gainR = volR,
-                )
-                chain.quantizeWithDither(floatBuf, pcmShorts, 0, nSamples)
-
-                var ob = 0
-                for (si in 0 until nSamples) {
-                    val s = pcmShorts[si].toInt()
-                    outBytes[ob] = (s and 0xFF).toByte()
-                    outBytes[ob + 1] = ((s ushr 8) and 0xFF).toByte()
-                    ob += 2
-                }
-
-                val active = sink ?: break
-                val writtenBytes = active.writePcm16LE(outBytes, 0, alignedBytes)
-                if (writtenBytes > 0) {
-                    val qFrames = active.queuedFrames.toLong()
-                    activeQueuedFrames = qFrames
-                    if (SpectrumTap.shouldCapture()) {
-                        SpectrumTap.pushInterleaved(floatBuf, writtenBytes ushr 1, ch, sr, qFrames)
+                val frames = n / frameBytes
+                var fOff = 0
+                val mask = ringCapFrames - 1
+                while (fOff < frames && !released && !stopped && pendingSeekMs < 0L) {
+                    synchronized(ringLock) {
+                        while ((ringWrite - ringRead) >= (ringCapFrames - 64) && !released && !stopped && pendingSeekMs < 0L) {
+                            try { ringLock.wait(25L) } catch (_: InterruptedException) { }
+                        }
+                        if (released || stopped || pendingSeekMs >= 0L) return@synchronized
+                        val free = (ringCapFrames - 64 - (ringWrite - ringRead)).toInt().coerceAtLeast(0)
+                        val push = min(frames - fOff, free)
+                        var bi = fOff * frameBytes
+                        for (k in 0 until push) {
+                            val sL = (((rawBuf[bi + 1].toInt() shl 8) or (rawBuf[bi].toInt() and 0xFF)).toShort()) * inv16
+                            val sR = if (ch >= 2) {
+                                (((rawBuf[bi + 3].toInt() shl 8) or (rawBuf[bi + 2].toInt() and 0xFF)).toShort()) * inv16
+                            } else sL
+                            val wi = (ringWrite and mask.toLong()).toInt()
+                            ringL[wi] = sL
+                            ringR[wi] = sR
+                            ringWrite++
+                            bi += frameBytes
+                        }
+                        fOff += push
                     }
-                    framesEmitted += (writtenBytes / frameBytes)
-                    val playedFrames = (framesEmitted - qFrames).coerceAtLeast(0L)
-                    curPosMs = (baseTimeMs + (playedFrames * 1000L) / sr).toInt()
+                    masterMixer.signalStateChanged()
                 }
             }
         } catch (t: Throwable) {
             if (!released && !stopped) {
-                SonivaRuntime.logW("JvmPcmDseeDeck", "PCM pipeline error", t)
+                SonivaRuntime.logW("JvmPcmDseeDeck", "PCM decoder error", t)
                 SonivaRuntime.ui { onErr?.invoke(this, 1, -1004) }
             }
         } finally {
             killActiveProcess()
             try { stream?.close() } catch (_: Throwable) { }
-            try { sink?.close() } catch (_: Throwable) { }
-            if (activeSink === sink) activeSink = null
+            masterMixer.detach(this)
         }
     }
 }
