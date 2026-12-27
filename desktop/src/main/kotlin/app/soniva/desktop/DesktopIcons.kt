@@ -190,6 +190,8 @@ object DesktopFonts {
     private val uiFont: Font by lazy { loadFont("fonts/Geist-Regular.ttf") ?: Font(Font.SANS_SERIF, Font.PLAIN, 13) }
     private val boldFont: Font by lazy { loadFont("fonts/Geist-SemiBold.ttf") ?: uiFont.deriveFont(Font.BOLD) }
     private val monoFont: Font by lazy { loadFont("fonts/GeistMono-Regular.ttf") ?: Font(Font.MONOSPACED, Font.PLAIN, 12) }
+    private val genZenBase: Font? by lazy { loadFont("fonts/GenZenGothicKai.ttf") }
+    private val systemUiBase: Font by lazy { Font(Font.SANS_SERIF, Font.PLAIN, 13) }
 
     private fun loadFont(resourcePath: String): Font? = try {
         DesktopFonts::class.java.classLoader.getResourceAsStream(resourcePath)?.use {
@@ -200,6 +202,27 @@ object DesktopFonts {
     fun regular(size: Float): Font = uiFont.deriveFont(size)
     fun semiBold(size: Float): Font = boldFont.deriveFont(size)
     fun mono(size: Float): Font = monoFont.deriveFont(size)
+    fun genZen(size: Float): Font = (genZenBase ?: boldFont).deriveFont(size)
+
+    /** Theme-appropriate font with Japanese/CJK fallback safety (uses system Sans for CJK if Geist lacks glyph). */
+    fun themed(size: Float, bold: Boolean = false, mono: Boolean = false, textSample: String = ""): Font {
+        val hasCjk = textSample.any { it.code >= 0x2E80 }
+        if (hasCjk) {
+            return systemUiBase.deriveFont(if (bold) Font.BOLD else Font.PLAIN, size)
+        }
+        return when {
+            mono -> mono(size)
+            bold -> semiBold(size)
+            else -> regular(size)
+        }
+    }
+
+    fun isKana(ch: Char): Boolean {
+        val c = ch.code
+        return (c in 0x3041..0x3096) || (c in 0x309D..0x309E) ||
+            (c in 0x30A1..0x30FA) || (c in 0x30FC..0x30FE) ||
+            (c in 0x31F0..0x31FF) || (c in 0xFF66..0xFF9F)
+    }
 }
 
 fun Int.toAwtColor(): Color = Color(this, true)

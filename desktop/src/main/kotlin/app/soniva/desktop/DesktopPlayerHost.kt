@@ -1,8 +1,5 @@
 package app.soniva.desktop
 
-import app.soniva.Prefs
-import app.soniva.SonivaRuntime
-import app.soniva.discord.DiscordRpc
 import app.soniva.player.AudioDeck
 import app.soniva.player.LocalAudioSource
 import app.soniva.player.Player
@@ -13,7 +10,7 @@ import java.io.File
  * Desktop implementation of :core [PlayerHost]:
  *  - Routes every deck through [DesktopMasterMixer.shared] for true dual-deck crossfade, MixEQ & unified DSEE/EQ
  *  - Bridges local files via [DesktopLocalLibrary], outro/BPM/waveform analysis via [DesktopMediaProbe]
- *  - Drives both tokenless local [DesktopDiscordIpc] and optional Gateway [DiscordRpc]
+ *  - Drives native Desktop Discord Rich Presence via [DesktopDiscordIpc] (local IPC, zero user token)
  *  - Notifies Desktop theme listeners when Subeana monochrome adaptive mode toggles
  */
 class DesktopPlayerHost(
@@ -39,9 +36,6 @@ class DesktopPlayerHost(
 
     override fun onNotifyState() {
         DesktopDiscordIpc.onPlayback(forceRefresh = false)
-        if (Prefs.discordRpc && Prefs.discordToken.isNotEmpty()) {
-            DiscordRpc.onPlayback()
-        }
     }
 
     override fun onMonochromeAdaptive(active: Boolean) {

@@ -85,14 +85,9 @@ object DesktopDiscordIpc {
 
     val isActive: Boolean get() = pipe != null
 
-    /** Uses local IPC automatically when RPC is enabled and no Gateway token is forcing Gateway mode (or as primary desktop RPC). */
+    /** Always uses native Desktop Discord Rich Presence (local IPC) with zero user token required. */
     fun onPlayback(forceRefresh: Boolean = false) {
         if (!Prefs.discordRpc) {
-            disconnect()
-            return
-        }
-        // If user explicitly configured a Gateway token, let :core DiscordRpc handle it; otherwise use tokenless local IPC
-        if (Prefs.discordToken.isNotEmpty()) {
             disconnect()
             return
         }
@@ -155,7 +150,7 @@ object DesktopDiscordIpc {
             } else {
                 pipe = opened
                 connectedAppId = appId
-                status = "ローカル IPC 接続済み"
+                status = "接続済み (Discord Rich Presence)"
                 opened
             }
         } catch (_: Throwable) {

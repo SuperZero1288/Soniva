@@ -280,6 +280,61 @@ class DesktopMvpTest {
         }
     }
 
+    @Test
+    fun desktopImageLoaderAndSupernovaRenderCleanlyOffscreen() {
+        val src = java.awt.image.BufferedImage(64, 64, java.awt.image.BufferedImage.TYPE_INT_ARGB).apply {
+            val g = createGraphics()
+            g.color = java.awt.Color(240, 80, 140)
+            g.fillRect(0, 0, 64, 64)
+            g.color = java.awt.Color(40, 180, 255)
+            g.fillOval(12, 12, 40, 40)
+            g.dispose()
+        }
+        assertNotNull("Artwork seed should be extracted", DesktopImageLoader.extractSeed(src))
+        val blur = DesktopImageLoader.makeBlurredBackdrop(src, 32, 3)
+        assertEquals(32, blur.width)
+        val solid = DesktopImageLoader.composeSolidBleed(src, 160, 100)
+        assertEquals(160, solid.width)
+        val frostDark = DesktopImageLoader.makeNothingFrosted(src, dark = true, size = 48)
+        val frostLight = DesktopImageLoader.makeNothingFrosted(src, dark = false, size = 48)
+        assertEquals(48, frostDark.width)
+        assertEquals(48, frostLight.width)
+
+        val lettering = DesktopImageLoader.loadBundledPng("soniva_supernova.png")
+        assertNotNull("Bundled soniva_supernova.png should load from desktop resources", lettering)
+
+        val canvas = java.awt.image.BufferedImage(320, 240, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+        val g2 = canvas.createGraphics()
+        try {
+            val novaArt = DesktopSupernovaArt()
+            novaArt.draw(g2, 320f, 240f, age = 1.2f, tilt = 0.2f)
+            novaArt.draw(g2, 320f, 240f, age = 2.0f, tilt = 0f, compression = 0.8f, novaAge = 0.5f)
+            novaArt.draw(g2, 320f, 240f, age = 3.0f, tilt = 0f, novaAge = 1.8f)
+            DesktopSonivaLogo.drawBadge(g2, 160f, 120f, 64f, 0xFF6750A4.toInt(), 0xFFFFFFFF.toInt())
+        } finally {
+            g2.dispose()
+        }
+
+        val qr = SonivaQrPanel("https://www.google.com/device", 140)
+        assertNotNull("QR grid should encode device URL", qr.grid)
+    }
+
+    @Test
+    fun desktopThemeTransitionsAcrossAllFourThemes() {
+        val dir = Files.createTempDirectory("soniva-theme-test").toFile()
+        try {
+            val store = FilePrefStore(File(dir, "prefs.json"))
+            SonivaRuntime.init(DesktopPlatformBridge(dir, File(dir, "cache"), headless = true), store)
+            for (t in app.soniva.AppTheme.PICKER_ORDER) {
+                Prefs.appTheme = t
+                DesktopTheme.transitionTo(animate = false)
+                assertTrue("Theme scheme should remain opaque surface", (DesktopTheme.scheme.surface ushr 24) == 0xFF)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private fun writeSineWav(file: File, sampleRate: Int, channels: Int, durationSec: Double, freqHz: Double) {
         val totalFrames = (sampleRate * durationSec).toInt()
         val dataBytes = totalFrames * channels * 2

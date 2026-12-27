@@ -1,8 +1,6 @@
 package app.soniva.desktop
 
-import app.soniva.Prefs
 import app.soniva.SonivaRuntime
-import app.soniva.player.PState
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -10,7 +8,7 @@ import java.util.concurrent.TimeUnit
 fun main(args: Array<String>) {
     if ("--check" in args) {
         DesktopBootstrap.init(headless = true)
-        println("Soniva Desktop OK")
+        println("Soniva Desktop OK (${DesktopSettingsPanel.APP_VERSION})")
         println("  OS      : ${SonivaRuntime.platform.deviceInfo}")
         println("  Files   : ${SonivaRuntime.filesDir.absolutePath}")
         println("  Cache   : ${SonivaRuntime.cacheDir.absolutePath}")
@@ -35,6 +33,9 @@ fun main(args: Array<String>) {
         return
     }
 
-    DesktopBootstrap.init(headless = false)
+    DesktopBootstrap.init(
+        headless = false,
+        onMonochromeChanged = { active -> DesktopTheme.setMonochromeAdaptive(active) },
+    )
     SonivaDesktopWindow.launch()
 }
