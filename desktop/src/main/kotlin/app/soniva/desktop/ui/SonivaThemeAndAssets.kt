@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -44,6 +45,8 @@ import androidx.compose.ui.text.platform.Font
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.soniva.AppTheme
+import app.soniva.PlayerTheme
 import app.soniva.Prefs
 import app.soniva.SonivaRuntime
 import app.soniva.desktop.DesktopLocalLibrary
@@ -68,44 +71,76 @@ import org.jetbrains.skia.Image as SkiaImage
 
 /** Live reactive Material 3 Expressive theme state driven directly by :core [Scheme] + dynamic artwork seed. */
 object DesktopMaterialThemeState {
+    var appTheme by mutableStateOf(Prefs.appTheme)
+    var tabBarStyle by mutableStateOf(Prefs.tabBarStyle)
     var themeMode by mutableStateOf(Prefs.themeMode) // 0=System, 1=Light, 2=Dark
     var seedColor by mutableStateOf(Prefs.seedColor)
     var dynamicPlayer by mutableStateOf(Prefs.dynamicPlayer)
+    var blurEnabled by mutableStateOf(Prefs.blur)
     var adaptiveSeed by mutableStateOf<Int?>(null)
     var monochromeAdaptive by mutableStateOf(false)
+    var prefsRev by mutableStateOf(0)
 
+    /** Exact mobile Theme.seeds order from SettingsScreen.kt. */
     val seedPalette = intArrayOf(
-        0xFF6750A4.toInt(),
         0xFF007AFF.toInt(),
         0xFFFA2D48.toInt(),
-        0xFF006A60.toInt(),
+        0xFF6750A4.toInt(),
         0xFF3F51B5.toInt(),
+        0xFF00639B.toInt(),
+        0xFF006A60.toInt(),
         0xFF386A20.toInt(),
         0xFF8C5000.toInt(),
         0xFFC2185B.toInt(),
-        0xFF00639B.toInt(),
         0xFF5F6368.toInt(),
     )
 
     private val systemDark: Boolean by lazy { detectOsDarkMode() }
 
     fun syncFromPrefs() {
+        appTheme = Prefs.appTheme
+        tabBarStyle = Prefs.tabBarStyle
         themeMode = Prefs.themeMode
         seedColor = Prefs.seedColor
         dynamicPlayer = Prefs.dynamicPlayer
+        blurEnabled = Prefs.blur
+        prefsRev++
     }
 
-    fun isDark(): Boolean = when (themeMode) {
-        1 -> false
-        2 -> true
-        else -> systemDark
+    fun isDark(): Boolean {
+        val _r = prefsRev
+        return when (themeMode) {
+            1 -> false
+            2 -> true
+            else -> systemDark
+        }
     }
 
     fun currentCoreScheme(): Scheme {
+        val _r = prefsRev
         val dark = isDark()
+        if (AppTheme.isEverything(appTheme)) return Scheme.everything(dark)
         if (dynamicPlayer && monochromeAdaptive) return Scheme.monochrome(dark)
         val effSeed = if (dynamicPlayer && adaptiveSeed != null) adaptiveSeed!! else seedColor
-        return Scheme(effSeed, dark)
+        return when {
+            AppTheme.isSolid(appTheme) -> Scheme.solid(effSeed, dark)
+            AppTheme.isGraphite(appTheme) -> Scheme.graphite(effSeed, dark)
+            else -> Scheme(effSeed, dark)
+        }
+    }
+
+    fun currentPlayerScheme(): Scheme {
+        val _r = prefsRev
+        if (AppTheme.isEverything(appTheme) || PlayerTheme.isEverythingCtrl(Prefs.playerCtrlTheme)) {
+            return Scheme.everything(true)
+        }
+        if (dynamicPlayer && monochromeAdaptive) return Scheme.monochrome(true)
+        val effSeed = if (dynamicPlayer && adaptiveSeed != null) adaptiveSeed!! else seedColor
+        return when {
+            AppTheme.isGraphite(appTheme) -> Scheme.graphite(effSeed, true)
+            AppTheme.isSolid(appTheme) || PlayerTheme.isSolidCtrl(Prefs.playerCtrlTheme) -> Scheme.solid(effSeed, true)
+            else -> Scheme(effSeed, true)
+        }
     }
 
     private fun detectOsDarkMode(): Boolean {
@@ -188,7 +223,38 @@ object SonivaFonts {
 
 @Composable
 fun SonivaMaterialTheme(content: @Composable () -> Unit) {
-    val core = DesktopMaterialThemeState.currentCoreScheme()
+    MaterialTheme(
+        colorScheme = animatedColorScheme(DesktopMaterialThemeState.currentCoreScheme()),
+        typography = SonivaFonts.typography,
+        content = content,
+    )
+}
+
+/** Mobile parity: the Material player is always dark and seeded from the current artwork. */
+@Composable
+fun SonivaPlayerTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = animatedColorScheme(DesktopMaterialThemeState.currentPlayerScheme()),
+        typography = SonivaFonts.typography,
+        content = content,
+    )
+}
+
+/** Material 3 shape scale + spring tokens mirrored from the mobile app (core SpringsCore / Theme.Shape). */
+object M3 {
+    val XS = 4.dp; val S = 8.dp; val M = 12.dp; val L = 16.dp; val LI = 20.dp; val XL = 28.dp; val XXL = 48.dp
+    fun <T> spatialFast() = androidx.compose.animation.core.spring<T>(dampingRatio = 0.90f, stiffness = 300f)
+    fun <T> spatialDefault() = androidx.compose.animation.core.spring<T>(dampingRatio = 0.92f, stiffness = 170f)
+    fun <T> spatialSlow() = androidx.compose.animation.core.spring<T>(dampingRatio = 0.95f, stiffness = 105f)
+    fun <T> effectsFast() = androidx.compose.animation.core.spring<T>(dampingRatio = 1f, stiffness = 900f)
+    fun <T> effectsDefault() = androidx.compose.animation.core.spring<T>(dampingRatio = 1f, stiffness = 380f)
+    fun <T> effectsSlow() = androidx.compose.animation.core.spring<T>(dampingRatio = 1f, stiffness = 170f)
+    fun <T> liquid() = androidx.compose.animation.core.spring<T>(dampingRatio = 0.88f, stiffness = 140f)
+    fun <T> liquidSoft() = androidx.compose.animation.core.spring<T>(dampingRatio = 0.92f, stiffness = 100f)
+}
+
+@Composable
+fun animatedColorScheme(core: Scheme): ColorScheme {
     val spec = tween<Color>(durationMillis = 420, easing = FastOutSlowInEasing)
     @Composable fun anim(argb: Int): Color = animateColorAsState(Color(argb), animationSpec = spec, label = "c").value
 
@@ -223,12 +289,7 @@ fun SonivaMaterialTheme(content: @Composable () -> Unit) {
         inverseOnSurface = anim(core.inverseOnSurface),
         error = anim(core.error),
     )
-
-    MaterialTheme(
-        colorScheme = cs,
-        typography = SonivaFonts.typography,
-        content = content,
-    )
+    return cs
 }
 
 /** Zero-dependency SVG path bridge rendering :core [Ic] 24x24 icons crisply on GPU via Skia. */
@@ -264,33 +325,28 @@ fun SonivaIcon(
     )
 }
 
-/** Exact Soniva scallop + play logo rendered crisply in Compose Canvas. */
+/** The mobile launcher icon (app/src/main/res/drawable/ic_launcher_bg + ic_launcher_fg), cropped to its 72dp safe zone. */
+object SonivaBrandIcon {
+    private const val COOKIE = "M54,30 C57.5,30 59,33.5 62,35 C65,36.5 69,35 71,38 C73,41 71,44.5 72,48 C73,51.5 77,53.5 77,57 C77,60.5 73,62 71.5,65 C70,68 71.5,72 68.5,74 C65.5,76 62,73.5 58.5,74 C55,74.5 53,78 49.5,77.5 C46,77 45,72.5 42,70.5 C39,68.5 35,69 33.5,65.5 C32,62 35.5,59.5 35.5,56 C35.5,52.5 31.5,49.5 33,46 C34.5,42.5 38.5,42.5 40.5,39.5 C42.5,36.5 42,32.5 45.5,31 C49,29.5 50.5,30 54,30 Z"
+    private const val PLAY = "M49,44 L49,66 C49,67.5 50.5,68.3 52,67.5 L66.5,56.6 C67.6,55.8 67.6,54.2 66.5,53.4 L52,42.5 C50.5,41.7 49,42.5 49,44 Z"
+    private const val SQUIRCLE = "M34,18 L74,18 C82.8,18 90,25.2 90,34 L90,74 C90,82.8 82.8,90 74,90 L34,90 C25.2,90 18,82.8 18,74 L18,34 C18,25.2 25.2,18 34,18 Z"
+    val BG = Color(0xFF381E72)
+    val FG = Color(0xFFD0BCFF)
+
+    val vector: ImageVector by lazy {
+        ImageVector.Builder("soniva_icon", 72.dp, 72.dp, 72f, 72f).apply {
+            addGroup(translationX = -18f, translationY = -18f)
+            addPath(PathParser().parsePathString(SQUIRCLE).toNodes(), fill = SolidColor(BG))
+            addPath(PathParser().parsePathString(COOKIE).toNodes(), fill = SolidColor(FG))
+            addPath(PathParser().parsePathString(PLAY).toNodes(), fill = SolidColor(BG))
+            clearGroup()
+        }.build()
+    }
+}
+
 @Composable
-fun SonivaLogoMark(
-    size: Dp = 24.dp,
-    badgeColor: Color = MaterialTheme.colorScheme.primary,
-    playColor: Color = MaterialTheme.colorScheme.onPrimary,
-) {
-    val scallop = remember {
-        PathParser().parsePathString(
-            "M54,30 C57.5,30 59,33.5 62,35 C65,36.5 69,35 71,38 C73,41 71,44.5 72,48 C73,51.5 77,53.5 77,57 C77,60.5 73,62 71.5,65 C70,68 71.5,72 68.5,74 C65.5,76 62,73.5 58.5,74 C55,74.5 53,78 49.5,77.5 C46,77 45,72.5 42,70.5 C39,68.5 35,69 33.5,65.5 C32,62 35.5,59.5 35.5,56 C35.5,52.5 31.5,49.5 33,46 C34.5,42.5 38.5,42.5 40.5,39.5 C42.5,36.5 42,32.5 45.5,31 C49,29.5 50.5,30 54,30 Z"
-        ).toPath(Path())
-    }
-    val play = remember {
-        PathParser().parsePathString(
-            "M49,44 L49,66 C49,67.5 50.5,68.3 52,67.5 L66.5,56.6 C67.6,55.8 67.6,54.2 66.5,53.4 L52,42.5 C50.5,41.7 49,42.5 49,44 Z"
-        ).toPath(Path())
-    }
-    Canvas(modifier = Modifier.size(size)) {
-        val sc = min(this.size.width, this.size.height) / 52f
-        withTransform({
-            scale(sc, sc, pivot = androidx.compose.ui.geometry.Offset.Zero)
-            translate(left = -28f, top = -28f)
-        }) {
-            drawPath(scallop, color = badgeColor)
-            drawPath(play, color = playColor)
-        }
-    }
+fun SonivaAppIcon(size: Dp = 24.dp, modifier: Modifier = Modifier) {
+    Image(rememberVectorPainter(SonivaBrandIcon.vector), contentDescription = "Soniva", modifier = modifier.size(size))
 }
 
 /** Async Skia GPU image cache + disk cache + artwork seed extractor + blurred backdrop builder. */
@@ -312,6 +368,12 @@ object DesktopArtCache {
     fun getCached(url: String?, sizePx: Int): LoadedArt? {
         if (url.isNullOrBlank()) return null
         return mem["$sizePx|$url"]
+    }
+
+    fun clearCache() {
+        mem.clear()
+        blurMem.clear()
+        try { diskDir.listFiles()?.forEach { it.delete() } } catch (_: Throwable) { }
     }
 
     fun loadAsync(url: String?, sizePx: Int = 300, extractSeed: Boolean = false, onReady: (LoadedArt?) -> Unit) {

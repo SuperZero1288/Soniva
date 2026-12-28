@@ -23,18 +23,26 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($AppImageDir, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $true)
 
 $srcCs = Join-Path $PSScriptRoot 'SonivaInstaller.cs'
-& $csc /nologo /optimize+ /target:winexe /platform:x64 `
-    /out:"$OutExe" `
-    /r:"$wpfDir\PresentationFramework.dll" `
-    /r:"$wpfDir\PresentationCore.dll" `
-    /r:"$wpfDir\WindowsBase.dll" `
-    /r:"$fxDir\System.Xaml.dll" `
-    /r:System.IO.Compression.dll `
-    /r:System.IO.Compression.FileSystem.dll `
-    /r:Microsoft.CSharp.dll `
-    /resource:"$payloadZip,SonivaPayload.zip" `
-    /resource:"$verFile,SonivaVersion.txt" `
-    "$srcCs"
+$icoFile = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'icons\soniva.ico'
+$cscArgs = @(
+    '/nologo', '/optimize+', '/target:winexe', '/platform:x64',
+    "/out:$OutExe",
+    "/r:$wpfDir\PresentationFramework.dll",
+    "/r:$wpfDir\PresentationCore.dll",
+    "/r:$wpfDir\WindowsBase.dll",
+    "/r:$fxDir\System.Xaml.dll",
+    '/r:System.IO.Compression.dll',
+    '/r:System.IO.Compression.FileSystem.dll',
+    '/r:Microsoft.CSharp.dll',
+    "/resource:$payloadZip,SonivaPayload.zip",
+    "/resource:$verFile,SonivaVersion.txt"
+)
+if (Test-Path $icoFile) {
+    $cscArgs += "/win32icon:$icoFile"
+    $cscArgs += "/resource:$icoFile,SonivaIcon.ico"
+}
+$cscArgs += $srcCs
+& $csc @cscArgs
 
 if ($LASTEXITCODE -ne 0) { throw "csc.exe failed with exit code $LASTEXITCODE" }
 Remove-Item $payloadZip, $verFile -Force -ErrorAction SilentlyContinue

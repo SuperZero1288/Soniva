@@ -171,6 +171,7 @@ object DesktopDiscordIpc {
         val p = ensureConnected(appId) ?: return
         val act = JSONObject()
         act.put("type", 2) // LISTENING
+        act.put("name", DiscordRpc.resolveActivityName(song))
         if (Prefs.discordShowTitle && song.title.isNotBlank()) {
             act.put("details", song.title.take(127).padEnd(2, ' '))
         }

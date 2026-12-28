@@ -1,8 +1,11 @@
 package app.soniva.desktop
 
+import app.soniva.AppTheme
 import app.soniva.Prefs
 import app.soniva.SonivaRuntime
 import app.soniva.desktop.ui.DesktopMaterialThemeState
+import app.soniva.desktop.ui.DesktopSettingsCat
+import app.soniva.desktop.ui.SonivaBrandIcon
 import app.soniva.desktop.ui.SonivaIconCache
 import app.soniva.player.DseeMode
 import app.soniva.player.PState
@@ -272,8 +275,20 @@ class DesktopMvpTest {
             DesktopMaterialThemeState.themeMode = 1
             val lightSch = DesktopMaterialThemeState.currentCoreScheme()
             assertFalse(lightSch.dark)
+            assertTrue("Player scheme must stay dark in Material mode", DesktopMaterialThemeState.currentPlayerScheme().dark)
 
-            listOf(Ic.PLAY, Ic.PAUSE, Ic.HOME, Ic.SEARCH, Ic.LIBRARY, Ic.SETTINGS, Ic.LYRICS, Ic.QUEUE, Ic.GOOGLE_G, Ic.CLOUD, Ic.FAV).forEach { path ->
+            listOf(AppTheme.MATERIAL, AppTheme.SOLID, AppTheme.GRAPHITE, AppTheme.EVERYTHING).forEach { th ->
+                Prefs.appTheme = th
+                DesktopMaterialThemeState.syncFromPrefs()
+                assertNotNull(DesktopMaterialThemeState.currentCoreScheme())
+            }
+            Prefs.appTheme = AppTheme.MATERIAL
+            DesktopMaterialThemeState.syncFromPrefs()
+
+            assertEquals(72f, SonivaBrandIcon.vector.viewportWidth, 0.01f)
+            assertEquals(7, DesktopSettingsCat.entries.size)
+
+            listOf(Ic.PLAY, Ic.PAUSE, Ic.HOME, Ic.HOME_O, Ic.SEARCH, Ic.LIBRARY, Ic.LIBRARY_O, Ic.SETTINGS, Ic.LYRICS, Ic.QUEUE, Ic.EXPLORE, Ic.DISCORD, Ic.PALETTE, Ic.EQUALIZER, Ic.GOOGLE_G, Ic.CLOUD, Ic.FAV).forEach { path ->
                 val vec = SonivaIconCache.vectorFor(path)
                 assertEquals(24f, vec.viewportWidth, 0.01f)
             }
@@ -282,8 +297,29 @@ class DesktopMvpTest {
                 "fonts/Geist-SemiBold.ttf",
                 "fonts/GeistMono-Regular.ttf",
                 "fonts/GenZenGothicKai.ttf",
+                "soniva_icon.png",
             ).forEach { res ->
-                assertNotNull("Missing bundled font $res", javaClass.classLoader.getResource(res))
+                assertNotNull("Missing bundled resource $res", javaClass.classLoader.getResource(res))
+            }
+            if (System.getProperty("os.name", "").lowercase().contains("win")) {
+                val wmf = WinMediaFoundationLocator.find()
+                assertNotNull("Bundled Windows Media Foundation decoder must extract cleanly", wmf)
+                val wav = File(dir, "wmf_url_test.wav")
+                writeSineWav(wav, sampleRate = 44100, channels = 2, durationSec = 0.2, freqHz = 440.0)
+                val captured = AtomicInteger(0)
+                val errRef = AtomicReference<String?>(null)
+                val done = CountDownLatch(1)
+                val deck = JvmPcmDseeDeck(sinkFactory = { _, _, _ -> captureSink(captured) })
+                deck.setOnPreparedListener { it.start() }
+                deck.setOnCompletionListener { done.countDown() }
+                deck.setOnErrorListener { _, w, e -> errRef.set("WMF deck error $w/$e"); done.countDown(); true }
+                // Use setDataSourceUrl (routes through openFfmpegStream -> WinMediaFoundationLocator when FFmpeg is absent)
+                deck.setDataSourceUrl(wav.toURI().toString())
+                deck.prepareAsync()
+                assertTrue("Windows Media Foundation decoder should decode URL stream", done.await(6, TimeUnit.SECONDS))
+                assertEquals(null, errRef.get())
+                assertTrue("Expected decoded PCM bytes > 20000, got ${captured.get()}", captured.get() > 20_000)
+                deck.release()
             }
         } finally {
             dir.deleteRecursively()

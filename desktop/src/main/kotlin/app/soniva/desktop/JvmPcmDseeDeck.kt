@@ -10,6 +10,8 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import javax.sound.sampled.AudioFormat
@@ -97,6 +99,32 @@ object FfmpegLocator {
             if (f.isFile && f.canExecute()) { cached = f.absolutePath; return cached }
         }
         return null
+    }
+}
+
+/**
+ * Extracts and locates the bundled 11 KB Windows Media Foundation PCM decoder (`soniva-win-dec.exe`)
+ * so Windows 10/11 plays AAC/MP4, WebM/Opus, MP3, and FLAC out of the box with zero FFmpeg install.
+ */
+object WinMediaFoundationLocator {
+    @Volatile private var extracted: String? = null
+
+    fun find(): String? {
+        if (!System.getProperty("os.name", "").lowercase().contains("win")) return null
+        extracted?.let { if (File(it).isFile) return it }
+        val res = FfmpegLocator::class.java.classLoader.getResourceAsStream("bin/soniva-win-dec.exe") ?: return null
+        return try {
+            val out = File(SonivaRuntime.cacheDir, "bin/soniva-win-dec.exe")
+            out.parentFile?.mkdirs()
+            val bytes = res.use { it.readBytes() }
+            if (!out.isFile || out.length() != bytes.size.toLong()) {
+                out.writeBytes(bytes)
+            }
+            extracted = out.absolutePath
+            extracted
+        } catch (_: Throwable) {
+            null
+        }
     }
 }
 
@@ -828,7 +856,11 @@ class JvmPcmDseeDeck(
 
     private fun openFfmpegStream(target: String, startMs: Long, hintDurMs: Int): PcmStream {
         val ffmpeg = FfmpegLocator.find()
-            ?: throw IOException("FFmpeg が見つかりません。PATH または SONIVA_FFMPEG に ffmpeg を配置してください。")
+        if (ffmpeg == null) {
+            val winDec = WinMediaFoundationLocator.find()
+            if (winDec != null) return openWinMediaFoundationStream(winDec, target, startMs, hintDurMs)
+            throw IOException("FFmpeg が見つかりません。PATH または %APPDATA%\\Soniva\\bin\\ffmpeg.exe に配置してください。")
+        }
         val sr = DesktopMasterMixer.MASTER_SR
         val ch = 2
         val cmd = ArrayList<String>(16).apply {
@@ -858,6 +890,47 @@ class JvmPcmDseeDeck(
         }, "soniva-ffmpeg-err").apply { isDaemon = true }.start()
 
         val bis = BufferedInputStream(proc.inputStream, 32768)
+        return object : PcmStream {
+            override val sampleRate: Int = sr
+            override val channels: Int = ch
+            override val durationMs: Int = hintDurMs
+            override val input: InputStream = bis
+            override fun close() {
+                try { bis.close() } catch (_: Throwable) { }
+                if (activeProcess === proc) activeProcess = null
+                try { proc.destroyForcibly() } catch (_: Throwable) { }
+            }
+        }
+    }
+
+    private fun openWinMediaFoundationStream(winDec: String, target: String, startMs: Long, hintDurMs: Int): PcmStream {
+        val resolvedTarget = if (target.startsWith("file:", ignoreCase = true)) {
+            try { File(java.net.URI(target)).absolutePath } catch (_: Throwable) { target }
+        } else target
+        val proc = ProcessBuilder(winDec, resolvedTarget, startMs.coerceAtLeast(0L).toString()).start()
+        activeProcess = proc
+        val errLines = ArrayList<String>(4)
+        Thread({
+            try { proc.errorStream.bufferedReader().useLines { ls -> ls.take(4).forEach { errLines.add(it) } } } catch (_: Throwable) { }
+        }, "soniva-winmf-err").apply { isDaemon = true }.start()
+
+        val bis = BufferedInputStream(proc.inputStream, 32768)
+        val hdr = ByteArray(12)
+        var read = 0
+        while (read < 12) {
+            val n = bis.read(hdr, read, 12 - read)
+            if (n < 0) break
+            read += n
+        }
+        if (read < 12 || hdr[0] != 'S'.code.toByte() || hdr[1] != 'P'.code.toByte() || hdr[2] != 'C'.code.toByte() || hdr[3] != 'M'.code.toByte()) {
+            try { bis.close() } catch (_: Throwable) { }
+            try { proc.destroyForcibly() } catch (_: Throwable) { }
+            val detail = errLines.joinToString(" ").ifBlank { "音声デコードに失敗しました" }
+            throw IOException(detail)
+        }
+        val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+        val sr = bb.getInt(4).coerceIn(8000, 192000)
+        val ch = bb.getShort(8).toInt().coerceIn(1, 2)
         return object : PcmStream {
             override val sampleRate: Int = sr
             override val channels: Int = ch

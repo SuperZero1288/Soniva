@@ -15,7 +15,9 @@ fun main(args: Array<String>) {
         println("  OS      : ${SonivaRuntime.platform.deviceInfo}")
         println("  Files   : ${SonivaRuntime.filesDir.absolutePath}")
         println("  Cache   : ${SonivaRuntime.cacheDir.absolutePath}")
-        println("  FFmpeg  : ${FfmpegLocator.find() ?: "not found (WAV/AIFF built-in only)"}")
+        val ff = FfmpegLocator.find()
+        val wmf = if (ff == null) WinMediaFoundationLocator.find() else null
+        println("  Decoder : ${ff ?: if (wmf != null) "Windows Media Foundation ($wmf)" else "WAV/AIFF built-in only"}")
         println("  Outputs : ${DesktopAudioOutputs.listOutputNames().size} mixer(s)")
         return
     }

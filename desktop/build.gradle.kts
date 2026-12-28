@@ -21,11 +21,30 @@ tasks.withType<KotlinCompile>().configureEach {
     }
 }
 
+val isWindowsHost = System.getProperty("os.name").lowercase().contains("win")
+val winGenResDir = layout.buildDirectory.dir("generated-win-res")
+
+val compileWinDecoder = tasks.register<Exec>("compileWinDecoder") {
+    onlyIf { isWindowsHost }
+    val csc = File("C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe")
+    val src = file("native/windows/SonivaWinDecoder.cs")
+    val outExe = winGenResDir.get().file("bin/soniva-win-dec.exe").asFile
+    inputs.file(src)
+    outputs.file(outExe)
+    doFirst { outExe.parentFile.mkdirs() }
+    commandLine(csc.absolutePath, "/nologo", "/optimize+", "/platform:x64", "/target:exe", "/out:${outExe.absolutePath}", src.absolutePath)
+}
+
 sourceSets {
     main {
         // Reuse Android's bundled fonts (Geist / GenZenGothicKai) directly with zero duplication.
         resources.srcDir("../app/src/main/assets")
+        if (isWindowsHost) resources.srcDir(winGenResDir)
     }
+}
+
+tasks.named("processResources") {
+    if (isWindowsHost) dependsOn(compileWinDecoder)
 }
 
 application {
@@ -60,11 +79,12 @@ val packageAppImage = tasks.register<Exec>("packageAppImage") {
     val inputDir = layout.buildDirectory.dir("jpackage-input").get().asFile
     val outDir = layout.buildDirectory.dir("dist/app-image").get().asFile
     val mainJarName = tasks.jar.get().archiveFileName.get()
+    val winIco = file("icons/soniva.ico")
     doFirst {
         outDir.deleteRecursively()
         outDir.mkdirs()
     }
-    commandLine(
+    val cmd = mutableListOf(
         jpackageBin,
         "--type", "app-image",
         "--name", "Soniva",
@@ -77,6 +97,10 @@ val packageAppImage = tasks.register<Exec>("packageAppImage") {
         "--java-options", "-Xmx512m",
         "--java-options", "-Dskiko.vsync.enabled=true",
     )
+    if (isWin && winIco.isFile) {
+        cmd += listOf("--icon", winIco.absolutePath)
+    }
+    commandLine(cmd)
 }
 
 // Custom GPU-accelerated WPF Windows single-EXE installer (fixed size, WM-immune, custom chrome, update/downgrade/uninstall)
