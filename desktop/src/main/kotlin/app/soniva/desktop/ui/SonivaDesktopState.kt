@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
 import app.soniva.Prefs
 import app.soniva.desktop.DesktopDiscordIpc
 import app.soniva.model.Album
@@ -15,12 +16,70 @@ import app.soniva.model.Song
 import app.soniva.net.BpmResult
 import app.soniva.net.LyricsResult
 import app.soniva.player.Player
+import app.soniva.ui.Ic
 
 const val SONIVA_DESKTOP_VERSION = "00.01.000-beta.1"
 
 enum class DesktopTab { HOME, SEARCH, LIBRARY, SETTINGS }
 
 data class BrowseRoute(val browseId: String, val params: String?, val title: String, val thumb: String?)
+
+/** Mobile Notification Chip / Snackbar state (supports both standard messages & live DSP effect-apply progress). */
+class SonivaSnackController {
+    var visible by mutableStateOf(false)
+    var message by mutableStateOf("")
+    var iconPath by mutableStateOf(Ic.CHECK)
+    var isError by mutableStateOf(false)
+    var isEffectApply by mutableStateOf(false)
+    var effectLabel by mutableStateOf("")
+    var effectDelayMs by mutableStateOf(0L)
+    var triggerToken by mutableStateOf(0)
+
+    fun show(msg: String) {
+        if (msg.isBlank()) return
+        val (ic, err) = inferMobileSnackIcon(msg)
+        message = msg
+        iconPath = ic
+        isError = err
+        isEffectApply = false
+        visible = true
+        triggerToken++
+    }
+
+    fun showEffectApply(label: String, delayMs: Long) {
+        effectLabel = label
+        effectDelayMs = if (delayMs > 0L) delayMs.coerceIn(220L, 2600L) else 220L
+        message = "${label}を適用中…"
+        iconPath = Ic.CHECK
+        isError = false
+        isEffectApply = true
+        visible = true
+        triggerToken++
+    }
+
+    companion object {
+        fun inferMobileSnackIcon(msg: String): Pair<String, Boolean> = when {
+            msg.contains("失敗") || msg.contains("エラー") || msg.contains("できません") || msg.contains("ありません") ->
+                Ic.WARNING to true
+            msg.contains("高く評価しました") -> Ic.FAV to false
+            msg.contains("評価を解除") || msg.contains("高評価を取り消し") -> Ic.FAV_O to false
+            msg.contains("ピン留め") -> Ic.PIN to false
+            msg.contains("削除") || msg.contains("消去") -> Ic.DELETE to false
+            msg.contains("セットリスト") || msg.contains("Mix") || msg.contains("イコライザ") -> Ic.EQUALIZER to false
+            msg.contains("DSEE") || msg.contains("補完") || msg.contains("アイコン") -> Ic.SPARKLE to false
+            msg.contains("キュー") || msg.contains("次に再生") || msg.contains("プレイリスト") -> Ic.QUEUE to false
+            else -> Ic.CHECK to false
+        }
+    }
+}
+
+/** Measured screen-space bounds of the bottom dock & hero logo for shared-element morphs and SUPERNOVA. */
+class DesktopStageGeometry {
+    var playBarRect by mutableStateOf(Rect.Zero)
+    var playBarArtRect by mutableStateOf(Rect.Zero)
+    var tabBarRect by mutableStateOf(Rect.Zero)
+    var aboutLogoRect by mutableStateOf(Rect.Zero)
+}
 
 /** Reactive bridge between :core [Player] and Compose Desktop UI. */
 class SonivaPlayerUiState {
@@ -85,6 +144,9 @@ class SonivaPlayerUiState {
         positionMs = Player.position
         durationMs = Player.duration
         bufferedFraction = Player.bufferedFraction
+        if (Player.currentBpm != currentBpm) currentBpm = Player.currentBpm
+        if (Player.currentLyrics != currentLyrics) currentLyrics = Player.currentLyrics
+        if (Player.lyricsResolved != lyricsResolved) lyricsResolved = Player.lyricsResolved
         if (Player.currentWaveform !== currentWaveform) currentWaveform = Player.currentWaveform
         if (DesktopDiscordIpc.status != discordStatus) discordStatus = DesktopDiscordIpc.status
     }

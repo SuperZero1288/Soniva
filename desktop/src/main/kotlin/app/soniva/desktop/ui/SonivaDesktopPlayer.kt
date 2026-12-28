@@ -2,16 +2,18 @@ package app.soniva.desktop.ui
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -43,6 +45,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -63,23 +66,36 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import app.soniva.PlayerTheme
 import app.soniva.Prefs
@@ -97,7 +113,6 @@ import app.soniva.net.LocalLyricsStore
 import app.soniva.net.LyricsProvider
 import app.soniva.net.SoundCloud
 import app.soniva.net.YTM
-import app.soniva.player.DseeMode
 import app.soniva.player.EqPresets
 import app.soniva.player.LocalTrackMeta
 import app.soniva.player.PState
@@ -105,34 +120,55 @@ import app.soniva.player.Player
 import app.soniva.player.Repeat
 import app.soniva.player.SpectrumMath
 import app.soniva.player.SpectrumTap
+import app.soniva.ui.ColorMath
 import app.soniva.ui.Ic
 import kotlinx.coroutines.delay
+import java.awt.Desktop
 import java.awt.FileDialog
 import java.awt.Frame
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.io.File
+import java.net.URI
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+private enum class ChipPopupKind { OUTPUT, BPM }
+
 /**
- * Full Now Playing Screen modeled directly after Mobile's Landscape Material Player (PlayerView.kt):
- *  - State 1 (stageTab == 0, default): 2-column split — large Material 28dp rounded Artwork on left,
- *    Title/Artist + Actions + Output/Source/BPM Chips + Wavy/Waveform Seekbar + Transport + Tab Strip on right.
- *  - State 2 (stageTab != 0, Queue / Lyrics / Related toggled open): Left column glides into compact
- *    artwork + compact controls; Right column hosts the inline Queue / Synced Lyrics / Related stage.
+ * Seamless Shared-Element Morph Layer between `再生バー` (bottom play bar) and Full Now Playing Screen:
+ *  - Driven continuously by [expandP] in `0f..1f` (`M3.liquid()` on open, `M3.spatialDefault()` on close).
+ *  - Interpolates shell bounds & corner radius from `stageGeo.playBarRect` -> full window `(0, 0, winW, winH)`
+ *    so the Full Player backdrop bathes 100% of the window right behind the transparent top titlebar (`y = 0`).
+ *  - Flies the single shared Artwork from `stageGeo.playBarArtRect` (40dp circle) into the target jacket rect.
+ *  - Landscape (`width >= height`): Exact 50% | 50% vertical split — full 1:1 jacket always fills the left half,
+ *    controls (& inline Queue/Lyrics/Related stage) always occupy the right half!
+ *  - Portrait (`height > width`): Mobile Portrait `PlayerView` layout (including `50dp` top-left header morph when
+ *    Queue/Lyrics/Related opens while Seekbar & Transport stay stationary at the bottom).
+ *  - Pause & Seekbar Scrubbing shrink the jacket (`1.000f -> 0.925f`) + dim backdrop (`0.30f`) with live timestamps & BPM!
+ *  - Output & BPM chips open via Mobile `ChipMorphPopup` container-transform animation!
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun MobileLandscapePlayerOverlay(
+fun MobilePlayerMorphLayer(
     playerUi: SonivaPlayerUiState,
+    stageGeo: DesktopStageGeometry,
+    expandP: Float,
+    isMaximized: Boolean,
+    snack: SonivaSnackController,
     onCollapse: () -> Unit,
     onBrowseAndCollapse: (BrowseRoute) -> Unit,
     onOpenEqualizerSettings: () -> Unit,
-    onToast: (String) -> Unit,
 ) {
+    val p = expandP.coerceIn(0f, 1f)
+    if (p <= 0.001f) return
+
     val _rev = DesktopMaterialThemeState.prefsRev
+    val appCs = MaterialTheme.colorScheme
+    val appDark = DesktopMaterialThemeState.isDark()
+    val restingBarTint = lerp(appCs.surfaceContainerHigh, appCs.primaryContainer, if (appDark) 0.30f else 0.18f)
+
     SonivaPlayerTheme {
         val cs = MaterialTheme.colorScheme
         val song = playerUi.current
@@ -141,19 +177,40 @@ fun MobileLandscapePlayerOverlay(
             return@SonivaPlayerTheme
         }
 
-        // 0 = closed (default: lyrics & queue NOT permanently visible), 1 = 次に再生, 2 = 歌詞, 3 = 関連
-        var stageTab by remember { mutableStateOf(0) }
-        var showBpmModal by remember { mutableStateOf(false) }
-        var showOutputModal by remember { mutableStateOf(false) }
-        var showQuickEqModal by remember { mutableStateOf(false) }
-        var showLyricsOptsModal by remember { mutableStateOf(false) }
-        var showMoreModal by remember { mutableStateOf(false) }
-        var seekFlashText by remember { mutableStateOf<String?>(null) }
+        val density = LocalDensity.current
 
-        var blurBmp by remember(song.thumb) { mutableStateOf<ImageBitmap?>(null) }
+        // 0 = closed, 1 = 次に再生, 2 = 歌詞, 3 = 関連
+        var stageTab by remember { mutableStateOf(0) }
+        var activeChipPopup by remember { mutableStateOf<ChipPopupKind?>(null) }
+        var lastChipPopup by remember { mutableStateOf(ChipPopupKind.OUTPUT) }
+        if (activeChipPopup != null) lastChipPopup = activeChipPopup!!
+
+        var outputChipRect by remember { mutableStateOf(Rect.Zero) }
+        var bpmChipRect by remember { mutableStateOf(Rect.Zero) }
+        var targetJacketRect by remember { mutableStateOf(Rect.Zero) }
+
+        var showQuickEqSheet by remember { mutableStateOf(false) }
+        var showLyricsOptsSheet by remember { mutableStateOf(false) }
+        var showMoreSheet by remember { mutableStateOf(false) }
+        var seekFlashText by remember { mutableStateOf<String?>(null) }
+        var scrubPosMs by remember { mutableStateOf<Long?>(null) }
+
+        // Close popups/sheets cleanly when collapsing the player
+        LaunchedEffect(p < 0.65f) {
+            if (p < 0.65f) {
+                activeChipPopup = null
+                showQuickEqSheet = false
+                showLyricsOptsSheet = false
+                showMoreSheet = false
+            }
+        }
+
+        var blurBmp by remember { mutableStateOf<ImageBitmap?>(null) }
         LaunchedEffect(song.thumb) {
             Player.ensureLyrics()
-            DesktopArtCache.loadBlurredBackdropAsync(song.thumb) { blurBmp = it }
+            DesktopArtCache.loadBlurredBackdropAsync(song.thumb) { loaded ->
+                if (loaded != null || song.thumb.isNullOrBlank()) blurBmp = loaded
+            }
         }
         LaunchedEffect(seekFlashText) {
             if (seekFlashText != null) {
@@ -162,18 +219,30 @@ fun MobileLandscapePlayerOverlay(
             }
         }
 
+        // Pause OR active seekbar scrubbing shrinks jacket 1.000 -> 0.925 and dims backdrop 0.30f!
+        val shouldShrinkJacket = (!playerUi.isPlaying || scrubPosMs != null) && !(stageTab != 0 && targetJacketRect.width < with(density) { 90.dp.toPx() })
+        val pauseDimP by animateFloatAsState(
+            targetValue = if (shouldShrinkJacket) 1f else 0f,
+            animationSpec = M3.spatialDefault(),
+            label = "pauseScrubSpring",
+        )
+        val jacketScale = 1f - 0.075f * (pauseDimP * p)
+        val displayPosMs = scrubPosMs ?: playerUi.positionMs
+
         val blurAlpha by animateFloatAsState(
-            targetValue = if (blurBmp != null && DesktopMaterialThemeState.blurEnabled) 0.72f else 0f,
-            animationSpec = tween(480),
+            targetValue = if (blurBmp != null && DesktopMaterialThemeState.blurEnabled) 0.74f else 0f,
+            animationSpec = tween(420),
             label = "plBlurA",
         )
-        val pauseDim by animateFloatAsState(
-            targetValue = if (playerUi.isPlaying) 0f else 0.24f,
-            animationSpec = M3.effectsSlow(),
-            label = "plPauseDim",
-        )
 
-        val artCorner = when {
+        val isSolidJacket = PlayerTheme.isSolidArt(Prefs.playerArtTheme)
+        val solidFeatherStrength by animateFloatAsState(
+            targetValue = if (isSolidJacket) 1f else 0f,
+            animationSpec = M3.spatialDefault(),
+            label = "solidFeather",
+        )
+        val baseArtCorner = when {
+            isSolidJacket -> 0.dp
             PlayerTheme.isLeanArt(Prefs.playerArtTheme) -> 4.dp
             PlayerTheme.isEverythingArt(Prefs.playerArtTheme) -> 12.dp
             else -> M3.XL // Material 28.dp
@@ -187,683 +256,1529 @@ fun MobileLandscapePlayerOverlay(
                 if (saved != null) {
                     Player.reloadCurrentLyrics()
                     playerUi.syncFromPlayer()
-                    onToast("ローカル歌詞を適用しました")
-                } else onToast("歌詞ファイルを読み込めませんでした")
+                    snack.show("ローカル歌詞を適用しました")
+                } else snack.show("歌詞ファイルを読み込めませんでした")
             }
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(lerp(cs.surface, cs.primaryContainer, 0.22f)),
-        ) {
-            // 1) Blurred Artwork Layer + Mobile 3-Stop Vertical Scrim Gradient + Pause Dim
-            blurBmp?.let { bmp ->
-                if (blurAlpha > 0.01f) {
-                    Image(
-                        bitmap = bmp,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize().graphicsLayer { alpha = blurAlpha },
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val winW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val winH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            val isPortrait = maxHeight > maxWidth
+
+            val fallbackBarW = min(with(density) { 380.dp.toPx() }, winW * 0.5f)
+            val fallbackBarH = with(density) { 58.dp.toPx() }
+            val fallbackBarBottom = winH - with(density) { 14.dp.toPx() }
+            val startBarRect = if (!stageGeo.playBarRect.isEmpty) {
+                stageGeo.playBarRect
+            } else {
+                Rect(
+                    left = (winW - fallbackBarW) * 0.5f,
+                    top = fallbackBarBottom - fallbackBarH,
+                    right = (winW + fallbackBarW) * 0.5f,
+                    bottom = fallbackBarBottom,
+                )
+            }
+            val startArtRect = if (!stageGeo.playBarArtRect.isEmpty) {
+                stageGeo.playBarArtRect
+            } else {
+                val aSz = with(density) { 40.dp.toPx() }
+                val aLeft = startBarRect.left + with(density) { 9.dp.toPx() }
+                val aTop = startBarRect.center.y - aSz * 0.5f
+                Rect(aLeft, aTop, aLeft + aSz, aTop + aSz)
+            }
+
+            val fullRect = Rect(0f, 0f, winW, winH)
+            val shellRect = lerpRect(startBarRect, fullRect, p)
+            val targetWinCorner = if (isMaximized) 0.dp else M3.XL
+            val shellCorner = lerp(29.dp, targetWinCorner, p.coerceIn(0f, 1f))
+            val contentAlpha = ((p - 0.16f) / 0.72f).coerceIn(0f, 1f)
+            val miniOverlayAlpha = (1f - p * 3.8f).coerceIn(0f, 1f)
+
+            val shellLeftDp = with(density) { shellRect.left.toDp() }
+            val shellTopDp = with(density) { shellRect.top.toDp() }
+            val shellWDp = with(density) { shellRect.width.coerceAtLeast(1f).toDp() }
+            val shellHDp = with(density) { shellRect.height.coerceAtLeast(1f).toDp() }
+
+            // 1) Morphing Container Shell (expands from 再生バー bounds to 100% of window including y=0 titlebar!)
+            Box(
+                modifier = Modifier
+                    .offset(x = shellLeftDp, y = shellTopDp)
+                    .size(width = shellWDp, height = shellHDp)
+                    .clip(RoundedCornerShape(shellCorner))
+                    .background(lerp(restingBarTint, lerp(cs.surface, cs.primaryContainer, 0.22f), p.coerceIn(0f, 1f)))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        enabled = p > 0.05f,
+                        onClick = {},
+                    ),
+            ) {
+                // Blurred Artwork Backdrop (smoothly crossfaded across track switches!) + Mobile 3-Stop Vertical Scrim + Pause/Scrub Dim
+                if (DesktopMaterialThemeState.blurEnabled || isSolidJacket) {
+                    Crossfade(
+                        targetState = blurBmp,
+                        animationSpec = tween(480),
+                        label = "plBlurCrossfade",
+                    ) { bmp ->
+                        val effBlurA = (if (isSolidJacket) 0.90f else blurAlpha) * p.coerceIn(0f, 1f)
+                        if (bmp != null && effBlurA > 0.01f) {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = effBlurA },
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = p.coerceIn(0f, 1f) }
+                        .background(
+                            Brush.verticalGradient(
+                                0.00f to lerp(cs.surface, cs.primaryContainer, 0.36f).copy(alpha = if (DesktopMaterialThemeState.blurEnabled) 0.48f else 0.96f),
+                                0.52f to lerp(cs.surface, cs.primaryContainer, 0.24f).copy(alpha = if (DesktopMaterialThemeState.blurEnabled) 0.72f else 0.98f),
+                                1.00f to lerp(cs.surfaceContainerLowest, cs.primaryContainer, 0.16f).copy(alpha = 0.95f),
+                            ),
+                        ),
+                )
+                if (stageTab != 0 && p > 0.2f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = p.coerceIn(0f, 1f) }
+                            .background(
+                                Brush.verticalGradient(
+                                    0.25f to Color.Transparent,
+                                    0.75f to Color.Black.copy(alpha = 0.32f),
+                                    1.00f to Color.Black.copy(alpha = 0.62f),
+                                ),
+                            ),
                     )
                 }
+                val dimVeil = 0.30f * pauseDimP * p.coerceIn(0f, 1f)
+                if (dimVeil > 0.004f) {
+                    Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = dimVeil)))
+                }
+
+                // Live Real-time Audio Spectrum Backdrop
+                if (Prefs.spectrumEnabled && p > 0.15f) {
+                    PlayerBackdropSpectrum(
+                        accentColor = cs.primary,
+                        isPlaying = playerUi.isPlaying,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .fillMaxHeight(0.58f)
+                            .graphicsLayer { alpha = p.coerceIn(0f, 1f) },
+                    )
+                }
+
+                // Mini-bar text ghost during the earliest 25% of the morph so there is zero blank flash
+                if (miniOverlayAlpha > 0.01f) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = miniOverlayAlpha }
+                            .padding(start = 58.dp, end = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(song.title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = appCs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(song.artistText, fontSize = 11.5.sp, color = appCs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
             }
+
+            // 2) Full Player Foreground Content (laid out at full window coordinates so targetJacketRect is exact!)
+            val showInLayoutArt = p >= 0.996f
             Box(
-                modifier = Modifier.fillMaxSize().background(
-                    Brush.verticalGradient(
-                        0.00f to lerp(cs.surface, cs.primaryContainer, 0.36f).copy(alpha = if (DesktopMaterialThemeState.blurEnabled) 0.50f else 0.96f),
-                        0.52f to lerp(cs.surface, cs.primaryContainer, 0.24f).copy(alpha = if (DesktopMaterialThemeState.blurEnabled) 0.72f else 0.98f),
-                        1.00f to lerp(cs.surfaceContainerLowest, cs.primaryContainer, 0.16f).copy(alpha = 0.95f),
-                    ),
-                ),
-            )
-            if (stageTab != 0) {
-                Box(
-                    modifier = Modifier.fillMaxSize().background(
-                        Brush.verticalGradient(
-                            0.28f to Color.Transparent,
-                            0.72f to Color.Black.copy(alpha = 0.38f),
-                            1.00f to Color.Black.copy(alpha = 0.68f),
-                        ),
-                    ),
-                )
-            }
-            if (pauseDim > 0.005f) {
-                Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = pauseDim)))
-            }
-
-            // 2) Live Real-time Audio Spectrum Backdrop (lower 58% of player when Prefs.spectrumEnabled)
-            if (Prefs.spectrumEnabled) {
-                PlayerBackdropSpectrum(
-                    accentColor = cs.primary,
-                    isPlaying = playerUi.isPlaying,
-                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.58f),
-                )
-            }
-
-            // 3) Foreground Landscape Player Layout
-            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 32.dp, vertical = 14.dp),
+                    .graphicsLayer {
+                        alpha = contentAlpha
+                        translationY = (1f - p) * with(density) { 26.dp.toPx() }
+                    }
+                    // Clear transparent 42dp top window chrome AND always-visible 86dp bottom dock!
+                    .padding(
+                        top = (SONIVA_TITLEBAR_HEIGHT_DP + 2).dp,
+                        bottom = 86.dp,
+                        start = if (isPortrait) 20.dp else 28.dp,
+                        end = if (isPortrait) 20.dp else 32.dp,
+                    ),
             ) {
-                // Top Bar: Down (collapse) | Centered "再生中" + Queue Title | Equalizer/Lyrics-Settings + Volume + More
-                Box(
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.align(Alignment.CenterStart),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SonivaIconBtn(
-                            iconPath = Ic.DOWN,
-                            size = 42.dp,
-                            iconSize = 26.dp,
-                            contentColor = cs.onSurface,
-                            onClick = onCollapse,
-                        )
-                    }
-
-                    Column(
-                        modifier = Modifier.align(Alignment.Center).widthIn(max = 420.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            text = "再生中",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = cs.onSurface.copy(alpha = 0.76f),
-                        )
-                        if (playerUi.queueTitle.isNotBlank()) {
-                            Text(
-                                text = playerUi.queueTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = cs.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.align(Alignment.CenterEnd),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // Mobile behavior: swaps EQUALIZER <-> SETTINGS (lyrics quick options) when Lyrics stage is open
-                        val eqOrLyrIcon = if (stageTab == 2) Ic.SETTINGS else Ic.EQUALIZER
-                        SonivaIconBtn(
-                            iconPath = eqOrLyrIcon,
-                            size = 40.dp,
-                            iconSize = 21.dp,
-                            contentColor = if (stageTab != 2 && (Prefs.dseeEnabled || Prefs.eqEnabled)) cs.primary else cs.onSurface,
-                        ) {
-                            if (stageTab == 2) showLyricsOptsModal = true else showQuickEqModal = true
-                        }
-                        SonivaIconBtn(
-                            iconPath = if (playerUi.outputName != null) Ic.HEADPHONES else Ic.SPEAKER,
-                            size = 40.dp,
-                            iconSize = 20.dp,
-                            contentColor = cs.onSurface,
-                        ) { showOutputModal = true }
-                        SonivaIconBtn(
-                            iconPath = Ic.MORE,
-                            size = 40.dp,
-                            iconSize = 21.dp,
-                            contentColor = cs.onSurface,
-                        ) { showMoreModal = true }
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                // Main 2-Column Landscape Workspace
-                Row(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(32.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val stageOpen = stageTab != 0
-                    val leftWeight = if (stageOpen) 0.41f else 0.48f
-                    val rightWeight = if (stageOpen) 0.59f else 0.52f
-                    val pauseArtScale by animateFloatAsState(
-                        targetValue = if (playerUi.isPlaying) 1f else 0.925f,
-                        animationSpec = M3.spatialDefault(),
-                        label = "artPauseScale",
+                if (!isPortrait) {
+                    LandscapeFiftyFiftyPlayerContent(
+                        song = song,
+                        playerUi = playerUi,
+                        displayPosMs = displayPosMs,
+                        liked = liked,
+                        stageTab = stageTab,
+                        artCorner = baseArtCorner,
+                        solidFeather = solidFeatherStrength,
+                        jacketScale = jacketScale,
+                        showInLayoutArt = showInLayoutArt,
+                        hideOutputChip = activeChipPopup == ChipPopupKind.OUTPUT,
+                        hideBpmChip = activeChipPopup == ChipPopupKind.BPM,
+                        seekFlashText = seekFlashText,
+                        onSeekFlash = { seekFlashText = it },
+                        onScrubChange = { scrubPosMs = it },
+                        onJacketPositioned = { targetJacketRect = it },
+                        onOutputChipPositioned = { outputChipRect = it },
+                        onBpmChipPositioned = { bpmChipRect = it },
+                        onOpenOutputPopup = { activeChipPopup = ChipPopupKind.OUTPUT },
+                        onOpenBpmPopup = { activeChipPopup = ChipPopupKind.BPM },
+                        onOpenEqOrLyricsOpts = { if (stageTab == 2) showLyricsOptsSheet = true else showQuickEqSheet = true },
+                        onOpenMore = { showMoreSheet = true },
+                        onToggleStage = { target -> stageTab = if (stageTab == target) 0 else target },
+                        onImportLrc = ::importLrcForCurrent,
+                        onCollapse = onCollapse,
+                        onBrowseAndCollapse = onBrowseAndCollapse,
+                        snack = snack,
                     )
-
-                    // LEFT COLUMN
-                    Column(
-                        modifier = Modifier.weight(leftWeight).fillMaxHeight(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        val maxArtDp = if (stageOpen) 224.dp else 388.dp
-                        Box(
-                            modifier = Modifier
-                                .then(if (stageOpen) Modifier.size(maxArtDp) else Modifier.weight(1f, fill = false).widthIn(max = maxArtDp).aspectRatio(1f))
-                                .graphicsLayer { scaleX = pauseArtScale; scaleY = pauseArtScale }
-                                .pointerInput(song.videoId) {
-                                    detectTapGestures(
-                                        onDoubleTap = { pos ->
-                                            val stepSec = Prefs.seekStepSec
-                                            val stepMs = stepSec * 1000L
-                                            when {
-                                                pos.x < size.width * 0.35f -> {
-                                                    Player.seekTo((Player.position - stepMs).coerceAtLeast(0L))
-                                                    seekFlashText = "−${stepSec}秒"
-                                                }
-                                                pos.x > size.width * 0.65f -> {
-                                                    Player.seekTo((Player.position + stepMs).coerceAtMost(Player.duration.coerceAtLeast(0L)))
-                                                    seekFlashText = "+${stepSec}秒"
-                                                }
-                                            }
-                                        },
-                                    )
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            SonivaArtwork(
-                                url = song.thumb,
-                                modifier = Modifier.fillMaxSize(),
-                                cornerRadius = artCorner,
-                                fetchSizePx = 640,
-                                extractSeed = true,
-                                onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
-                            )
-                            androidx.compose.animation.AnimatedVisibility(
-                                visible = seekFlashText != null,
-                                enter = fadeIn(tween(120)) + scaleIn(tween(150), initialScale = 0.85f),
-                                exit = fadeOut(tween(180)),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.68f))
-                                        .padding(horizontal = 18.dp, vertical = 9.dp),
-                                ) {
-                                    Text(seekFlashText.orEmpty(), style = MaterialTheme.typography.titleMedium, color = Color.White)
-                                }
-                            }
-                        }
-
-                        // State 2 Compact Controls below Artwork in Left Column (exact mobile landscape State 2!)
-                        AnimatedVisibility(visible = stageOpen) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth().widthIn(max = 360.dp).padding(top = 18.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = song.title,
-                                            fontSize = 16.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = cs.onSurface,
-                                            maxLines = 1,
-                                            modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE),
-                                        )
-                                        Text(
-                                            text = song.artistText,
-                                            fontSize = 12.5.sp,
-                                            color = cs.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    PlayerLikeButton(song = song, liked = liked, playerUi = playerUi, onToast = onToast, compact = true)
-                                }
-                                SonivaWavySeekBar(
-                                    positionMs = playerUi.positionMs,
-                                    durationMs = playerUi.durationMs,
-                                    bufferedFraction = playerUi.bufferedFraction,
-                                    isPlaying = playerUi.isPlaying,
-                                    waveform = playerUi.currentWaveform,
-                                    showWaveform = Prefs.seekWaveform,
-                                    waveformPos = Prefs.seekWaveformPos,
-                                    onSeekMs = { Player.seekTo(it) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(fmtTimeMs(playerUi.positionMs), fontSize = 11.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
-                                    Text(fmtTimeMs(playerUi.durationMs), fontSize = 11.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
-                                }
-                                PlayerTransportRow(playerUi = playerUi, compact = true)
-                            }
-                        }
-                    }
-
-                    // RIGHT COLUMN: Full Controls (State 1) OR Inline Queue/Lyrics/Related Stage (State 2) + Bottom Tab Strip
-                    Column(
-                        modifier = Modifier.weight(rightWeight).fillMaxHeight(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Box(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            AnimatedContent(
-                                targetState = stageTab,
-                                transitionSpec = {
-                                    (fadeIn(M3.effectsDefault()) + scaleIn(M3.liquid(), initialScale = 0.96f))
-                                        .togetherWith(fadeOut(tween(150)) + scaleOut(tween(150), targetScale = 0.97f))
-                                },
-                                label = "playerRightStage",
-                            ) { mode ->
-                                when (mode) {
-                                    0 -> {
-                                        // STATE 1: Full Mobile Landscape Controls Stack
-                                        Column(
-                                            modifier = Modifier.fillMaxWidth().widthIn(max = 510.dp),
-                                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                                        ) {
-                                            // Title + Artist + Action Icons (Like, Add/Next, Share)
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(
-                                                        text = song.title,
-                                                        fontSize = 23.sp,
-                                                        lineHeight = 29.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = cs.onSurface,
-                                                        maxLines = 1,
-                                                        modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE),
-                                                    )
-                                                    Spacer(Modifier.height(3.dp))
-                                                    val firstArtistId = song.artists.firstOrNull()?.id
-                                                    val subTxt = when {
-                                                        playerUi.state == PState.ERROR -> playerUi.errorMsg ?: "再生エラー"
-                                                        playerUi.state == PState.LOADING -> "読み込み中…"
-                                                        else -> song.artistText
-                                                    }
-                                                    Text(
-                                                        text = subTxt,
-                                                        fontSize = 14.5.sp,
-                                                        color = if (playerUi.state == PState.ERROR) cs.error else cs.onSurfaceVariant,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = if (!firstArtistId.isNullOrBlank()) {
-                                                            Modifier
-                                                                .pointerHoverIcon(PointerIcon.Hand)
-                                                                .clickable {
-                                                                    onBrowseAndCollapse(BrowseRoute(firstArtistId, null, song.artists.first().name, null))
-                                                                }
-                                                        } else Modifier,
-                                                    )
-                                                }
-
-                                                PlayerLikeButton(song = song, liked = liked, playerUi = playerUi, onToast = onToast, compact = false)
-                                                SonivaIconBtn(Ic.PLAYLIST_ADD, size = 38.dp, iconSize = 21.dp, contentColor = cs.onSurfaceVariant) {
-                                                    Player.addToQueue(song)
-                                                    onToast("キューの末尾に追加しました")
-                                                }
-                                                if (!LocalTrackMeta.isLocal(song.videoId)) {
-                                                    SonivaIconBtn(Ic.SHARE, size = 38.dp, iconSize = 19.dp, contentColor = cs.onSurfaceVariant) {
-                                                        val url = if (SoundCloud.isTrack(song.videoId)) {
-                                                            song.extra.ifBlank { "https://soundcloud.com" }
-                                                        } else "https://music.youtube.com/watch?v=${song.videoId}"
-                                                        try {
-                                                            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(url), null)
-                                                        } catch (_: Throwable) { }
-                                                        onToast("曲のリンクをコピーしました")
-                                                    }
-                                                }
-                                            }
-
-                                            // Mobile Chip Row: [Output Device] [Source Chip] --- [Rolling BPM Chip]
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                PlayerMetaChip(
-                                                    icon = if (playerUi.outputName != null) Ic.HEADPHONES else Ic.SPEAKER,
-                                                    iconTint = cs.primary,
-                                                    label = (playerUi.outputName ?: "システム出力").take(20),
-                                                    onClick = { showOutputModal = true },
-                                                )
-                                                if (ServicePolicy.shouldShowSourceChip()) {
-                                                    val srcIc = when {
-                                                        LocalTrackMeta.isLocal(song.videoId) -> Ic.FOLDER
-                                                        SoundCloud.isTrack(song.videoId) -> Ic.CLOUD
-                                                        else -> Ic.CIRCLE_PLAY
-                                                    }
-                                                    PlayerMetaChip(
-                                                        icon = srcIc,
-                                                        iconTint = cs.onSurfaceVariant,
-                                                        label = TrackSource.playerChipLabel(song),
-                                                        onClick = null,
-                                                    )
-                                                }
-                                                Spacer(Modifier.weight(1f))
-                                                playerUi.currentBpm?.let { bpm ->
-                                                    RollingBpmPill(
-                                                        bpmInt = bpm.bpmAt(playerUi.positionMs).roundToInt(),
-                                                        isLocalEstimate = bpm.source.isLocal,
-                                                        onClick = { showBpmModal = true },
-                                                    )
-                                                }
-                                            }
-
-                                            // Wavy / Loudness-Waveform Seekbar + Time Labels
-                                            Column {
-                                                SonivaWavySeekBar(
-                                                    positionMs = playerUi.positionMs,
-                                                    durationMs = playerUi.durationMs,
-                                                    bufferedFraction = playerUi.bufferedFraction,
-                                                    isPlaying = playerUi.isPlaying,
-                                                    waveform = playerUi.currentWaveform,
-                                                    showWaveform = Prefs.seekWaveform,
-                                                    waveformPos = Prefs.seekWaveformPos,
-                                                    onSeekMs = { Player.seekTo(it) },
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                )
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                ) {
-                                                    Text(fmtTimeMs(playerUi.positionMs), fontSize = 11.5.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
-                                                    Text(fmtTimeMs(playerUi.durationMs), fontSize = 11.5.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
-                                                }
-                                            }
-
-                                            // Full Mobile Landscape Transport Row
-                                            PlayerTransportRow(playerUi = playerUi, compact = false)
-                                        }
-                                    }
-                                    1 -> PlayerQueueStage(playerUi = playerUi)
-                                    2 -> SyncedLyricsStage(
-                                        playerUi = playerUi,
-                                        onImportLrc = ::importLrcForCurrent,
-                                    )
-                                    3 -> PlayerRelatedStage(
-                                        song = song,
-                                        relatedBrowseId = playerUi.currentRelatedId,
-                                        currentVideoId = song.videoId,
-                                        onBrowse = onBrowseAndCollapse,
-                                        onToast = onToast,
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.height(10.dp))
-
-                        // Mobile Bottom Tab Strip: [次に再生 | 歌詞 | 関連] (tapping active closes stage)
-                        PlayerBottomTabStrip(
-                            activeStage = stageTab,
-                            onToggleStage = { target -> stageTab = if (stageTab == target) 0 else target },
-                        )
-                    }
+                } else {
+                    PortraitMobilePlayerContent(
+                        song = song,
+                        playerUi = playerUi,
+                        displayPosMs = displayPosMs,
+                        liked = liked,
+                        stageTab = stageTab,
+                        artCorner = baseArtCorner,
+                        solidFeather = solidFeatherStrength,
+                        jacketScale = jacketScale,
+                        showInLayoutArt = showInLayoutArt,
+                        hideOutputChip = activeChipPopup == ChipPopupKind.OUTPUT,
+                        hideBpmChip = activeChipPopup == ChipPopupKind.BPM,
+                        seekFlashText = seekFlashText,
+                        onSeekFlash = { seekFlashText = it },
+                        onScrubChange = { scrubPosMs = it },
+                        onJacketPositioned = { targetJacketRect = it },
+                        onOutputChipPositioned = { outputChipRect = it },
+                        onBpmChipPositioned = { bpmChipRect = it },
+                        onOpenOutputPopup = { activeChipPopup = ChipPopupKind.OUTPUT },
+                        onOpenBpmPopup = { activeChipPopup = ChipPopupKind.BPM },
+                        onOpenEqOrLyricsOpts = { if (stageTab == 2) showLyricsOptsSheet = true else showQuickEqSheet = true },
+                        onOpenMore = { showMoreSheet = true },
+                        onToggleStage = { target -> stageTab = if (stageTab == target) 0 else target },
+                        onCloseStage = { stageTab = 0 },
+                        onImportLrc = ::importLrcForCurrent,
+                        onCollapse = onCollapse,
+                        onBrowseAndCollapse = onBrowseAndCollapse,
+                        snack = snack,
+                    )
                 }
             }
 
-            // Modals inside Full Player
-            if (showBpmModal && playerUi.currentBpm != null) {
-                val b = playerUi.currentBpm!!
-                val liveBpm = b.bpmAt(playerUi.positionMs).roundToInt()
-                val camelot = CamelotKey.toCamelot(b.key)
-                SonivaModalDialog(onDismiss = { showBpmModal = false }, width = 390.dp) {
-                    Text("テンポ・キー情報", style = MaterialTheme.typography.titleMedium, color = cs.onSurfaceVariant)
-                    Spacer(Modifier.height(10.dp))
-                    Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "$liveBpm",
-                            fontSize = 52.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = SonivaFonts.mono,
-                            color = cs.primary,
-                        )
-                        Text("BPM", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant, modifier = Modifier.padding(bottom = 8.dp))
-                    }
-                    b.rangeSummary()?.let { rng ->
-                        Spacer(Modifier.height(6.dp))
-                        Box(
-                            modifier = Modifier.clip(CircleShape).background(cs.secondaryContainer).padding(horizontal = 12.dp, vertical = 4.dp),
-                        ) {
-                            Text("BPM変化: $rng", style = MaterialTheme.typography.labelMedium, color = cs.onSecondaryContainer)
-                        }
-                    }
-                    if (b.key.isNotBlank() || camelot.isNotBlank()) {
-                        Spacer(Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (camelot.isNotBlank()) {
-                                Box(
-                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(cs.primaryContainer).padding(horizontal = 10.dp, vertical = 5.dp),
-                                ) {
-                                    Text(camelot, style = MaterialTheme.typography.labelLarge.copy(fontFamily = SonivaFonts.mono), color = cs.onPrimaryContainer)
-                                }
-                            }
-                            if (b.key.isNotBlank()) {
-                                Text("調 (Key): ${b.key}", style = MaterialTheme.typography.bodyMedium, color = cs.onSurface)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    Text("取得元: ${b.source.label}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                    if (b.source.isLocal) {
-                        Spacer(Modifier.height(4.dp))
-                        Text(BpmSource.LOCAL_CAUTION_NOTE, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFFC145))
-                    }
-                    if (b.source.license.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(b.source.license, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant.copy(alpha = 0.7f))
-                    }
-                    Spacer(Modifier.height(18.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        SonivaPillButton("閉じる", primary = false, tonal = true) { showBpmModal = false }
-                    }
+            // 3) Single Shared Flying Artwork during Bar <-> Full Player morph (p < 0.996f)
+            if (!showInLayoutArt) {
+                val destArt = if (!targetJacketRect.isEmpty) {
+                    targetJacketRect
+                } else {
+                    val side = min(winW * 0.42f, winH * 0.62f)
+                    val cx = if (isPortrait) winW * 0.5f else winW * 0.25f
+                    val cy = if (isPortrait) winH * 0.34f else winH * 0.47f
+                    Rect(cx - side * 0.5f, cy - side * 0.5f, cx + side * 0.5f, cy + side * 0.5f)
+                }
+                val scaledDest = scaleRectAroundCenter(destArt, jacketScale)
+                val flyRect = lerpRect(startArtRect, scaledDest, p)
+                val endCorner = if (isPortrait && stageTab != 0) 10.dp else baseArtCorner
+                val flyCorner = lerp(20.dp, endCorner, p.coerceIn(0f, 1f))
+
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(flyRect.left.roundToInt(), flyRect.top.roundToInt()) }
+                        .size(
+                            width = with(density) { flyRect.width.coerceAtLeast(1f).toDp() },
+                            height = with(density) { flyRect.height.coerceAtLeast(1f).toDp() },
+                        ),
+                ) {
+                    SonivaArtwork(
+                        url = song.thumb,
+                        modifier = Modifier.fillMaxSize(),
+                        cornerRadius = flyCorner,
+                        fetchSizePx = 640,
+                        extractSeed = true,
+                        onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                    )
                 }
             }
 
-            if (showOutputModal) {
-                val outputs = remember { DesktopAudioOutputs.listOutputNames() }
-                SonivaModalDialog(onDismiss = { showOutputModal = false }, width = 420.dp) {
-                    Text("音量と出力デバイス", style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
-                    Spacer(Modifier.height(14.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        SonivaIcon(Ic.SPEAKER, modifier = Modifier.size(20.dp), tint = cs.primary)
-                        Slider(
-                            value = playerUi.masterVolume,
-                            onValueChange = { v -> Player.setMasterVolume(v); playerUi.masterVolume = v },
-                            modifier = Modifier.weight(1f),
-                            colors = SliderDefaults.colors(thumbColor = cs.primary, activeTrackColor = cs.primary),
-                        )
-                        Text("${(playerUi.masterVolume * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = cs.onSurface, modifier = Modifier.width(40.dp))
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Text("再生デバイス", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
-                    Spacer(Modifier.height(8.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val allDevs = listOf<String?>(null) + outputs
-                        allDevs.take(7).forEach { dev ->
-                            val sel = playerUi.outputName == dev
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(if (sel) cs.primaryContainer else cs.surfaceContainer)
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                                    .clickable {
-                                        Player.setPreferredOutputName(dev)
-                                        playerUi.syncFromPlayer()
-                                    }
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(dev ?: "システム既定", style = MaterialTheme.typography.bodyMedium, color = if (sel) cs.onPrimaryContainer else cs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                if (sel) SonivaIcon(Ic.CHECK, modifier = Modifier.size(18.dp), tint = cs.onPrimaryContainer)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        SonivaPillButton("閉じる", primary = true) { showOutputModal = false }
-                    }
-                }
-            }
+            // 4) Mobile ChipMorphPopup Container-Transform Overlay (Output Device & BPM/Key Chips)
+            PlayerChipMorphPopupOverlay(
+                activeKind = activeChipPopup,
+                retainedKind = lastChipPopup,
+                outputAnchorRect = outputChipRect,
+                bpmAnchorRect = bpmChipRect,
+                winW = winW,
+                winH = winH,
+                playerUi = playerUi,
+                displayPosMs = displayPosMs,
+                onDismiss = { activeChipPopup = null },
+                snack = snack,
+            )
 
-            if (showQuickEqModal) {
-                var dseeOn by remember { mutableStateOf(Prefs.dseeEnabled) }
-                var dseeMode by remember { mutableStateOf(Prefs.dseeMode) }
-                var eqOn by remember { mutableStateOf(Prefs.eqEnabled) }
-                var eqPreset by remember { mutableStateOf(Prefs.eqPreset) }
-                SonivaModalDialog(onDismiss = { showQuickEqModal = false }, width = 460.dp) {
-                    Text("サウンドエフェクト", style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
-                    Spacer(Modifier.height(14.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("DSEE 高音質補完", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
-                            Text("圧縮音源の高域と空気感をリアルタイム復元", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                        }
-                        M3Switch(checked = dseeOn, onCheckedChange = {
-                            dseeOn = it; Prefs.dseeEnabled = it; Player.refreshAudioEffects(); DesktopMaterialThemeState.syncFromPrefs()
-                        })
+            // 5) Smooth Mobile Bottom Sheets for Quick Sound Effects, Lyrics Options, and Track More Actions
+            SonivaBottomSheet(
+                visible = showQuickEqSheet,
+                onDismiss = { showQuickEqSheet = false },
+                maxWidth = 480.dp,
+            ) {
+                var dseeOn by remember(showQuickEqSheet) { mutableStateOf(Prefs.dseeEnabled) }
+                var dseeMode by remember(showQuickEqSheet) { mutableStateOf(Prefs.dseeMode) }
+                var eqOn by remember(showQuickEqSheet) { mutableStateOf(Prefs.eqEnabled) }
+                var eqPreset by remember(showQuickEqSheet) { mutableStateOf(Prefs.eqPreset) }
+                Text("サウンドエフェクト", style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
+                Spacer(Modifier.height(14.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("DSEE 高音質補完", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
+                        Text("圧縮音源の高域と空気感をリアルタイム復元", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                     }
-                    if (dseeOn) {
+                    M3Switch(checked = dseeOn, onCheckedChange = {
+                        dseeOn = it; Prefs.dseeEnabled = it
+                        val delayMs = Player.refreshAudioEffectsAndEstimateDelayMs()
+                        DesktopBootstrap.flushPrefs(); DesktopMaterialThemeState.syncFromPrefs()
+                        snack.showEffectApply("DSEE", delayMs)
+                    })
+                }
+                AnimatedVisibility(
+                    visible = dseeOn,
+                    enter = expandVertically(M3.spatialDefault()) + fadeIn(M3.effectsDefault()),
+                    exit = shrinkVertically(M3.spatialFast()) + fadeOut(tween(120)),
+                ) {
+                    Column {
                         Spacer(Modifier.height(10.dp))
                         M3ConnectedGroup(
                             options = listOf("ナチュラル", "クリア", "ダイナミック"),
                             selectedIndex = dseeMode,
-                            onSelect = { m -> dseeMode = m; Prefs.dseeMode = m; Player.refreshAudioEffects() },
+                            onSelect = { m ->
+                                dseeMode = m; Prefs.dseeMode = m
+                                val delayMs = Player.refreshAudioEffectsAndEstimateDelayMs()
+                                DesktopBootstrap.flushPrefs()
+                                snack.showEffectApply("DSEE", delayMs)
+                            },
                         )
                     }
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 14.dp), color = cs.outlineVariant.copy(alpha = 0.35f))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("イコライザー", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
-                            Text(EqPresets.statusSummary(eqOn, eqPreset), style = MaterialTheme.typography.bodySmall, color = cs.primary)
-                        }
-                        M3Switch(checked = eqOn, onCheckedChange = {
-                            eqOn = it; Prefs.eqEnabled = it; Player.refreshAudioEffects(); DesktopMaterialThemeState.syncFromPrefs()
-                        })
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 14.dp), color = cs.outlineVariant.copy(alpha = 0.35f))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("イコライザー", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
+                        Text(EqPresets.statusSummary(eqOn, eqPreset), style = MaterialTheme.typography.bodySmall, color = cs.primary)
                     }
-                    Spacer(Modifier.height(10.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        EqPresets.ALL.take(4).forEach { p ->
-                            val sel = eqPreset == p.id && eqOn
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (sel) cs.primaryContainer else cs.surfaceContainer)
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                                    .clickable {
-                                        eqPreset = p.id; eqOn = true
-                                        Prefs.eqPreset = p.id; Prefs.eqEnabled = true
-                                        Player.refreshAudioEffects(); DesktopMaterialThemeState.syncFromPrefs()
-                                    }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(p.name, style = MaterialTheme.typography.labelMedium, color = if (sel) cs.onPrimaryContainer else cs.onSurface, maxLines = 1)
-                            }
+                    M3Switch(checked = eqOn, onCheckedChange = {
+                        eqOn = it; Prefs.eqEnabled = it
+                        val delayMs = Player.refreshAudioEffectsAndEstimateDelayMs()
+                        DesktopBootstrap.flushPrefs(); DesktopMaterialThemeState.syncFromPrefs()
+                        snack.showEffectApply("イコライザ", delayMs)
+                    })
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    EqPresets.ALL.take(4).forEach { pr ->
+                        val sel = eqPreset == pr.id && eqOn
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (sel) cs.primaryContainer else cs.surfaceContainer)
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .clickable {
+                                    eqPreset = pr.id; eqOn = true
+                                    Prefs.eqPreset = pr.id; Prefs.eqEnabled = true
+                                    val delayMs = Player.refreshAudioEffectsAndEstimateDelayMs()
+                                    DesktopBootstrap.flushPrefs(); DesktopMaterialThemeState.syncFromPrefs()
+                                    snack.showEffectApply("イコライザ", delayMs)
+                                }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(pr.name, style = MaterialTheme.typography.labelMedium, color = if (sel) cs.onPrimaryContainer else cs.onSurface, maxLines = 1)
                         }
                     }
-                    Spacer(Modifier.height(16.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        SonivaPillButton("詳細イコライザー設定", Ic.EQUALIZER, primary = false, tonal = true) {
-                            showQuickEqModal = false
-                            onOpenEqualizerSettings()
-                        }
-                        SonivaPillButton("完了", primary = true) { showQuickEqModal = false }
+                }
+                Spacer(Modifier.height(18.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    SonivaPillButton("詳細イコライザー設定", Ic.EQUALIZER, primary = false, tonal = true) {
+                        showQuickEqSheet = false
+                        onOpenEqualizerSettings()
                     }
+                    SonivaPillButton("完了", primary = true) { showQuickEqSheet = false }
                 }
             }
 
-            if (showLyricsOptsModal) {
-                var centerAlign by remember { mutableStateOf(Prefs.lyricsCenterAlign) }
-                var fontSizeIdx by remember { mutableStateOf(Prefs.lyricsFontSize) }
-                SonivaModalDialog(onDismiss = { showLyricsOptsModal = false }, width = 420.dp) {
-                    Text("歌詞の表示設定", style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
-                    Spacer(Modifier.height(14.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("歌詞を中央揃えにする", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
-                        M3Switch(checked = centerAlign, onCheckedChange = {
-                            centerAlign = it; Prefs.lyricsCenterAlign = it; DesktopBootstrap.flushPrefs(); DesktopMaterialThemeState.syncFromPrefs()
-                        })
+            SonivaBottomSheet(
+                visible = showLyricsOptsSheet,
+                onDismiss = { showLyricsOptsSheet = false },
+                maxWidth = 440.dp,
+            ) {
+                var centerAlign by remember(showLyricsOptsSheet) { mutableStateOf(Prefs.lyricsCenterAlign) }
+                var fontSizeIdx by remember(showLyricsOptsSheet) { mutableStateOf(Prefs.lyricsFontSize) }
+                Text("歌詞の表示設定", style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
+                Spacer(Modifier.height(14.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("歌詞を中央揃えにする", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
+                    M3Switch(checked = centerAlign, onCheckedChange = {
+                        centerAlign = it; Prefs.lyricsCenterAlign = it; DesktopBootstrap.flushPrefs(); DesktopMaterialThemeState.syncFromPrefs()
+                    })
+                }
+                Spacer(Modifier.height(14.dp))
+                Text("文字サイズ", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                M3ConnectedGroup(
+                    options = listOf("小", "標準", "大", "特大"),
+                    selectedIndex = fontSizeIdx,
+                    onSelect = { idx ->
+                        fontSizeIdx = idx; Prefs.lyricsFontSize = idx; DesktopBootstrap.flushPrefs(); DesktopMaterialThemeState.syncFromPrefs()
+                    },
+                )
+                Spacer(Modifier.height(18.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    SonivaPillButton("ローカル .lrc を読込", Ic.LYRICS, primary = false, tonal = true) {
+                        showLyricsOptsSheet = false
+                        importLrcForCurrent()
                     }
-                    Spacer(Modifier.height(14.dp))
-                    Text("文字サイズ", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
-                    Spacer(Modifier.height(8.dp))
-                    M3ConnectedGroup(
-                        options = listOf("小", "標準", "大", "特大"),
-                        selectedIndex = fontSizeIdx,
-                        onSelect = { idx ->
-                            fontSizeIdx = idx; Prefs.lyricsFontSize = idx; DesktopBootstrap.flushPrefs(); DesktopMaterialThemeState.syncFromPrefs()
-                        },
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        SonivaPillButton("ローカル .lrc を読込", Ic.LYRICS, primary = false, tonal = true) {
-                            showLyricsOptsModal = false
-                            importLrcForCurrent()
-                        }
-                        SonivaPillButton("閉じる", primary = true) { showLyricsOptsModal = false }
-                    }
+                    SonivaPillButton("閉じる", primary = true) { showLyricsOptsSheet = false }
                 }
             }
 
-            if (showMoreModal) {
+            SonivaBottomSheet(
+                visible = showMoreSheet,
+                onDismiss = { showMoreSheet = false },
+                maxWidth = 440.dp,
+            ) {
                 val firstArtist = song.artists.firstOrNull()
                 val album = song.album
-                SonivaModalDialog(onDismiss = { showMoreModal = false }, width = 380.dp) {
-                    Text(song.title, style = MaterialTheme.typography.titleMedium, color = cs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(song.artistText, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(14.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (firstArtist != null && !firstArtist.id.isNullOrBlank()) {
-                            PlayerMenuActionRow(Ic.ARTIST, "アーティスト「${firstArtist.name}」を表示") {
-                                showMoreModal = false
-                                onBrowseAndCollapse(BrowseRoute(firstArtist.id!!, null, firstArtist.name, null))
-                            }
-                        }
-                        if (album != null && !album.id.isNullOrBlank()) {
-                            PlayerMenuActionRow(Ic.ALBUM, "アルバム「${album.name}」を表示") {
-                                showMoreModal = false
-                                onBrowseAndCollapse(BrowseRoute(album.id!!, null, album.name, null))
-                            }
-                        }
-                        PlayerMenuActionRow(Ic.LYRICS, "ローカル歌詞 (.lrc) を読み込む") {
-                            showMoreModal = false
-                            importLrcForCurrent()
-                        }
-                        if (LocalLyricsStore.has(song.videoId)) {
-                            PlayerMenuActionRow(Ic.DELETE, "ローカル歌詞を解除して自動取得に戻す") {
-                                LocalLyricsStore.delete(song.videoId)
-                                LyricsProvider.invalidate(song.videoId)
-                                Player.reloadCurrentLyrics()
-                                playerUi.syncFromPlayer()
-                                showMoreModal = false
-                                onToast("ローカル歌詞を削除しました")
-                            }
-                        }
-                        PlayerMenuActionRow(Ic.REFRESH, "歌詞を再取得") {
-                            LyricsProvider.invalidate(song.videoId)
-                            Player.reloadCurrentLyrics()
-                            showMoreModal = false
-                            onToast("歌詞を再取得しています…")
+                Text(song.title, style = MaterialTheme.typography.titleMedium, color = cs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(song.artistText, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(14.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (firstArtist != null && !firstArtist.id.isNullOrBlank()) {
+                        PlayerMenuActionRow(Ic.ARTIST, "アーティスト「${firstArtist.name}」を表示") {
+                            showMoreSheet = false
+                            onBrowseAndCollapse(BrowseRoute(firstArtist.id!!, null, firstArtist.name, null))
                         }
                     }
-                    Spacer(Modifier.height(14.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        SonivaPillButton("閉じる", primary = false, tonal = true) { showMoreModal = false }
+                    if (album != null && !album.id.isNullOrBlank()) {
+                        PlayerMenuActionRow(Ic.ALBUM, "アルバム「${album.name}」を表示") {
+                            showMoreSheet = false
+                            onBrowseAndCollapse(BrowseRoute(album.id!!, null, album.name, null))
+                        }
+                    }
+                    PlayerMenuActionRow(Ic.LYRICS, "ローカル歌詞 (.lrc) を読み込む") {
+                        showMoreSheet = false
+                        importLrcForCurrent()
+                    }
+                    if (LocalLyricsStore.has(song.videoId)) {
+                        PlayerMenuActionRow(Ic.DELETE, "ローカル歌詞を解除して自動取得に戻す") {
+                            LocalLyricsStore.delete(song.videoId)
+                            LyricsProvider.invalidate(song.videoId)
+                            Player.reloadCurrentLyrics()
+                            playerUi.syncFromPlayer()
+                            showMoreSheet = false
+                            snack.show("ローカル歌詞を削除しました")
+                        }
+                    }
+                    PlayerMenuActionRow(Ic.REFRESH, "歌詞を再取得") {
+                        LyricsProvider.invalidate(song.videoId)
+                        Player.reloadCurrentLyrics()
+                        showMoreSheet = false
+                        snack.show("歌詞を再取得しています…")
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    SonivaPillButton("閉じる", primary = false, tonal = true) { showMoreSheet = false }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Landscape Full Player (`width >= height`):
+ *  - Splits the window vertically 50% | 50%:
+ *    - Left 50% ALWAYS displays the 1:1 square jacket filling the available space generously!
+ *    - Right 50% ALWAYS displays controls (and smoothly hosts Queue / Synced Lyrics / Related above compact controls when toggled).
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LandscapeFiftyFiftyPlayerContent(
+    song: Song,
+    playerUi: SonivaPlayerUiState,
+    displayPosMs: Long,
+    liked: Boolean,
+    stageTab: Int,
+    artCorner: Dp,
+    solidFeather: Float,
+    jacketScale: Float,
+    showInLayoutArt: Boolean,
+    hideOutputChip: Boolean,
+    hideBpmChip: Boolean,
+    seekFlashText: String?,
+    onSeekFlash: (String) -> Unit,
+    onScrubChange: (Long?) -> Unit,
+    onJacketPositioned: (Rect) -> Unit,
+    onOutputChipPositioned: (Rect) -> Unit,
+    onBpmChipPositioned: (Rect) -> Unit,
+    onOpenOutputPopup: () -> Unit,
+    onOpenBpmPopup: () -> Unit,
+    onOpenEqOrLyricsOpts: () -> Unit,
+    onOpenMore: () -> Unit,
+    onToggleStage: (Int) -> Unit,
+    onImportLrc: () -> Unit,
+    onCollapse: () -> Unit,
+    onBrowseAndCollapse: (BrowseRoute) -> Unit,
+    snack: SonivaSnackController,
+) {
+    val cs = MaterialTheme.colorScheme
+    Column(modifier = Modifier.fillMaxSize()) {
+        PlayerTopHeaderBar(
+            queueTitle = playerUi.queueTitle,
+            stageTab = stageTab,
+            hasOutputOverride = playerUi.outputName != null,
+            onCollapse = onCollapse,
+            onOpenEqOrLyricsOpts = onOpenEqOrLyricsOpts,
+            onOpenOutput = onOpenOutputPopup,
+            onOpenMore = onOpenMore,
+        )
+
+        Spacer(Modifier.height(6.dp))
+
+        // Exact 50% | 50% vertical split!
+        Row(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // LEFT 50%: Full-size 1:1 Square Jacket filling available half generously!
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(0.5f)
+                    .fillMaxHeight()
+                    .padding(start = 8.dp, end = 22.dp, top = 6.dp, bottom = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                val jacketSide = minOf(maxWidth, maxHeight)
+                Box(
+                    modifier = Modifier
+                        .size(jacketSide)
+                        .onGloballyPositioned { onJacketPositioned(it.boundsInWindow()) }
+                        .graphicsLayer {
+                            scaleX = jacketScale
+                            scaleY = jacketScale
+                            alpha = if (showInLayoutArt) 1f else 0f
+                        }
+                        .pointerInput(song.videoId) {
+                            detectTapGestures(
+                                onDoubleTap = { pos ->
+                                    val stepSec = Prefs.seekStepSec
+                                    val stepMs = stepSec * 1000L
+                                    when {
+                                        pos.x < size.width * 0.35f -> {
+                                            Player.seekTo((Player.position - stepMs).coerceAtLeast(0L))
+                                            onSeekFlash("−${stepSec}秒")
+                                        }
+                                        pos.x > size.width * 0.65f -> {
+                                            Player.seekTo((Player.position + stepMs).coerceAtMost(Player.duration.coerceAtLeast(0L)))
+                                            onSeekFlash("+${stepSec}秒")
+                                        }
+                                    }
+                                },
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SonivaArtwork(
+                        url = song.thumb,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .fourSidedFeatherMask(strength = solidFeather, horizontalSpanFrac = 0.13f, verticalSpanFrac = 0.13f),
+                        cornerRadius = artCorner,
+                        fetchSizePx = 720,
+                        extractSeed = true,
+                        onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                    )
+                    SeekFlashPill(seekFlashText)
+                }
+            }
+
+            // RIGHT 50%: Always displays controls (+ inline Queue/Lyrics/Related stage when stageTab != 0)
+            Column(
+                modifier = Modifier
+                    .weight(0.5f)
+                    .fillMaxHeight()
+                    .padding(start = 18.dp, end = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                val stageOpen = stageTab != 0
+
+                // Inline Stage smoothly expands in upper portion of Right Half when toggled open
+                AnimatedVisibility(
+                    visible = stageOpen,
+                    enter = expandVertically(M3.liquid()) + fadeIn(M3.effectsDefault()),
+                    exit = shrinkVertically(M3.spatialDefault()) + fadeOut(tween(150)),
+                    modifier = Modifier.weight(1f, fill = true).fillMaxWidth(),
+                ) {
+                    Box(modifier = Modifier.fillMaxSize().padding(bottom = 8.dp)) {
+                        PlayerInlineStageContent(
+                            stageTab = stageTab,
+                            song = song,
+                            playerUi = playerUi,
+                            onImportLrc = onImportLrc,
+                            onBrowseAndCollapse = onBrowseAndCollapse,
+                            snack = snack,
+                        )
+                    }
+                }
+
+                // Controls Block (always present on the right half!)
+                Column(
+                    modifier = Modifier
+                        .then(if (!stageOpen) Modifier.weight(1f) else Modifier)
+                        .fillMaxWidth()
+                        .widthIn(max = 560.dp),
+                    verticalArrangement = if (!stageOpen) Arrangement.Center else Arrangement.Bottom,
+                ) {
+                    // Title + Artist + Like/Add/Share
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            SonivaDraggableMarqueeText(
+                                text = song.title,
+                                fontSize = if (stageOpen) 18.sp else 25.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(if (stageOpen) 1.dp else 4.dp))
+                            PlayerSubtitleArtistLine(
+                                song = song,
+                                playerUi = playerUi,
+                                fontSize = if (stageOpen) 13.sp else 15.5.sp,
+                                onBrowseAndCollapse = onBrowseAndCollapse,
+                            )
+                        }
+                        PlayerLikeButton(song = song, liked = liked, playerUi = playerUi, snack = snack, compact = stageOpen)
+                        if (!stageOpen) {
+                            SonivaIconBtn(Ic.PLAYLIST_ADD, size = 40.dp, iconSize = 21.dp, contentColor = cs.onSurfaceVariant) {
+                                Player.addToQueue(song)
+                                snack.show("キューの末尾に追加しました")
+                            }
+                            if (!LocalTrackMeta.isLocal(song.videoId)) {
+                                SonivaIconBtn(Ic.SHARE, size = 40.dp, iconSize = 19.dp, contentColor = cs.onSurfaceVariant) {
+                                    copyTrackUrlToClipboard(song, snack)
+                                }
+                            }
+                        }
+                    }
+
+                    // 3-Chip Row (shown in main state, collapses smoothly when stage is open to give lyrics generous room)
+                    AnimatedVisibility(
+                        visible = !stageOpen,
+                        enter = expandVertically(M3.spatialDefault()) + fadeIn(M3.effectsDefault()),
+                        exit = shrinkVertically(M3.spatialFast()) + fadeOut(tween(120)),
+                    ) {
+                        PlayerThreeChipsRow(
+                            song = song,
+                            playerUi = playerUi,
+                            displayPosMs = displayPosMs,
+                            hideOutputChip = hideOutputChip,
+                            hideBpmChip = hideBpmChip,
+                            onOutputChipPositioned = onOutputChipPositioned,
+                            onBpmChipPositioned = onBpmChipPositioned,
+                            onOpenOutputPopup = onOpenOutputPopup,
+                            onOpenBpmPopup = onOpenBpmPopup,
+                            modifier = Modifier.padding(top = 14.dp, bottom = 6.dp),
+                        )
+                    }
+
+                    Spacer(Modifier.height(if (stageOpen) 4.dp else 8.dp))
+
+                    // Wavy / Waveform Seekbar + Live Scrubbing Timestamps
+                    Column {
+                        SonivaWavySeekBar(
+                            positionMs = playerUi.positionMs,
+                            durationMs = playerUi.durationMs,
+                            bufferedFraction = playerUi.bufferedFraction,
+                            isPlaying = playerUi.isPlaying,
+                            waveform = playerUi.currentWaveform,
+                            showWaveform = Prefs.seekWaveform && !stageOpen,
+                            waveformPos = Prefs.seekWaveformPos,
+                            onSeekMs = { Player.seekTo(it) },
+                            onScrubStateChange = onScrubChange,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(fmtTimeMs(displayPosMs), fontSize = 11.5.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
+                            Text(fmtTimeMs(playerUi.durationMs), fontSize = 11.5.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
+                        }
+                    }
+
+                    Spacer(Modifier.height(if (stageOpen) 6.dp else 14.dp))
+
+                    PlayerTransportRow(
+                        playerUi = playerUi,
+                        playSize = if (stageOpen) 50.dp else 68.dp,
+                        skipSize = if (stageOpen) 40.dp else 50.dp,
+                        edgeSize = if (stageOpen) 34.dp else 40.dp,
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                PlayerBottomTabStrip(
+                    activeStage = stageTab,
+                    onToggleStage = onToggleStage,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Mobile Portrait Full Player (`height > width`):
+ *  - Replicates Mobile `PlayerView.kt` Portrait layout & drawer header morph:
+ *    - When `stageTab == 0`: Top bar -> Large 1:1 28dp Jacket -> Title/Actions -> 3-Chip Row -> WavySeek -> 74/54/42dp Transport -> `[次に再生 | 歌詞 | 関連]`.
+ *    - When `stageTab != 0`: Jacket shrinks & glides to `50dp` top-left header next to Title/Artist + `Ic.DOWN` collapse stage button,
+ *      inline Queue/Lyrics/Related fills the middle, while Seekbar, Transport & Tab Strip remain stationary at the bottom!
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PortraitMobilePlayerContent(
+    song: Song,
+    playerUi: SonivaPlayerUiState,
+    displayPosMs: Long,
+    liked: Boolean,
+    stageTab: Int,
+    artCorner: Dp,
+    solidFeather: Float,
+    jacketScale: Float,
+    showInLayoutArt: Boolean,
+    hideOutputChip: Boolean,
+    hideBpmChip: Boolean,
+    seekFlashText: String?,
+    onSeekFlash: (String) -> Unit,
+    onScrubChange: (Long?) -> Unit,
+    onJacketPositioned: (Rect) -> Unit,
+    onOutputChipPositioned: (Rect) -> Unit,
+    onBpmChipPositioned: (Rect) -> Unit,
+    onOpenOutputPopup: () -> Unit,
+    onOpenBpmPopup: () -> Unit,
+    onOpenEqOrLyricsOpts: () -> Unit,
+    onOpenMore: () -> Unit,
+    onToggleStage: (Int) -> Unit,
+    onCloseStage: () -> Unit,
+    onImportLrc: () -> Unit,
+    onCollapse: () -> Unit,
+    onBrowseAndCollapse: (BrowseRoute) -> Unit,
+    snack: SonivaSnackController,
+) {
+    val cs = MaterialTheme.colorScheme
+    val stageOpen = stageTab != 0
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        // Top Header: swaps smoothly between standard TopBar and Mobile 50dp Mini-Header when stage is open!
+        AnimatedContent(
+            targetState = stageOpen,
+            transitionSpec = {
+                (fadeIn(M3.effectsDefault()) + scaleIn(M3.spatialFast(), initialScale = 0.96f))
+                    .togetherWith(fadeOut(tween(140)))
+            },
+            label = "portraitHeaderMorph",
+        ) { inDrawer ->
+            if (!inDrawer) {
+                PlayerTopHeaderBar(
+                    queueTitle = playerUi.queueTitle,
+                    stageTab = 0,
+                    hasOutputOverride = playerUi.outputName != null,
+                    onCollapse = onCollapse,
+                    onOpenEqOrLyricsOpts = onOpenEqOrLyricsOpts,
+                    onOpenOutput = onOpenOutputPopup,
+                    onOpenMore = onOpenMore,
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(58.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(50.dp)
+                            .onGloballyPositioned { onJacketPositioned(it.boundsInWindow()) }
+                            .graphicsLayer { alpha = if (showInLayoutArt) 1f else 0f }
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(onClick = onCloseStage),
+                    ) {
+                        SonivaArtwork(
+                            url = song.thumb,
+                            modifier = Modifier.fillMaxSize(),
+                            cornerRadius = 10.dp,
+                            fetchSizePx = 220,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        SonivaDraggableMarqueeText(
+                            text = song.title,
+                            fontSize = 17.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = cs.onSurface,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = song.artistText,
+                            fontSize = 13.5.sp,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val eqOrLyrIcon = if (stageTab == 2) Ic.SETTINGS else Ic.EQUALIZER
+                    SonivaIconBtn(eqOrLyrIcon, size = 40.dp, iconSize = 20.dp, contentColor = cs.onSurface, onClick = onOpenEqOrLyricsOpts)
+                    SonivaIconBtn(Ic.DOWN, size = 40.dp, iconSize = 24.dp, contentColor = cs.onSurface, onClick = onCloseStage)
+                }
+            }
+        }
+
+        // Upper / Middle Workspace: Large 1:1 Portrait Jacket OR Inline Stage
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (!stageOpen) {
+                val side = minOf(maxWidth - 16.dp, maxHeight)
+                Box(
+                    modifier = Modifier
+                        .size(side.coerceAtLeast(140.dp))
+                        .onGloballyPositioned { onJacketPositioned(it.boundsInWindow()) }
+                        .graphicsLayer {
+                            scaleX = jacketScale
+                            scaleY = jacketScale
+                            alpha = if (showInLayoutArt) 1f else 0f
+                        }
+                        .pointerInput(song.videoId) {
+                            detectTapGestures(
+                                onDoubleTap = { pos ->
+                                    val stepSec = Prefs.seekStepSec
+                                    val stepMs = stepSec * 1000L
+                                    when {
+                                        pos.x < size.width * 0.35f -> {
+                                            Player.seekTo((Player.position - stepMs).coerceAtLeast(0L))
+                                            onSeekFlash("−${stepSec}秒")
+                                        }
+                                        pos.x > size.width * 0.65f -> {
+                                            Player.seekTo((Player.position + stepMs).coerceAtMost(Player.duration.coerceAtLeast(0L)))
+                                            onSeekFlash("+${stepSec}秒")
+                                        }
+                                    }
+                                },
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SonivaArtwork(
+                        url = song.thumb,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .fourSidedFeatherMask(strength = solidFeather, horizontalSpanFrac = 0.12f, verticalSpanFrac = 0.15f),
+                        cornerRadius = artCorner,
+                        fetchSizePx = 680,
+                        extractSeed = true,
+                        onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                    )
+                    SeekFlashPill(seekFlashText)
+                }
+            } else {
+                PlayerInlineStageContent(
+                    stageTab = stageTab,
+                    song = song,
+                    playerUi = playerUi,
+                    onImportLrc = onImportLrc,
+                    onBrowseAndCollapse = onBrowseAndCollapse,
+                    snack = snack,
+                )
+            }
+        }
+
+        // Middle Title + Actions + 3-Chip Row (fades/collapses smoothly when Portrait stage opens)
+        AnimatedVisibility(
+            visible = !stageOpen,
+            enter = expandVertically(M3.liquid()) + fadeIn(M3.effectsDefault()),
+            exit = shrinkVertically(M3.spatialDefault()) + fadeOut(tween(130)),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        SonivaDraggableMarqueeText(
+                            text = song.title,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = cs.onSurface,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        PlayerSubtitleArtistLine(
+                            song = song,
+                            playerUi = playerUi,
+                            fontSize = 16.sp,
+                            onBrowseAndCollapse = onBrowseAndCollapse,
+                        )
+                    }
+                    PlayerLikeButton(song = song, liked = liked, playerUi = playerUi, snack = snack, compact = false)
+                    SonivaIconBtn(Ic.PLAYLIST_ADD, size = 40.dp, iconSize = 21.dp, contentColor = cs.onSurfaceVariant) {
+                        Player.addToQueue(song)
+                        snack.show("キューの末尾に追加しました")
+                    }
+                    if (!LocalTrackMeta.isLocal(song.videoId)) {
+                        SonivaIconBtn(Ic.SHARE, size = 40.dp, iconSize = 19.dp, contentColor = cs.onSurfaceVariant) {
+                            copyTrackUrlToClipboard(song, snack)
+                        }
+                    }
+                }
+
+                PlayerThreeChipsRow(
+                    song = song,
+                    playerUi = playerUi,
+                    displayPosMs = displayPosMs,
+                    hideOutputChip = hideOutputChip,
+                    hideBpmChip = hideBpmChip,
+                    onOutputChipPositioned = onOutputChipPositioned,
+                    onBpmChipPositioned = onBpmChipPositioned,
+                    onOpenOutputPopup = onOpenOutputPopup,
+                    onOpenBpmPopup = onOpenBpmPopup,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        // Stationary Bottom Seekbar + Timestamps + Mobile Portrait 74/54/42dp Transport + Tab Strip!
+        Column(
+            modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            SonivaWavySeekBar(
+                positionMs = playerUi.positionMs,
+                durationMs = playerUi.durationMs,
+                bufferedFraction = playerUi.bufferedFraction,
+                isPlaying = playerUi.isPlaying,
+                waveform = playerUi.currentWaveform,
+                showWaveform = Prefs.seekWaveform && !stageOpen,
+                waveformPos = Prefs.seekWaveformPos,
+                onSeekMs = { Player.seekTo(it) },
+                onScrubStateChange = onScrubChange,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(fmtTimeMs(displayPosMs), fontSize = 11.5.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
+                Text(fmtTimeMs(playerUi.durationMs), fontSize = 11.5.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            PlayerTransportRow(
+                playerUi = playerUi,
+                playSize = if (stageOpen) 58.dp else 74.dp,
+                skipSize = if (stageOpen) 46.dp else 54.dp,
+                edgeSize = 42.dp,
+            )
+
+            Spacer(Modifier.height(12.dp))
+
+            PlayerBottomTabStrip(
+                activeStage = stageTab,
+                onToggleStage = onToggleStage,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayerTopHeaderBar(
+    queueTitle: String,
+    stageTab: Int,
+    hasOutputOverride: Boolean,
+    onCollapse: () -> Unit,
+    onOpenEqOrLyricsOpts: () -> Unit,
+    onOpenOutput: () -> Unit,
+    onOpenMore: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Box(modifier = Modifier.fillMaxWidth().height(44.dp)) {
+        SonivaIconBtn(
+            iconPath = Ic.DOWN,
+            size = 42.dp,
+            iconSize = 26.dp,
+            contentColor = cs.onSurface,
+            modifier = Modifier.align(Alignment.CenterStart),
+            onClick = onCollapse,
+        )
+
+        Column(
+            modifier = Modifier.align(Alignment.Center).widthIn(max = 420.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = "再生中",
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.onSurface.copy(alpha = 0.76f),
+            )
+            if (queueTitle.isNotBlank()) {
+                Text(
+                    text = queueTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.align(Alignment.CenterEnd),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val eqOrLyrIcon = if (stageTab == 2) Ic.SETTINGS else Ic.EQUALIZER
+            SonivaIconBtn(
+                iconPath = eqOrLyrIcon,
+                size = 40.dp,
+                iconSize = 21.dp,
+                contentColor = if (stageTab != 2 && (Prefs.dseeEnabled || Prefs.eqEnabled)) cs.primary else cs.onSurface,
+                onClick = onOpenEqOrLyricsOpts,
+            )
+            SonivaIconBtn(
+                iconPath = if (hasOutputOverride) Ic.HEADPHONES else Ic.SPEAKER,
+                size = 40.dp,
+                iconSize = 20.dp,
+                contentColor = cs.onSurface,
+                onClick = onOpenOutput,
+            )
+            SonivaIconBtn(
+                iconPath = Ic.MORE,
+                size = 40.dp,
+                iconSize = 21.dp,
+                contentColor = cs.onSurface,
+                onClick = onOpenMore,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayerSubtitleArtistLine(
+    song: Song,
+    playerUi: SonivaPlayerUiState,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    onBrowseAndCollapse: (BrowseRoute) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val firstArtistId = song.artists.firstOrNull()?.id
+    val subTxt = when {
+        playerUi.state == PState.ERROR -> playerUi.errorMsg ?: "再生エラー"
+        playerUi.state == PState.LOADING -> "読み込み中…"
+        else -> song.artistText
+    }
+    Text(
+        text = subTxt,
+        fontSize = fontSize,
+        color = if (playerUi.state == PState.ERROR) cs.error else cs.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = if (!firstArtistId.isNullOrBlank()) {
+            Modifier
+                .pointerHoverIcon(PointerIcon.Hand)
+                .clickable { onBrowseAndCollapse(BrowseRoute(firstArtistId, null, song.artists.first().name, null)) }
+        } else Modifier,
+    )
+}
+
+@Composable
+private fun PlayerThreeChipsRow(
+    song: Song,
+    playerUi: SonivaPlayerUiState,
+    displayPosMs: Long,
+    hideOutputChip: Boolean,
+    hideBpmChip: Boolean,
+    onOutputChipPositioned: (Rect) -> Unit,
+    onBpmChipPositioned: (Rect) -> Unit,
+    onOpenOutputPopup: () -> Unit,
+    onOpenBpmPopup: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        PlayerMetaChip(
+            icon = if (playerUi.outputName != null) Ic.HEADPHONES else Ic.SPEAKER,
+            iconTint = cs.primary,
+            label = (playerUi.outputName ?: "システム出力").take(20),
+            modifier = Modifier
+                .onGloballyPositioned { onOutputChipPositioned(it.boundsInWindow()) }
+                .alpha(if (hideOutputChip) 0f else 1f),
+            onClick = onOpenOutputPopup,
+        )
+        if (ServicePolicy.shouldShowSourceChip()) {
+            val srcIc = when {
+                LocalTrackMeta.isLocal(song.videoId) -> Ic.FOLDER
+                SoundCloud.isTrack(song.videoId) -> Ic.CLOUD
+                else -> Ic.CIRCLE_PLAY
+            }
+            PlayerMetaChip(
+                icon = srcIc,
+                iconTint = cs.onSurfaceVariant,
+                label = TrackSource.playerChipLabel(song),
+                onClick = null,
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        playerUi.currentBpm?.let { bpm ->
+            RollingBpmPill(
+                bpmInt = bpm.bpmAt(displayPosMs).roundToInt(),
+                isLocalEstimate = bpm.source.isLocal,
+                modifier = Modifier
+                    .onGloballyPositioned { onBpmChipPositioned(it.boundsInWindow()) }
+                    .alpha(if (hideBpmChip) 0f else 1f),
+                onClick = onOpenBpmPopup,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SeekFlashPill(text: String?) {
+    AnimatedVisibility(
+        visible = text != null,
+        enter = fadeIn(tween(110)) + scaleIn(M3.spatialFast(), initialScale = 0.85f),
+        exit = fadeOut(tween(170)),
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.68f))
+                .padding(horizontal = 18.dp, vertical = 9.dp),
+        ) {
+            Text(text.orEmpty(), style = MaterialTheme.typography.titleMedium, color = Color.White)
+        }
+    }
+}
+
+@Composable
+private fun PlayerInlineStageContent(
+    stageTab: Int,
+    song: Song,
+    playerUi: SonivaPlayerUiState,
+    onImportLrc: () -> Unit,
+    onBrowseAndCollapse: (BrowseRoute) -> Unit,
+    snack: SonivaSnackController,
+) {
+    AnimatedContent(
+        targetState = stageTab,
+        transitionSpec = {
+            (fadeIn(M3.effectsDefault()) + scaleIn(M3.liquid(), initialScale = 0.96f))
+                .togetherWith(fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.97f))
+        },
+        label = "playerInlineStage",
+    ) { mode ->
+        when (mode) {
+            1 -> PlayerQueueStage(playerUi = playerUi)
+            2 -> SyncedLyricsStage(playerUi = playerUi, onImportLrc = onImportLrc)
+            3 -> PlayerRelatedStage(
+                song = song,
+                relatedBrowseId = playerUi.currentRelatedId,
+                currentVideoId = song.videoId,
+                onBrowse = onBrowseAndCollapse,
+                snack = snack,
+            )
+            else -> Box(Modifier.fillMaxSize())
+        }
+    }
+}
+
+/**
+ * Exact Mobile `ChipMorphPopup` Container-Transform Animation & UI (`PlayerView.kt:5475-6503`):
+ *  - Opens with `M3.liquid()` (`stiffness=140, damping=0.88`) and closes with critically-damped `spring(1f, 250f)`.
+ *  - Interpolates `curRect = lerp(anchorChipRect, targetCardRect, morphP)` and corner radius `14.dp -> 28.dp`,
+ *    crossfades chip glass fill into opaque popup card surface, and flies the leading icon into the popup header!
+ */
+@Composable
+private fun PlayerChipMorphPopupOverlay(
+    activeKind: ChipPopupKind?,
+    retainedKind: ChipPopupKind,
+    outputAnchorRect: Rect,
+    bpmAnchorRect: Rect,
+    winW: Float,
+    winH: Float,
+    playerUi: SonivaPlayerUiState,
+    displayPosMs: Long,
+    onDismiss: () -> Unit,
+    snack: SonivaSnackController,
+) {
+    val isOpen = activeKind != null
+    DesktopModalDepthState.TrackOpen(isOpen)
+    val morphP by animateFloatAsState(
+        targetValue = if (isOpen) 1f else 0f,
+        animationSpec = if (isOpen) M3.liquid() else spring(dampingRatio = 1f, stiffness = 250f),
+        label = "chipMorphP",
+    )
+    if (!isOpen && morphP <= 0.002f) return
+
+    val kind = activeKind ?: retainedKind
+    if (kind == ChipPopupKind.BPM && playerUi.currentBpm == null) return
+
+    val cs = MaterialTheme.colorScheme
+    val plSch = DesktopMaterialThemeState.currentPlayerScheme()
+    val density = LocalDensity.current
+    val tc = morphP.coerceIn(0f, 1f)
+
+    val anchor = when (kind) {
+        ChipPopupKind.OUTPUT -> if (!outputAnchorRect.isEmpty) outputAnchorRect else Rect(winW * 0.55f, winH * 0.45f, winW * 0.55f + 120f, winH * 0.45f + 32f)
+        ChipPopupKind.BPM -> if (!bpmAnchorRect.isEmpty) bpmAnchorRect else Rect(winW * 0.80f, winH * 0.45f, winW * 0.80f + 98f, winH * 0.45f + 32f)
+    }
+
+    val outputs = remember(isOpen, kind) {
+        if (kind == ChipPopupKind.OUTPUT) DesktopAudioOutputs.listOutputNames() else emptyList()
+    }
+    val devCount = (outputs.size + 1).coerceAtMost(7)
+
+    val targetW = with(density) { (if (kind == ChipPopupKind.OUTPUT) 368.dp else 326.dp).toPx() }.coerceAtMost(winW - 32f)
+    val targetH = with(density) {
+        if (kind == ChipPopupKind.OUTPUT) (176 + devCount * 46).dp.toPx()
+        else {
+            val b = playerUi.currentBpm
+            val extra = (if (b?.rangeSummary() != null) 34 else 0) +
+                (if (!b?.key.isNullOrBlank()) 40 else 0) +
+                (if (b?.source?.isLocal == true) 58 else 0)
+            (218 + extra).dp.toPx()
+        }
+    }.coerceAtMost(winH - 110f)
+
+    val targetRect = Rect(
+        left = (winW - targetW) * 0.5f,
+        top = ((winH - 64f - targetH) * 0.5f).coerceAtLeast(52f),
+        right = (winW + targetW) * 0.5f,
+        bottom = ((winH - 64f - targetH) * 0.5f).coerceAtLeast(52f) + targetH,
+    )
+
+    val curRect = lerpRect(anchor, targetRect, morphP)
+    val curCorner = lerp(14.dp, M3.XL, tc)
+    val chipFill = cs.onSurface.copy(alpha = 0.14f)
+    val cardFill = Color(ColorMath.blend(plSch.surfaceContainerHigh, plSch.primaryContainer, 0.22f))
+    val curBg = lerp(chipFill, cardFill, tc)
+    val detailAlpha = ((tc - 0.30f) / 0.70f).coerceIn(0f, 1f)
+    val chipTextAlpha = (1f - tc * 2.8f).coerceIn(0f, 1f)
+
+    // Exterior scrim (click outside dismisses)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.56f * tc))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { if (isOpen) onDismiss() },
+            ),
+    ) {
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(curRect.left.roundToInt(), curRect.top.roundToInt()) }
+                .size(
+                    width = with(density) { curRect.width.coerceAtLeast(1f).toDp() },
+                    height = with(density) { curRect.height.coerceAtLeast(1f).toDp() },
+                )
+                .shadow((18f * tc).dp, RoundedCornerShape(curCorner), ambientColor = Color.Black.copy(alpha = 0.35f * tc))
+                .clip(RoundedCornerShape(curCorner))
+                .background(curBg)
+                .border(1.dp, cs.outlineVariant.copy(alpha = 0.18f + 0.24f * tc), RoundedCornerShape(curCorner))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+        ) {
+            // Early chip-text ghost for the first 35% of expansion
+            if (chipTextAlpha > 0.01f) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = chipTextAlpha }
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val ic = when (kind) {
+                        ChipPopupKind.OUTPUT -> if (playerUi.outputName != null) Ic.HEADPHONES else Ic.SPEAKER
+                        ChipPopupKind.BPM -> if (playerUi.currentBpm?.source?.isLocal == true) Ic.WARNING else Ic.DOUBLE_NOTE
+                    }
+                    val icTint = if (kind == ChipPopupKind.BPM && playerUi.currentBpm?.source?.isLocal == true) Color(0xFFFFC145) else cs.primary
+                    SonivaIcon(ic, modifier = Modifier.size(14.dp), tint = icTint)
+                    val lbl = when (kind) {
+                        ChipPopupKind.OUTPUT -> (playerUi.outputName ?: "システム出力").take(20)
+                        ChipPopupKind.BPM -> "${playerUi.currentBpm?.bpmAt(displayPosMs)?.roundToInt() ?: 0} BPM"
+                    }
+                    Text(lbl, style = MaterialTheme.typography.labelMedium, color = cs.onSurface, maxLines = 1)
+                }
+            }
+
+            // Expanded Mobile Popup Content
+            if (detailAlpha > 0.01f) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = detailAlpha }
+                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    when (kind) {
+                        ChipPopupKind.OUTPUT -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Box(
+                                            modifier = Modifier.size(34.dp).clip(CircleShape).background(cs.primaryContainer),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            SonivaIcon(
+                                                if (playerUi.outputName != null) Ic.HEADPHONES else Ic.SPEAKER,
+                                                modifier = Modifier.size(18.dp),
+                                                tint = cs.onPrimaryContainer,
+                                            )
+                                        }
+                                        Text("出力機器を選択", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = cs.onSurface)
+                                    }
+                                    SonivaIconBtn(Ic.CLOSE, size = 32.dp, iconSize = 16.dp, onClick = onDismiss)
+                                }
+
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    SonivaIcon(Ic.SPEAKER, modifier = Modifier.size(18.dp), tint = cs.primary)
+                                    Slider(
+                                        value = playerUi.masterVolume,
+                                        onValueChange = { v -> Player.setMasterVolume(v); playerUi.masterVolume = v },
+                                        modifier = Modifier.weight(1f).height(30.dp),
+                                        colors = SliderDefaults.colors(thumbColor = cs.primary, activeTrackColor = cs.primary),
+                                    )
+                                    Text(
+                                        "${(playerUi.masterVolume * 100).roundToInt()}%",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = SonivaFonts.mono),
+                                        color = cs.onSurface,
+                                        modifier = Modifier.width(38.dp),
+                                    )
+                                }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    (listOf<String?>(null) + outputs).take(7).forEach { dev ->
+                                        val sel = playerUi.outputName == dev
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(42.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(if (sel) cs.primaryContainer else cs.surfaceContainer.copy(alpha = 0.72f))
+                                                .pointerHoverIcon(PointerIcon.Hand)
+                                                .clickable {
+                                                    Player.setPreferredOutputName(dev)
+                                                    playerUi.syncFromPlayer()
+                                                }
+                                                .padding(horizontal = 12.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.weight(1f),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                SonivaIcon(
+                                                    if (dev != null) Ic.HEADPHONES else Ic.SPEAKER,
+                                                    modifier = Modifier.size(17.dp),
+                                                    tint = if (sel) cs.onPrimaryContainer else cs.onSurfaceVariant,
+                                                )
+                                                Text(
+                                                    text = dev ?: "システム出力（既定）",
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal),
+                                                    color = if (sel) cs.onPrimaryContainer else cs.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            if (sel) SonivaIcon(Ic.CHECK, modifier = Modifier.size(18.dp), tint = cs.onPrimaryContainer)
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                SonivaPillButton("OS サウンド設定", Ic.SETTINGS, primary = false, tonal = true) {
+                                    try {
+                                        val os = System.getProperty("os.name", "").lowercase()
+                                        if ("win" in os) Desktop.getDesktop().browse(URI("ms-settings:sound"))
+                                    } catch (_: Throwable) {
+                                        snack.show("システム設定を開けませんでした")
+                                    }
+                                }
+                                SonivaPillButton("閉じる", primary = true, onClick = onDismiss)
+                            }
+                        }
+
+                        ChipPopupKind.BPM -> {
+                            val b = playerUi.currentBpm ?: return@Column
+                            val liveBpm = b.bpmAt(displayPosMs).roundToInt()
+                            val camelot = CamelotKey.toCamelot(b.key)
+                            val amber = Color(0xFFFFC145)
+
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        SonivaIcon(
+                                            if (b.source.isLocal) Ic.WARNING else Ic.DOUBLE_NOTE,
+                                            modifier = Modifier.size(18.dp),
+                                            tint = if (b.source.isLocal) amber else cs.primary,
+                                        )
+                                        Text("テンポ・キー解析", style = MaterialTheme.typography.titleSmall, color = cs.onSurfaceVariant)
+                                    }
+                                    SonivaIconBtn(Ic.CLOSE, size = 30.dp, iconSize = 15.dp, onClick = onDismiss)
+                                }
+
+                                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = "$liveBpm",
+                                        fontSize = 54.sp,
+                                        lineHeight = 56.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = SonivaFonts.mono,
+                                        color = if (b.source.isLocal) amber else cs.onSurface,
+                                    )
+                                    Text(
+                                        text = "BPM",
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = cs.primary,
+                                        modifier = Modifier.padding(bottom = 8.dp),
+                                    )
+                                }
+
+                                b.rangeSummary()?.let { rng ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(cs.secondaryContainer)
+                                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                                    ) {
+                                        Text("BPM変化: $rng（リアルタイム追従）", style = MaterialTheme.typography.labelMedium, color = cs.onSecondaryContainer)
+                                    }
+                                }
+
+                                if (b.key.isNotBlank() || camelot.isNotBlank()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        if (camelot.isNotBlank()) {
+                                            val badgeCol = Color(CamelotKey.badgeColor(camelot))
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(badgeCol)
+                                                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                                            ) {
+                                                Text(
+                                                    camelot,
+                                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = SonivaFonts.mono, fontWeight = FontWeight.Bold),
+                                                    color = Color(0xFF141218),
+                                                )
+                                            }
+                                        }
+                                        if (b.key.isNotBlank()) {
+                                            Text("キー: ${b.key}", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
+                                        }
+                                    }
+                                }
+
+                                Text("ソース: ${b.source.label}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+
+                                if (b.source.isLocal) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(amber.copy(alpha = 0.14f))
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    ) {
+                                        Text(BpmSource.LOCAL_CAUTION_NOTE, style = MaterialTheme.typography.bodySmall, color = amber)
+                                    }
+                                }
+                                if (b.source.license.isNotBlank()) {
+                                    Text(b.source.license, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant.copy(alpha = 0.72f))
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+private fun copyTrackUrlToClipboard(song: Song, snack: SonivaSnackController) {
+    val url = if (SoundCloud.isTrack(song.videoId)) {
+        song.extra.ifBlank { "https://soundcloud.com" }
+    } else "https://music.youtube.com/watch?v=${song.videoId}"
+    try {
+        Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(url), null)
+    } catch (_: Throwable) { }
+    snack.show("曲のリンクをコピーしました")
+}
+
+private fun lerpRect(a: Rect, b: Rect, t: Float): Rect = Rect(
+    left = a.left + (b.left - a.left) * t,
+    top = a.top + (b.top - a.top) * t,
+    right = a.right + (b.right - a.right) * t,
+    bottom = a.bottom + (b.bottom - a.bottom) * t,
+)
+
+private fun scaleRectAroundCenter(r: Rect, scale: Float): Rect {
+    val hw = r.width * 0.5f * scale
+    val hh = r.height * 0.5f * scale
+    val cx = r.center.x
+    val cy = r.center.y
+    return Rect(cx - hw, cy - hh, cx + hw, cy + hh)
 }
 
 @Composable
@@ -890,14 +1805,14 @@ private fun PlayerLikeButton(
     song: Song,
     liked: Boolean,
     playerUi: SonivaPlayerUiState,
-    onToast: (String) -> Unit,
+    snack: SonivaSnackController,
     compact: Boolean,
 ) {
     if (LocalTrackMeta.isLocal(song.videoId)) return
     val cs = MaterialTheme.colorScheme
     SonivaIconBtn(
         iconPath = if (liked) Ic.FAV else Ic.FAV_O,
-        size = if (compact) 34.dp else 38.dp,
+        size = if (compact) 34.dp else 40.dp,
         iconSize = if (compact) 19.dp else 22.dp,
         contentColor = if (liked) cs.primary else cs.onSurfaceVariant,
     ) {
@@ -908,9 +1823,9 @@ private fun PlayerLikeButton(
             if (r.isSuccess) {
                 if (!liked) Player.likedIds.add(song.videoId) else Player.likedIds.remove(song.videoId)
                 playerUi.syncFromPlayer()
-                onToast(if (!liked) "高く評価しました" else "評価を解除しました")
+                snack.show(if (!liked) "高く評価しました" else "高評価を取り消しました")
             } else {
-                onToast("ログインが必要です")
+                snack.show("ログインが必要です")
             }
         }
     }
@@ -921,15 +1836,29 @@ private fun PlayerMetaChip(
     icon: String,
     iconTint: Color,
     label: String,
+    modifier: Modifier = Modifier,
     onClick: (() -> Unit)?,
 ) {
     val cs = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.94f else 1f, M3.spatialFast(), label = "metaChSc")
+
     Row(
-        modifier = Modifier
+        modifier = modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .height(28.dp)
             .clip(CircleShape)
             .background(cs.onSurface.copy(alpha = 0.11f))
-            .then(if (onClick != null) Modifier.pointerHoverIcon(PointerIcon.Hand).clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 11.dp, vertical = 5.dp),
+            .then(
+                if (onClick != null) {
+                    Modifier
+                        .hoverable(interaction)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                } else Modifier,
+            )
+            .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -938,14 +1867,14 @@ private fun PlayerMetaChip(
     }
 }
 
-/** Mobile Material Landscape Transport Row: Shuffle (edge) | Prev (tonal circle) | Play (filled circle) | Next (tonal circle) | Repeat (edge). */
 @Composable
-private fun PlayerTransportRow(playerUi: SonivaPlayerUiState, compact: Boolean) {
+private fun PlayerTransportRow(
+    playerUi: SonivaPlayerUiState,
+    playSize: Dp,
+    skipSize: Dp,
+    edgeSize: Dp,
+) {
     val cs = MaterialTheme.colorScheme
-    val playSize = if (compact) 46.dp else 62.dp
-    val skipSize = if (compact) 36.dp else 46.dp
-    val edgeSize = if (compact) 32.dp else 38.dp
-
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -954,19 +1883,19 @@ private fun PlayerTransportRow(playerUi: SonivaPlayerUiState, compact: Boolean) 
         SonivaIconBtn(
             iconPath = Ic.SHUFFLE,
             size = edgeSize,
-            iconSize = if (compact) 17.dp else 20.dp,
+            iconSize = 20.dp,
             containerColor = if (playerUi.shuffle) cs.primary.copy(alpha = 0.18f) else Color.Transparent,
             contentColor = if (playerUi.shuffle) cs.primary else cs.onSurfaceVariant,
         ) { Player.toggleShuffle() }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             SonivaIconBtn(
                 iconPath = Ic.PREV,
                 size = skipSize,
-                iconSize = if (compact) 19.dp else 24.dp,
+                iconSize = (skipSize.value * 0.48f).dp,
                 containerColor = cs.secondaryContainer,
                 contentColor = cs.onSecondaryContainer,
             ) { Player.previous() }
@@ -974,7 +1903,7 @@ private fun PlayerTransportRow(playerUi: SonivaPlayerUiState, compact: Boolean) 
             SonivaIconBtn(
                 iconPath = if (playerUi.isPlaying) Ic.PAUSE else Ic.PLAY,
                 size = playSize,
-                iconSize = if (compact) 23.dp else 31.dp,
+                iconSize = (playSize.value * 0.46f).dp,
                 containerColor = cs.primary,
                 contentColor = cs.onPrimary,
             ) { Player.toggle() }
@@ -982,7 +1911,7 @@ private fun PlayerTransportRow(playerUi: SonivaPlayerUiState, compact: Boolean) 
             SonivaIconBtn(
                 iconPath = Ic.NEXT,
                 size = skipSize,
-                iconSize = if (compact) 19.dp else 24.dp,
+                iconSize = (skipSize.value * 0.48f).dp,
                 containerColor = cs.secondaryContainer,
                 contentColor = cs.onSecondaryContainer,
             ) { Player.next() }
@@ -991,14 +1920,14 @@ private fun PlayerTransportRow(playerUi: SonivaPlayerUiState, compact: Boolean) 
         SonivaIconBtn(
             iconPath = if (playerUi.repeat == Repeat.ONE) Ic.REPEAT_ONE else Ic.REPEAT,
             size = edgeSize,
-            iconSize = if (compact) 17.dp else 20.dp,
+            iconSize = 20.dp,
             containerColor = if (playerUi.repeat != Repeat.OFF) cs.primary.copy(alpha = 0.18f) else Color.Transparent,
             contentColor = if (playerUi.repeat != Repeat.OFF) cs.primary else cs.onSurfaceVariant,
         ) { Player.cycleRepeat() }
     }
 }
 
-/** Mobile Player Bottom Tab Strip: [次に再生 | 歌詞 | 関連] with stretchy primaryContainer sliding pill. */
+/** Mobile Player Bottom Tab Strip: [次に再生 | 歌詞 | 関連] with caterpillar dual-spring sliding pill. */
 @Composable
 private fun PlayerBottomTabStrip(
     activeStage: Int,
@@ -1012,27 +1941,34 @@ private fun PlayerBottomTabStrip(
             Triple(3, "関連", Ic.EXPLORE),
         )
     }
-    val slotW = 114.dp
+    val slotW = 110.dp
     val pad = 4.dp
     val selIdx = items.indexOfFirst { it.first == activeStage }
-    val targetX = if (selIdx >= 0) pad + slotW * selIdx else pad
-    val animX by animateDpAsState(targetX, M3.spatialFast(), label = "plTabX")
+    var prevIdx by remember { mutableStateOf(selIdx.coerceAtLeast(0)) }
+    val movingRight = selIdx >= prevIdx
+    if (selIdx >= 0 && selIdx != prevIdx) prevIdx = selIdx
+
+    val targetLeft = if (selIdx >= 0) pad + slotW * selIdx else pad + slotW * prevIdx
+    val targetRight = targetLeft + slotW
+    val animLeft by animateDpAsState(targetLeft, if (movingRight) M3.liquidSoft() else M3.spatialFast(), label = "plTabL")
+    val animRight by animateDpAsState(targetRight, if (movingRight) M3.spatialFast() else M3.liquidSoft(), label = "plTabR")
     val indAlpha by animateFloatAsState(if (selIdx >= 0) 1f else 0f, M3.effectsDefault(), label = "plTabA")
 
     Box(
         modifier = Modifier
             .width(slotW * items.size + pad * 2)
-            .height(44.dp)
+            .height(42.dp)
             .clip(CircleShape)
             .background(Color.White.copy(alpha = if (activeStage != 0) 0.10f else 0.14f)),
     ) {
         if (indAlpha > 0.01f) {
+            val pillW = (animRight - animLeft).coerceAtLeast(24.dp)
             Box(
                 modifier = Modifier
-                    .offset(x = animX)
+                    .offset(x = animLeft)
                     .align(Alignment.CenterStart)
-                    .width(slotW)
-                    .height(36.dp)
+                    .width(pillW)
+                    .height(34.dp)
                     .graphicsLayer { alpha = indAlpha }
                     .clip(CircleShape)
                     .background(cs.primaryContainer),
@@ -1052,7 +1988,7 @@ private fun PlayerBottomTabStrip(
                 Row(
                     modifier = Modifier
                         .width(slotW)
-                        .height(36.dp)
+                        .height(34.dp)
                         .clip(CircleShape)
                         .pointerHoverIcon(PointerIcon.Hand)
                         .clickable(
@@ -1062,11 +1998,11 @@ private fun PlayerBottomTabStrip(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SonivaIcon(icon, modifier = Modifier.size(17.dp), tint = fg)
+                    SonivaIcon(icon, modifier = Modifier.size(16.5.dp), tint = fg)
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = label,
-                        fontSize = 13.sp,
+                        fontSize = 12.5.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = fg,
                     )
@@ -1089,7 +2025,9 @@ private fun PlayerQueueStage(playerUi: SonivaPlayerUiState) {
 
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .lazyListVerticalFadeMask(state = listState, topFade = 24.dp, bottomFade = 36.dp),
         contentPadding = PaddingValues(vertical = 8.dp, horizontal = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -1146,10 +2084,9 @@ private fun PlayerQueueStage(playerUi: SonivaPlayerUiState) {
 }
 
 /**
- * Inline Synced Lyrics Stage matching Mobile LyricsStyleMath:
- *  - Active line kept centered at 50% of the stage height
- *  - Active scale 1.0 white; past 0.26 alpha / future 0.44 alpha at scale 0.85
- *  - Respects Prefs.lyricsCenterAlign, Prefs.lyricsFontSize (0.84 / 1.0 / 1.16 / 1.32x), and Subeana GenZenGothicKai!
+ * Inline Synced Lyrics Stage with significantly enlarged typography:
+ *  - Synced sizes: 小=26.sp, 標準(中)=32.sp (one full step larger than old 特大 28.4sp!), 大=38.sp, 特大=44.sp
+ *  - Plain unsynced sizes: 20.sp / 24.sp / 28.sp / 32.sp
  */
 @Composable
 fun SyncedLyricsStage(
@@ -1183,32 +2120,67 @@ fun SyncedLyricsStage(
     }
     val listState = rememberLazyListState()
     val fontFam = if (lyr.subeanaStyle) SonivaFonts.genZen else SonivaFonts.sans
-    val scaleFactor = when (Prefs.lyricsFontSize) {
-        0 -> 0.84f
-        2 -> 1.16f
-        3 -> 1.32f
-        else -> 1.00f
+    val syncedSp = when (Prefs.lyricsFontSize) {
+        0 -> 26.sp
+        2 -> 38.sp
+        3 -> 44.sp
+        else -> 32.sp // 標準 (中) — larger than previous 特大 (28.4sp)!
+    }
+    val plainSp = when (Prefs.lyricsFontSize) {
+        0 -> 20.sp
+        2 -> 28.sp
+        3 -> 32.sp
+        else -> 24.sp
     }
     val centerAlign = Prefs.lyricsCenterAlign
     val textAlign = if (centerAlign) TextAlign.Center else TextAlign.Start
-    val baseSp = (21.5f * scaleFactor).sp
+
+    // Mobile TopDownRevealBox (`PlayerView.kt:1895`): soft top-to-bottom 64dp DstIn reveal curtain when lyrics arrive!
+    var revealTarget by remember(lyr) { mutableStateOf(0f) }
+    LaunchedEffect(lyr) { revealTarget = 1f }
+    val revealP by animateFloatAsState(revealTarget, M3.effectsSlow(), label = "lyrRevealP")
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val viewportHalfPx = constraints.maxHeight / 2
         LaunchedEffect(activeIdx, lyr) {
             if (lyr.isSynced && activeIdx >= 0) {
-                val targetItem = activeIdx + 1 // +1 for source header pill
+                val targetItem = activeIdx + 1
                 try {
-                    listState.animateScrollToItem(targetItem, scrollOffset = -(viewportHalfPx - 44).coerceAtLeast(0))
+                    listState.animateScrollToItem(targetItem, scrollOffset = -(viewportHalfPx - 56).coerceAtLeast(0))
                 } catch (_: Throwable) { }
             }
         }
 
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 28.dp, bottom = 140.dp, start = 12.dp, end = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .lazyListVerticalFadeMask(state = listState, topFade = 28.dp, bottomFade = 42.dp)
+                .then(
+                    if (revealP < 0.992f) {
+                        Modifier
+                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                            .drawWithContent {
+                                drawContent()
+                                val h = size.height.coerceAtLeast(1f)
+                                val band = 64.dp.toPx()
+                                val edgeY = revealP * (h + band)
+                                val s0 = ((edgeY - band).coerceAtLeast(0f) / h).coerceIn(0f, 0.999f)
+                                val s1 = (edgeY / h).coerceIn(s0 + 0.001f, 1f)
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        0f to Color.Black,
+                                        s0 to Color.Black,
+                                        s1 to Color.Transparent,
+                                        1f to Color.Transparent,
+                                    ),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                    } else Modifier,
+                ),
+            contentPadding = PaddingValues(top = 32.dp, bottom = 160.dp, start = 12.dp, end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             horizontalAlignment = if (centerAlign) Alignment.CenterHorizontally else Alignment.Start,
         ) {
             item {
@@ -1237,15 +2209,15 @@ fun SyncedLyricsStage(
                     }
                     val alpha by animateFloatAsState(targetAlpha, tween(240), label = "lyrA")
                     val scale by animateFloatAsState(
-                        targetValue = if (isActive) 1f else 0.85f,
+                        targetValue = if (isActive) 1f else 0.86f,
                         animationSpec = M3.liquid(),
                         label = "lyrS",
                     )
                     Text(
                         text = line.text.ifBlank { "♪" },
                         fontFamily = fontFam,
-                        fontSize = baseSp,
-                        lineHeight = baseSp * 1.38f,
+                        fontSize = syncedSp,
+                        lineHeight = syncedSp * 1.34f,
                         fontWeight = FontWeight.Bold,
                         textAlign = textAlign,
                         color = Color.White.copy(alpha = alpha),
@@ -1254,12 +2226,12 @@ fun SyncedLyricsStage(
                             .graphicsLayer {
                                 scaleX = scale
                                 scaleY = scale
-                                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(if (centerAlign) 0.5f else 0f, 0.5f)
+                                transformOrigin = TransformOrigin(if (centerAlign) 0.5f else 0f, 0.5f)
                             }
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(14.dp))
                             .pointerHoverIcon(PointerIcon.Hand)
                             .clickable { Player.seekTo(line.startMs) }
-                            .padding(vertical = 4.dp, horizontal = 6.dp),
+                            .padding(vertical = 6.dp, horizontal = 8.dp),
                     )
                 }
             } else {
@@ -1267,10 +2239,10 @@ fun SyncedLyricsStage(
                     Text(
                         text = ln.ifEmpty { " " },
                         fontFamily = fontFam,
-                        fontSize = (16.5f * scaleFactor).sp,
-                        lineHeight = (25f * scaleFactor).sp,
+                        fontSize = plainSp,
+                        lineHeight = plainSp * 1.48f,
                         textAlign = textAlign,
-                        color = Color.White.copy(alpha = 0.88f),
+                        color = Color.White.copy(alpha = 0.90f),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -1295,7 +2267,7 @@ private fun PlayerRelatedStage(
     relatedBrowseId: String?,
     currentVideoId: String,
     onBrowse: (BrowseRoute) -> Unit,
-    onToast: (String) -> Unit,
+    snack: SonivaSnackController,
 ) {
     val cs = MaterialTheme.colorScheme
     var loading by remember(song.videoId, relatedBrowseId) { mutableStateOf(true) }
@@ -1340,8 +2312,12 @@ private fun PlayerRelatedStage(
         return
     }
 
+    val relListState = rememberLazyListState()
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        state = relListState,
+        modifier = Modifier
+            .fillMaxSize()
+            .lazyListVerticalFadeMask(state = relListState, topFade = 24.dp, bottomFade = 36.dp),
         contentPadding = PaddingValues(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -1356,11 +2332,11 @@ private fun PlayerRelatedStage(
                             index = -1,
                             currentVideoId = currentVideoId,
                             onPlay = { Player.playQueue(songs, idx, sh.title) },
-                            onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
+                            onQueueNext = { Player.playNext(sg); snack.show("次に再生へ追加しました") },
                         )
                     }
                 } else {
-                    androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(sh.items) { it -> DesktopMediaCard(it, emptyList(), onBrowse) }
                     }
                 }

@@ -1,26 +1,21 @@
 package app.soniva.desktop.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,7 +25,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -48,27 +46,61 @@ import app.soniva.SonivaRuntime
 import app.soniva.desktop.DesktopBootstrap
 import app.soniva.desktop.DesktopDiscordIpc
 import app.soniva.desktop.DesktopMasterMixer
+import app.soniva.desktop.DesktopWinWmControl
 import app.soniva.player.Player
 import app.soniva.player.PlayerListener
 import kotlinx.coroutines.delay
 import java.awt.Dimension
 
-/** Launches the Material 3 Compose Desktop Soniva application. */
+/** Launches the Material 3 Expressive Compose Desktop Soniva application. */
 fun launchSonivaDesktopApp() = application {
     DesktopMaterialThemeState.syncFromPrefs()
     val windowState = rememberWindowState(size = DpSize(1240.dp, 780.dp))
     val playerUi = remember { SonivaPlayerUiState() }
+    val snack = remember { SonivaSnackController() }
+    val stageGeo = remember { DesktopStageGeometry() }
+
+    // On Windows, apply tiling-WM exemption (default OFF: wmManaged == false) BEFORE initial ShowWindow
+    // so GlazeWM / komorebi / FancyZones never force Soniva full-size on startup!
+    var windowReady by remember { mutableStateOf(!DesktopWinWmControl.isWindows) }
 
     var activeTab by remember { mutableStateOf(DesktopTab.HOME) }
     val browseStack = remember { mutableStateListOf<BrowseRoute>() }
     var requestedSettingsCat by remember { mutableStateOf<DesktopSettingsCat?>(null) }
     var playerExpanded by remember { mutableStateOf(false) }
     var refreshKey by remember { mutableStateOf(0) }
-    var toastMsg by remember { mutableStateOf<String?>(null) }
     var muted by remember { mutableStateOf(false) }
     var savedVol by remember { mutableStateOf(1f) }
 
-    fun showToast(msg: String) { toastMsg = msg }
+    // SUPERNOVA Easter Egg state
+    var supernovaActive by remember { mutableStateOf(false) }
+    var supernovaInitialHoldReleased by remember { mutableStateOf(false) }
+    var supernovaTremor by remember { mutableStateOf(Offset.Zero) }
+    var supernovaHideDock by remember { mutableStateOf(false) }
+
+    fun showToast(msg: String) = snack.show(msg)
+
+    fun setVolumeSmooth(vol: Float) {
+        val v = vol.coerceIn(0f, 1f)
+        if (v > 0.005f && muted) muted = false
+        if (v > 0.05f) savedVol = v
+        Player.setMasterVolume(v)
+        playerUi.masterVolume = v
+    }
+
+    fun toggleMute() {
+        if (muted || playerUi.masterVolume <= 0.005f) {
+            muted = false
+            val restore = savedVol.coerceAtLeast(0.15f)
+            Player.setMasterVolume(restore)
+            playerUi.masterVolume = restore
+        } else {
+            savedVol = playerUi.masterVolume.coerceAtLeast(0.15f)
+            muted = true
+            Player.setMasterVolume(0f)
+            playerUi.masterVolume = 0f
+        }
+    }
 
     fun exitCleanly() {
         if (Prefs.stopOnTaskKill) {
@@ -80,14 +112,7 @@ fun launchSonivaDesktopApp() = application {
         exitApplication()
     }
 
-    LaunchedEffect(toastMsg) {
-        if (toastMsg != null) {
-            delay(2500L)
-            toastMsg = null
-        }
-    }
-
-    // Subscribe to :core Player state events + smooth 60fps progress & live BPM / Lyrics tick
+    // Subscribe to :core Player state events + smooth 60fps progress & live BPM / Lyrics / Waveform tick
     DisposableEffect(Unit) {
         val listener = object : PlayerListener {
             override fun onPlayerState() = playerUi.syncFromPlayer()
@@ -111,6 +136,7 @@ fun launchSonivaDesktopApp() = application {
     Window(
         onCloseRequest = { exitCleanly() },
         state = windowState,
+        visible = windowReady,
         title = playerUi.current?.let { if (playerUi.isPlaying) "${it.title} — ${it.artistText} | Soniva" else "Soniva" } ?: "Soniva",
         icon = appIconPainter,
         undecorated = true,
@@ -120,6 +146,7 @@ fun launchSonivaDesktopApp() = application {
             when {
                 ev.key == Key.Escape -> {
                     when {
+                        supernovaActive -> { supernovaActive = false; supernovaHideDock = false; supernovaTremor = Offset.Zero; true }
                         playerExpanded -> { playerExpanded = false; true }
                         browseStack.isNotEmpty() -> { browseStack.removeAt(browseStack.lastIndex); true }
                         else -> false
@@ -143,20 +170,56 @@ fun launchSonivaDesktopApp() = application {
                 Key.Spacebar -> { Player.toggle(); true }
                 Key.DirectionRight -> { Player.seekTo((Player.position + stepMs).coerceAtMost(Player.duration.coerceAtLeast(0L))); true }
                 Key.DirectionLeft -> { Player.seekTo((Player.position - stepMs).coerceAtLeast(0L)); true }
-                Key.M -> {
-                    if (muted) { muted = false; Player.setMasterVolume(savedVol) }
-                    else { savedVol = playerUi.masterVolume.coerceAtLeast(0.1f); muted = true; Player.setMasterVolume(0f) }
-                    playerUi.syncFromPlayer()
-                    true
-                }
+                Key.M -> { toggleMute(); true }
                 else -> false
             }
         },
     ) {
-        window.minimumSize = Dimension(920, 600)
+        // Allow resizing down to 460dp width so users can switch seamlessly into Portrait Mobile layout (height > width)!
+        window.minimumSize = Dimension(460, 560)
+
+        val wmManaged = DesktopMaterialThemeState.wmManaged
+        LaunchedEffect(wmManaged) {
+            if (DesktopWinWmControl.isWindows) {
+                val targetW = windowState.size.width.value.toInt().coerceAtLeast(460)
+                val targetH = windowState.size.height.value.toInt().coerceAtLeast(560)
+                DesktopWinWmControl.apply(
+                    hwnd = window.windowHandle,
+                    wmManaged = wmManaged,
+                    logicalW = if (!windowReady) 1240 else targetW,
+                    logicalH = if (!windowReady) 780 else targetH,
+                )
+                if (!windowReady) {
+                    windowState.placement = WindowPlacement.Floating
+                    windowState.size = DpSize(1240.dp, 780.dp)
+                    windowReady = true
+                }
+            }
+        }
+
         val isMaximized = windowState.placement == WindowPlacement.Maximized
-        // Material Extra-Large rounded window corners (28.dp) when floating/tiled
         val windowShape = RoundedCornerShape(if (isMaximized) 0.dp else M3.XL)
+
+        // Single continuous shared-element morph fraction (0f = 再生バー, 1f = Full Player Screen)
+        val wantFullPlayer = playerExpanded && playerUi.current != null
+        val playerExpandP by animateFloatAsState(
+            targetValue = if (wantFullPlayer) 1f else 0f,
+            animationSpec = if (wantFullPlayer) M3.liquid() else M3.spatialDefault(),
+            label = "playerExpandP",
+        )
+
+        // App-wide ModalBackdropDepth (`Kit.kt:711`): recedes & GPU-blurs underlying stage when any sheet/chip popup opens!
+        val modalOpen = DesktopModalDepthState.openCount > 0
+        val modalDepthP by animateFloatAsState(
+            targetValue = if (modalOpen) 1f else 0f,
+            animationSpec = spring(dampingRatio = 0.94f, stiffness = 220f),
+            label = "modalDepthP",
+        )
+        val stageBlurDp by animateDpAsState(
+            targetValue = if (modalOpen && DesktopMaterialThemeState.blurEnabled) 8.dp else 0.dp,
+            animationSpec = M3.effectsDefault(),
+            label = "modalBlurDp",
+        )
 
         SonivaMaterialTheme {
             val cs = MaterialTheme.colorScheme
@@ -165,12 +228,125 @@ fun launchSonivaDesktopApp() = application {
                     .fillMaxSize()
                     .clip(windowShape)
                     .background(cs.surface)
-                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.36f), windowShape),
+                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.34f), windowShape),
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    // 1) Custom Material frameless desktop titlebar (always draggable at top)
+                // 1) Main Underlying Workspace (fills 100% from y=0 behind transparent titlebar to bottom edge!)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val sc = 1f - 0.032f * modalDepthP
+                            scaleX = sc
+                            scaleY = sc
+                            translationX = supernovaTremor.x
+                            translationY = supernovaTremor.y
+                        }
+                        .then(if (stageBlurDp > 0.2.dp) Modifier.blur(stageBlurDp) else Modifier),
+                ) {
+                    val currentBrowse = browseStack.lastOrNull()
+                    AnimatedContent(
+                        targetState = currentBrowse ?: activeTab,
+                        transitionSpec = {
+                            (fadeIn(tween(220, easing = FastOutSlowInEasing)) + scaleIn(tween(240), initialScale = 0.988f))
+                                .togetherWith(fadeOut(tween(140)))
+                        },
+                        label = "mainStage",
+                    ) { dest ->
+                        when (dest) {
+                            is BrowseRoute -> DesktopBrowseScreen(
+                                route = dest,
+                                playerUi = playerUi,
+                                onBack = { if (browseStack.isNotEmpty()) browseStack.removeAt(browseStack.lastIndex) },
+                                onBrowse = { browseStack.add(it) },
+                                onToast = ::showToast,
+                            )
+                            DesktopTab.HOME -> DesktopHomeScreen(
+                                playerUi = playerUi,
+                                refreshKey = refreshKey,
+                                onBrowse = { browseStack.add(it) },
+                                onToast = ::showToast,
+                            )
+                            DesktopTab.SEARCH -> DesktopSearchScreen(
+                                playerUi = playerUi,
+                                onBrowse = { browseStack.add(it) },
+                                onToast = ::showToast,
+                            )
+                            DesktopTab.LIBRARY -> DesktopLibraryScreen(
+                                playerUi = playerUi,
+                                onBrowse = { browseStack.add(it) },
+                                onOpenSettings = {
+                                    browseStack.clear()
+                                    requestedSettingsCat = DesktopSettingsCat.ACCOUNTS
+                                    activeTab = DesktopTab.SETTINGS
+                                },
+                                onToast = ::showToast,
+                            )
+                            DesktopTab.SETTINGS -> DesktopSettingsScreen(
+                                playerUi = playerUi,
+                                stageGeo = stageGeo,
+                                snack = snack,
+                                requestedCategory = requestedSettingsCat,
+                                onConsumeRequestedCategory = { requestedSettingsCat = null },
+                                onSyncedChanged = { playerUi.syncFromPlayer(); refreshKey++ },
+                                onStartSupernova = {
+                                    supernovaInitialHoldReleased = false
+                                    supernovaActive = true
+                                },
+                                onReleaseSupernovaHold = {
+                                    supernovaInitialHoldReleased = true
+                                },
+                            )
+                        }
+                    }
+                }
+
+                // 2) Seamless Morphing Full Player Layer (expands from 再生バー to 100% window including top chrome!)
+                MobilePlayerMorphLayer(
+                    playerUi = playerUi,
+                    stageGeo = stageGeo,
+                    expandP = playerExpandP,
+                    isMaximized = isMaximized,
+                    snack = snack,
+                    onCollapse = { playerExpanded = false },
+                    onBrowseAndCollapse = { route ->
+                        playerExpanded = false
+                        browseStack.add(route)
+                    },
+                    onOpenEqualizerSettings = {
+                        playerExpanded = false
+                        browseStack.clear()
+                        requestedSettingsCat = DesktopSettingsCat.EQUALIZER
+                        activeTab = DesktopTab.SETTINGS
+                    },
+                )
+
+                // 3) Always-Visible Bottom Floating Dock ([Tabs] — [再生バー] — [Volume] — [Settings]):
+                //    Stays visible & interactive even on the Full Player; clicking any tab or Settings collapses
+                //    the Full Player smoothly back into 再生バー and switches to that tab!
+                SonivaFloatingBottomDock(
+                    playerUi = playerUi,
+                    stageGeo = stageGeo,
+                    activeTab = activeTab,
+                    hasBrowse = browseStack.isNotEmpty(),
+                    playerExpandP = playerExpandP,
+                    muted = muted,
+                    hiddenForEasterEgg = supernovaHideDock,
+                    onSelectTab = { tab ->
+                        playerExpanded = false
+                        browseStack.clear()
+                        activeTab = tab
+                    },
+                    onExpandPlayer = { if (playerUi.current != null) playerExpanded = true },
+                    onToggleMute = ::toggleMute,
+                    onVolumeChange = ::setVolumeSmooth,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+
+                // 4) Transparent Overlaid Top Window Titlebar (zero divider seam; tints seamlessly with Full Player!)
+                if (!supernovaActive) {
                     SonivaTitleBar(
                         isMaximized = isMaximized,
+                        playerExpandP = playerExpandP,
                         ytmSynced = playerUi.ytmLoggedIn,
                         scSynced = playerUi.scLoggedIn,
                         discordConnected = DesktopDiscordIpc.isActive,
@@ -179,114 +355,38 @@ fun launchSonivaDesktopApp() = application {
                             windowState.placement = if (isMaximized) WindowPlacement.Floating else WindowPlacement.Maximized
                         },
                         onClose = { exitCleanly() },
+                        modifier = Modifier.align(Alignment.TopCenter),
                     )
-                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.18f))
-
-                    // 2) Full-width Main Workspace + Floating Bottom Bars + Expandable Landscape Player
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        val currentBrowse = browseStack.lastOrNull()
-                        AnimatedContent(
-                            targetState = currentBrowse ?: activeTab,
-                            transitionSpec = {
-                                (fadeIn(tween(220, easing = FastOutSlowInEasing)) + scaleIn(tween(240), initialScale = 0.988f))
-                                    .togetherWith(fadeOut(tween(140)))
-                            },
-                            label = "mainStage",
-                        ) { dest ->
-                            when (dest) {
-                                is BrowseRoute -> DesktopBrowseScreen(
-                                    route = dest,
-                                    playerUi = playerUi,
-                                    onBack = { if (browseStack.isNotEmpty()) browseStack.removeAt(browseStack.lastIndex) },
-                                    onBrowse = { browseStack.add(it) },
-                                    onToast = ::showToast,
-                                )
-                                DesktopTab.HOME -> DesktopHomeScreen(
-                                    playerUi = playerUi,
-                                    refreshKey = refreshKey,
-                                    onBrowse = { browseStack.add(it) },
-                                    onToast = ::showToast,
-                                )
-                                DesktopTab.SEARCH -> DesktopSearchScreen(
-                                    playerUi = playerUi,
-                                    onBrowse = { browseStack.add(it) },
-                                    onToast = ::showToast,
-                                )
-                                DesktopTab.LIBRARY -> DesktopLibraryScreen(
-                                    playerUi = playerUi,
-                                    onBrowse = { browseStack.add(it) },
-                                    onOpenSettings = {
-                                        browseStack.clear()
-                                        requestedSettingsCat = DesktopSettingsCat.ACCOUNTS
-                                        activeTab = DesktopTab.SETTINGS
-                                    },
-                                    onToast = ::showToast,
-                                )
-                                DesktopTab.SETTINGS -> DesktopSettingsScreen(
-                                    playerUi = playerUi,
-                                    requestedCategory = requestedSettingsCat,
-                                    onConsumeRequestedCategory = { requestedSettingsCat = null },
-                                    onSyncedChanged = { playerUi.syncFromPlayer(); refreshKey++ },
-                                    onToast = ::showToast,
-                                )
-                            }
-                        }
-
-                        // 3) Mobile Floating Mini-Player Bar (left) + Independent Settings Button & Floating Tab Bar (right)
-                        SonivaFloatingBottomDock(
-                            playerUi = playerUi,
-                            activeTab = activeTab,
-                            hasBrowse = browseStack.isNotEmpty(),
-                            playerExpanded = playerExpanded,
-                            onSelectTab = { tab ->
-                                browseStack.clear()
-                                activeTab = tab
-                            },
-                            onExpandPlayer = { if (playerUi.current != null) playerExpanded = true },
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        )
-
-                        // 4) Full Landscape-Style Material Player Screen (expands over workspace, lyrics/queue closed until requested)
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = playerExpanded && playerUi.current != null,
-                            enter = fadeIn(M3.effectsDefault()) + slideInVertically(M3.liquid()) { it / 5 },
-                            exit = fadeOut(tween(180)) + slideOutVertically(M3.spatialDefault()) { it / 4 },
-                        ) {
-                            MobileLandscapePlayerOverlay(
-                                playerUi = playerUi,
-                                onCollapse = { playerExpanded = false },
-                                onBrowseAndCollapse = { route ->
-                                    playerExpanded = false
-                                    browseStack.add(route)
-                                },
-                                onOpenEqualizerSettings = {
-                                    playerExpanded = false
-                                    browseStack.clear()
-                                    requestedSettingsCat = DesktopSettingsCat.EQUALIZER
-                                    activeTab = DesktopTab.SETTINGS
-                                },
-                                onToast = ::showToast,
-                            )
-                        }
-                    }
                 }
 
-                // 5) Floating Pill Toast
-                AnimatedVisibility(
-                    visible = toastMsg != null,
-                    enter = fadeIn(tween(180)) + scaleIn(tween(200), initialScale = 0.92f),
-                    exit = fadeOut(tween(160)),
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (playerExpanded) 32.dp else 94.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(99.dp))
-                            .background(cs.inverseSurface)
-                            .padding(horizontal = 18.dp, vertical = 9.dp),
-                    ) {
-                        Text(toastMsg.orEmpty(), style = MaterialTheme.typography.labelLarge, color = cs.inverseOnSurface)
-                    }
-                }
+                // 5) Mobile Pure-Slide Notification Chip / DSP Effect-Apply Progress Pill
+                SonivaMobileNoticeChip(
+                    controller = snack,
+                    bottomInset = 88.dp,
+                    usePlayerScheme = playerExpandP > 0.5f,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+
+                // 6) 120 Hz Sub-Stepped SUPERNOVA Easter Egg Overlay
+                SonivaSupernovaOverlay(
+                    active = supernovaActive,
+                    initialHoldReleased = supernovaInitialHoldReleased,
+                    stageGeo = stageGeo,
+                    playerUi = playerUi,
+                    onTremorOffset = { supernovaTremor = it },
+                    onHideDockChanged = { supernovaHideDock = it },
+                    onSwitchToHome = {
+                        playerExpanded = false
+                        browseStack.clear()
+                        requestedSettingsCat = null
+                        activeTab = DesktopTab.HOME
+                    },
+                    onFinished = {
+                        supernovaActive = false
+                        supernovaHideDock = false
+                        supernovaTremor = Offset.Zero
+                    },
+                )
             }
         }
     }

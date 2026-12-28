@@ -2,16 +2,21 @@ package app.soniva.desktop.ui
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +33,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -38,10 +46,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -52,15 +63,20 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.soniva.Prefs
 import app.soniva.ServicePolicy
 import app.soniva.SonivaRuntime
+import app.soniva.desktop.DesktopBootstrap
 import app.soniva.desktop.DesktopLocalLibrary
 import app.soniva.model.Album
 import app.soniva.model.Artist
@@ -74,18 +90,23 @@ import app.soniva.model.TrackSource
 import app.soniva.net.SoundCloud
 import app.soniva.net.YTM
 import app.soniva.player.History
+import app.soniva.player.LocalTrackMeta
 import app.soniva.player.Player
+import app.soniva.ui.ColorMath
 import app.soniva.ui.HomeCategoryBg
 import app.soniva.ui.HomeLayoutStore
 import app.soniva.ui.Ic
 import app.soniva.ui.SeasonStyle
+import kotlinx.coroutines.launch
 import java.awt.FileDialog
 import java.awt.Frame
 import java.io.File
 import java.util.Calendar
 import javax.swing.JFileChooser
+import kotlin.math.abs
 
 private val FLOATING_BOTTOM_CLEARANCE = 104.dp
+private val TOP_CHROME_CLEARANCE = (SONIVA_TITLEBAR_HEIGHT_DP + 12).dp
 
 /** Modern Material 3 card with hover scale spring + floating Play button reveal. */
 @Composable
@@ -327,22 +348,62 @@ fun DesktopHomeScreen(
         else -> "Soniva"
     }
 
-    // Build and sync Home sections with HomeLayoutStore so Appearance > ホームの並び替え・非表示 works live!
-    val rawSections = remember(homePage, scShelves, localSongs, rev) {
-        val list = ArrayList<Triple<String, String, Shelf?>>()
-        val quickSongs = buildList {
-            addAll(History.list().take(16))
-            homePage?.shelves?.forEach { sh -> addAll(sh.items.filterIsInstance<Song>()) }
-            scShelves.forEach { sh -> addAll(sh.items.filterIsInstance<Song>()) }
-        }.distinctBy { it.videoId }.take(16)
-        if (quickSongs.isNotEmpty()) {
-            list.add(Triple(HomeLayoutStore.ID_SPEED_DIAL, "スピードダイヤル", Shelf("スピードダイヤル", quickSongs)))
+    var speedDialMask by remember { mutableStateOf(Prefs.speedDialMask) }
+
+    fun isNativeSpeedDialShelf(sh: Shelf): Boolean {
+        val t = sh.title.lowercase()
+        return t.contains("スピードダイヤル") || t.contains("クイック") || t.contains("quick picks") || t.contains("speed dial")
+    }
+
+    fun matchesSpeedDialMask(item: Item, mask: Int): Boolean {
+        val vid = (item as? Song)?.videoId.orEmpty()
+        val bit = when {
+            LocalTrackMeta.isLocal(vid) -> 4
+            SoundCloud.isTrack(vid) || (item is Playlist && SoundCloud.isPlaylist(item.browseId)) -> 2
+            else -> 1
         }
-        homePage?.shelves?.filter { it.items.isNotEmpty() }?.forEach { sh ->
+        return (mask and bit) != 0
+    }
+
+    // Build and sync Home sections with HomeLayoutStore:
+    //  - Speed Dial holds up to 23 items + 1 trailing animated 5-pip DiceTile = 24 cells (exact mobile count!).
+    val rawSections = remember(homePage, scShelves, localSongs, speedDialMask, rev) {
+        val list = ArrayList<Triple<String, String, Shelf?>>()
+        val ytmAll = homePage?.shelves.orEmpty()
+        val nativeSd = ytmAll.filter { isNativeSpeedDialShelf(it) }
+        val nonSdYtm = ytmAll.filterNot { isNativeSpeedDialShelf(it) }
+
+        val effectiveMask = speedDialMask.let { m -> if (m and 7 == 0) 7 else m }
+        val sdPool = ArrayList<Item>(32)
+        val seenKeys = HashSet<String>()
+        fun tryAdd(it: Item) {
+            if (sdPool.size >= 23) return
+            if (!matchesSpeedDialMask(it, effectiveMask)) return
+            val key = when (it) {
+                is Song -> "s:${it.videoId}"
+                is Album -> "al:${it.browseId}"
+                is Playlist -> "pl:${it.browseId}"
+                is Artist -> "ar:${it.browseId}"
+                else -> "${it.title}:${it.subtitle}"
+            }
+            if (seenKeys.add(key)) sdPool.add(it)
+        }
+        nativeSd.forEach { sh -> sh.items.forEach(::tryAdd) }
+        History.list().take(24).forEach(::tryAdd)
+        nonSdYtm.filter { it.title.contains("ミックス") || it.title.contains("Mix", ignoreCase = true) }
+            .forEach { sh -> sh.items.forEach(::tryAdd) }
+        nonSdYtm.forEach { sh -> sh.items.forEach(::tryAdd) }
+        scShelves.forEach { sh -> sh.items.forEach(::tryAdd) }
+        localSongs.forEach(::tryAdd)
+
+        if (sdPool.isNotEmpty()) {
+            list.add(Triple(HomeLayoutStore.ID_SPEED_DIAL, "スピードダイヤル", Shelf("スピードダイヤル", sdPool)))
+        }
+        nonSdYtm.filter { it.items.isNotEmpty() }.forEach { sh ->
             val title = sh.title.ifBlank { "おすすめ" }
             list.add(Triple(HomeLayoutStore.shelfId("ytm:$title"), "YTM", sh))
         }
-        scShelves.filter { it.items.isNotEmpty() }?.forEach { sh ->
+        scShelves.filter { it.items.isNotEmpty() }.forEach { sh ->
             val title = sh.title.ifBlank { "SoundCloud" }
             list.add(Triple(HomeLayoutStore.shelfId("sc:$title"), "SC", sh))
         }
@@ -357,9 +418,19 @@ fun DesktopHomeScreen(
         HomeLayoutStore.applyOrder(list.map { it.first to it.third!! }, HomeLayoutStore.list())
     }
 
+    val homeListState = rememberLazyListState()
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 32.dp, end = 32.dp, top = 18.dp, bottom = FLOATING_BOTTOM_CLEARANCE),
+        state = homeListState,
+        modifier = Modifier
+            .fillMaxSize()
+            .lazyListVerticalFadeMask(
+                state = homeListState,
+                topMaskOffset = SONIVA_TITLEBAR_HEIGHT_DP.dp,
+                topFade = 28.dp,
+                bottomFade = 52.dp,
+                persistentBottomFade = 34.dp,
+            ),
+        contentPadding = PaddingValues(start = 32.dp, end = 32.dp, top = TOP_CHROME_CLEARANCE, bottom = FLOATING_BOTTOM_CLEARANCE),
         verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
         item {
@@ -441,35 +512,29 @@ fun DesktopHomeScreen(
 
                 Column(modifier = cardMod, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (secId == HomeLayoutStore.ID_SPEED_DIAL) {
-                        val quickSongs = shelf.items.filterIsInstance<Song>()
-                        val rows = Prefs.speedDialRows.coerceIn(1, 4)
-                        val cols = if (Prefs.speedDialPaged && Prefs.speedDialSquarePage) rows.coerceAtLeast(2) else 4
-                        val visibleSongs = quickSongs.take(rows * cols)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("スピードダイヤル", style = MaterialTheme.typography.titleLarge, color = titleCol)
-                            SonivaPillButton("おまかせ再生", Ic.SHUFFLE, primary = false, tonal = true) {
-                                if (quickSongs.isNotEmpty()) Player.playQueue(quickSongs.shuffled(), 0, "スピードダイヤル")
-                            }
-                        }
-                        visibleSongs.chunked(cols).forEach { rowSongs ->
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                rowSongs.forEach { sg ->
-                                    QuickPlayTile(
-                                        song = sg,
-                                        isCurrent = playerUi.current?.videoId == sg.videoId,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { Player.playQueue(quickSongs, quickSongs.indexOf(sg), "スピードダイヤル") },
-                                    )
-                                }
-                                repeat(cols - rowSongs.size) { Spacer(Modifier.weight(1f)) }
-                            }
-                        }
+                        MobileSpeedDialSection(
+                            items = shelf.items,
+                            rows = Prefs.speedDialRows.coerceIn(1, 4),
+                            mask = speedDialMask,
+                            currentVideoId = playerUi.current?.videoId,
+                            titleCol = titleCol,
+                            onToggleMaskBit = { bit ->
+                                val cur = if (speedDialMask and 7 == 0) 7 else speedDialMask
+                                val toggled = cur xor bit
+                                val next = if (toggled and 7 == 0) cur else toggled
+                                speedDialMask = next
+                                Prefs.speedDialMask = next
+                                DesktopBootstrap.flushPrefs()
+                            },
+                            onBrowse = onBrowse,
+                        )
                     } else {
                         val shelfSongs = shelf.items.filterIsInstance<Song>()
+                        val isPagedSongMix = shelf.listStyle && shelf.isSongList && shelfSongs.size > 2
+                        val mixPages = remember(shelfSongs) { if (isPagedSongMix) shelfSongs.chunked(4) else emptyList() }
+                        val pagerState = rememberPagerState(pageCount = { mixPages.size.coerceAtLeast(1) })
+                        val scope = rememberCoroutineScope()
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -488,22 +553,58 @@ fun DesktopHomeScreen(
                                     }
                                 }
                             }
-                            shelf.more?.let { ep ->
-                                Text(
-                                    text = "すべて表示",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (seasonPal != null) Color(seasonPal.accent) else cs.primary,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .pointerHoverIcon(PointerIcon.Hand)
-                                        .clickable { onBrowse(BrowseRoute(ep.browseId, ep.params, shelf.title, shelf.thumb)) }
-                                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                                )
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (isPagedSongMix && mixPages.size > 1) {
+                                    SonivaIconBtn(
+                                        iconPath = Ic.BACK,
+                                        size = 30.dp,
+                                        iconSize = 15.dp,
+                                        containerColor = cs.surfaceContainerHigh,
+                                        contentColor = cs.onSurface.copy(alpha = if (pagerState.currentPage > 0) 0.9f else 0.3f),
+                                    ) {
+                                        if (pagerState.currentPage > 0) {
+                                            scope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1, animationSpec = M3.spatialDefault()) }
+                                        }
+                                    }
+                                    SonivaIconBtn(
+                                        iconPath = Ic.CHEVRON_RIGHT,
+                                        size = 30.dp,
+                                        iconSize = 16.dp,
+                                        containerColor = cs.surfaceContainerHigh,
+                                        contentColor = cs.onSurface.copy(alpha = if (pagerState.currentPage < mixPages.lastIndex) 0.9f else 0.3f),
+                                    ) {
+                                        if (pagerState.currentPage < mixPages.lastIndex) {
+                                            scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1, animationSpec = M3.spatialDefault()) }
+                                        }
+                                    }
+                                }
+                                shelf.more?.let { ep ->
+                                    Text(
+                                        text = "すべて表示",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (seasonPal != null) Color(seasonPal.accent) else cs.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .pointerHoverIcon(PointerIcon.Hand)
+                                            .clickable { onBrowse(BrowseRoute(ep.browseId, ep.params, shelf.title, shelf.thumb)) }
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
                             }
                         }
-                        if (shelf.listStyle && shelf.isSongList) {
+                        if (isPagedSongMix) {
+                            PagedSongMixShelf(
+                                pages = mixPages,
+                                allSongs = shelfSongs,
+                                shelfTitle = shelf.title,
+                                pagerState = pagerState,
+                                currentVideoId = playerUi.current?.videoId,
+                                accentColor = if (seasonPal != null) Color(seasonPal.accent) else cs.primary,
+                                onToast = onToast,
+                            )
+                        } else if (shelf.listStyle && shelf.isSongList) {
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                shelfSongs.take(6).forEachIndexed { i, sg ->
+                                shelfSongs.forEachIndexed { i, sg ->
                                     DesktopTrackRow(
                                         song = sg,
                                         index = i,
@@ -514,8 +615,21 @@ fun DesktopHomeScreen(
                                 }
                             }
                         } else {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                items(shelf.items.take(20)) { item ->
+                            val rowState = rememberLazyListState()
+                            val rowScope = rememberCoroutineScope()
+                            @OptIn(ExperimentalComposeUiApi::class)
+                            LazyRow(
+                                state = rowState,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .lazyRowHorizontalFadeMask(rowState, edgeFade = 24.dp)
+                                    .onPointerEvent(PointerEventType.Scroll) { ev ->
+                                        val d = ev.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
+                                        val delta = if (abs(d.x) > abs(d.y)) d.x else d.y
+                                        if (abs(delta) > 0.01f) rowScope.launch { rowState.scrollBy(delta * 68f) }
+                                    },
+                            ) {
+                                items(shelf.items.take(24)) { item ->
                                     DesktopMediaCard(item, shelfSongs, onBrowse)
                                 }
                             }
@@ -527,47 +641,336 @@ fun DesktopHomeScreen(
     }
 }
 
+/**
+ * Mobile Speed Dial Section (`Screens.kt:398-646`):
+ *  - Up to 23 items + 1 trailing animated 5-pip `SpeedDialDiceTile` = 24 cells!
+ *  - Multi-select source filter pills (`YT(M)` / `SC` / `ローカル`) when multiple services are enabled.
+ *  - Vertical columns of `rows` (`1..4`) square 1:1 tiles scrolling horizontally (with mouse-wheel support).
+ */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun QuickPlayTile(song: Song, isCurrent: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun MobileSpeedDialSection(
+    items: List<Item>,
+    rows: Int,
+    mask: Int,
+    currentVideoId: String?,
+    titleCol: Color,
+    onToggleMaskBit: (Int) -> Unit,
+    onBrowse: (BrowseRoute) -> Unit,
+) {
+    val capped = remember(items) { items.take(23) }
+    val poolSongs = remember(capped) { capped.filterIsInstance<Song>() }
+    // Sentinel null at the end represents the 24th trailing 5-pip DiceTile!
+    val cells = remember(capped) { capped.map<Item, Item?> { it } + listOf(null) }
+    val columns = remember(cells, rows) { cells.chunked(rows.coerceIn(1, 4)) }
+    val tileSide = when (rows) {
+        1 -> 152.dp
+        2 -> 124.dp
+        3 -> 108.dp
+        else -> 96.dp
+    }
+    val rowState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+
+    val sourceFilterChoices = buildList {
+        if (ServicePolicy.ytmEnabled()) add(1 to "YT(M)")
+        if (ServicePolicy.scEnabled()) add(2 to "SC")
+        if (Prefs.localMediaEnabled) add(4 to "ローカル")
+    }
+    val effMask = if (mask and 7 == 0) 7 else mask
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("スピードダイヤル", style = MaterialTheme.typography.titleLarge, color = titleCol)
+        if (sourceFilterChoices.size >= 2 && Prefs.serviceMode == ServicePolicy.MODE_MIX) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                sourceFilterChoices.forEach { (bit, lbl) ->
+                    FilterPill(lbl, (effMask and bit) != 0) { onToggleMaskBit(bit) }
+                }
+            }
+        }
+    }
+
+    LazyRow(
+        state = rowState,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .lazyRowHorizontalFadeMask(rowState, edgeFade = 24.dp)
+            .onPointerEvent(PointerEventType.Scroll) { ev ->
+                val d = ev.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
+                val delta = if (abs(d.x) > abs(d.y)) d.x else d.y
+                if (abs(delta) > 0.01f) scope.launch { rowState.scrollBy(delta * 72f) }
+            },
+    ) {
+        items(columns) { col ->
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                col.forEach { cell ->
+                    if (cell != null) {
+                        MobileSpeedDialSquareTile(
+                            item = cell,
+                            side = tileSide,
+                            isCurrent = cell is Song && cell.videoId == currentVideoId,
+                            onClick = { openItemAction(cell, poolSongs, "スピードダイヤル", onBrowse) },
+                        )
+                    } else {
+                        SpeedDialDiceTile(
+                            side = tileSide,
+                            onRoll = {
+                                if (poolSongs.isNotEmpty()) {
+                                    val pick = poolSongs.random()
+                                    if (!LocalTrackMeta.isLocal(pick.videoId) && poolSongs.size == 1) {
+                                        Player.playRadio(pick, title = "スピードダイヤル")
+                                    } else {
+                                        Player.playQueue(poolSongs.shuffled(), 0, "スピードダイヤル")
+                                    }
+                                } else {
+                                    capped.randomOrNull()?.let { openItemAction(it, emptyList(), "スピードダイヤル", onBrowse) }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MobileSpeedDialSquareTile(
+    item: Item,
+    side: Dp,
+    isCurrent: Boolean,
+    onClick: () -> Unit,
+) {
     val cs = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val bg by animateColorAsState(
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
         targetValue = when {
-            isCurrent -> cs.primaryContainer.copy(alpha = 0.60f)
-            hovered -> cs.surfaceContainerHighest
-            else -> cs.surfaceContainer
+            pressed -> 0.94f
+            hovered -> 1.03f
+            else -> 1f
         },
-        animationSpec = tween(150),
-        label = "qpBg",
+        animationSpec = M3.spatialFast(),
+        label = "sdTileSc",
     )
-    Row(
-        modifier = modifier
-            .height(60.dp)
-            .clip(RoundedCornerShape(M3.L))
-            .background(bg)
+
+    Box(
+        modifier = Modifier
+            .size(side)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(M3.M))
+            .background(cs.surfaceContainerHigh)
+            .then(if (isCurrent) Modifier.border(2.dp, cs.primary, RoundedCornerShape(M3.M)) else Modifier)
             .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(end = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
     ) {
-        SonivaArtwork(url = song.thumb, modifier = Modifier.size(60.dp), cornerRadius = M3.M, fetchSizePx = 140)
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = song.title,
-                style = MaterialTheme.typography.titleSmall,
-                color = if (isCurrent) cs.primary else cs.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        SonivaArtwork(
+            url = item.thumb,
+            modifier = Modifier.fillMaxSize(),
+            cornerRadius = M3.M,
+            fetchSizePx = 280,
+            placeholderIcon = when (item) {
+                is Artist -> Ic.ARTIST
+                is Album -> Ic.ALBUM
+                is Playlist -> Ic.QUEUE
+                else -> Ic.NOTE
+            },
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(side * 0.54f)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f)),
+                    ),
+                ),
+        )
+        Text(
+            text = item.title,
+            fontSize = 13.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (isCurrent) cs.primary else Color.White,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(horizontal = 9.dp, vertical = 8.dp),
+        )
+    }
+}
+
+/** Mobile trailing 5-pip animated DiceTile (`Screens.kt:853-918`). */
+@Composable
+private fun SpeedDialDiceTile(
+    side: Dp,
+    onRoll: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val core = DesktopMaterialThemeState.currentCoreScheme()
+    val tileFill = Color(ColorMath.blend(core.surfaceContainerHighest, core.primaryContainer, 0.50f))
+    val pipCol = cs.primary
+
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    var rollCount by remember { mutableStateOf(0) }
+    val spinDeg by animateFloatAsState(
+        targetValue = rollCount * 360f,
+        animationSpec = M3.spatialDefault(),
+        label = "diceSpin",
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.92f else if (hovered) 1.03f else 1f,
+        animationSpec = M3.spatialFast(),
+        label = "diceSc",
+    )
+
+    Box(
+        modifier = Modifier
+            .size(side)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                rotationZ = spinDeg % 360f
+            }
+            .clip(RoundedCornerShape(M3.M))
+            .background(tileFill)
+            .border(1.dp, pipCol.copy(alpha = 0.28f), RoundedCornerShape(M3.M))
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null) {
+                rollCount++
+                onRoll()
+            },
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val r = minOf(size.width, size.height) * 0.072f
+            val coords = listOf(
+                0.28f to 0.28f,
+                0.72f to 0.28f,
+                0.50f to 0.50f,
+                0.28f to 0.72f,
+                0.72f to 0.72f,
             )
-            Text(
-                text = song.artistText,
-                style = MaterialTheme.typography.bodySmall,
-                color = cs.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            coords.forEach { (fx, fy) ->
+                drawCircle(color = pipCol, radius = r, center = Offset(size.width * fx, size.height * fy))
+            }
+        }
+    }
+}
+
+/**
+ * Paginated & Horizontally Scrollable `"曲のミックス"` / Song Mix Shelf (`Rows.kt:412-565`):
+ *  - Chunks tracks into 4 songs per page inside a snapping [HorizontalPager]
+ *  - Supports horizontal drag/swipe, mouse-wheel horizontal scroll, header prev/next buttons, and [ShelfPageDots]!
+ */
+@OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
+@Composable
+private fun PagedSongMixShelf(
+    pages: List<List<Song>>,
+    allSongs: List<Song>,
+    shelfTitle: String,
+    pagerState: androidx.compose.foundation.pager.PagerState,
+    currentVideoId: String?,
+    accentColor: Color,
+    onToast: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var lastWheelFlipMs by remember { mutableStateOf(0L) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        HorizontalPager(
+            state = pagerState,
+            pageSpacing = 16.dp,
+            beyondViewportPageCount = 1,
+            modifier = Modifier
+                .fillMaxWidth()
+                .onPointerEvent(PointerEventType.Scroll) { ev ->
+                    val d = ev.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
+                    if (abs(d.x) > 0.15f && abs(d.x) > abs(d.y)) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastWheelFlipMs > 240L) {
+                            lastWheelFlipMs = now
+                            val next = (pagerState.currentPage + if (d.x > 0f) 1 else -1).coerceIn(0, pages.lastIndex)
+                            if (next != pagerState.currentPage) {
+                                scope.launch { pagerState.animateScrollToPage(next, animationSpec = M3.spatialDefault()) }
+                            }
+                        }
+                    }
+                },
+        ) { pageIdx ->
+            val pageSongs = pages[pageIdx]
+            val baseIdx = pageIdx * 4
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                pageSongs.forEachIndexed { localIdx, sg ->
+                    val absIdx = baseIdx + localIdx
+                    DesktopTrackRow(
+                        song = sg,
+                        index = absIdx,
+                        currentVideoId = currentVideoId,
+                        onPlay = { Player.playQueue(allSongs, absIdx, shelfTitle) },
+                        onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
+                    )
+                }
+            }
+        }
+
+        if (pages.size > 1) {
+            ShelfPageDots(
+                pageCount = pages.size,
+                currentPage = pagerState.currentPage,
+                accentColor = accentColor,
+                onSelectPage = { target ->
+                    scope.launch { pagerState.animateScrollToPage(target, animationSpec = M3.spatialDefault()) }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ShelfPageDots(
+    pageCount: Int,
+    currentPage: Int,
+    accentColor: Color,
+    onSelectPage: (Int) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (i in 0 until pageCount) {
+            val active = i == currentPage
+            val w by animateDpAsState(if (active) 18.dp else 6.dp, M3.spatialDefault(), label = "dotW")
+            val col by animateColorAsState(
+                if (active) accentColor else cs.onSurfaceVariant.copy(alpha = 0.30f),
+                tween(180),
+                label = "dotCol",
+            )
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 3.dp)
+                    .width(w)
+                    .height(6.dp)
+                    .clip(CircleShape)
+                    .background(col)
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .clickable { onSelectPage(i) },
             )
         }
     }
@@ -638,7 +1041,7 @@ fun DesktopSearchScreen(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 18.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(start = 32.dp, end = 32.dp, top = TOP_CHROME_CLEARANCE, bottom = 18.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -696,8 +1099,17 @@ fun DesktopSearchScreen(
             Spacer(Modifier.height(8.dp))
         }
 
+        val searchListState = rememberLazyListState()
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = searchListState,
+            modifier = Modifier
+                .fillMaxSize()
+                .lazyListVerticalFadeMask(
+                    state = searchListState,
+                    topFade = 24.dp,
+                    bottomFade = 52.dp,
+                    persistentBottomFade = 34.dp,
+                ),
             contentPadding = PaddingValues(bottom = FLOATING_BOTTOM_CLEARANCE),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
@@ -777,9 +1189,19 @@ fun DesktopBrowseScreen(
             }
         }
 
+        val browseListState = rememberLazyListState()
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 32.dp, end = 32.dp, top = 16.dp, bottom = FLOATING_BOTTOM_CLEARANCE),
+            state = browseListState,
+            modifier = Modifier
+                .fillMaxSize()
+                .lazyListVerticalFadeMask(
+                    state = browseListState,
+                    topMaskOffset = SONIVA_TITLEBAR_HEIGHT_DP.dp,
+                    topFade = 28.dp,
+                    bottomFade = 52.dp,
+                    persistentBottomFade = 34.dp,
+                ),
+            contentPadding = PaddingValues(start = 32.dp, end = 32.dp, top = TOP_CHROME_CLEARANCE, bottom = FLOATING_BOTTOM_CLEARANCE),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {
@@ -895,7 +1317,7 @@ fun DesktopLibraryScreen(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 18.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(start = 32.dp, end = 32.dp, top = TOP_CHROME_CLEARANCE, bottom = 18.dp)) {
         Text("ライブラリ", style = MaterialTheme.typography.displaySmall, color = cs.onSurface)
         Spacer(Modifier.height(14.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -905,8 +1327,17 @@ fun DesktopLibraryScreen(
         }
         Spacer(Modifier.height(18.dp))
 
+        val libListState = rememberLazyListState()
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = libListState,
+            modifier = Modifier
+                .fillMaxSize()
+                .lazyListVerticalFadeMask(
+                    state = libListState,
+                    topFade = 24.dp,
+                    bottomFade = 52.dp,
+                    persistentBottomFade = 34.dp,
+                ),
             contentPadding = PaddingValues(bottom = FLOATING_BOTTOM_CLEARANCE),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {

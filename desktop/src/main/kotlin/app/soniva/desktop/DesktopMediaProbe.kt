@@ -5,8 +5,11 @@ import app.soniva.player.LocalTrackMeta
 import app.soniva.player.OutroTrim
 import app.soniva.player.WaveformMath
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
@@ -149,20 +152,28 @@ object DesktopMediaProbe {
     }
 
     fun analyzeLocalBpm(file: File, durationMs: Long): Float? {
-        if (!file.isFile || durationMs < 15_000L) return null
+        if (!file.isFile || durationMs in 1L..14_999L) return null
         val sr = 11025
-        val startSec = if (durationMs > 70_000L) (durationMs / 1000.0) * 0.25 else 0.0
-        val pcm = decodeMonoPcm16(file, sampleRate = sr, startSec = startSec, maxDurationSec = 45.0) ?: return null
+        val startSec = when {
+            durationMs > 70_000L -> (durationMs / 1000.0) * 0.25
+            durationMs >= 25_000L -> 5.0
+            else -> 12.0 // unknown duration (0L) when ffprobe is absent: try mid-track first
+        }
+        var pcm = decodeMonoPcm16(file, sampleRate = sr, startSec = startSec, maxDurationSec = 42.0)
+        if ((pcm == null || pcm.size < sr * 4) && startSec > 0.5) {
+            pcm = decodeMonoPcm16(file, sampleRate = sr, startSec = 0.0, maxDurationSec = 42.0)
+        }
+        val samples = pcm ?: return null
         val hopSamples = (sr * 0.02f).toInt().coerceAtLeast(64)
-        val frames = pcm.size / hopSamples
-        if (frames < 150) return null
+        val frames = samples.size / hopSamples
+        if (frames < 120) return null
         val env = FloatArray(frames)
         var prevEnergy = 0f
         for (f in 0 until frames) {
             val base = f * hopSamples
             var sumSq = 0.0
             for (k in 0 until hopSamples) {
-                val v = pcm[base + k] / 32768.0
+                val v = samples[base + k] / 32768.0
                 sumSq += v * v
             }
             val e = sqrt(sumSq / hopSamples).toFloat()
@@ -200,7 +211,11 @@ object DesktopMediaProbe {
         if (ext == "wav" || ext == "aif" || ext == "aiff" || ext == "au") {
             return decodeWavMono(file, sampleRate, startSec, maxDurationSec)
         }
-        val ff = FfmpegLocator.find() ?: return null
+        val ff = FfmpegLocator.find()
+        if (ff == null) {
+            val winDec = WinMediaFoundationLocator.find() ?: return null
+            return decodeWithWinMediaFoundation(winDec, file, sampleRate, startSec, maxDurationSec)
+        }
         return try {
             val cmd = ArrayList<String>(14).apply {
                 add(ff); add("-hide_banner"); add("-loglevel"); add("error")
@@ -221,6 +236,73 @@ object DesktopMediaProbe {
                 ((hi shl 8) or lo).toShort()
             }
         } catch (_: Throwable) { null }
+    }
+
+    /** Bounded Windows Media Foundation PCM reader for BPM, waveform, and outro silence analysis without FFmpeg. */
+    private fun decodeWithWinMediaFoundation(
+        winDec: String,
+        file: File,
+        targetSr: Int,
+        startSec: Double,
+        maxDurationSec: Double,
+    ): ShortArray? {
+        val startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L)
+        val proc = try {
+            ProcessBuilder(winDec, file.absolutePath, startMs.toString()).start()
+        } catch (_: Throwable) { return null }
+        return try {
+            val bis = BufferedInputStream(proc.inputStream, 32768)
+            val hdr = ByteArray(12)
+            var read = 0
+            while (read < 12) {
+                val n = bis.read(hdr, read, 12 - read)
+                if (n < 0) break
+                read += n
+            }
+            if (read < 12 || hdr[0] != 'S'.code.toByte() || hdr[1] != 'P'.code.toByte() || hdr[2] != 'C'.code.toByte() || hdr[3] != 'M'.code.toByte()) {
+                return null
+            }
+            val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+            val srcSr = bb.getInt(4).coerceIn(8000, 192000)
+            val ch = bb.getShort(8).toInt().coerceIn(1, 2)
+            val frameBytes = ch * 2
+            val maxSrcFrames = (maxDurationSec * srcSr).toLong().coerceAtLeast(1L)
+            val step = (srcSr.toDouble() / targetSr.coerceAtLeast(1000)).coerceAtLeast(1.0)
+            val estOut = ((maxDurationSec * targetSr).toInt() + 64).coerceIn(256, 8_000_000)
+            var out = ShortArray(min(estOut, 524_288))
+            var outCount = 0
+            var srcFrameIdx = 0L
+            var nextSampleAt = 0.0
+            val buf = ByteArray(16384 - (16384 % frameBytes))
+            while (srcFrameIdx < maxSrcFrames) {
+                val n = bis.read(buf)
+                if (n <= 0) break
+                val frames = n / frameBytes
+                for (f in 0 until frames) {
+                    if (srcFrameIdx.toDouble() >= nextSampleAt) {
+                        val off = f * frameBytes
+                        val sL = ((buf[off + 1].toInt() shl 8) or (buf[off].toInt() and 0xFF)).toShort().toInt()
+                        val mono = if (ch >= 2) {
+                            val sR = ((buf[off + 3].toInt() shl 8) or (buf[off + 2].toInt() and 0xFF)).toShort().toInt()
+                            (sL + sR) / 2
+                        } else sL
+                        if (outCount >= out.size) {
+                            out = out.copyOf(out.size * 2)
+                        }
+                        out[outCount++] = mono.toShort()
+                        nextSampleAt += step
+                    }
+                    srcFrameIdx++
+                    if (srcFrameIdx >= maxSrcFrames) break
+                }
+            }
+            if (outCount < 32) null else if (outCount == out.size) out else out.copyOf(outCount)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { proc.inputStream.close() } catch (_: Throwable) { }
+            try { proc.destroyForcibly() } catch (_: Throwable) { }
+        }
     }
 
     private fun decodeWavMono(file: File, targetSr: Int, startSec: Double, maxDurationSec: Double): ShortArray? {

@@ -35,16 +35,31 @@ val compileWinDecoder = tasks.register<Exec>("compileWinDecoder") {
     commandLine(csc.absolutePath, "/nologo", "/optimize+", "/platform:x64", "/target:exe", "/out:${outExe.absolutePath}", src.absolutePath)
 }
 
+val compileWinWmHelper = tasks.register<Exec>("compileWinWmHelper") {
+    onlyIf { isWindowsHost }
+    val csc = File("C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe")
+    val src = file("native/windows/SonivaWinWm.cs")
+    val outExe = winGenResDir.get().file("bin/soniva-win-wm.exe").asFile
+    inputs.file(src)
+    outputs.file(outExe)
+    doFirst { outExe.parentFile.mkdirs() }
+    commandLine(csc.absolutePath, "/nologo", "/optimize+", "/platform:x64", "/target:exe", "/out:${outExe.absolutePath}", src.absolutePath)
+}
+
 sourceSets {
     main {
-        // Reuse Android's bundled fonts (Geist / GenZenGothicKai) directly with zero duplication.
+        // Reuse Android's bundled fonts (Geist / GenZenGothicKai) & SUPERNOVA wordmark PNG with zero duplication.
         resources.srcDir("../app/src/main/assets")
+        resources.srcDir("../app/src/main/res/drawable-nodpi")
         if (isWindowsHost) resources.srcDir(winGenResDir)
     }
 }
 
 tasks.named("processResources") {
-    if (isWindowsHost) dependsOn(compileWinDecoder)
+    if (isWindowsHost) {
+        dependsOn(compileWinDecoder)
+        dependsOn(compileWinWmHelper)
+    }
 }
 
 application {

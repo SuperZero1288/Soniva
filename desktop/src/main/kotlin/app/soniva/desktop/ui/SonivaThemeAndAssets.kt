@@ -71,8 +71,13 @@ import org.jetbrains.skia.Image as SkiaImage
 
 /** Live reactive Material 3 Expressive theme state driven directly by :core [Scheme] + dynamic artwork seed. */
 object DesktopMaterialThemeState {
+    private const val KEY_TAB_LABELS = "desktop_show_tab_labels"
+    private const val KEY_WM_MANAGED = "desktop_wm_managed"
+
     var appTheme by mutableStateOf(Prefs.appTheme)
     var tabBarStyle by mutableStateOf(Prefs.tabBarStyle)
+    var showTabLabels by mutableStateOf(true)
+    var wmManaged by mutableStateOf(false)
     var themeMode by mutableStateOf(Prefs.themeMode) // 0=System, 1=Light, 2=Dark
     var seedColor by mutableStateOf(Prefs.seedColor)
     var dynamicPlayer by mutableStateOf(Prefs.dynamicPlayer)
@@ -100,10 +105,24 @@ object DesktopMaterialThemeState {
     fun syncFromPrefs() {
         appTheme = Prefs.appTheme
         tabBarStyle = Prefs.tabBarStyle
+        showTabLabels = Prefs.prefStore.getBoolean(KEY_TAB_LABELS, true)
+        wmManaged = Prefs.prefStore.getBoolean(KEY_WM_MANAGED, false)
         themeMode = Prefs.themeMode
         seedColor = Prefs.seedColor
         dynamicPlayer = Prefs.dynamicPlayer
         blurEnabled = Prefs.blur
+        prefsRev++
+    }
+
+    fun setShowTabLabelsPref(show: Boolean) {
+        Prefs.prefStore.putBoolean(KEY_TAB_LABELS, show)
+        showTabLabels = show
+        prefsRev++
+    }
+
+    fun setWmManagedPref(managed: Boolean) {
+        Prefs.prefStore.putBoolean(KEY_WM_MANAGED, managed)
+        wmManaged = managed
         prefsRev++
     }
 

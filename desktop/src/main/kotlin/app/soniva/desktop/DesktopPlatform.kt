@@ -238,3 +238,43 @@ object DesktopBootstrap {
 
     fun flushPrefs() { prefStore?.flushSync() }
 }
+
+/**
+ * Windows native HWND style switcher allowing users to toggle whether tiling Window Managers
+ * (GlazeWM / Komorebi / FancyZones) manage Soniva's window or leave it floating freely.
+ */
+object DesktopWinWmControl {
+    @Volatile private var extracted: String? = null
+
+    val isWindows: Boolean
+        get() = System.getProperty("os.name", "").lowercase().contains("win")
+
+    private fun helperPath(): String? {
+        if (!isWindows) return null
+        extracted?.let { if (File(it).isFile) return it }
+        val res = DesktopWinWmControl::class.java.classLoader.getResourceAsStream("bin/soniva-win-wm.exe") ?: return null
+        return try {
+            val out = File(SonivaRuntime.cacheDir, "bin/soniva-win-wm.exe")
+            out.parentFile?.mkdirs()
+            val bytes = res.use { it.readBytes() }
+            if (!out.isFile || out.length() != bytes.size.toLong()) out.writeBytes(bytes)
+            extracted = out.absolutePath
+            extracted
+        } catch (_: Throwable) { null }
+    }
+
+    fun apply(hwnd: Long, wmManaged: Boolean, logicalW: Int = 1240, logicalH: Int = 780) {
+        if (!isWindows || hwnd == 0L) return
+        val exe = helperPath() ?: return
+        try {
+            val p = ProcessBuilder(
+                exe,
+                hwnd.toString(),
+                if (wmManaged) "1" else "0",
+                logicalW.toString(),
+                logicalH.toString(),
+            ).start()
+            p.waitFor(1500, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) { }
+    }
+}

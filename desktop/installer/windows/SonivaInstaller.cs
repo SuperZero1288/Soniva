@@ -22,15 +22,38 @@ using Microsoft.Win32;
 using IOPath = System.IO.Path;
 using WPath = System.Windows.Shapes.Path;
 
-// Custom Material 3 (dark) WPF installer / updater / downgrader / uninstaller for Soniva Desktop.
-// No MSI / Inno / NuGet / XAML: compiled with the Windows built-in csc.exe (.NET Framework 4.x WPF).
-//  - Fixed 740x490 rounded card (+24px transparent shadow margin) that tiling WMs cannot resize:
-//    WS_POPUP without caption/thickframe/maximize, WS_EX_TOOLWINDOW|WS_EX_APPWINDOW (GlazeWM / komorebi /
-//    FancyZones skip tool windows, taskbar button kept), min/max/poschanging/syscommand locks, and an
-//    async size-restore fallback for WMs that bypass WM_WINDOWPOSCHANGING (SWP_NOSENDCHANGING).
-//  - Install, overwrite update, downgrade (never blocked), uninstall (keep/purge data), /silent CLI.
+// Custom Material 3 Expressive WPF installer / updater / downgrader / uninstaller for Soniva Desktop,
+// modeled directly after Mobile's initial setup wizard (app/src/main/java/app/soniva/SetupActivity.kt):
+//  - Welcome screen: 10-lobe color-cycling MorphBlob with multilingual cycling greetings ("こんにちは" / "Hello" / ...)
+//    on the left + "Soniva へようこそ" + giant shape-morphing M3E "開始" pill CTA on the right.
+//  - Progress / Uninstall screens: top-left dot-to-pill StepIndicator + 8-lobe ScallopedBadge + 2-column M3E split.
+//  - Finish screen: 10-lobe color-cycling MorphBlob ("準備完了" / "更新完了") on the left + UpdateNotice version
+//    pill + "さあ、音楽を楽しみましょう" + giant M3E "音楽を聴く" pill CTA on the right.
+//  - Fixed 760x500 frameless rounded card (+24px shadow margin) immune to tiling window managers
+//    (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW + WndProcHook + async EnforceSize).
 namespace SonivaInstaller {
     internal static class FormVersion {
+        public struct Badge {
+            public string BaseText;
+            public string ChipText;
+        }
+
+        public static Badge SplitBadge(string raw, bool omitFormPrefix) {
+            string v = string.IsNullOrWhiteSpace(raw) ? "00.01.000" : raw.Trim();
+            if (v.StartsWith("FORM ", StringComparison.OrdinalIgnoreCase)) v = v.Substring(5).Trim();
+            int dash = v.IndexOf('-');
+            string core = dash >= 0 ? v.Substring(0, dash) : v;
+            string pre = dash >= 0 ? v.Substring(dash + 1) : "";
+            string chip = "";
+            if (pre.Length > 0) {
+                chip = pre.Replace('.', ' ').ToUpperInvariant();
+            }
+            return new Badge {
+                BaseText = omitFormPrefix ? core : ("FORM " + core),
+                ChipText = chip,
+            };
+        }
+
         public static int Compare(string a, string b) {
             int[] pa = ParseCore(a);
             int[] pb = ParseCore(b);
@@ -108,7 +131,6 @@ namespace SonivaInstaller {
         public const int SIZE_MINIMIZED = 1;
         public const int SW_RESTORE = 9;
         public const uint SWP_NOSIZE = 0x0001;
-        public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_FRAMECHANGED = 0x0020;
@@ -248,7 +270,7 @@ namespace SonivaInstaller {
 
         public static void InstallOrReplace(bool createDesktopShortcut, bool relaunch, Action<int, string> progress) {
             string ver = PayloadVersion();
-            progress(6, "インストールを準備しています…");
+            progress(6, "セットアップを準備しています…");
             StopRunningSoniva(m => progress(14, m));
 
             string dir = InstallDir;
@@ -396,7 +418,7 @@ namespace SonivaInstaller {
         private static void TryDeleteDir(string p) { try { if (Directory.Exists(p)) Directory.Delete(p, true); } catch { } }
     }
 
-    // Material 3 baseline dark tokens (Soniva seed: primary #D0BCFF / onPrimary #381E72).
+    // Material 3 Expressive dark tokens (Soniva seed #6750A4 -> primary #D0BCFF / onPrimary #381E72).
     internal static class M3 {
         public static readonly Color Surface = Hex(0x141218);
         public static readonly Color SurfaceContainerLow = Hex(0x1D1B20);
@@ -415,6 +437,8 @@ namespace SonivaInstaller {
         public static readonly Color SecondaryContainer = Hex(0x4A4458);
         public static readonly Color OnSecondaryContainer = Hex(0xE8DEF8);
         public static readonly Color Tertiary = Hex(0xEFB8C8);
+        public static readonly Color TertiaryContainer = Hex(0x633B48);
+        public static readonly Color HeroText = Hex(0xF3ECFF);
         public static readonly Color Error = Hex(0xF2B8B5);
         public static readonly Color OnError = Hex(0x601410);
         public static readonly Color ErrorContainer = Hex(0x8C1D18);
@@ -426,14 +450,195 @@ namespace SonivaInstaller {
         public static Color Alpha(Color c, byte a) { return Color.FromArgb(a, c.R, c.G, c.B); }
         public static SolidColorBrush Br(Color c) { var b = new SolidColorBrush(c); b.Freeze(); return b; }
 
-        // Emphasized decelerate / accelerate and standard easing curves from the M3 motion spec.
+        public static Color FromHsl(double hDeg, double s, double l) {
+            double h = ((hDeg % 360.0) + 360.0) % 360.0 / 360.0;
+            double q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+            double p = 2.0 * l - q;
+            byte r = (byte)Math.Round(Hue2Rgb(p, q, h + 1.0 / 3.0) * 255.0);
+            byte g = (byte)Math.Round(Hue2Rgb(p, q, h) * 255.0);
+            byte b = (byte)Math.Round(Hue2Rgb(p, q, h - 1.0 / 3.0) * 255.0);
+            return Color.FromRgb(r, g, b);
+        }
+
+        private static double Hue2Rgb(double p, double q, double t) {
+            if (t < 0.0) t += 1.0;
+            if (t > 1.0) t -= 1.0;
+            if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+            if (t < 1.0 / 2.0) return q;
+            if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+            return p;
+        }
+
+        public static Color Blend(Color a, Color b, double t) {
+            if (t <= 0) return a;
+            if (t >= 1) return b;
+            return Color.FromArgb(
+                (byte)Math.Round(a.A + (b.A - a.A) * t),
+                (byte)Math.Round(a.R + (b.R - a.R) * t),
+                (byte)Math.Round(a.G + (b.G - a.G) * t),
+                (byte)Math.Round(a.B + (b.B - a.B) * t));
+        }
+
         public static readonly KeySpline EmphDecel = Frozen(new KeySpline(0.05, 0.7, 0.1, 1.0));
         public static readonly KeySpline EmphAccel = Frozen(new KeySpline(0.3, 0.0, 0.8, 0.15));
         public static readonly KeySpline Standard = Frozen(new KeySpline(0.2, 0.0, 0.0, 1.0));
         private static KeySpline Frozen(KeySpline k) { k.Freeze(); return k; }
     }
 
-    // M3 linear progress indicator: rounded track, 4px gap, stop dot, plus an indeterminate sweep.
+    // Exact port of Mobile MorphBlob (Widgets2.kt:234-282) used on SetupActivity Welcome & Finish screens:
+    // 10-lobe scalloped M3 Expressive blob slowly rotating, breathing, and cycling gradient hues at 60fps.
+    internal sealed class MorphBlobControl : FrameworkElement {
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private readonly int lobes;
+        private readonly double wobble;
+        private bool attached;
+
+        public MorphBlobControl(int lobeCount = 10, double wobbleAmp = 0.08) {
+            lobes = lobeCount;
+            wobble = wobbleAmp;
+            IsHitTestVisible = false;
+            Loaded += (s, e) => Attach();
+            Unloaded += (s, e) => Detach();
+        }
+
+        private void Attach() {
+            if (attached) return;
+            attached = true;
+            CompositionTarget.Rendering += OnFrame;
+        }
+
+        private void Detach() {
+            if (!attached) return;
+            attached = false;
+            CompositionTarget.Rendering -= OnFrame;
+        }
+
+        private void OnFrame(object sender, EventArgs e) {
+            if (IsVisible) InvalidateVisual();
+        }
+
+        protected override void OnRender(DrawingContext dc) {
+            double w = ActualWidth, h = ActualHeight;
+            if (w <= 4 || h <= 4) return;
+            double t = clock.Elapsed.TotalSeconds;
+
+            double h1 = (264.0 + t * 18.0) % 360.0;
+            double h2 = (h1 + 56.0) % 360.0;
+            Color c1 = M3.FromHsl(h1, 0.44, 0.30);
+            Color c2 = M3.FromHsl(h2, 0.42, 0.23);
+            var grad = new LinearGradientBrush(c1, c2, new Point(0, 0), new Point(1, 1));
+
+            double cx = w * 0.5, cy = h * 0.5;
+            double baseR = Math.Min(w, h) * 0.43;
+            double rot = t * 0.24;
+            double w2 = wobble * (0.85 + 0.15 * Math.Sin(t * 0.9));
+
+            const int steps = 96;
+            var geom = new StreamGeometry();
+            using (var ctx = geom.Open()) {
+                for (int i = 0; i <= steps; i++) {
+                    double a = i * 2.0 * Math.PI / steps;
+                    double r = baseR * (1.0 + w2 * Math.Cos(lobes * a + t * 0.5) + 0.025 * Math.Sin(3.0 * a - t * 1.1));
+                    Point pt = new Point(cx + r * Math.Cos(a + rot), cy + r * Math.Sin(a + rot));
+                    if (i == 0) ctx.BeginFigure(pt, true, true);
+                    else ctx.LineTo(pt, true, true);
+                }
+            }
+            geom.Freeze();
+            dc.DrawGeometry(grad, null, geom);
+        }
+    }
+
+    // Exact port of Mobile ScallopedBadge (Widgets2.kt:285-315) used on SetupActivity step headers.
+    internal sealed class ScallopedBadgeControl : Grid {
+        public ScallopedBadgeControl(string iconData, double size, double iconSize, int lobes, Color bg, Color fg) {
+            Width = size;
+            Height = size;
+            Children.Add(new ScallopShape(size, lobes, M3.Br(bg)));
+            var canvas = new Canvas { Width = 24, Height = 24 };
+            canvas.Children.Add(new WPath { Data = Geometry.Parse(iconData), Fill = M3.Br(fg) });
+            Children.Add(new Viewbox {
+                Width = iconSize,
+                Height = iconSize,
+                Child = canvas,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+
+        private sealed class ScallopShape : FrameworkElement {
+            private readonly double sz;
+            private readonly int lobes;
+            private readonly Brush brush;
+            private readonly StreamGeometry geom;
+
+            public ScallopShape(double size, int lobeCount, Brush fill) {
+                sz = size; lobes = lobeCount; brush = fill;
+                Width = size; Height = size;
+                double cx = size * 0.5, cy = size * 0.5, baseR = size * 0.45;
+                geom = new StreamGeometry();
+                using (var ctx = geom.Open()) {
+                    const int steps = 80;
+                    for (int i = 0; i <= steps; i++) {
+                        double a = i * 2.0 * Math.PI / steps;
+                        double r = baseR * (1.0 + 0.095 * Math.Cos(lobes * a));
+                        Point pt = new Point(cx + r * Math.Cos(a), cy + r * Math.Sin(a));
+                        if (i == 0) ctx.BeginFigure(pt, true, true);
+                        else ctx.LineTo(pt, true, true);
+                    }
+                }
+                geom.Freeze();
+            }
+
+            protected override void OnRender(DrawingContext dc) {
+                dc.DrawGeometry(brush, null, geom);
+            }
+        }
+    }
+
+    // Exact port of Mobile StepIndicator (Widgets2.kt:318-350): dot-to-pill stepper (● ▬▬▬ ●).
+    internal sealed class StepIndicatorControl : FrameworkElement {
+        public static readonly DependencyProperty PositionProperty = DependencyProperty.Register(
+            "Position", typeof(double), typeof(StepIndicatorControl),
+            new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
+
+        private readonly int count;
+
+        public StepIndicatorControl(int stepCount) {
+            count = Math.Max(1, stepCount);
+            Height = 12;
+            Width = 28 + (count - 1) * (8 + 7);
+        }
+
+        public void SetStep(int index, bool animate) {
+            double target = Math.Max(0, Math.Min(count - 1, index));
+            if (animate) {
+                var anim = new DoubleAnimationUsingKeyFrames();
+                anim.KeyFrames.Add(new SplineDoubleKeyFrame(target, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(360)), M3.EmphDecel));
+                BeginAnimation(PositionProperty, anim);
+            } else {
+                BeginAnimation(PositionProperty, null);
+                SetValue(PositionProperty, target);
+            }
+        }
+
+        protected override void OnRender(DrawingContext dc) {
+            const double dot = 8.0, pill = 28.0, gap = 7.0;
+            double cy = ActualHeight * 0.5;
+            double cur = (double)GetValue(PositionProperty);
+            Color inactive = M3.Alpha(M3.OnSurfaceVariant, 0x5C);
+            double x = 0;
+            for (int i = 0; i < count; i++) {
+                double weight = Math.Max(0.0, Math.Min(1.0, 1.0 - Math.Abs(cur - i)));
+                double w = dot + (pill - dot) * weight;
+                Brush br = new SolidColorBrush(M3.Blend(inactive, M3.Primary, weight));
+                dc.DrawRoundedRectangle(br, null, new Rect(x, cy - dot * 0.5, w, dot), dot * 0.5, dot * 0.5);
+                x += w + gap;
+            }
+        }
+    }
+
+    // M3 linear progress indicator with rounded segments, 4px gap, stop dot, and indeterminate sweep.
     internal sealed class M3LinearProgress : FrameworkElement {
         public static readonly DependencyProperty ValueProperty = DependencyProperty.Register(
             "Value", typeof(double), typeof(M3LinearProgress), new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
@@ -496,8 +701,8 @@ namespace SonivaInstaller {
     }
 
     internal sealed class SetupWindow : Window {
-        private const double CARD_W = 740.0;
-        private const double CARD_H = 490.0;
+        private const double CARD_W = 760.0;
+        private const double CARD_H = 500.0;
         private const double SHADOW_PAD = 24.0;
         private const double FULL_W = CARD_W + SHADOW_PAD * 2;
         private const double FULL_H = CARD_H + SHADOW_PAD * 2;
@@ -524,11 +729,17 @@ namespace SonivaInstaller {
             "M20,11 L7.83,11 L13.42,5.41 L12,4 L4,12 L12,20 L13.41,18.59 L7.83,13 L20,13 Z";
         private const string ICON_CHECK =
             "M9,16.17 L5.53,12.7 C5.14,12.31 4.51,12.31 4.12,12.7 C3.73,13.09 3.73,13.72 4.12,14.11 L8.3,18.29 C8.69,18.68 9.32,18.68 9.71,18.29 L20.29,7.71 C20.68,7.32 20.68,6.69 20.29,6.3 C19.9,5.91 19.27,5.91 18.88,6.3 L9,16.17 Z";
+        private const string ICON_WARNING =
+            "M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z";
+
+        private static readonly string[] GREETINGS = new[] {
+            "こんにちは", "Hello", "Bonjour", "Hola", "안녕하세요", "你好", "Ciao", "Hallo"
+        };
 
         private static readonly FontFamily UI_FONT = new FontFamily("Segoe UI Variable Display, Segoe UI Variable Text, Yu Gothic UI, Meiryo UI, Segoe UI");
         private static readonly FontFamily MONO_FONT = new FontFamily("Cascadia Mono, Consolas");
 
-        private enum BtnKind { Filled, Tonal, Danger }
+        private enum BtnKind { Filled, Tonal, Text, Danger }
 
         private sealed class ChoiceCard {
             public FrameworkElement Root;
@@ -544,10 +755,9 @@ namespace SonivaInstaller {
 
         private readonly Grid stageHost = new Grid();
         private FrameworkElement currentView;
-        private readonly ScaleTransform heroScale = new ScaleTransform(1, 1);
-        private Ellipse heroGlow;
-        private Border badge;
-        private readonly ScaleTransform badgeScale = new ScaleTransform(0, 0);
+        private readonly StepIndicatorControl stepper = new StepIndicatorControl(3);
+        private readonly TranslateTransform stepperShift = new TranslateTransform(0, -10);
+        private DispatcherTimer greetingTimer;
         private FrameworkElement closeButton;
 
         private IntPtr hwnd = IntPtr.Zero;
@@ -579,37 +789,29 @@ namespace SonivaInstaller {
                 CornerRadius = new CornerRadius(RADIUS),
                 Background = M3.Br(M3.Surface),
                 Effect = new DropShadowEffect {
-                    Color = Colors.Black, BlurRadius = 28, ShadowDepth = 6, Direction = 270, Opacity = 0.45,
+                    Color = Colors.Black, BlurRadius = 28, ShadowDepth = 6, Direction = 270, Opacity = 0.48,
                     RenderingBias = RenderingBias.Quality,
                 },
             };
             var card = new Border { CornerRadius = new CornerRadius(RADIUS), Background = M3.Br(M3.Surface) };
             var content = new Grid { Clip = new RectangleGeometry(new Rect(0, 0, CARD_W, CARD_H), RADIUS, RADIUS) };
             RenderOptions.SetClearTypeHint(content, ClearTypeHint.Enabled);
-            content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(48) });
+            content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(44) });
             content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
+            // Unified frameless top bar (zero divider seam between top chrome and SetupActivity stage below!)
             var titleBar = BuildTitleBar();
             Grid.SetRow(titleBar, 0);
             content.Children.Add(titleBar);
 
-            var center = new StackPanel {
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 12),
-            };
-            center.Children.Add(BuildHero());
-            stageHost.Margin = new Thickness(0, 20, 0, 0);
-            stageHost.Width = CARD_W - 40;
-            center.Children.Add(stageHost);
-            Grid.SetRow(center, 1);
-            content.Children.Add(center);
+            Grid.SetRow(stageHost, 1);
+            content.Children.Add(stageHost);
             card.Child = content;
 
             var hairline = new Border {
                 CornerRadius = new CornerRadius(RADIUS),
                 BorderThickness = new Thickness(1),
-                BorderBrush = M3.Br(M3.OutlineVariant),
+                BorderBrush = M3.Br(M3.Alpha(M3.OutlineVariant, 0x7A)),
                 IsHitTestVisible = false,
             };
             var root = new Grid {
@@ -625,11 +827,14 @@ namespace SonivaInstaller {
             Content = root;
 
             Loaded += (s, e) => {
-                StartAmbient();
-                ShowView(startUninstall ? BuildUninstallView(false) : BuildMainView());
+                if (startUninstall) ShowView(BuildUninstallView(false), dir: 0, showStepper: true, stepIndex: 1);
+                else ShowView(BuildWelcomeView(), dir: 0, showStepper: false, stepIndex: 0);
             };
             StateChanged += (s, e) => { if (WindowState == WindowState.Maximized) WindowState = WindowState.Normal; };
-            Closing += (s, e) => { if (busy) e.Cancel = true; };
+            Closing += (s, e) => {
+                if (busy) { e.Cancel = true; return; }
+                StopGreetingTimer();
+            };
         }
 
         private void LoadWindowIcon() {
@@ -640,7 +845,7 @@ namespace SonivaInstaller {
             } catch { }
         }
 
-        // ---------------------------------------------------------------- fixed-size window lock
+        // ---------------------------------------------------------------- fixed-size tiling-WM immunity lock
 
         protected override void OnSourceInitialized(EventArgs e) {
             base.OnSourceInitialized(e);
@@ -651,7 +856,6 @@ namespace SonivaInstaller {
             int ex = NativeWin32.GetWindowLong(hwnd, NativeWin32.GWL_EXSTYLE);
             NativeWin32.SetWindowLong(hwnd, NativeWin32.GWL_EXSTYLE, LockExStyle(ex));
 
-            // The card draws its own rounded corners and shadow; keep DWM from rounding/bordering the HWND.
             int corner = NativeWin32.DWMWCP_DONOTROUND;
             NativeWin32.DwmSetWindowAttribute(hwnd, NativeWin32.DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
             int noBorder = NativeWin32.DWMWA_COLOR_NONE;
@@ -737,7 +941,6 @@ namespace SonivaInstaller {
             return IntPtr.Zero;
         }
 
-        // Fallback for WMs that resize with SWP_NOSENDCHANGING (no WM_WINDOWPOSCHANGING): snap back asynchronously.
         private void QueueEnforceSize() {
             if (enforcing || enforceQueued || hwnd == IntPtr.Zero) return;
             enforceQueued = true;
@@ -769,7 +972,7 @@ namespace SonivaInstaller {
             }
         }
 
-        // ---------------------------------------------------------------- chrome & hero
+        // ---------------------------------------------------------------- unified borderless top chrome & stepper
 
         private Grid BuildTitleBar() {
             var bar = new Grid { Background = Brushes.Transparent };
@@ -782,18 +985,22 @@ namespace SonivaInstaller {
             var left = new StackPanel {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(20, 4, 0, 0),
+                Margin = new Thickness(24, 6, 0, 0),
                 IsHitTestVisible = false,
             };
             left.Children.Add(BuildAppIcon(20));
-            left.Children.Add(Label("Soniva", 13.5, M3.OnSurface, FontWeights.SemiBold, new Thickness(10, 0, 8, 0)));
-            left.Children.Add(Label("Setup · FORM " + payloadVer, 12, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0)));
+            left.Children.Add(Label("Soniva", 13.5, M3.OnSurface, FontWeights.Bold, new Thickness(9, 0, 16, 0)));
+
+            stepper.Opacity = 0;
+            stepper.RenderTransform = stepperShift;
+            stepper.VerticalAlignment = VerticalAlignment.Center;
+            left.Children.Add(stepper);
 
             var right = new StackPanel {
                 Orientation = Orientation.Horizontal,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 4, 12, 0),
+                Margin = new Thickness(0, 6, 12, 0),
             };
             right.Children.Add(MakeChromeButton("M3,8.5 L13,8.5", false, "最小化", () => WindowState = WindowState.Minimized));
             closeButton = MakeChromeButton("M4,4 L12,12 M12,4 L4,12", true, "閉じる", () => { if (!busy) Close(); });
@@ -807,10 +1014,10 @@ namespace SonivaInstaller {
         private FrameworkElement MakeChromeButton(string glyphData, bool isClose, string name, Action onClick) {
             var bg = new SolidColorBrush(M3.Alpha(M3.ErrorContainer, 0));
             var fg = new SolidColorBrush(M3.OnSurfaceVariant);
-            var host = new Grid { Width = 40, Height = 32, Margin = new Thickness(4, 0, 0, 0) };
-            host.Children.Add(new Border { CornerRadius = new CornerRadius(16), Background = bg });
+            var host = new Grid { Width = 38, Height = 30, Margin = new Thickness(4, 0, 0, 0) };
+            host.Children.Add(new Border { CornerRadius = new CornerRadius(15), Background = bg });
             var layer = new Border {
-                CornerRadius = new CornerRadius(16),
+                CornerRadius = new CornerRadius(15),
                 Background = M3.Br(isClose ? M3.OnErrorContainer : M3.OnSurface),
                 Opacity = 0,
             };
@@ -825,7 +1032,7 @@ namespace SonivaInstaller {
             });
             host.Children.Add(canvas);
             AutomationProperties.SetName(host, name);
-            Wire(host, layer, null, null, onClick, hover => {
+            Wire(host, layer, null, null, null, 15, 15, onClick, hover => {
                 if (!isClose) {
                     AnimateColor(fg, hover ? M3.OnSurface : M3.OnSurfaceVariant, 150);
                     return;
@@ -844,286 +1051,471 @@ namespace SonivaInstaller {
             return new Border {
                 Width = size,
                 Height = size,
-                CornerRadius = new CornerRadius(size * 0.22),
+                CornerRadius = new CornerRadius(size * 0.24),
                 Background = M3.Br(M3.BrandBackground),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new Viewbox { Stretch = Stretch.Uniform, Child = canvas },
             };
         }
 
-        private FrameworkElement BuildHero() {
-            var host = new Grid { Width = 96, Height = 96, HorizontalAlignment = HorizontalAlignment.Center };
-            var glow = new RadialGradientBrush();
-            glow.GradientStops.Add(new GradientStop(M3.Alpha(M3.Primary, 0x52), 0.0));
-            glow.GradientStops.Add(new GradientStop(M3.Alpha(M3.Primary, 0x1C), 0.45));
-            glow.GradientStops.Add(new GradientStop(M3.Alpha(M3.Primary, 0x00), 1.0));
-            glow.Freeze();
-            heroGlow = new Ellipse { Width = 230, Height = 230, Margin = new Thickness(-67), Fill = glow, IsHitTestVisible = false };
-            host.Children.Add(heroGlow);
+        // ---------------------------------------------------------------- FIRST SCREEN: SetupActivity.welcome()
 
-            var tile = BuildAppIcon(96);
-            tile.RenderTransformOrigin = new Point(0.5, 0.5);
-            tile.RenderTransform = heroScale;
-            host.Children.Add(tile);
-
-            badge = new Border {
-                Width = 40,
-                Height = 40,
-                CornerRadius = new CornerRadius(20),
-                BorderThickness = new Thickness(3),
-                BorderBrush = M3.Br(M3.Surface),
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(0, 0, -12, -12),
-                RenderTransformOrigin = new Point(0.5, 0.5),
-                RenderTransform = badgeScale,
-                Visibility = Visibility.Hidden,
-            };
-            host.Children.Add(badge);
-            return host;
-        }
-
-        private void StartAmbient() {
-            var breathe = new DoubleAnimation(1.0, 1.035, TimeSpan.FromSeconds(3.2)) {
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
-            };
-            heroScale.BeginAnimation(ScaleTransform.ScaleXProperty, breathe);
-            heroScale.BeginAnimation(ScaleTransform.ScaleYProperty, breathe);
-            heroGlow.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.7, 1.0, TimeSpan.FromSeconds(3.2)) {
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
-            });
-        }
-
-        // kind: 0 = none, 1 = success check (draws in), 2 = error
-        private void SetBadge(int kind) {
-            if (kind == 0) {
-                badge.Visibility = Visibility.Hidden;
-                return;
-            }
-            badge.Background = M3.Br(kind == 1 ? M3.PrimaryContainer : M3.ErrorContainer);
-            var glyph = new WPath {
-                Data = Geometry.Parse(kind == 1 ? "M7,12.5 L10.5,16 L17,9" : "M12,7 L12,12.6 M12,16.4 L12,16.5"),
-                Stroke = M3.Br(kind == 1 ? M3.OnPrimaryContainer : M3.OnErrorContainer),
-                StrokeThickness = 2.4,
-                StrokeStartLineCap = PenLineCap.Round,
-                StrokeEndLineCap = PenLineCap.Round,
-                StrokeLineJoin = PenLineJoin.Round,
-            };
-            var canvas = new Canvas { Width = 24, Height = 24 };
-            canvas.Children.Add(glyph);
-            badge.Child = new Viewbox { Width = 24, Height = 24, Child = canvas };
-            badge.Visibility = Visibility.Visible;
-            var pop = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(420)) {
-                EasingFunction = new BackEase { Amplitude = 0.45, EasingMode = EasingMode.EaseOut },
-                BeginTime = TimeSpan.FromMilliseconds(120),
-            };
-            badgeScale.BeginAnimation(ScaleTransform.ScaleXProperty, pop);
-            badgeScale.BeginAnimation(ScaleTransform.ScaleYProperty, pop);
-            if (kind == 1) {
-                // Path length ≈ 14.5px = 6 stroke widths; dash 7 + gap 7 hides it fully at offset 7.
-                glyph.StrokeDashArray = new DoubleCollection { 7, 7 };
-                glyph.StrokeDashOffset = 7;
-                glyph.BeginAnimation(Shape.StrokeDashOffsetProperty, Spline(0, 480, M3.EmphDecel, 300));
-            }
-        }
-
-        // ---------------------------------------------------------------- views
-
-        private FrameworkElement BuildMainView() {
+        private FrameworkElement BuildWelcomeView() {
+            StopGreetingTimer();
             bool installed = installedVer != null;
             int cmp = installed ? FormVersion.Compare(payloadVer, installedVer) : 1;
-            string eyebrow, headline, sub, primaryLabel, primaryIcon, busyTitle, doneTitle;
+
+            var split = new Grid { Margin = new Thickness(28, 4, 28, 22) };
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.47, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.53, GridUnitType.Star) });
+
+            // LEFT 47%: Mobile MorphBlob (10 lobes, color-cycling) + cycling multilingual greeting ("こんにちは" / "Hello" / ...)
+            TextBlock helloLabel;
+            var hero = BuildMorphHeroStage(GREETINGS[0], 40, out helloLabel);
+            Grid.SetColumn(hero, 0);
+            split.Children.Add(hero);
+
+            int gi = 0;
+            var helloShift = new TranslateTransform(0, 0);
+            helloLabel.RenderTransform = helloShift;
+            greetingTimer = new DispatcherTimer(DispatcherPriority.Normal, Dispatcher) {
+                Interval = TimeSpan.FromMilliseconds(2500),
+            };
+            greetingTimer.Tick += (s, e) => {
+                var fadeOut = new DoubleAnimation(0, TimeSpan.FromMilliseconds(180)) {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn },
+                };
+                fadeOut.Completed += (s2, e2) => {
+                    gi = (gi + 1) % GREETINGS.Length;
+                    helloLabel.Text = GREETINGS[gi];
+                    helloShift.Y = 14;
+                    helloShift.BeginAnimation(TranslateTransform.YProperty, Spline(0, 360, M3.EmphDecel, 0));
+                    helloLabel.BeginAnimation(UIElement.OpacityProperty, Spline(1, 340, M3.EmphDecel, 0));
+                };
+                helloLabel.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+            };
+            greetingTimer.Start();
+
+            // RIGHT 53%: Mobile SetupActivity.welcome() right column ("Soniva へようこそ" + giant M3E "開始" pill + version info)
+            var right = new StackPanel {
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            var rightShift = new TranslateTransform(0, 24);
+            right.RenderTransform = rightShift;
+            right.Opacity = 0;
+
+            string headline, ctaLabel, ctaIcon, busyTitle, footerText;
             if (!installed) {
-                eyebrow = "新規インストール";
-                headline = "Soniva をインストール";
-                sub = "管理者権限なしで、ユーザーフォルダーにインストールします。\nインストール後すぐに使い始められます。";
-                primaryLabel = "インストール";
-                primaryIcon = ICON_DOWNLOAD;
-                busyTitle = "インストールしています";
-                doneTitle = "インストールが完了しました";
+                headline = "Soniva へようこそ";
+                ctaLabel = "開始";
+                ctaIcon = ICON_PLAY;
+                busyTitle = "Soniva をセットアップしています";
+                footerText = "Windows • FORM " + payloadVer;
             } else if (cmp > 0) {
-                eyebrow = "アップデート";
-                headline = "新しいバージョンに更新できます";
-                sub = "設定やアカウントを保持したまま更新するか、\nアンインストールできます。";
-                primaryLabel = "アップデート";
-                primaryIcon = ICON_REFRESH;
-                busyTitle = "アップデートしています";
-                doneTitle = "アップデートが完了しました";
+                headline = "新しい Soniva へようこそ";
+                ctaLabel = "アップデートを開始";
+                ctaIcon = ICON_PLAY;
+                busyTitle = "新しいバージョンへ更新しています";
+                footerText = "設定・アカウント・セットリストを保持して更新";
             } else if (cmp < 0) {
-                eyebrow = "ダウングレード";
-                headline = "以前のバージョンに戻せます";
-                sub = "設定やアカウントを保持したままダウングレードするか、\nアンインストールできます。";
-                primaryLabel = "ダウングレード";
-                primaryIcon = ICON_HISTORY;
-                busyTitle = "ダウングレードしています";
-                doneTitle = "ダウングレードが完了しました";
+                headline = "以前のバージョンへ戻す";
+                ctaLabel = "ダウングレードを開始";
+                ctaIcon = ICON_HISTORY;
+                busyTitle = "以前のバージョンへ戻しています";
+                footerText = "設定・アカウントを保持してダウングレード";
             } else {
-                eyebrow = "インストール済み";
-                headline = "Soniva はインストール済みです";
-                sub = "設定やアカウントを保持したまま更新・修復するか、\nアンインストールできます。";
-                primaryLabel = "上書き更新・修復";
-                primaryIcon = ICON_REFRESH;
-                busyTitle = "更新・修復しています";
-                doneTitle = "更新・修復が完了しました";
+                headline = "Soniva へようこそ";
+                ctaLabel = "上書き更新・修復";
+                ctaIcon = ICON_REFRESH;
+                busyTitle = "Soniva を更新・修復しています";
+                footerText = "インストール済み • 設定とアカウントを保持";
             }
 
-            var stack = ViewHeader(eyebrow, M3.Primary, headline, sub);
+            var hl = Label(headline, 24, M3.OnSurface, FontWeights.Bold, new Thickness(0, 0, 0, installed ? 12 : 8));
+            hl.HorizontalAlignment = HorizontalAlignment.Center;
+            hl.TextAlignment = TextAlignment.Center;
+            right.Children.Add(hl);
 
-            var card = new Border {
-                Width = 520,
-                CornerRadius = new CornerRadius(20),
-                Background = M3.Br(M3.SurfaceContainerHigh),
-                Padding = new Thickness(24, 14, 24, 14),
-                HorizontalAlignment = HorizontalAlignment.Center,
-            };
-            var cols = new Grid();
-            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1) });
-            cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            Color pkgColor = !installed || cmp == 0 ? M3.OnSurface : (cmp > 0 ? M3.Primary : M3.Tertiary);
-            var leftCol = VersionColumn("現在のバージョン", installed ? "FORM " + installedVer : "未インストール", installed ? M3.OnSurface : M3.OnSurfaceVariant, installed);
-            var rightCol = VersionColumn("パッケージバージョン", "FORM " + payloadVer, pkgColor, true);
-            rightCol.Margin = new Thickness(24, 0, 0, 0);
-            var divider = new Border { Background = M3.Br(M3.OutlineVariant), Margin = new Thickness(0, 2, 0, 2) };
-            Grid.SetColumn(divider, 1);
-            Grid.SetColumn(rightCol, 2);
-            cols.Children.Add(leftCol);
-            cols.Children.Add(divider);
-            cols.Children.Add(rightCol);
-            card.Child = cols;
-            stack.Children.Add(card);
-
-            var btnRow = new StackPanel {
-                Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 22, 0, 0),
-            };
             if (installed) {
-                var un = MakeButton("アンインストール", ICON_TRASH, BtnKind.Tonal, 176, () => ShowView(BuildUninstallView(true)));
-                un.Margin = new Thickness(0, 0, 12, 0);
-                btnRow.Children.Add(un);
+                var pill = BuildUpdateVersionPill(installedVer, payloadVer, cmp);
+                pill.Margin = new Thickness(0, 0, 0, 20);
+                right.Children.Add(pill);
+            } else {
+                var sub = Label("YouTube Music・SoundCloud・ローカル音楽を\n洗練された Material デザインで。", 13.5, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 0, 22));
+                sub.LineHeight = 20;
+                sub.TextAlignment = TextAlignment.Center;
+                sub.HorizontalAlignment = HorizontalAlignment.Center;
+                right.Children.Add(sub);
             }
-            btnRow.Children.Add(MakeButton(primaryLabel, primaryIcon, BtnKind.Filled, installed ? 220 : 240,
-                () => RunInstallFlow(busyTitle, doneTitle)));
-            stack.Children.Add(btnRow);
-            stack.Children.Add(MakeShortcutSwitch());
-            return stack;
+
+            // Giant M3 Expressive BtnSize.L Pill CTA (height 72px, corner shape-morphs 36->18 on press!)
+            var startBtn = MakeExpressiveHeroButton(ctaLabel, ctaIcon, installed ? 258 : 216, 72, () => {
+                StopGreetingTimer();
+                RunInstallFlow(busyTitle, installed);
+            });
+            right.Children.Add(startBtn);
+
+            if (installed) {
+                var unBtn = MakeButton("アンインストール…", ICON_TRASH, BtnKind.Text, 172, 36, () => {
+                    StopGreetingTimer();
+                    ShowView(BuildUninstallView(true), dir: 1, showStepper: true, stepIndex: 1);
+                });
+                unBtn.Margin = new Thickness(0, 10, 0, 0);
+                right.Children.Add(unBtn);
+            }
+
+            var sw = MakeShortcutSwitch();
+            sw.Margin = new Thickness(0, installed ? 10 : 18, 0, 0);
+            right.Children.Add(sw);
+
+            var foot = Label(footerText, 12, M3.Outline, FontWeights.Medium, new Thickness(0, 14, 0, 0));
+            foot.HorizontalAlignment = HorizontalAlignment.Center;
+            right.Children.Add(foot);
+
+            Grid.SetColumn(right, 1);
+            split.Children.Add(right);
+
+            right.BeginAnimation(UIElement.OpacityProperty, Spline(1, 380, M3.EmphDecel, 160));
+            rightShift.BeginAnimation(TranslateTransform.YProperty, Spline(0, 420, M3.EmphDecel, 160));
+            return split;
+        }
+
+        // ---------------------------------------------------------------- MIDDLE SCREEN: SetupActivity.scaffold() Progress & Uninstall
+
+        private FrameworkElement BuildProgressView(
+            string title,
+            out TextBlock status,
+            out TextBlock pct,
+            out M3LinearProgress bar,
+            out Border[] stepDots) {
+
+            var split = new Grid { Margin = new Thickness(30, 12, 30, 24) };
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.43, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.57, GridUnitType.Star) });
+
+            // Left 43%: ScallopedBadge + Headline + live status (matching SetupActivity.scaffold landscape left pane!)
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 18, 0) };
+            var headRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 12) };
+            headRow.Children.Add(new ScallopedBadgeControl(ICON_DOWNLOAD, 48, 22, 8, M3.PrimaryContainer, M3.OnPrimaryContainer));
+            var hl = Label(title, 21, M3.OnSurface, FontWeights.Bold, new Thickness(12, 0, 0, 0));
+            hl.MaxWidth = 220;
+            hl.TextWrapping = TextWrapping.Wrap;
+            headRow.Children.Add(hl);
+            left.Children.Add(headRow);
+
+            status = Label("セットアップを準備しています…", 13.5, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(2, 0, 0, 16));
+            status.TextWrapping = TextWrapping.Wrap;
+            status.LineHeight = 20;
+            left.Children.Add(status);
+
+            var verTag = new Border {
+                CornerRadius = new CornerRadius(14),
+                Background = M3.Br(M3.SurfaceContainerHigh),
+                Padding = new Thickness(12, 6, 12, 6),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Child = Label("FORM " + payloadVer, 12, M3.Primary, FontWeights.SemiBold, new Thickness(0)),
+            };
+            left.Children.Add(verTag);
+            Grid.SetColumn(left, 0);
+            split.Children.Add(left);
+
+            // Right 57%: M3 Expressive surfaceContainer card with progress bar + staggered step rows!
+            var rightCard = new Border {
+                CornerRadius = new CornerRadius(24),
+                Background = M3.Br(M3.SurfaceContainer),
+                Padding = new Thickness(24, 22, 24, 22),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var rightStack = new StackPanel();
+
+            var topProgRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            topProgRow.Children.Add(Label("進行状況", 13, M3.OnSurfaceVariant, FontWeights.SemiBold, new Thickness(0)));
+            pct = Label("", 13, M3.Primary, FontWeights.Bold, new Thickness(0));
+            pct.FontFamily = MONO_FONT;
+            pct.HorizontalAlignment = HorizontalAlignment.Right;
+            topProgRow.Children.Add(pct);
+            rightStack.Children.Add(topProgRow);
+
+            bar = new M3LinearProgress { Height = 6, Margin = new Thickness(0, 0, 0, 22) };
+            bar.SetIndeterminate(true);
+            rightStack.Children.Add(bar);
+
+            string[] stages = new[] {
+                "アプリ本体とランタイムを展開",
+                "メディアデコーダー・WM制御を構成",
+                "ショートカットとシステム登録",
+            };
+            stepDots = new Border[stages.Length];
+            for (int i = 0; i < stages.Length; i++) {
+                var row = new StackPanel {
+                    Orientation = Orientation.Horizontal,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, i == 0 ? 0 : 12, 0, 0),
+                    Opacity = 0,
+                };
+                var rowShift = new TranslateTransform(0, 14 + i * 5);
+                row.RenderTransform = rowShift;
+
+                var dot = new Border {
+                    Width = 24,
+                    Height = 24,
+                    CornerRadius = new CornerRadius(12),
+                    Background = M3.Br(M3.SurfaceContainerHighest),
+                    Margin = new Thickness(0, 0, 12, 0),
+                    Child = SvgIcon(ICON_CHECK, 14, M3.Br(M3.OnPrimary)),
+                };
+                dot.Child.Opacity = 0;
+                stepDots[i] = dot;
+                row.Children.Add(dot);
+                row.Children.Add(Label(stages[i], 13.5, M3.OnSurface, FontWeights.Medium, new Thickness(0)));
+                rightStack.Children.Add(row);
+
+                int delay = 60 + i * 45;
+                row.BeginAnimation(UIElement.OpacityProperty, Spline(1, 300, M3.EmphDecel, delay));
+                rowShift.BeginAnimation(TranslateTransform.YProperty, Spline(0, 340, M3.EmphDecel, delay));
+            }
+
+            rightCard.Child = rightStack;
+            Grid.SetColumn(rightCard, 1);
+            split.Children.Add(rightCard);
+            return split;
         }
 
         private FrameworkElement BuildUninstallView(bool allowBack) {
-            var stack = ViewHeader("アンインストール", M3.Error, "Soniva をアンインストールしますか？",
-                "アプリ本体とショートカットを削除します。\nユーザーデータを残すかどうかを選んでください。");
+            var split = new Grid { Margin = new Thickness(30, 10, 30, 20) };
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.42, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.58, GridUnitType.Star) });
 
-            var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
+            var headRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 12) };
+            headRow.Children.Add(new ScallopedBadgeControl(ICON_TRASH, 48, 22, 8, M3.ErrorContainer, M3.OnErrorContainer));
+            var hl = Label("アンインストール", 22, M3.OnSurface, FontWeights.Bold, new Thickness(12, 0, 0, 0));
+            headRow.Children.Add(hl);
+            left.Children.Add(headRow);
+
+            var desc = Label("アプリ本体とショートカットを削除します。\n設定やアカウントのデータを残すかどうかを選択してください。", 13.5, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(2, 0, 0, 0));
+            desc.LineHeight = 20;
+            desc.TextWrapping = TextWrapping.Wrap;
+            left.Children.Add(desc);
+            Grid.SetColumn(left, 0);
+            split.Children.Add(left);
+
+            var right = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             ChoiceCard keep = null, purge = null;
             Action refresh = () => {
                 keep.SetSelected(!purgeUserData);
                 purge.SetSelected(purgeUserData);
             };
-            keep = MakeChoiceCard("データを残す（推奨）", "設定・アカウント・セットリストを保持", () => { purgeUserData = false; refresh(); });
-            purge = MakeChoiceCard("すべてのデータを削除", "設定とキャッシュも完全に消去", () => { purgeUserData = true; refresh(); });
-            keep.Root.Margin = new Thickness(0, 0, 12, 0);
-            row.Children.Add(keep.Root);
-            row.Children.Add(purge.Root);
-            stack.Children.Add(row);
+            keep = MakeChoiceCard("データを残す（おすすめ）", "設定・アカウント・セットリストを保持します", () => { purgeUserData = false; refresh(); });
+            purge = MakeChoiceCard("すべてのデータを削除", "設定とキャッシュも完全に消去します", () => { purgeUserData = true; refresh(); });
+            keep.Root.Margin = new Thickness(0, 0, 0, 10);
+            right.Children.Add(keep.Root);
+            right.Children.Add(purge.Root);
             refresh();
 
             var btnRow = new StackPanel {
                 Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 24, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 20, 0, 0),
             };
             if (allowBack) {
-                var back = MakeButton("戻る", ICON_BACK, BtnKind.Tonal, 132, () => ShowView(BuildMainView()));
-                back.Margin = new Thickness(0, 0, 12, 0);
+                var back = MakeButton("戻る", ICON_BACK, BtnKind.Tonal, 112, 46, () => ShowView(BuildWelcomeView(), dir: -1, showStepper: false, stepIndex: 0));
+                back.Margin = new Thickness(0, 0, 10, 0);
                 btnRow.Children.Add(back);
             }
-            btnRow.Children.Add(MakeButton("アンインストール", ICON_TRASH, BtnKind.Danger, 216, RunUninstallFlow));
-            stack.Children.Add(btnRow);
-            return stack;
+            btnRow.Children.Add(MakeButton("アンインストール", ICON_TRASH, BtnKind.Danger, 198, 46, RunUninstallFlow));
+            right.Children.Add(btnRow);
+
+            Grid.SetColumn(right, 1);
+            split.Children.Add(right);
+            return split;
         }
 
-        private FrameworkElement BuildProgressView(string eyebrow, string title, out TextBlock status, out TextBlock pct, out M3LinearProgress bar) {
-            var stack = ViewHeader(eyebrow, M3.Primary, title, null);
-            status = Label("準備しています…", 14, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 0, 24));
-            status.HorizontalAlignment = HorizontalAlignment.Center;
-            stack.Children.Add(status);
+        // ---------------------------------------------------------------- FINAL SCREEN: SetupActivity.finishPage()
 
-            bar = new M3LinearProgress { Width = 460, Height = 4, HorizontalAlignment = HorizontalAlignment.Center };
-            bar.SetIndeterminate(true);
-            stack.Children.Add(bar);
+        private FrameworkElement BuildFinishView(bool wasUpdate, bool isUninstall) {
+            StopGreetingTimer();
+            var split = new Grid { Margin = new Thickness(28, 4, 28, 22) };
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.47, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.53, GridUnitType.Star) });
 
-            pct = Label("", 12, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 10, 0, 0));
-            pct.FontFamily = MONO_FONT;
-            pct.Width = 460;
-            pct.TextAlignment = TextAlignment.Right;
-            pct.HorizontalAlignment = HorizontalAlignment.Center;
-            stack.Children.Add(pct);
-            return stack;
-        }
+            // LEFT 47%: Mobile SetupActivity.finishPage() MorphBlob ("更新完了" / "準備完了" / "削除完了")
+            string blobText = isUninstall ? "削除完了" : (wasUpdate ? "更新完了" : "準備完了");
+            TextBlock readyLabel;
+            var hero = BuildMorphHeroStage(blobText, 38, out readyLabel);
+            Grid.SetColumn(hero, 0);
+            split.Children.Add(hero);
 
-        private FrameworkElement BuildDoneView(string title, string sub, bool offerLaunch) {
-            var stack = ViewHeader("完了", M3.Primary, title, sub);
-            var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 4, 0, 0) };
-            if (offerLaunch) {
-                var close = MakeButton("閉じる", null, BtnKind.Tonal, 132, Close);
-                close.Margin = new Thickness(0, 0, 12, 0);
-                row.Children.Add(close);
-                row.Children.Add(MakeButton("Soniva を起動", ICON_PLAY, BtnKind.Filled, 200, () => {
+            // RIGHT 53%: UpdateNotice version pill (if update) + "さあ、音楽を楽しみましょう" + giant "音楽を聴く" BtnSize.L pill!
+            var right = new StackPanel {
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            var rightShift = new TranslateTransform(0, 24);
+            right.RenderTransform = rightShift;
+            right.Opacity = 0;
+
+            if (!isUninstall && wasUpdate && installedVer != null) {
+                int cmp = FormVersion.Compare(payloadVer, installedVer);
+                var pill = BuildUpdateVersionPill(installedVer, payloadVer, cmp);
+                pill.Margin = new Thickness(0, 0, 0, 16);
+                right.Children.Add(pill);
+            }
+
+            string headline = isUninstall
+                ? (purgeUserData ? "すべてのデータを削除しました" : "アンインストールが完了しました")
+                : "さあ、音楽を楽しみましょう";
+            var hl = Label(headline, 23, M3.OnSurface, FontWeights.Bold, new Thickness(0, 0, 0, isUninstall ? 10 : 22));
+            hl.HorizontalAlignment = HorizontalAlignment.Center;
+            hl.TextAlignment = TextAlignment.Center;
+            right.Children.Add(hl);
+
+            if (isUninstall && !purgeUserData) {
+                var note = Label("設定とアカウント情報は保持されています。", 13, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 0, 20));
+                note.HorizontalAlignment = HorizontalAlignment.Center;
+                right.Children.Add(note);
+            }
+
+            if (!isUninstall) {
+                // Exact SetupActivity.finishPage() CTA: M3Button("音楽を聴く", BtnStyle.FILLED, BtnSize.L, Ic.PLAY)
+                var listenBtn = MakeExpressiveHeroButton("音楽を聴く", ICON_PLAY, 236, 72, () => {
                     InstallerCore.LaunchInstalledApp();
                     Close();
-                }));
+                });
+                right.Children.Add(listenBtn);
+
+                var closeOnly = MakeButton("あとで起動（閉じる）", null, BtnKind.Text, 176, 34, Close);
+                closeOnly.Margin = new Thickness(0, 10, 0, 0);
+                right.Children.Add(closeOnly);
+
+                var summary = Label("すべて混ぜる • YouTube Music • SoundCloud • Discord RPC", 12, M3.Outline, FontWeights.Medium, new Thickness(0, 14, 0, 0));
+                summary.HorizontalAlignment = HorizontalAlignment.Center;
+                right.Children.Add(summary);
             } else {
-                row.Children.Add(MakeButton("閉じる", ICON_CHECK, BtnKind.Filled, 168, Close));
+                var doneBtn = MakeExpressiveHeroButton("完了", ICON_CHECK, 196, 68, Close);
+                right.Children.Add(doneBtn);
             }
-            stack.Children.Add(row);
-            return stack;
+
+            Grid.SetColumn(right, 1);
+            split.Children.Add(right);
+
+            right.BeginAnimation(UIElement.OpacityProperty, Spline(1, 380, M3.EmphDecel, 160));
+            rightShift.BeginAnimation(TranslateTransform.YProperty, Spline(0, 420, M3.EmphDecel, 160));
+            return split;
         }
 
         private FrameworkElement BuildErrorView(string message) {
-            var stack = ViewHeader("エラー", M3.Error, "処理を完了できませんでした", null);
-            var msg = Label(message, 13, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 0, 24));
-            msg.MaxWidth = 500;
-            msg.MaxHeight = 60;
+            var split = new Grid { Margin = new Thickness(34, 14, 34, 24) };
+            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            stack.Children.Add(new ScallopedBadgeControl(ICON_WARNING, 56, 26, 8, M3.ErrorContainer, M3.OnErrorContainer));
+            var hl = Label("処理を完了できませんでした", 22, M3.OnSurface, FontWeights.Bold, new Thickness(0, 14, 0, 8));
+            hl.HorizontalAlignment = HorizontalAlignment.Center;
+            stack.Children.Add(hl);
+
+            var msg = Label(message, 13, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 0, 22));
+            msg.MaxWidth = 520;
+            msg.MaxHeight = 72;
             msg.TextWrapping = TextWrapping.Wrap;
             msg.TextTrimming = TextTrimming.CharacterEllipsis;
             msg.TextAlignment = TextAlignment.Center;
             msg.HorizontalAlignment = HorizontalAlignment.Center;
             msg.ToolTip = message;
             stack.Children.Add(msg);
-            stack.Children.Add(MakeButton("閉じる", null, BtnKind.Tonal, 150, Close));
-            return stack;
+            stack.Children.Add(MakeButton("閉じる", null, BtnKind.Tonal, 152, 46, Close));
+            split.Children.Add(stack);
+            return split;
         }
 
-        private StackPanel ViewHeader(string eyebrow, Color eyebrowColor, string headline, string sub) {
-            var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
-            var eb = Label(eyebrow, 12, eyebrowColor, FontWeights.SemiBold, new Thickness(0));
-            eb.HorizontalAlignment = HorizontalAlignment.Center;
-            stack.Children.Add(eb);
-            var hl = Label(headline, 26, M3.OnSurface, FontWeights.Bold, new Thickness(0, 4, 0, 8));
-            hl.HorizontalAlignment = HorizontalAlignment.Center;
-            stack.Children.Add(hl);
-            if (sub != null) {
-                var sb = Label(sub, 14, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 0, 20));
-                sb.LineHeight = 21;
-                sb.TextAlignment = TextAlignment.Center;
-                sb.HorizontalAlignment = HorizontalAlignment.Center;
-                stack.Children.Add(sb);
+        // Builds the left 47% MorphBlob + centered DisplayLargeE text stage shared by Welcome & Finish pages!
+        private static FrameworkElement BuildMorphHeroStage(string initialText, double fontSize, out TextBlock centerLabel) {
+            var host = new Grid {
+                Width = 306,
+                Height = 306,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            var blobScale = new ScaleTransform(0.5, 0.5);
+            var blob = new MorphBlobControl(10, 0.08) {
+                Width = 306,
+                Height = 306,
+                Opacity = 0,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = blobScale,
+            };
+            host.Children.Add(blob);
+
+            centerLabel = new TextBlock {
+                Text = initialText,
+                FontSize = fontSize,
+                FontWeight = FontWeights.Bold,
+                Foreground = M3.Br(M3.HeroText),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextAlignment = TextAlignment.Center,
+                IsHitTestVisible = false,
+            };
+            host.Children.Add(centerLabel);
+
+            blob.BeginAnimation(UIElement.OpacityProperty, Spline(1, 460, M3.EmphDecel, 30));
+            var bloom = new DoubleAnimation(0.5, 1.0, TimeSpan.FromMilliseconds(540)) {
+                EasingFunction = new BackEase { Amplitude = 0.28, EasingMode = EasingMode.EaseOut },
+            };
+            blobScale.BeginAnimation(ScaleTransform.ScaleXProperty, bloom);
+            blobScale.BeginAnimation(ScaleTransform.ScaleYProperty, bloom);
+            return host;
+        }
+
+        // Builds SetupActivity.finishPage()'s UpdateNotice stadium capsule pill ([ FORM 00.01.000 [BETA 1] → 00.01.000 [BETA 1] ])
+        private static FrameworkElement BuildUpdateVersionPill(string fromVer, string toVer, int cmp) {
+            FormVersion.Badge prevB = FormVersion.SplitBadge(fromVer, false);
+            FormVersion.Badge nextB = FormVersion.SplitBadge(toVer, true);
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var prevTxt = Label(prevB.BaseText, 12.5, M3.OnSurfaceVariant, FontWeights.Medium, new Thickness(0));
+            prevTxt.FontFamily = MONO_FONT;
+            row.Children.Add(prevTxt);
+            if (!string.IsNullOrEmpty(prevB.ChipText)) {
+                row.Children.Add(MakeChannelChip(prevB.ChipText, true));
             }
-            return stack;
+            row.Children.Add(Label("→", 13, M3.Outline, FontWeights.SemiBold, new Thickness(8, 0, 8, 0)));
+
+            Color nextCol = cmp < 0 ? M3.Tertiary : M3.Primary;
+            var nextTxt = Label(nextB.BaseText, 12.5, nextCol, FontWeights.Bold, new Thickness(0));
+            nextTxt.FontFamily = MONO_FONT;
+            row.Children.Add(nextTxt);
+            if (!string.IsNullOrEmpty(nextB.ChipText)) {
+                row.Children.Add(MakeChannelChip(nextB.ChipText, false));
+            }
+
+            return new Border {
+                CornerRadius = new CornerRadius(99),
+                Background = M3.Br(M3.SurfaceContainerHigh),
+                Padding = new Thickness(15, 8, 15, 8),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Child = row,
+            };
         }
 
-        private static StackPanel VersionColumn(string label, string value, Color valueColor, bool mono) {
-            var col = new StackPanel();
-            col.Children.Add(Label(label, 12, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0)));
-            var v = Label(value, 15, valueColor, FontWeights.SemiBold, new Thickness(0, 4, 0, 0));
-            if (mono) v.FontFamily = MONO_FONT;
-            col.Children.Add(v);
-            return col;
+        private static FrameworkElement MakeChannelChip(string label, bool muted) {
+            Color bg = muted ? M3.SurfaceContainerHighest : M3.PrimaryContainer;
+            Color fg = muted ? M3.OnSurfaceVariant : M3.OnPrimaryContainer;
+            return new Border {
+                CornerRadius = new CornerRadius(99),
+                Background = M3.Br(bg),
+                Padding = new Thickness(7, 2, 7, 2),
+                Margin = new Thickness(5, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = Label(label, 9.5, fg, FontWeights.Bold, new Thickness(0)),
+            };
+        }
+
+        private void StopGreetingTimer() {
+            if (greetingTimer != null) {
+                greetingTimer.Stop();
+                greetingTimer = null;
+            }
         }
 
         private static TextBlock Label(string text, double size, Color fg, FontWeight weight, Thickness margin) {
@@ -1145,22 +1537,24 @@ namespace SonivaInstaller {
             closeButton.Opacity = on ? 0.38 : 1.0;
         }
 
-        private void RunInstallFlow(string busyTitle, string doneTitle) {
+        private void RunInstallFlow(string busyTitle, bool wasUpdate) {
             SetBusy(true);
-            SetBadge(0);
             TextBlock statusTxt, pctTxt;
             M3LinearProgress bar;
-            ShowView(BuildProgressView("FORM " + payloadVer, busyTitle, out statusTxt, out pctTxt, out bar));
+            Border[] stepDots;
+            ShowView(BuildProgressView(busyTitle, out statusTxt, out pctTxt, out bar, out stepDots), dir: 1, showStepper: true, stepIndex: 1);
             bool shortcut = createDesktopShortcut;
             Task.Run(() => {
                 try {
                     InstallerCore.InstallOrReplace(shortcut, relaunch: false, progress: (p, m) =>
-                        Dispatcher.BeginInvoke(new Action(() => UpdateProgress(bar, statusTxt, pctTxt, p, m))));
-                    Dispatcher.BeginInvoke(new Action(() => After(550, () => {
-                        SetBusy(false);
-                        SetBadge(1);
-                        ShowView(BuildDoneView(doneTitle, "Soniva FORM " + payloadVer + " を使う準備ができました。", true));
-                    })));
+                        Dispatcher.BeginInvoke(new Action(() => UpdateProgress(bar, statusTxt, pctTxt, stepDots, p, m))));
+                    Dispatcher.BeginInvoke(new Action(() => {
+                        stepper.SetStep(2, true);
+                        After(520, () => {
+                            SetBusy(false);
+                            ShowView(BuildFinishView(wasUpdate, isUninstall: false), dir: 1, showStepper: false, stepIndex: 2);
+                        });
+                    }));
                 } catch (Exception ex) {
                     Dispatcher.BeginInvoke(new Action(() => ShowError(ex.Message)));
                 }
@@ -1169,22 +1563,22 @@ namespace SonivaInstaller {
 
         private void RunUninstallFlow() {
             SetBusy(true);
-            SetBadge(0);
             TextBlock statusTxt, pctTxt;
             M3LinearProgress bar;
-            ShowView(BuildProgressView("アンインストール", "アンインストールしています", out statusTxt, out pctTxt, out bar));
+            Border[] stepDots;
+            ShowView(BuildProgressView("Soniva を削除しています", out statusTxt, out pctTxt, out bar, out stepDots), dir: 1, showStepper: true, stepIndex: 1);
             bool purge = purgeUserData;
             Task.Run(() => {
                 try {
                     InstallerCore.Uninstall(purge, (p, m) =>
-                        Dispatcher.BeginInvoke(new Action(() => UpdateProgress(bar, statusTxt, pctTxt, p, m))));
-                    Dispatcher.BeginInvoke(new Action(() => After(550, () => {
-                        SetBusy(false);
-                        SetBadge(1);
-                        ShowView(BuildDoneView("アンインストールが完了しました", purge
-                            ? "Soniva とすべてのデータをこの PC から削除しました。"
-                            : "Soniva をこの PC から削除しました。\n設定やアカウントのデータは残っています。", false));
-                    })));
+                        Dispatcher.BeginInvoke(new Action(() => UpdateProgress(bar, statusTxt, pctTxt, stepDots, p, m))));
+                    Dispatcher.BeginInvoke(new Action(() => {
+                        stepper.SetStep(2, true);
+                        After(520, () => {
+                            SetBusy(false);
+                            ShowView(BuildFinishView(wasUpdate: false, isUninstall: true), dir: 1, showStepper: false, stepIndex: 2);
+                        });
+                    }));
                 } catch (Exception ex) {
                     Dispatcher.BeginInvoke(new Action(() => ShowError(ex.Message)));
                 }
@@ -1193,17 +1587,23 @@ namespace SonivaInstaller {
 
         private void ShowError(string message) {
             SetBusy(false);
-            SetBadge(2);
-            ShowView(BuildErrorView(message));
+            ShowView(BuildErrorView(message), dir: 1, showStepper: false, stepIndex: 2);
         }
 
-        private static void UpdateProgress(M3LinearProgress bar, TextBlock status, TextBlock pctTxt, int pct, string msg) {
+        private static void UpdateProgress(M3LinearProgress bar, TextBlock status, TextBlock pctTxt, Border[] dots, int pct, string msg) {
             int c = Math.Max(0, Math.Min(100, pct));
             status.Text = msg;
-            // Stay indeterminate while preparing / closing a running Soniva; switch once real work starts.
             if (bar.Indeterminate && c >= 20) bar.SetIndeterminate(false);
-            bar.BeginAnimation(M3LinearProgress.ValueProperty, Spline(c / 100.0, 450, M3.EmphDecel, 0));
+            bar.BeginAnimation(M3LinearProgress.ValueProperty, Spline(c / 100.0, 420, M3.EmphDecel, 0));
             pctTxt.Text = bar.Indeterminate ? "" : c + "%";
+
+            int[] thresholds = new[] { 22, 82, 95 };
+            for (int i = 0; i < dots.Length && i < thresholds.Length; i++) {
+                if (c >= thresholds[i] && dots[i].Child.Opacity < 0.5) {
+                    dots[i].Background = M3.Br(M3.Primary);
+                    Fade(dots[i].Child, 1.0, 220);
+                }
+            }
         }
 
         private void After(int ms, Action a) {
@@ -1212,30 +1612,40 @@ namespace SonivaInstaller {
             t.Start();
         }
 
-        // ---------------------------------------------------------------- M3 components
+        // ---------------------------------------------------------------- M3 Expressive components
 
-        private FrameworkElement MakeButton(string label, string icon, BtnKind kind, double width, Action onClick) {
-            Color bg = kind == BtnKind.Filled ? M3.Primary : kind == BtnKind.Danger ? M3.Error : M3.SecondaryContainer;
-            Color fg = kind == BtnKind.Filled ? M3.OnPrimary : kind == BtnKind.Danger ? M3.OnError : M3.OnSecondaryContainer;
+        // Mobile SetupActivity BtnSize.L Hero Button ("開始" / "音楽を聴く"):
+        // 72px stadium pill that morphs its corner radius (36px -> 18px) & squishes to 0.95 on press!
+        private FrameworkElement MakeExpressiveHeroButton(string label, string icon, double width, double height, Action onClick) {
             var scale = new ScaleTransform(1, 1);
             var host = new Grid {
                 Width = width,
-                Height = 48,
+                Height = height,
                 RenderTransformOrigin = new Point(0.5, 0.5),
                 RenderTransform = scale,
             };
+            double restR = height * 0.5;
+            double pressR = 18.0;
+
             var ring = new Border {
-                CornerRadius = new CornerRadius(29),
+                CornerRadius = new CornerRadius(restR + 5),
                 Margin = new Thickness(-5),
                 BorderThickness = new Thickness(3),
                 BorderBrush = M3.Br(M3.Secondary),
                 Opacity = 0,
                 IsHitTestVisible = false,
             };
-            host.Children.Add(ring);
-            host.Children.Add(new Border { CornerRadius = new CornerRadius(24), Background = M3.Br(bg) });
-            var layer = new Border { CornerRadius = new CornerRadius(24), Background = M3.Br(fg), Opacity = 0 };
-            host.Children.Add(layer);
+            var bgShape = new Rectangle {
+                RadiusX = restR,
+                RadiusY = restR,
+                Fill = M3.Br(M3.Primary),
+            };
+            var stateLayer = new Rectangle {
+                RadiusX = restR,
+                RadiusY = restR,
+                Fill = M3.Br(M3.OnPrimary),
+                Opacity = 0,
+            };
             var content = new StackPanel {
                 Orientation = Orientation.Horizontal,
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -1243,80 +1653,132 @@ namespace SonivaInstaller {
                 IsHitTestVisible = false,
             };
             if (icon != null) {
-                var ic = SvgIcon(icon, 18, M3.Br(fg));
+                var ic = SvgIcon(icon, 24, M3.Br(M3.OnPrimary));
+                ic.Margin = new Thickness(0, 0, 10, 0);
+                content.Children.Add(ic);
+            }
+            content.Children.Add(Label(label, 19, M3.OnPrimary, FontWeights.Bold, new Thickness(0, 0, 2, 1)));
+
+            host.Children.Add(ring);
+            host.Children.Add(bgShape);
+            host.Children.Add(stateLayer);
+            host.Children.Add(content);
+            AutomationProperties.SetName(host, label);
+            Wire(host, stateLayer, scale, ring, new[] { bgShape, stateLayer }, restR, pressR, onClick, null);
+            return host;
+        }
+
+        private FrameworkElement MakeButton(string label, string icon, BtnKind kind, double width, double height, Action onClick) {
+            Color bg = kind == BtnKind.Filled ? M3.Primary
+                : kind == BtnKind.Danger ? M3.Error
+                : kind == BtnKind.Tonal ? M3.SecondaryContainer
+                : M3.Alpha(M3.Primary, 0);
+            Color fg = kind == BtnKind.Filled ? M3.OnPrimary
+                : kind == BtnKind.Danger ? M3.OnError
+                : kind == BtnKind.Tonal ? M3.OnSecondaryContainer
+                : M3.Primary;
+
+            double restR = height * 0.5;
+            double pressR = Math.Max(10, height * 0.26);
+            var scale = new ScaleTransform(1, 1);
+            var host = new Grid {
+                Width = width,
+                Height = height,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = scale,
+            };
+            var ring = new Border {
+                CornerRadius = new CornerRadius(restR + 4),
+                Margin = new Thickness(-4),
+                BorderThickness = new Thickness(2.5),
+                BorderBrush = M3.Br(M3.Secondary),
+                Opacity = 0,
+                IsHitTestVisible = false,
+            };
+            var bgShape = new Rectangle { RadiusX = restR, RadiusY = restR, Fill = M3.Br(bg) };
+            var layer = new Rectangle { RadiusX = restR, RadiusY = restR, Fill = M3.Br(fg), Opacity = 0 };
+            var content = new StackPanel {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+            };
+            if (icon != null) {
+                var ic = SvgIcon(icon, 17, M3.Br(fg));
                 ic.Margin = new Thickness(0, 0, 8, 0);
                 content.Children.Add(ic);
             }
-            content.Children.Add(Label(label, 14, fg, FontWeights.SemiBold, new Thickness(0, 0, 0, 1)));
+            content.Children.Add(Label(label, kind == BtnKind.Text ? 13 : 14, fg, FontWeights.SemiBold, new Thickness(0, 0, 0, 1)));
+            host.Children.Add(ring);
+            host.Children.Add(bgShape);
+            host.Children.Add(layer);
             host.Children.Add(content);
             AutomationProperties.SetName(host, label);
-            Wire(host, layer, scale, ring, onClick, null);
+            Wire(host, layer, scale, ring, new[] { bgShape, layer }, restR, pressR, onClick, null);
             return host;
         }
 
         private ChoiceCard MakeChoiceCard(string title, string sub, Action onSelect) {
-            var bodyBg = new SolidColorBrush(M3.SurfaceContainerLow);
-            var bodyBorder = new SolidColorBrush(M3.OutlineVariant);
+            var bodyBg = new SolidColorBrush(M3.SurfaceContainer);
             var titleFg = new SolidColorBrush(M3.OnSurface);
             var subFg = new SolidColorBrush(M3.OnSurfaceVariant);
-            var radioStroke = new SolidColorBrush(M3.OnSurfaceVariant);
-            var dotScale = new ScaleTransform(0, 0);
+            var checkCircleBg = new SolidColorBrush(M3.SecondaryContainer);
+            var checkOpacity = new SolidColorBrush(M3.OnPrimary);
 
-            var host = new Grid { Width = 254 };
+            var host = new Grid();
             var ring = new Border {
-                CornerRadius = new CornerRadius(21),
-                Margin = new Thickness(-5),
-                BorderThickness = new Thickness(3),
+                CornerRadius = new CornerRadius(24),
+                Margin = new Thickness(-4),
+                BorderThickness = new Thickness(2.5),
                 BorderBrush = M3.Br(M3.Secondary),
                 Opacity = 0,
                 IsHitTestVisible = false,
             };
             var body = new Border {
-                CornerRadius = new CornerRadius(16),
+                CornerRadius = new CornerRadius(20),
                 Background = bodyBg,
-                BorderBrush = bodyBorder,
-                BorderThickness = new Thickness(1),
+                Padding = new Thickness(16, 14, 16, 14),
             };
-            var layer = new Border { CornerRadius = new CornerRadius(16), Background = M3.Br(M3.OnSurface), Opacity = 0 };
+            var layer = new Border { CornerRadius = new CornerRadius(20), Background = M3.Br(M3.OnSurface), Opacity = 0 };
 
-            var inner = new Grid { Margin = new Thickness(16, 14, 16, 14), IsHitTestVisible = false };
+            var inner = new Grid { IsHitTestVisible = false };
             inner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             inner.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            var radio = new Grid { Width = 20, Height = 20, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 1, 12, 0) };
-            radio.Children.Add(new Ellipse { Stroke = radioStroke, StrokeThickness = 2 });
-            radio.Children.Add(new Ellipse {
-                Width = 10, Height = 10, Fill = M3.Br(M3.Primary),
-                RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = dotScale,
-            });
-            var texts = new StackPanel();
-            texts.Children.Add(new TextBlock { Text = title, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = titleFg });
-            texts.Children.Add(new TextBlock { Text = sub, FontSize = 12, Foreground = subFg, Margin = new Thickness(0, 3, 0, 0) });
-            Grid.SetColumn(texts, 1);
-            inner.Children.Add(radio);
-            inner.Children.Add(texts);
 
+            var badge = new Border {
+                Width = 36,
+                Height = 36,
+                CornerRadius = new CornerRadius(18),
+                Background = checkCircleBg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 14, 0),
+                Child = SvgIcon(ICON_CHECK, 18, checkOpacity),
+            };
+            var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            texts.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = titleFg });
+            texts.Children.Add(new TextBlock { Text = sub, FontSize = 12, Foreground = subFg, Margin = new Thickness(0, 2, 0, 0) });
+            Grid.SetColumn(texts, 1);
+            inner.Children.Add(badge);
+            inner.Children.Add(texts);
+            body.Child = inner;
+
+            var scale = new ScaleTransform(1, 1);
+            host.RenderTransformOrigin = new Point(0.5, 0.5);
+            host.RenderTransform = scale;
             host.Children.Add(ring);
             host.Children.Add(body);
             host.Children.Add(layer);
-            host.Children.Add(inner);
             AutomationProperties.SetName(host, title);
-            Wire(host, layer, null, ring, onSelect, null);
+            Wire(host, layer, scale, ring, null, 20, 20, onSelect, null);
 
             return new ChoiceCard {
                 Root = host,
                 SetSelected = on => {
-                    AnimateColor(bodyBg, on ? M3.PrimaryContainer : M3.SurfaceContainerLow, 220);
-                    AnimateColor(bodyBorder, on ? M3.Primary : M3.OutlineVariant, 220);
+                    AnimateColor(bodyBg, on ? M3.PrimaryContainer : M3.SurfaceContainer, 220);
                     AnimateColor(titleFg, on ? M3.OnPrimaryContainer : M3.OnSurface, 220);
                     AnimateColor(subFg, on ? M3.OnPrimaryContainer : M3.OnSurfaceVariant, 220);
-                    AnimateColor(radioStroke, on ? M3.Primary : M3.OnSurfaceVariant, 220);
-                    body.BorderThickness = new Thickness(on ? 2 : 1);
-                    var dot = new DoubleAnimation(on ? 1 : 0, TimeSpan.FromMilliseconds(on ? 320 : 160)) {
-                        EasingFunction = on ? (IEasingFunction)new BackEase { Amplitude = 0.5, EasingMode = EasingMode.EaseOut }
-                                            : new CubicEase { EasingMode = EasingMode.EaseIn },
-                    };
-                    dotScale.BeginAnimation(ScaleTransform.ScaleXProperty, dot);
-                    dotScale.BeginAnimation(ScaleTransform.ScaleYProperty, dot);
+                    AnimateColor(checkCircleBg, on ? M3.Primary : M3.SecondaryContainer, 220);
+                    Fade(badge.Child, on ? 1.0 : 0.0, 180);
                 },
             };
         }
@@ -1325,41 +1787,40 @@ namespace SonivaInstaller {
             const string text = "デスクトップにショートカットを作成";
             var row = new Grid {
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 14, 0, 0),
                 Background = Brushes.Transparent,
             };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.Children.Add(Label(text, 13, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 14, 1)));
+            row.Children.Add(Label(text, 12.5, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 12, 1)));
 
             var trackBg = new SolidColorBrush(M3.SurfaceContainerHighest);
             var trackBorder = new SolidColorBrush(M3.Outline);
             var thumbFill = new SolidColorBrush(M3.Outline);
             var haloFill = new SolidColorBrush(M3.OnSurface);
-            var move = new TranslateTransform(-10, 0);
+            var move = new TranslateTransform(-9, 0);
 
-            var sw = new Grid { Width = 52, Height = 32 };
+            var sw = new Grid { Width = 48, Height = 28 };
             Grid.SetColumn(sw, 1);
             var ring = new Border {
-                CornerRadius = new CornerRadius(21),
-                Margin = new Thickness(-5),
-                BorderThickness = new Thickness(3),
+                CornerRadius = new CornerRadius(18),
+                Margin = new Thickness(-4),
+                BorderThickness = new Thickness(2.5),
                 BorderBrush = M3.Br(M3.Secondary),
                 Opacity = 0,
                 IsHitTestVisible = false,
             };
-            var track = new Border { CornerRadius = new CornerRadius(16), BorderThickness = new Thickness(2), Background = trackBg, BorderBrush = trackBorder };
+            var track = new Border { CornerRadius = new CornerRadius(14), BorderThickness = new Thickness(2), Background = trackBg, BorderBrush = trackBorder };
             var halo = new Ellipse {
-                Width = 40, Height = 40, Margin = new Thickness(0, -4, 0, -4), Fill = haloFill, Opacity = 0,
+                Width = 36, Height = 36, Margin = new Thickness(0, -4, 0, -4), Fill = haloFill, Opacity = 0,
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
                 RenderTransform = move, IsHitTestVisible = false,
             };
             var thumb = new Ellipse {
-                Width = 16, Height = 16, Fill = thumbFill,
+                Width = 14, Height = 14, Fill = thumbFill,
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
                 RenderTransform = move,
             };
-            var check = SvgIcon(ICON_CHECK, 16, M3.Br(M3.OnPrimaryContainer));
+            var check = SvgIcon(ICON_CHECK, 14, M3.Br(M3.OnPrimaryContainer));
             check.HorizontalAlignment = HorizontalAlignment.Center;
             check.RenderTransform = move;
             check.Opacity = 0;
@@ -1376,46 +1837,64 @@ namespace SonivaInstaller {
                 AnimateColor(trackBorder, on ? M3.Primary : M3.Outline, ms);
                 AnimateColor(thumbFill, on ? M3.OnPrimary : M3.Outline, ms);
                 AnimateColor(haloFill, on ? M3.Primary : M3.OnSurface, ms);
-                thumb.BeginAnimation(FrameworkElement.WidthProperty, Spline(on ? 24 : 16, ms, M3.EmphDecel, 0));
-                thumb.BeginAnimation(FrameworkElement.HeightProperty, Spline(on ? 24 : 16, ms, M3.EmphDecel, 0));
-                move.BeginAnimation(TranslateTransform.XProperty, Spline(on ? 10 : -10, ms, M3.EmphDecel, 0));
+                thumb.BeginAnimation(FrameworkElement.WidthProperty, Spline(on ? 21 : 14, ms, M3.EmphDecel, 0));
+                thumb.BeginAnimation(FrameworkElement.HeightProperty, Spline(on ? 21 : 14, ms, M3.EmphDecel, 0));
+                move.BeginAnimation(TranslateTransform.XProperty, Spline(on ? 9 : -9, ms, M3.EmphDecel, 0));
                 check.BeginAnimation(UIElement.OpacityProperty, Spline(on ? 1 : 0, ms, M3.Standard, 0));
             };
             apply(0);
             AutomationProperties.SetName(row, text);
-            Wire(row, halo, null, ring, () => { createDesktopShortcut = !createDesktopShortcut; apply(300); }, null);
+            Wire(row, halo, null, ring, null, 14, 14, () => { createDesktopShortcut = !createDesktopShortcut; apply(280); }, null);
             return row;
         }
 
-        // Hover 8% / press 12% state layer, press scale 0.96 with spring-back, keyboard Enter/Space, focus ring.
-        private static void Wire(FrameworkElement host, UIElement layer, ScaleTransform scale, UIElement ring, Action onClick, Action<bool> onHover) {
+        private static void Wire(
+            FrameworkElement host,
+            UIElement layer,
+            ScaleTransform scale,
+            UIElement ring,
+            Rectangle[] morphShapes,
+            double restRadius,
+            double pressRadius,
+            Action onClick,
+            Action<bool> onHover) {
+
             host.Focusable = true;
             host.FocusVisualStyle = null;
             host.Cursor = Cursors.Hand;
             bool pressed = false;
+            Action<double, int> morphCorner = (r, ms) => {
+                if (morphShapes == null) return;
+                foreach (var sh in morphShapes) {
+                    sh.BeginAnimation(Rectangle.RadiusXProperty, Spline(r, ms, M3.EmphDecel, 0));
+                    sh.BeginAnimation(Rectangle.RadiusYProperty, Spline(r, ms, M3.EmphDecel, 0));
+                }
+            };
             Action release = () => {
+                morphCorner(restRadius, 300);
                 if (scale == null) return;
                 var spring = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(360)) {
-                    EasingFunction = new BackEase { Amplitude = 0.9, EasingMode = EasingMode.EaseOut },
+                    EasingFunction = new BackEase { Amplitude = 0.85, EasingMode = EasingMode.EaseOut },
                 };
                 scale.BeginAnimation(ScaleTransform.ScaleXProperty, spring);
                 scale.BeginAnimation(ScaleTransform.ScaleYProperty, spring);
             };
             host.MouseEnter += (s, e) => {
-                Fade(layer, pressed ? 0.12 : 0.08, 150);
+                Fade(layer, pressed ? 0.12 : 0.08, 140);
                 if (onHover != null) onHover(true);
             };
             host.MouseLeave += (s, e) => {
-                if (!pressed) Fade(layer, 0, 200);
+                if (!pressed) Fade(layer, 0, 180);
                 if (onHover != null) onHover(false);
             };
             host.MouseLeftButtonDown += (s, e) => {
                 e.Handled = true;
                 pressed = true;
                 host.CaptureMouse();
-                Fade(layer, 0.12, 90);
+                Fade(layer, 0.12, 80);
+                morphCorner(pressRadius, 140);
                 if (scale != null) {
-                    var down = Spline(0.96, 140, M3.Standard, 0);
+                    var down = Spline(0.95, 130, M3.Standard, 0);
                     scale.BeginAnimation(ScaleTransform.ScaleXProperty, down);
                     scale.BeginAnimation(ScaleTransform.ScaleYProperty, down);
                 }
@@ -1423,7 +1902,7 @@ namespace SonivaInstaller {
             host.LostMouseCapture += (s, e) => {
                 if (!pressed) return;
                 pressed = false;
-                Fade(layer, 0, 200);
+                Fade(layer, 0, 180);
                 release();
             };
             host.MouseLeftButtonUp += (s, e) => {
@@ -1433,7 +1912,7 @@ namespace SonivaInstaller {
                 Point p = e.GetPosition(host);
                 bool inside = p.X >= 0 && p.Y >= 0 && p.X <= host.ActualWidth && p.Y <= host.ActualHeight;
                 host.ReleaseMouseCapture();
-                Fade(layer, inside ? 0.08 : 0, 200);
+                Fade(layer, inside ? 0.08 : 0, 180);
                 release();
                 if (inside) onClick();
             };
@@ -1444,49 +1923,47 @@ namespace SonivaInstaller {
                 }
             };
             if (ring != null) {
-                host.GotKeyboardFocus += (s, e) => { if (InputManager.Current.MostRecentInputDevice is KeyboardDevice) Fade(ring, 1, 150); };
-                host.LostKeyboardFocus += (s, e) => Fade(ring, 0, 150);
+                host.GotKeyboardFocus += (s, e) => { if (InputManager.Current.MostRecentInputDevice is KeyboardDevice) Fade(ring, 1, 140); };
+                host.LostKeyboardFocus += (s, e) => Fade(ring, 0, 140);
             }
         }
 
-        // ---------------------------------------------------------------- motion
+        // ---------------------------------------------------------------- SetupActivity.show(i, dir) horizontal page transition
 
-        // Enter: fade + 24px slide-up + scale 0.96→1 (emphasized decelerate, 400ms).
-        // Exit: fade + slide up (emphasized accelerate, 200ms). Stage height glides to the new view.
-        private void ShowView(FrameworkElement next) {
+        private void ShowView(FrameworkElement next, int dir, bool showStepper, int stepIndex) {
             var old = currentView;
             currentView = next;
-            if (old != null) {
-                old.IsHitTestVisible = false;
-                var fade = Spline(0, 200, M3.EmphAccel, 0);
-                fade.Completed += (s, e) => stageHost.Children.Remove(old);
-                old.BeginAnimation(UIElement.OpacityProperty, fade);
-                var og = old.RenderTransform as TransformGroup;
-                if (og != null) og.Children[1].BeginAnimation(TranslateTransform.YProperty, Spline(-12, 200, M3.EmphAccel, 0));
+
+            // Top-left StepIndicator transition (hidden on Welcome & Finish, visible on middle steps — exact SetupActivity behavior!)
+            if (showStepper) {
+                stepper.SetStep(stepIndex, animate: dir != 0);
+                stepper.BeginAnimation(UIElement.OpacityProperty, Spline(1, 280, M3.EmphDecel, 0));
+                stepperShift.BeginAnimation(TranslateTransform.YProperty, Spline(0, 320, M3.EmphDecel, 0));
+            } else {
+                stepper.BeginAnimation(UIElement.OpacityProperty, Spline(0, 200, M3.EmphAccel, 0));
+                stepperShift.BeginAnimation(TranslateTransform.YProperty, Spline(-10, 220, M3.EmphAccel, 0));
             }
 
-            var sc = new ScaleTransform(0.96, 0.96);
-            var tr = new TranslateTransform(0, 24);
-            var tg = new TransformGroup();
-            tg.Children.Add(sc);
-            tg.Children.Add(tr);
-            next.VerticalAlignment = VerticalAlignment.Top;
-            next.HorizontalAlignment = HorizontalAlignment.Center;
-            next.RenderTransformOrigin = new Point(0.5, 0.5);
-            next.RenderTransform = tg;
-            next.Opacity = 0;
+            if (old != null) {
+                old.IsHitTestVisible = false;
+                var fade = Spline(0, 190, M3.EmphAccel, 0);
+                fade.Completed += (s, e) => stageHost.Children.Remove(old);
+                old.BeginAnimation(UIElement.OpacityProperty, fade);
+                var ot = old.RenderTransform as TranslateTransform;
+                if (ot != null && dir != 0) {
+                    ot.BeginAnimation(TranslateTransform.XProperty, Spline(-64.0 * dir, 240, M3.EmphAccel, 0));
+                }
+            }
+
+            var tr = new TranslateTransform(dir * 64.0, 0);
+            next.RenderTransform = tr;
+            next.Opacity = dir == 0 ? 1.0 : 0.0;
             stageHost.Children.Add(next);
 
-            next.Measure(new Size(stageHost.Width, double.PositiveInfinity));
-            double h = next.DesiredSize.Height;
-            if (old == null) stageHost.Height = h;
-            else stageHost.BeginAnimation(FrameworkElement.HeightProperty, Spline(h, 400, M3.EmphDecel, 0));
-
-            int delay = old == null ? 60 : 110;
-            next.BeginAnimation(UIElement.OpacityProperty, Spline(1, 320, M3.EmphDecel, delay));
-            sc.BeginAnimation(ScaleTransform.ScaleXProperty, Spline(1, 400, M3.EmphDecel, delay));
-            sc.BeginAnimation(ScaleTransform.ScaleYProperty, Spline(1, 400, M3.EmphDecel, delay));
-            tr.BeginAnimation(TranslateTransform.YProperty, Spline(0, 400, M3.EmphDecel, delay));
+            if (dir != 0) {
+                next.BeginAnimation(UIElement.OpacityProperty, Spline(1, 320, M3.EmphDecel, 40));
+                tr.BeginAnimation(TranslateTransform.XProperty, Spline(0, 380, M3.EmphDecel, 40));
+            }
         }
 
         private static DoubleAnimationUsingKeyFrames Spline(double to, int ms, KeySpline curve, int beginMs) {

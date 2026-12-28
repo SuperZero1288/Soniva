@@ -5,8 +5,10 @@ import app.soniva.Prefs
 import app.soniva.SonivaRuntime
 import app.soniva.desktop.ui.DesktopMaterialThemeState
 import app.soniva.desktop.ui.DesktopSettingsCat
+import app.soniva.desktop.ui.DesktopTitleScrollMath
 import app.soniva.desktop.ui.SonivaBrandIcon
 import app.soniva.desktop.ui.SonivaIconCache
+import app.soniva.desktop.ui.SonivaSnackController
 import app.soniva.player.DseeMode
 import app.soniva.player.PState
 import app.soniva.player.Player
@@ -220,6 +222,13 @@ class DesktopMvpTest {
             val trimMs = DesktopMediaProbe.analyzeOutroSilence(wav, 28_000L)
             assertNotNull(trimMs)
             assertTrue("Expected trim near 22-23s, got $trimMs", trimMs!! in 21_500L..23_800L)
+
+            val beatWav = File(dir, "128bpm_click.wav")
+            writeBeatPulseWav(beatWav, sampleRate = 22050, bpm = 128.0, durationSec = 24.0)
+            // Verify automatic BPM analysis works even when durationMs == 0L (unprobed local or stream file)!
+            val detectedBpm = DesktopMediaProbe.analyzeLocalBpm(beatWav, durationMs = 0L)
+            assertNotNull("Automatic local BPM analysis must detect rhythmic pulse", detectedBpm)
+            assertTrue("Expected BPM near 128, got $detectedBpm", detectedBpm!! in 125f..131f)
         } finally {
             dir.deleteRecursively()
         }
@@ -298,9 +307,16 @@ class DesktopMvpTest {
                 "fonts/GeistMono-Regular.ttf",
                 "fonts/GenZenGothicKai.ttf",
                 "soniva_icon.png",
+                "soniva_supernova.png",
             ).forEach { res ->
                 assertNotNull("Missing bundled resource $res", javaClass.classLoader.getResource(res))
             }
+            assertFalse("WM influence toggle must default to OFF (false)", DesktopMaterialThemeState.wmManaged)
+            assertEquals(10f, DesktopTitleScrollMath.wrapOffset(210f, 200f), 0.01f)
+            assertEquals(175f, DesktopTitleScrollMath.wrapOffset(-25f, 200f), 0.01f)
+            assertEquals(Ic.FAV to false, SonivaSnackController.inferMobileSnackIcon("高く評価しました"))
+            assertEquals(Ic.WARNING to true, SonivaSnackController.inferMobileSnackIcon("読み込みに失敗しました"))
+            assertEquals(Ic.EQUALIZER to false, SonivaSnackController.inferMobileSnackIcon("イコライザを更新"))
             if (System.getProperty("os.name", "").lowercase().contains("win")) {
                 val wmf = WinMediaFoundationLocator.find()
                 assertNotNull("Bundled Windows Media Foundation decoder must extract cleanly", wmf)
@@ -373,6 +389,36 @@ class DesktopMvpTest {
             bb.putShort((sin(2.0 * PI * 440.0 * f / sampleRate) * 18000.0).toInt().toShort())
         }
         for (f in 0 until silFrames) bb.putShort(0)
+        file.writeBytes(bb.array())
+    }
+
+    private fun writeBeatPulseWav(file: File, sampleRate: Int, bpm: Double, durationSec: Double) {
+        val totalFrames = (sampleRate * durationSec).toInt()
+        val framesPerBeat = sampleRate * 60.0 / bpm
+        val pulseFrames = (sampleRate * 0.045).toInt()
+        val dataBytes = totalFrames * 2
+        val bb = ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put("RIFF".toByteArray(Charsets.US_ASCII))
+        bb.putInt(36 + dataBytes)
+        bb.put("WAVE".toByteArray(Charsets.US_ASCII))
+        bb.put("fmt ".toByteArray(Charsets.US_ASCII))
+        bb.putInt(16)
+        bb.putShort(1)
+        bb.putShort(1)
+        bb.putInt(sampleRate)
+        bb.putInt(sampleRate * 2)
+        bb.putShort(2)
+        bb.putShort(16)
+        bb.put("data".toByteArray(Charsets.US_ASCII))
+        bb.putInt(dataBytes)
+        for (f in 0 until totalFrames) {
+            val posInBeat = (f % framesPerBeat).toInt()
+            val sample = if (posInBeat < pulseFrames) {
+                val env = 1.0 - (posInBeat.toDouble() / pulseFrames)
+                (sin(2.0 * PI * 140.0 * f / sampleRate) * 26000.0 * env).toInt().toShort()
+            } else 0
+            bb.putShort(sample)
+        }
         file.writeBytes(bb.array())
     }
 }
