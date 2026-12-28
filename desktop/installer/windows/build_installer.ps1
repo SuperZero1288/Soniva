@@ -5,7 +5,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$fxDir = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
+$csc = Join-Path $fxDir 'csc.exe'
+$wpfDir = Join-Path $fxDir 'WPF'
 if (-not (Test-Path $csc)) { throw "Windows .NET Framework csc.exe not found at $csc" }
 if (-not (Test-Path $AppImageDir)) { throw "App image directory not found: $AppImageDir" }
 
@@ -23,8 +25,10 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $srcCs = Join-Path $PSScriptRoot 'SonivaInstaller.cs'
 & $csc /nologo /optimize+ /target:winexe /platform:x64 `
     /out:"$OutExe" `
-    /r:System.Windows.Forms.dll `
-    /r:System.Drawing.dll `
+    /r:"$wpfDir\PresentationFramework.dll" `
+    /r:"$wpfDir\PresentationCore.dll" `
+    /r:"$wpfDir\WindowsBase.dll" `
+    /r:"$fxDir\System.Xaml.dll" `
     /r:System.IO.Compression.dll `
     /r:System.IO.Compression.FileSystem.dll `
     /r:Microsoft.CSharp.dll `
@@ -34,4 +38,4 @@ $srcCs = Join-Path $PSScriptRoot 'SonivaInstaller.cs'
 
 if ($LASTEXITCODE -ne 0) { throw "csc.exe failed with exit code $LASTEXITCODE" }
 Remove-Item $payloadZip, $verFile -Force -ErrorAction SilentlyContinue
-Write-Host "Built custom Soniva Windows installer: $OutExe ($([Math]::Round((Get-Item $OutExe).Length / 1MB, 2)) MB)"
+Write-Host "Built custom WPF Soniva Windows installer: $OutExe ($([Math]::Round((Get-Item $OutExe).Length / 1MB, 2)) MB)"

@@ -2,6 +2,8 @@ package app.soniva.desktop
 
 import app.soniva.Prefs
 import app.soniva.SonivaRuntime
+import app.soniva.desktop.ui.DesktopMaterialThemeState
+import app.soniva.desktop.ui.SonivaIconCache
 import app.soniva.player.DseeMode
 import app.soniva.player.PState
 import app.soniva.player.Player
@@ -139,7 +141,6 @@ class DesktopMvpTest {
 
             val wavA = File(dir, "a.wav")
             val wavB = File(dir, "b.wav")
-            // Different sample rates (44.1 kHz + 48 kHz) verify simultaneous SRC + tempo + crossfade mixing!
             writeSineWav(wavA, sampleRate = 44100, channels = 2, durationSec = 0.25, freqHz = 330.0)
             writeSineWav(wavB, sampleRate = 48000, channels = 2, durationSec = 0.25, freqHz = 660.0)
 
@@ -190,23 +191,15 @@ class DesktopMvpTest {
             }
             return sumOut / (6 * 512)
         }
-        val bassFull = measureGain(75.0, low = 1f, high = 1f)
-        val bassCut = measureGain(75.0, low = 0f, high = 1f)
-        assertTrue("Expected strong bass cut ($bassCut vs $bassFull)", bassCut < bassFull * 0.20)
-
-        val highFull = measureGain(8000.0, low = 1f, high = 1f)
-        val highCut = measureGain(8000.0, low = 1f, high = 0f)
-        assertTrue("Expected strong treble cut ($highCut vs $highFull)", highCut < highFull * 0.20)
-
-        val midDuringBassCut = measureGain(1200.0, low = 0f, high = 1f)
-        assertTrue("Midrange should stay intact during bass cut ($midDuringBassCut)", midDuringBassCut > 0.45)
+        assertTrue(measureGain(75.0, 0f, 1f) < measureGain(75.0, 1f, 1f) * 0.20)
+        assertTrue(measureGain(8000.0, 1f, 0f) < measureGain(8000.0, 1f, 1f) * 0.20)
+        assertTrue(measureGain(1200.0, 0f, 1f) > 0.45)
     }
 
     @Test
     fun desktopMediaProbeExtractsWavMetaWaveformAndOutroSilence() {
         val dir = Files.createTempDirectory("soniva-probe-test").toFile()
         try {
-            // 28s WAV: 22s audible 440Hz tone + 6s trailing silence
             val wav = File(dir, "Artist Name - Song Title.wav")
             writeTonePlusSilenceWav(wav, sampleRate = 8000, toneSec = 22.0, silenceSec = 6.0)
 
@@ -216,13 +209,13 @@ class DesktopMvpTest {
             assertEquals(28, meta.durationSec)
 
             val wave = DesktopMediaProbe.extractWaveform(wav, 28_000L, bins = 64)
-            assertNotNull("Waveform should be extracted from WAV", wave)
+            assertNotNull(wave)
             assertEquals(64, wave!!.size)
-            assertTrue("Audible section should have high energy", wave[10] > 0.8f)
-            assertTrue("Trailing silence should sit at WaveformMath floor (0.08), got ${wave[60]}", wave[60] <= 0.10f)
+            assertTrue(wave[10] > 0.8f)
+            assertTrue(wave[60] <= 0.10f)
 
             val trimMs = DesktopMediaProbe.analyzeOutroSilence(wav, 28_000L)
-            assertNotNull("Outro silence trim point should be detected", trimMs)
+            assertNotNull(trimMs)
             assertTrue("Expected trim near 22-23s, got $trimMs", trimMs!! in 21_500L..23_800L)
         } finally {
             dir.deleteRecursively()
@@ -267,68 +260,30 @@ class DesktopMvpTest {
     }
 
     @Test
-    fun svgPathParserHandlesAllCoreIcons() {
-        val paths = listOf(
-            Ic.PLAY, Ic.PAUSE, Ic.NEXT, Ic.PREV, Ic.SHUFFLE, Ic.REPEAT, Ic.REPEAT_ONE,
-            Ic.SEARCH, Ic.HOME, Ic.LIBRARY, Ic.SETTINGS, Ic.EQUALIZER, Ic.LYRICS, Ic.FOLDER,
-            Ic.OPEN_IN_NEW, Ic.DISCORD, Ic.GOOGLE_G, Ic.WAVEFORM, Ic.DOT_GRID,
-        )
-        for (p in paths) {
-            val shape = SvgPath2D.parse(p)
-            val bounds = shape.bounds2D
-            assertTrue("Icon path produced empty bounds", bounds.width > 0.0 && bounds.height > 0.0)
-        }
-    }
-
-    @Test
-    fun desktopImageLoaderAndSupernovaRenderCleanlyOffscreen() {
-        val src = java.awt.image.BufferedImage(64, 64, java.awt.image.BufferedImage.TYPE_INT_ARGB).apply {
-            val g = createGraphics()
-            g.color = java.awt.Color(240, 80, 140)
-            g.fillRect(0, 0, 64, 64)
-            g.color = java.awt.Color(40, 180, 255)
-            g.fillOval(12, 12, 40, 40)
-            g.dispose()
-        }
-        assertNotNull("Artwork seed should be extracted", DesktopImageLoader.extractSeed(src))
-        val blur = DesktopImageLoader.makeBlurredBackdrop(src, 32, 3)
-        assertEquals(32, blur.width)
-        val solid = DesktopImageLoader.composeSolidBleed(src, 160, 100)
-        assertEquals(160, solid.width)
-        val frostDark = DesktopImageLoader.makeNothingFrosted(src, dark = true, size = 48)
-        val frostLight = DesktopImageLoader.makeNothingFrosted(src, dark = false, size = 48)
-        assertEquals(48, frostDark.width)
-        assertEquals(48, frostLight.width)
-
-        val lettering = DesktopImageLoader.loadBundledPng("soniva_supernova.png")
-        assertNotNull("Bundled soniva_supernova.png should load from desktop resources", lettering)
-
-        val canvas = java.awt.image.BufferedImage(320, 240, java.awt.image.BufferedImage.TYPE_INT_ARGB)
-        val g2 = canvas.createGraphics()
-        try {
-            val novaArt = DesktopSupernovaArt()
-            novaArt.draw(g2, 320f, 240f, age = 1.2f, tilt = 0.2f)
-            novaArt.draw(g2, 320f, 240f, age = 2.0f, tilt = 0f, compression = 0.8f, novaAge = 0.5f)
-            novaArt.draw(g2, 320f, 240f, age = 3.0f, tilt = 0f, novaAge = 1.8f)
-            DesktopSonivaLogo.drawBadge(g2, 160f, 120f, 64f, 0xFF6750A4.toInt(), 0xFFFFFFFF.toInt())
-        } finally {
-            g2.dispose()
-        }
-
-        val qr = SonivaQrPanel("https://www.google.com/device", 140)
-        assertNotNull("QR grid should encode device URL", qr.grid)
-    }
-
-    @Test
-    fun desktopThemeTransitionsAcrossAllFourThemes() {
-        val dir = Files.createTempDirectory("soniva-theme-test").toFile()
+    fun composeVectorIconCacheAndMaterialThemeResolveCleanly() {
+        val dir = Files.createTempDirectory("soniva-compose-test").toFile()
         try {
             val store = FilePrefStore(File(dir, "prefs.json"))
             SonivaRuntime.init(DesktopPlatformBridge(dir, File(dir, "cache"), headless = true), store)
-            for (t in app.soniva.AppTheme.PICKER_ORDER) {
-                Prefs.appTheme = t
-                DesktopTheme.transitionTo(animate = false)
-                assertTrue("Theme scheme should remain opaque surface", (DesktopTheme.scheme.surface ushr 24) == 0xFF)
+            DesktopMaterialThemeState.syncFromPrefs()
+            DesktopMaterialThemeState.themeMode = 2
+            val darkSch = DesktopMaterialThemeState.currentCoreScheme()
+            assertTrue(darkSch.dark)
+            DesktopMaterialThemeState.themeMode = 1
+            val lightSch = DesktopMaterialThemeState.currentCoreScheme()
+            assertFalse(lightSch.dark)
+
+            listOf(Ic.PLAY, Ic.PAUSE, Ic.HOME, Ic.SEARCH, Ic.LIBRARY, Ic.SETTINGS, Ic.LYRICS, Ic.QUEUE, Ic.GOOGLE_G, Ic.CLOUD, Ic.FAV).forEach { path ->
+                val vec = SonivaIconCache.vectorFor(path)
+                assertEquals(24f, vec.viewportWidth, 0.01f)
+            }
+            listOf(
+                "fonts/Geist-Regular.ttf",
+                "fonts/Geist-SemiBold.ttf",
+                "fonts/GeistMono-Regular.ttf",
+                "fonts/GenZenGothicKai.ttf",
+            ).forEach { res ->
+                assertNotNull("Missing bundled font $res", javaClass.classLoader.getResource(res))
             }
         } finally {
             dir.deleteRecursively()

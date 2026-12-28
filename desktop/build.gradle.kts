@@ -3,6 +3,8 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     id("org.jetbrains.kotlin.jvm")
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("org.jetbrains.compose")
     application
 }
 
@@ -21,9 +23,8 @@ tasks.withType<KotlinCompile>().configureEach {
 
 sourceSets {
     main {
-        // Reuse Android's bundled fonts (Geist / GenZenGothicKai) & SUPERNOVA lettering directly with zero file duplication.
+        // Reuse Android's bundled fonts (Geist / GenZenGothicKai) directly with zero duplication.
         resources.srcDir("../app/src/main/assets")
-        resources.srcDir("../app/src/main/res/drawable-nodpi")
     }
 }
 
@@ -34,19 +35,24 @@ application {
 dependencies {
     implementation(project(":core"))
     implementation("org.json:json:20231013")
+    implementation(compose.desktop.currentOs)
+    implementation(compose.material3)
+    implementation(compose.animation)
+    implementation(compose.foundation)
+    implementation(compose.ui)
     testImplementation("junit:junit:4.13.2")
 }
 
-// Collect runtime jars into build/jpackage-input for jpackage app-image builds (Windows / macOS / Linux)
-val prepareJpackageInput by tasks.registering(Sync::class) {
+// Collect runtime jars into build/jpackage-input for cross-platform app-image builds
+val prepareJpackageInput = tasks.register<Sync>("prepareJpackageInput") {
     dependsOn(tasks.jar)
     from(tasks.jar)
     from(configurations.runtimeClasspath)
     into(layout.buildDirectory.dir("jpackage-input"))
 }
 
-// Cross-platform self-contained app-image via JDK jlink + jpackage (no MSI!)
-val packageAppImage by tasks.registering(Exec::class) {
+// Self-contained app-image via JDK jlink + jpackage (no MSI)
+val packageAppImage = tasks.register<Exec>("packageAppImage") {
     dependsOn(prepareJpackageInput)
     val javaHome = System.getProperty("java.home")
     val isWin = System.getProperty("os.name").lowercase().contains("win")
@@ -69,12 +75,12 @@ val packageAppImage by tasks.registering(Exec::class) {
         "--main-class", "app.soniva.desktop.MainKt",
         "--dest", outDir.absolutePath,
         "--java-options", "-Xmx512m",
-        "--java-options", "-Dsun.java2d.opengl=false",
+        "--java-options", "-Dskiko.vsync.enabled=true",
     )
 }
 
-// Completely custom Windows single-EXE installer (install / overwrite update / downgrade / uninstall; zero MSI / zero Inno Setup)
-val buildWindowsInstaller by tasks.registering(Exec::class) {
+// Custom GPU-accelerated WPF Windows single-EXE installer (fixed size, WM-immune, custom chrome, update/downgrade/uninstall)
+val buildWindowsInstaller = tasks.register<Exec>("buildWindowsInstaller") {
     dependsOn(packageAppImage)
     val script = file("installer/windows/build_installer.ps1")
     val appImg = layout.buildDirectory.dir("dist/app-image/Soniva").get().asFile
