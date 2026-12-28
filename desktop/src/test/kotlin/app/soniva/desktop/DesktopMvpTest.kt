@@ -1,19 +1,27 @@
 package app.soniva.desktop
 
+import androidx.compose.ui.geometry.Rect
 import app.soniva.AppTheme
+import app.soniva.MemoryPrefStore
 import app.soniva.PlayerTheme
 import app.soniva.Prefs
 import app.soniva.SonivaRuntime
 import app.soniva.desktop.ui.AppThemeWeights
 import app.soniva.desktop.ui.DesktopEqStudioLogic
 import app.soniva.desktop.ui.DesktopMaterialThemeState
+import app.soniva.desktop.ui.DesktopOdometerMath
+import app.soniva.desktop.ui.DesktopOnboardingGate
+import app.soniva.desktop.ui.DesktopPlayerMorphMath
 import app.soniva.desktop.ui.DesktopPreviewMath
 import app.soniva.desktop.ui.DesktopSettingsCat
 import app.soniva.desktop.ui.DesktopTitleScrollMath
+import app.soniva.desktop.ui.LaunchOverlayMode
 import app.soniva.desktop.ui.PlayerThemeWeights
+import app.soniva.desktop.ui.SONIVA_DESKTOP_VERSION
 import app.soniva.desktop.ui.SonivaBrandIcon
 import app.soniva.desktop.ui.SonivaIconCache
 import app.soniva.desktop.ui.SonivaSnackController
+import app.soniva.net.GitHubUpdater
 import app.soniva.player.CustomEqStore
 import app.soniva.player.DseeMode
 import app.soniva.player.EqPresets
@@ -302,6 +310,7 @@ class DesktopMvpTest {
             DesktopMaterialThemeState.syncFromPrefs()
 
             assertEquals(72f, SonivaBrandIcon.vector.viewportWidth, 0.01f)
+            assertEquals(56f, SonivaBrandIcon.logoOnlyVector.viewportWidth, 0.01f)
             assertEquals(7, DesktopSettingsCat.entries.size)
 
             listOf(Ic.PLAY, Ic.PAUSE, Ic.HOME, Ic.HOME_O, Ic.SEARCH, Ic.LIBRARY, Ic.LIBRARY_O, Ic.SETTINGS, Ic.LYRICS, Ic.QUEUE, Ic.EXPLORE, Ic.DISCORD, Ic.PALETTE, Ic.EQUALIZER, Ic.GOOGLE_G, Ic.CLOUD, Ic.FAV).forEach { path ->
@@ -380,6 +389,197 @@ class DesktopMvpTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun odometerDrumCounterPropagatesCarriesAndStaysC0Continuous() {
+        // 1) Single-digit roll (158 -> 159 at 158.4): hundreds & tens stay locked, ones drum rotates 40%
+        val c158 = DesktopOdometerMath.sampleColumns(158.4f)
+        assertEquals(3, c158.size)
+        assertEquals('1', c158[0].lowerChar); assertEquals(0f, c158[0].fraction, 0.001f)
+        assertEquals('5', c158[1].lowerChar); assertEquals(0f, c158[1].fraction, 0.001f)
+        assertEquals('8', c158[2].lowerChar); assertEquals('9', c158[2].upperChar); assertEquals(0.4f, c158[2].fraction, 0.001f)
+
+        // 2) Carry propagation (159 -> 160 at 159.65): tens & ones roll together, hundreds stays locked
+        val c159 = DesktopOdometerMath.sampleColumns(159.65f)
+        assertEquals(3, c159.size)
+        assertEquals('1', c159[0].lowerChar); assertEquals(0f, c159[0].fraction, 0.001f)
+        assertEquals('5', c159[1].lowerChar); assertEquals('6', c159[1].upperChar); assertEquals(0.65f, c159[1].fraction, 0.001f)
+        assertEquals('9', c159[2].lowerChar); assertEquals('0', c159[2].upperChar); assertEquals(0.65f, c159[2].fraction, 0.001f)
+
+        // 3) Digit-count expansion & collapse (0 -> 100 -> 0 across 250 steps): verify C0 width & drum projection invariants
+        var prevTotalWidth = DesktopOdometerMath.sampleColumns(0f).sumOf { it.widthFrac.toDouble() }.toFloat()
+        for (step in 1..200) {
+            val v = step * 0.5f // 0.5 .. 100.0
+            val cols = DesktopOdometerMath.sampleColumns(v)
+            assertTrue("Columns must never be empty at v=$v", cols.isNotEmpty())
+            val totalWidth = cols.sumOf { it.widthFrac.toDouble() }.toFloat()
+            assertTrue("Total digit slot width must change smoothly at v=$v (prev=$prevTotalWidth, cur=$totalWidth)", abs(totalWidth - prevTotalWidth) < 0.65f)
+            prevTotalWidth = totalWidth
+        }
+
+        // Verify boundary continuity right across 99.999 -> 100.000
+        val near100 = DesktopOdometerMath.sampleColumns(99.999f)
+        val exact100 = DesktopOdometerMath.sampleColumns(100.0f)
+        assertEquals(3, near100.size)
+        assertEquals(3, exact100.size)
+        assertEquals('1', near100[0].upperChar); assertEquals(1f, near100[0].widthFrac, 0.002f)
+        assertEquals('1', exact100[0].lowerChar); assertEquals(1f, exact100[0].widthFrac, 0.002f)
+
+        // 4) Tenths reveal & carry (159.95 -> 160.0 in BPM popup mode)
+        val tenthsCols = DesktopOdometerMath.sampleColumns(159.95f, tenthsReveal = 1f)
+        assertEquals(5, tenthsCols.size) // '1', '5'->'6', '9'->'0', '.', '9'->'0'
+        assertEquals('.', tenthsCols[3].lowerChar)
+        assertEquals('9', tenthsCols[4].lowerChar); assertEquals('0', tenthsCols[4].upperChar)
+        assertTrue(tenthsCols[1].fraction > 0.4f) // Carry propagated from .9 -> .0 into integer 159 -> 160!
+
+        // 5) 3D cylindrical drum foreshortening & roll-scale invariants
+        assertEquals(1f, DesktopOdometerMath.drumScaleY(0f), 0.001f)
+        assertEquals(0.78f, DesktopOdometerMath.drumScaleY(1f), 0.001f)
+        assertEquals(0f, DesktopOdometerMath.drumOffsetY(0f, 20f), 0.001f)
+        assertEquals(1f, DesktopOdometerMath.drumGlyphAlpha(0f), 0.001f)
+        assertEquals(0f, DesktopOdometerMath.drumGlyphAlpha(1f), 0.001f)
+        assertTrue(DesktopOdometerMath.chipRollScale(1f) in 0.90f..0.96f)
+    }
+
+    @Test
+    fun sevenPartSharedPlayerMorphMatchesEndpointsAndAvoidsCollisions() {
+        val barShell = Rect(480f, 768f, 812f, 826f)
+        val barArt = Rect(489f, 777f, 529f, 817f)
+        val barTitle = Rect(539f, 780f, 700f, 797f)
+        val barArtist = Rect(539f, 797f, 700f, 813f)
+        val barProg = Rect(500f, 821f, 792f, 824f)
+        val barPrev = Rect(706f, 782f, 736f, 812f)
+        val barPlay = Rect(738f, 779f, 774f, 815f)
+        val barNext = Rect(776f, 782f, 806f, 812f)
+
+        val fullShell = Rect(0f, 0f, 1360f, 840f)
+        val fullArt = Rect(80f, 140f, 600f, 660f)
+        val fullTitle = Rect(710f, 310f, 1180f, 346f)
+        val fullArtist = Rect(710f, 350f, 1180f, 374f)
+        val fullSeek = Rect(710f, 430f, 1280f, 468f)
+        val fullPrev = Rect(910f, 510f, 960f, 560f)
+        val fullPlay = Rect(976f, 501f, 1044f, 569f)
+        val fullNext = Rect(1060f, 510f, 1110f, 560f)
+
+        fun eval(p: Float) = DesktopPlayerMorphMath.compute(
+            p = p,
+            barShell = barShell, barArt = barArt, barTitle = barTitle, barArtist = barArtist,
+            barProg = barProg, barPrev = barPrev, barPlay = barPlay, barNext = barNext,
+            fullShell = fullShell, fullArt = fullArt, fullTitle = fullTitle, fullArtist = fullArtist,
+            fullSeek = fullSeek, fullPrev = fullPrev, fullPlay = fullPlay, fullNext = fullNext,
+            arcLiftPx = 16f, clearanceGapPx = 14f,
+        )
+
+        val atZero = eval(0f)
+        assertEquals(barShell, atZero.shell)
+        assertEquals(barArt, atZero.art)
+        assertEquals(barTitle, atZero.title)
+        assertEquals(barArtist, atZero.artist)
+        assertEquals(barProg, atZero.seek)
+        assertEquals(barPrev, atZero.prev)
+        assertEquals(barPlay, atZero.play)
+        assertEquals(barNext, atZero.next)
+
+        val atOne = eval(1f)
+        assertEquals(fullShell, atOne.shell)
+        assertEquals(fullArt, atOne.art)
+        assertEquals(fullTitle, atOne.title)
+        assertEquals(fullArtist, atOne.artist)
+        assertEquals(fullSeek, atOne.seek)
+        assertEquals(fullPrev, atOne.prev)
+        assertEquals(fullPlay, atOne.play)
+        assertEquals(fullNext, atOne.next)
+
+        // Mid-flight arc lifts transport upward above pure linear path, and C0 continuity holds across 100 steps
+        val atMid = eval(0.5f)
+        val linearPlayCy = (barPlay.center.y + fullPlay.center.y) * 0.5f
+        assertEquals(linearPlayCy - 16f, atMid.play.center.y, 0.05f)
+
+        var prev = atZero
+        for (i in 1..100) {
+            val cur = eval(i / 100f)
+            assertTrue(cur.art.width > 0f && cur.seek.width > 0f && cur.play.width > 0f)
+            assertTrue("Smooth C0 step on play button X", abs(cur.play.center.x - prev.play.center.x) < 12f)
+            assertTrue("Smooth C0 step on title X", abs(cur.title.left - prev.title.left) < 18f)
+            prev = cur
+        }
+    }
+
+    @Test
+    fun graphiteDarkMonochromeDefaultsFhdScaleAndOnboardingUpdateGatesWork() {
+        val fresh = MemoryPrefStore()
+        DesktopBootstrap.ensureDesktopThemeDefaults(fresh)
+        assertEquals(AppTheme.GRAPHITE, fresh.getInt("app_theme", -1))
+        assertEquals(2, fresh.getInt("theme_mode", -1))
+        assertEquals(0xFF6750A4.toInt(), fresh.getInt("seed", 0))
+        assertFalse(fresh.getBoolean("dyn_player", true))
+
+        // Verify Graphite dark scheme keeps dark neutral monochrome surface while preserving purple primary accent
+        val dir = Files.createTempDirectory("soniva-graphite-test").toFile()
+        try {
+            val store = FilePrefStore(File(dir, "prefs.json"))
+            DesktopBootstrap.ensureDesktopThemeDefaults(store)
+            SonivaRuntime.init(DesktopPlatformBridge(dir, File(dir, "cache"), headless = true), store)
+            DesktopMaterialThemeState.syncFromPrefs()
+
+            assertEquals(AppTheme.GRAPHITE, DesktopMaterialThemeState.appTheme)
+            assertEquals(1.16f, DesktopMaterialThemeState.DEFAULT_FHD_UI_SCALE, 0.001f)
+            assertEquals(1.16f, DesktopMaterialThemeState.uiScaleFactor, 0.001f)
+            DesktopMaterialThemeState.setUiScaleIndexPref(2)
+            assertEquals(1.28f, DesktopMaterialThemeState.uiScaleFactor, 0.001f)
+            DesktopMaterialThemeState.setUiScaleIndexPref(1)
+
+            val sch = DesktopMaterialThemeState.currentCoreScheme()
+            assertTrue(sch.dark)
+            val sr = (sch.surface ushr 16) and 0xFF
+            val sg = (sch.surface ushr 8) and 0xFF
+            val sb = sch.surface and 0xFF
+            assertTrue("Graphite dark surface must be dark neutral monochrome, got rgb($sr,$sg,$sb)", sr <= 20 && abs(sr - sb) <= 4 && abs(sr - sg) <= 4)
+
+            val pr = (sch.primary ushr 16) and 0xFF
+            val pg = (sch.primary ushr 8) and 0xFF
+            val pb = sch.primary and 0xFF
+            assertTrue("Graphite primary accent must remain purple (B > G and R > G), got rgb($pr,$pg,$pb)", pb > pg + 18 && pr > pg + 8)
+
+            val tokBefore = DesktopMaterialThemeState.themeTransitionToken
+            Prefs.appTheme = AppTheme.MATERIAL
+            DesktopMaterialThemeState.syncFromPrefs(triggerThemePulse = true)
+            assertTrue("Theme switch must increment themeTransitionToken for 0.986->1.0 pulse", DesktopMaterialThemeState.themeTransitionToken > tokBefore)
+        } finally {
+            dir.deleteRecursively()
+        }
+
+        // Verify Initial Setup, Update Complete, and Latest Mobile Version Badge Channel Chips
+        assertEquals(
+            LaunchOverlayMode.INITIAL_SETUP,
+            DesktopOnboardingGate.resolveLaunchOverlay(setupDone = false, lastAppVersion = ""),
+        )
+        assertEquals(
+            LaunchOverlayMode.UPDATE_COMPLETE,
+            DesktopOnboardingGate.resolveLaunchOverlay(setupDone = true, lastAppVersion = "FORM 00.00.900-alpha.2"),
+        )
+        assertEquals(
+            LaunchOverlayMode.NONE,
+            DesktopOnboardingGate.resolveLaunchOverlay(setupDone = true, lastAppVersion = "FORM $SONIVA_DESKTOP_VERSION"),
+        )
+
+        val (prevB, currB) = DesktopOnboardingGate.splitTransitionBadges("FORM 00.01.000-beta.1", "FORM 00.01.002-rc.1")
+        assertEquals("FORM 00.01.000", prevB.base)
+        assertEquals("BETA 1", prevB.chip)
+        assertEquals("00.01.002", currB.base)
+        assertEquals("RC 1", currB.chip)
+
+        // Verify GitHubUpdater desktop asset selection prioritizes Windows -setup.exe
+        val picked = GitHubUpdater.pickBestDesktopAsset(
+            assets = listOf(
+                GitHubUpdater.AssetInfo("Soniva-0.1.0-beta.1.apk", "https://github.com/SuperZero1288/Soniva/releases/download/v0.1.0-beta.1/Soniva-0.1.0-beta.1.apk", 10_000_000L),
+                GitHubUpdater.AssetInfo("Soniva-00.01.000-beta.1-windows-x64-setup.exe", "https://github.com/SuperZero1288/Soniva/releases/download/v0.1.0-beta.1/Soniva-00.01.000-beta.1-windows-x64-setup.exe", 92_000_000L),
+            ),
+            osName = "Windows 11",
+        )
+        assertNotNull(picked)
+        assertEquals("Soniva-00.01.000-beta.1-windows-x64-setup.exe", picked!!.name)
     }
 
     private fun writeSineWav(file: File, sampleRate: Int, channels: Int, durationSec: Double, freqHz: Double) {

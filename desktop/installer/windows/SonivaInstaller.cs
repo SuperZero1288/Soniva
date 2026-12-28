@@ -203,6 +203,80 @@ namespace SonivaInstaller {
         public const string PayloadResource = "SonivaPayload.zip";
         public const string VersionResource = "SonivaVersion.txt";
         public const string UninstallRegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Soniva";
+        private static readonly byte[] TrailerMagic = Encoding.ASCII.GetBytes("SNVAPAY2");
+
+        private sealed class SliceReadStream : Stream {
+            private readonly Stream inner;
+            private readonly long baseOffset;
+            private readonly long sliceLen;
+            private long pos;
+
+            public SliceReadStream(Stream backing, long offset, long length) {
+                inner = backing;
+                baseOffset = offset;
+                sliceLen = length;
+                inner.Seek(baseOffset, SeekOrigin.Begin);
+            }
+
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return true; } }
+            public override bool CanWrite { get { return false; } }
+            public override long Length { get { return sliceLen; } }
+            public override long Position {
+                get { return pos; }
+                set { Seek(value, SeekOrigin.Begin); }
+            }
+
+            public override int Read(byte[] buffer, int offset, int count) {
+                long rem = sliceLen - pos;
+                if (rem <= 0) return 0;
+                if (count > rem) count = (int)rem;
+                inner.Seek(baseOffset + pos, SeekOrigin.Begin);
+                int n = inner.Read(buffer, offset, count);
+                if (n > 0) pos += n;
+                return n;
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) {
+                long next = origin == SeekOrigin.Begin ? offset
+                    : origin == SeekOrigin.Current ? (pos + offset)
+                    : (sliceLen + offset);
+                pos = Math.Max(0, Math.Min(sliceLen, next));
+                inner.Seek(baseOffset + pos, SeekOrigin.Begin);
+                return pos;
+            }
+
+            public override void Flush() { }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+            protected override void Dispose(bool disposing) {
+                if (disposing) inner.Dispose();
+                base.Dispose(disposing);
+            }
+        }
+
+        private static Stream OpenPayloadStreamOrNull() {
+            try {
+                string selfExe = Assembly.GetExecutingAssembly().Location;
+                if (!string.IsNullOrEmpty(selfExe) && File.Exists(selfExe)) {
+                    var fs = new FileStream(selfExe, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    if (fs.Length > 32) {
+                        fs.Seek(-24, SeekOrigin.End);
+                        var br = new BinaryReader(fs, Encoding.ASCII, true);
+                        long zipOff = br.ReadInt64();
+                        long zipLen = br.ReadInt64();
+                        byte[] magic = br.ReadBytes(8);
+                        bool match = magic.Length == 8;
+                        for (int i = 0; match && i < 8; i++) if (magic[i] != TrailerMagic[i]) match = false;
+                        if (match && zipOff >= 0 && zipLen > 64 && zipOff + zipLen + 24 <= fs.Length) {
+                            return new SliceReadStream(fs, zipOff, zipLen);
+                        }
+                    }
+                    fs.Dispose();
+                }
+            } catch { }
+            return Assembly.GetExecutingAssembly().GetManifestResourceStream(PayloadResource);
+        }
 
         public static string InstallDir {
             get { return IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", AppName); }
@@ -228,7 +302,7 @@ namespace SonivaInstaller {
         }
 
         public static bool HasPayload() {
-            using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(PayloadResource)) {
+            using (var s = OpenPayloadStreamOrNull()) {
                 return s != null && s.Length > 0;
             }
         }
@@ -282,7 +356,7 @@ namespace SonivaInstaller {
 
             try {
                 progress(20, "パッケージを展開しています…");
-                using (var resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(PayloadResource)) {
+                using (var resStream = OpenPayloadStreamOrNull()) {
                     if (resStream == null) throw new InvalidOperationException("インストーラーにアプリ本体が含まれていません。");
                     using (var zip = new ZipArchive(resStream, ZipArchiveMode.Read)) {
                         int total = Math.Max(1, zip.Entries.Count);
@@ -312,8 +386,10 @@ namespace SonivaInstaller {
                 }
 
                 File.WriteAllText(IOPath.Combine(stageDir, "version.txt"), ver, Encoding.UTF8);
+                // Copy ONLY the lightweight ~50 KB WPF stub (without the 90 MB payload trailer) as Uninstall.exe!
                 string selfExe = Assembly.GetExecutingAssembly().Location;
-                File.Copy(selfExe, IOPath.Combine(stageDir, "Uninstall.exe"), true);
+                string uninstDest = IOPath.Combine(stageDir, "Uninstall.exe");
+                WriteCleanUninstallerStub(selfExe, uninstDest);
 
                 progress(84, "ファイルを配置しています…");
                 bool hadOld = Directory.Exists(dir);
@@ -414,37 +490,69 @@ namespace SonivaInstaller {
             } catch { }
         }
 
+        private static void WriteCleanUninstallerStub(string selfExe, string destExe) {
+            try {
+                using (var fs = new FileStream(selfExe, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                    if (fs.Length > 32) {
+                        fs.Seek(-24, SeekOrigin.End);
+                        var br = new BinaryReader(fs, Encoding.ASCII, true);
+                        long zipOff = br.ReadInt64();
+                        long zipLen = br.ReadInt64();
+                        byte[] magic = br.ReadBytes(8);
+                        bool match = magic.Length == 8;
+                        for (int i = 0; match && i < 8; i++) if (magic[i] != TrailerMagic[i]) match = false;
+                        if (match && zipOff > 1024 && zipOff + zipLen + 24 <= fs.Length) {
+                            fs.Seek(0, SeekOrigin.Begin);
+                            using (var outFs = File.Create(destExe)) {
+                                byte[] buf = new byte[65536];
+                                long rem = zipOff;
+                                while (rem > 0) {
+                                    int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, rem));
+                                    if (n <= 0) break;
+                                    outFs.Write(buf, 0, n);
+                                    rem -= n;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            } catch { }
+            File.Copy(selfExe, destExe, true);
+        }
+
         private static void TryDeleteFile(string p) { try { if (File.Exists(p)) File.Delete(p); } catch { } }
         private static void TryDeleteDir(string p) { try { if (Directory.Exists(p)) Directory.Delete(p, true); } catch { } }
     }
 
-    // Material 3 Expressive dark tokens (Soniva seed #6750A4 -> primary #D0BCFF / onPrimary #381E72).
+    // Graphite Dark Monochrome Surfaces (#0A0A0A / #161616 / #1F1F1F) + Soniva Purple Accent (#C8B7F2 / #6750A4)!
     internal static class M3 {
-        public static readonly Color Surface = Hex(0x141218);
-        public static readonly Color SurfaceContainerLow = Hex(0x1D1B20);
-        public static readonly Color SurfaceContainer = Hex(0x211F26);
-        public static readonly Color SurfaceContainerHigh = Hex(0x2B2930);
-        public static readonly Color SurfaceContainerHighest = Hex(0x36343B);
-        public static readonly Color OnSurface = Hex(0xE6E0E9);
-        public static readonly Color OnSurfaceVariant = Hex(0xCAC4D0);
-        public static readonly Color Outline = Hex(0x938F99);
-        public static readonly Color OutlineVariant = Hex(0x49454F);
-        public static readonly Color Primary = Hex(0xD0BCFF);
-        public static readonly Color OnPrimary = Hex(0x381E72);
-        public static readonly Color PrimaryContainer = Hex(0x4F378B);
-        public static readonly Color OnPrimaryContainer = Hex(0xEADDFF);
-        public static readonly Color Secondary = Hex(0xCCC2DC);
-        public static readonly Color SecondaryContainer = Hex(0x4A4458);
-        public static readonly Color OnSecondaryContainer = Hex(0xE8DEF8);
-        public static readonly Color Tertiary = Hex(0xEFB8C8);
-        public static readonly Color TertiaryContainer = Hex(0x633B48);
-        public static readonly Color HeroText = Hex(0xF3ECFF);
-        public static readonly Color Error = Hex(0xF2B8B5);
-        public static readonly Color OnError = Hex(0x601410);
-        public static readonly Color ErrorContainer = Hex(0x8C1D18);
+        public static readonly Color Surface = Hex(0x0A0A0B);
+        public static readonly Color SurfaceContainerLow = Hex(0x101012);
+        public static readonly Color SurfaceContainer = Hex(0x161618);
+        public static readonly Color SurfaceContainerHigh = Hex(0x1F1F22);
+        public static readonly Color SurfaceContainerHighest = Hex(0x2A2A2E);
+        public static readonly Color OnSurface = Hex(0xF2F2F4);
+        public static readonly Color OnSurfaceVariant = Hex(0x9898A0);
+        public static readonly Color Outline = Hex(0x56565E);
+        public static readonly Color OutlineVariant = Hex(0x2D2D32);
+        public static readonly Color Primary = Hex(0xC9B8F0);
+        public static readonly Color OnPrimary = Hex(0x1B1133);
+        public static readonly Color PrimaryContainer = Hex(0x28213B);
+        public static readonly Color OnPrimaryContainer = Hex(0xE8DFFF);
+        public static readonly Color Secondary = Hex(0x9A9AA2);
+        public static readonly Color SecondaryContainer = Hex(0x232327);
+        public static readonly Color OnSecondaryContainer = Hex(0xF0F0F3);
+        public static readonly Color Tertiary = Hex(0xB8AECE);
+        public static readonly Color TertiaryContainer = Hex(0x282334);
+        public static readonly Color HeroText = Hex(0xF2F2F5);
+        public static readonly Color Error = Hex(0xE57373);
+        public static readonly Color OnError = Hex(0xFFFFFF);
+        public static readonly Color ErrorContainer = Hex(0x361B1D);
         public static readonly Color OnErrorContainer = Hex(0xF9DEDC);
-        public static readonly Color BrandBackground = Hex(0x381E72);
-        public static readonly Color BrandCookie = Hex(0xD0BCFF);
+        public static readonly Color BrandBackground = Hex(0x0F0F12);
+        public static readonly Color BrandRim = Hex(0x2C2C34);
+        public static readonly Color BrandCookie = Hex(0xD2D2DA);
 
         public static Color Hex(int rgb) { return Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb); }
         public static Color Alpha(Color c, byte a) { return Color.FromArgb(a, c.R, c.G, c.B); }
@@ -522,11 +630,13 @@ namespace SonivaInstaller {
             if (w <= 4 || h <= 4) return;
             double t = clock.Elapsed.TotalSeconds;
 
-            double h1 = (264.0 + t * 18.0) % 360.0;
-            double h2 = (h1 + 56.0) % 360.0;
-            Color c1 = M3.FromHsl(h1, 0.44, 0.30);
-            Color c2 = M3.FromHsl(h2, 0.42, 0.23);
+            // Monochrome rotating Graphite metallic gradient blob (no rainbow color cycle!)
+            byte l1 = (byte)(36 + Math.Round(5.0 * Math.Sin(t * 0.8)));
+            byte l2 = (byte)(21 + Math.Round(4.0 * Math.Cos(t * 0.7)));
+            Color c1 = Color.FromRgb(l1, l1, (byte)(l1 + 3));
+            Color c2 = Color.FromRgb(l2, l2, (byte)(l2 + 2));
             var grad = new LinearGradientBrush(c1, c2, new Point(0, 0), new Point(1, 1));
+            var rimPen = new Pen(M3.Br(Color.FromArgb(140, 74, 74, 84)), 1.2);
 
             double cx = w * 0.5, cy = h * 0.5;
             double baseR = Math.Min(w, h) * 0.43;
@@ -545,7 +655,7 @@ namespace SonivaInstaller {
                 }
             }
             geom.Freeze();
-            dc.DrawGeometry(grad, null, geom);
+            dc.DrawGeometry(grad, rimPen, geom);
         }
     }
 
@@ -885,7 +995,9 @@ namespace SonivaInstaller {
         }
 
         private static int LockExStyle(int ex) {
-            return (ex & ~NativeWin32.WS_EX_DLGMODALFRAME) | NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_APPWINDOW;
+            // Keep WS_EX_APPWINDOW and CLEAR WS_EX_TOOLWINDOW so Setup always appears on the Windows Taskbar!
+            // Tiling WMs remain blocked via LockStyle (~WS_THICKFRAME & ~WS_MAXIMIZEBOX) + WndProcHook!
+            return (ex & ~(NativeWin32.WS_EX_DLGMODALFRAME | NativeWin32.WS_EX_TOOLWINDOW)) | NativeWin32.WS_EX_APPWINDOW;
         }
 
         private IntPtr WndProcHook(IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) {
@@ -1043,19 +1155,64 @@ namespace SonivaInstaller {
             return host;
         }
 
+        // Mathematically centered monochrome Soniva Icon / Logo renderer (fixes top-left Viewbox rounding shift!).
+        private sealed class SonivaLogoElement : FrameworkElement {
+            private static readonly Geometry CookieGeom = FrozenGeom(COOKIE_SVG);
+            private static readonly Geometry PlayGeom = FrozenGeom(PLAY_SVG);
+            private static readonly double CenterX = CookieGeom.Bounds.Left + CookieGeom.Bounds.Width * 0.5;
+            private static readonly double CenterY = CookieGeom.Bounds.Top + CookieGeom.Bounds.Height * 0.5;
+
+            private readonly bool logoOnly;
+
+            public SonivaLogoElement(double size, bool logoMarkOnly) {
+                Width = size;
+                Height = size;
+                logoOnly = logoMarkOnly;
+                UseLayoutRounding = false;
+                SnapsToDevicePixels = false;
+                VerticalAlignment = VerticalAlignment.Center;
+                HorizontalAlignment = HorizontalAlignment.Center;
+                IsHitTestVisible = false;
+            }
+
+            private static Geometry FrozenGeom(string svg) {
+                var g = Geometry.Parse(svg);
+                g.Freeze();
+                return g;
+            }
+
+            protected override void OnRender(DrawingContext dc) {
+                double w = ActualWidth > 0 ? ActualWidth : Width;
+                double h = ActualHeight > 0 ? ActualHeight : Height;
+                if (w <= 1 || h <= 1) return;
+                double sz = Math.Min(w, h);
+
+                if (!logoOnly) {
+                    double rad = sz * 0.24;
+                    var rimPen = new Pen(M3.Br(M3.BrandRim), Math.Max(0.8, sz * 0.04));
+                    dc.DrawRoundedRectangle(M3.Br(M3.BrandBackground), rimPen, new Rect(0, 0, sz, sz), rad, rad);
+                }
+
+                double span = logoOnly ? 50.0 : 72.0;
+                double sc = sz / span;
+                var tg = new TransformGroup();
+                tg.Children.Add(new TranslateTransform(-CenterX, -CenterY));
+                tg.Children.Add(new ScaleTransform(sc, sc));
+                tg.Children.Add(new TranslateTransform(w * 0.5, h * 0.5));
+                dc.PushTransform(tg);
+
+                var fg = logoOnly
+                    ? new LinearGradientBrush(Color.FromRgb(230, 230, 238), Color.FromRgb(176, 176, 186), 50.0)
+                    : (Brush)M3.Br(M3.BrandCookie);
+                var cut = logoOnly ? M3.Br(Color.FromRgb(22, 22, 26)) : M3.Br(M3.BrandBackground);
+                dc.DrawGeometry(fg, null, CookieGeom);
+                dc.DrawGeometry(cut, null, PlayGeom);
+                dc.Pop();
+            }
+        }
+
         private static FrameworkElement BuildAppIcon(double size) {
-            var canvas = new Canvas { Width = 72, Height = 72 };
-            var shift = new TranslateTransform(-18, -18);
-            canvas.Children.Add(new WPath { Data = Geometry.Parse(COOKIE_SVG), Fill = M3.Br(M3.BrandCookie), RenderTransform = shift });
-            canvas.Children.Add(new WPath { Data = Geometry.Parse(PLAY_SVG), Fill = M3.Br(M3.BrandBackground), RenderTransform = shift });
-            return new Border {
-                Width = size,
-                Height = size,
-                CornerRadius = new CornerRadius(size * 0.24),
-                Background = M3.Br(M3.BrandBackground),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new Viewbox { Stretch = Stretch.Uniform, Child = canvas },
-            };
+            return new SonivaLogoElement(size, false);
         }
 
         // ---------------------------------------------------------------- FIRST SCREEN: SetupActivity.welcome()
@@ -1069,32 +1226,10 @@ namespace SonivaInstaller {
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.47, GridUnitType.Star) });
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.53, GridUnitType.Star) });
 
-            // LEFT 47%: Mobile MorphBlob (10 lobes, color-cycling) + cycling multilingual greeting ("こんにちは" / "Hello" / ...)
-            TextBlock helloLabel;
-            var hero = BuildMorphHeroStage(GREETINGS[0], 40, out helloLabel);
+            // LEFT 47%: Monochrome rotating MorphBlob + centered Monochrome Soniva Logo-Only Mark (no welcome text!)
+            var hero = BuildMorphHeroStage();
             Grid.SetColumn(hero, 0);
             split.Children.Add(hero);
-
-            int gi = 0;
-            var helloShift = new TranslateTransform(0, 0);
-            helloLabel.RenderTransform = helloShift;
-            greetingTimer = new DispatcherTimer(DispatcherPriority.Normal, Dispatcher) {
-                Interval = TimeSpan.FromMilliseconds(2500),
-            };
-            greetingTimer.Tick += (s, e) => {
-                var fadeOut = new DoubleAnimation(0, TimeSpan.FromMilliseconds(180)) {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn },
-                };
-                fadeOut.Completed += (s2, e2) => {
-                    gi = (gi + 1) % GREETINGS.Length;
-                    helloLabel.Text = GREETINGS[gi];
-                    helloShift.Y = 14;
-                    helloShift.BeginAnimation(TranslateTransform.YProperty, Spline(0, 360, M3.EmphDecel, 0));
-                    helloLabel.BeginAnimation(UIElement.OpacityProperty, Spline(1, 340, M3.EmphDecel, 0));
-                };
-                helloLabel.BeginAnimation(UIElement.OpacityProperty, fadeOut);
-            };
-            greetingTimer.Start();
 
             // RIGHT 53%: Mobile SetupActivity.welcome() right column ("Soniva へようこそ" + giant M3E "開始" pill + version info)
             var right = new StackPanel {
@@ -1142,7 +1277,7 @@ namespace SonivaInstaller {
                 pill.Margin = new Thickness(0, 0, 0, 20);
                 right.Children.Add(pill);
             } else {
-                var sub = Label("YouTube Music・SoundCloud・ローカル音楽を\n洗練された Material デザインで。", 13.5, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 0, 22));
+                var sub = Label("YouTube Music・SoundCloud・ローカル音楽を\n洗練された Graphite デザインで。", 13.5, M3.OnSurfaceVariant, FontWeights.Normal, new Thickness(0, 0, 0, 22));
                 sub.LineHeight = 20;
                 sub.TextAlignment = TextAlignment.Center;
                 sub.HorizontalAlignment = HorizontalAlignment.Center;
@@ -1341,10 +1476,8 @@ namespace SonivaInstaller {
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.47, GridUnitType.Star) });
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.53, GridUnitType.Star) });
 
-            // LEFT 47%: Mobile SetupActivity.finishPage() MorphBlob ("更新完了" / "準備完了" / "削除完了")
-            string blobText = isUninstall ? "削除完了" : (wasUpdate ? "更新完了" : "準備完了");
-            TextBlock readyLabel;
-            var hero = BuildMorphHeroStage(blobText, 38, out readyLabel);
+            // LEFT 47%: Monochrome rotating MorphBlob + centered Monochrome Soniva Logo-Only Mark!
+            var hero = BuildMorphHeroStage();
             Grid.SetColumn(hero, 0);
             split.Children.Add(hero);
 
@@ -1428,8 +1561,8 @@ namespace SonivaInstaller {
             return split;
         }
 
-        // Builds the left 47% MorphBlob + centered DisplayLargeE text stage shared by Welcome & Finish pages!
-        private static FrameworkElement BuildMorphHeroStage(string initialText, double fontSize, out TextBlock centerLabel) {
+        // Builds the left 47% Monochrome MorphBlob + centered Monochrome Soniva Logo-Only Mark shared by Welcome & Finish!
+        private static FrameworkElement BuildMorphHeroStage() {
             var host = new Grid {
                 Width = 306,
                 Height = 306,
@@ -1447,24 +1580,28 @@ namespace SonivaInstaller {
             };
             host.Children.Add(blob);
 
-            centerLabel = new TextBlock {
-                Text = initialText,
-                FontSize = fontSize,
-                FontWeight = FontWeights.Bold,
-                Foreground = M3.Br(M3.HeroText),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextAlignment = TextAlignment.Center,
-                IsHitTestVisible = false,
+            var logoScale = new ScaleTransform(0.72, 0.72);
+            var logo = new SonivaLogoElement(114, true) {
+                Opacity = 0,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = logoScale,
             };
-            host.Children.Add(centerLabel);
+            host.Children.Add(logo);
 
-            blob.BeginAnimation(UIElement.OpacityProperty, Spline(1, 460, M3.EmphDecel, 30));
-            var bloom = new DoubleAnimation(0.5, 1.0, TimeSpan.FromMilliseconds(540)) {
+            blob.BeginAnimation(UIElement.OpacityProperty, Spline(1, 420, M3.EmphDecel, 20));
+            var bloom = new DoubleAnimation(0.5, 1.0, TimeSpan.FromMilliseconds(500)) {
                 EasingFunction = new BackEase { Amplitude = 0.28, EasingMode = EasingMode.EaseOut },
             };
             blobScale.BeginAnimation(ScaleTransform.ScaleXProperty, bloom);
             blobScale.BeginAnimation(ScaleTransform.ScaleYProperty, bloom);
+
+            logo.BeginAnimation(UIElement.OpacityProperty, Spline(1, 420, M3.EmphDecel, 90));
+            var logoBloom = new DoubleAnimation(0.72, 1.0, TimeSpan.FromMilliseconds(480)) {
+                BeginTime = TimeSpan.FromMilliseconds(90),
+                EasingFunction = new BackEase { Amplitude = 0.24, EasingMode = EasingMode.EaseOut },
+            };
+            logoScale.BeginAnimation(ScaleTransform.ScaleXProperty, logoBloom);
+            logoScale.BeginAnimation(ScaleTransform.ScaleYProperty, logoBloom);
             return host;
         }
 

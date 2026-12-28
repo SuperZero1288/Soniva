@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -131,11 +132,105 @@ import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.io.File
 import java.net.URI
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private enum class ChipPopupKind { OUTPUT, BPM }
+
+/**
+ * Pure-Kotlin 7-part shared-element coordinate interpolator (`PlayerView.applyMorphLayout` port):
+ *  - Ensures every element of `再生バー` (`Shell`, `Artwork`, `Title`, `Artist`, `Progress/Seekbar`, `Prev`, `Play/Pause`, `Next`)
+ *    physically flies and morphs into its exact resting seat in `再生画面` with zero duplicate crossfade!
+ *  - Applies natural `sin(p * PI)` transport arc and mid-flight jacket-edge clearance so text never collides with growing art,
+ *    while preserving exact endpoint identity at `p = 0f` and `p = 1f`.
+ */
+object DesktopPlayerMorphMath {
+    data class SharedRects(
+        val shell: Rect,
+        val art: Rect,
+        val title: Rect,
+        val artist: Rect,
+        val seek: Rect,
+        val prev: Rect,
+        val play: Rect,
+        val next: Rect,
+    )
+
+    fun compute(
+        p: Float,
+        barShell: Rect,
+        barArt: Rect,
+        barTitle: Rect,
+        barArtist: Rect,
+        barProg: Rect,
+        barPrev: Rect,
+        barPlay: Rect,
+        barNext: Rect,
+        fullShell: Rect,
+        fullArt: Rect,
+        fullTitle: Rect,
+        fullArtist: Rect,
+        fullSeek: Rect,
+        fullPrev: Rect,
+        fullPlay: Rect,
+        fullNext: Rect,
+        arcLiftPx: Float,
+        clearanceGapPx: Float,
+    ): SharedRects {
+        val shell = lerpRect(barShell, fullShell, p)
+        val art = lerpRect(barArt, fullArt, p)
+        val seek = lerpRect(barProg, fullSeek, p)
+
+        val tc = p.coerceIn(0f, 1f)
+        val arc = -sin(tc * PI).toFloat() * arcLiftPx
+        val prev = lerpRect(barPrev, fullPrev, p).translate(0f, arc * 0.82f)
+        val play = lerpRect(barPlay, fullPlay, p).translate(0f, arc)
+        val next = lerpRect(barNext, fullNext, p).translate(0f, arc * 0.82f)
+
+        val rawTitle = lerpRect(barTitle, fullTitle, p)
+        val rawArtist = lerpRect(barArtist, fullArtist, p)
+        val textBandTop = minOf(rawTitle.top, rawArtist.top)
+        val textBandBottom = maxOf(rawTitle.bottom, rawArtist.bottom)
+        val verticalOverlap = minOf(art.bottom, textBandBottom) - maxOf(art.top, textBandTop)
+
+        val midWeight = sin(tc * PI).toFloat()
+        val titleBump = if (verticalOverlap > 0f) {
+            ((art.right + clearanceGapPx) - rawTitle.left).coerceAtLeast(0f) * midWeight
+        } else 0f
+        val artistBump = if (verticalOverlap > 0f) {
+            ((art.right + clearanceGapPx) - rawArtist.left).coerceAtLeast(0f) * midWeight
+        } else 0f
+
+        val safeTitleLeft = rawTitle.left + titleBump
+        val safeTitleRight = maxOf(rawTitle.right + titleBump * (1f - tc), safeTitleLeft + 48f)
+        val safeArtistLeft = rawArtist.left + artistBump
+        val safeArtistRight = maxOf(rawArtist.right + artistBump * (1f - tc), safeArtistLeft + 48f)
+
+        return SharedRects(
+            shell = shell,
+            art = art,
+            title = Rect(safeTitleLeft, rawTitle.top, safeTitleRight, rawTitle.bottom),
+            artist = Rect(safeArtistLeft, rawArtist.top, safeArtistRight, rawArtist.bottom),
+            seek = seek,
+            prev = prev,
+            play = play,
+            next = next,
+        )
+    }
+}
+
+private class FullPlayerMeasuredRects {
+    var jacket by mutableStateOf(Rect.Zero)
+    var title by mutableStateOf(Rect.Zero)
+    var artist by mutableStateOf(Rect.Zero)
+    var seek by mutableStateOf(Rect.Zero)
+    var prev by mutableStateOf(Rect.Zero)
+    var play by mutableStateOf(Rect.Zero)
+    var next by mutableStateOf(Rect.Zero)
+}
 
 /**
  * Seamless Shared-Element Morph Layer between `再生バー` (bottom play bar) and Full Now Playing Screen:
@@ -167,8 +262,27 @@ fun MobilePlayerMorphLayer(
 
     val _rev = DesktopMaterialThemeState.prefsRev
     val appCs = MaterialTheme.colorScheme
+    val appTw = LocalAppThemeWeights.current
     val appDark = DesktopMaterialThemeState.isDark()
-    val restingBarTint = lerp(appCs.surfaceContainerHigh, appCs.primaryContainer, if (appDark) 0.30f else 0.18f)
+    val restingBarTint = when {
+        appTw.everything > 0.5f -> appCs.surfaceContainer.copy(alpha = 0.96f)
+        appTw.graphite > 0.5f -> if (appDark) Color(0xFF151517) else Color(0xFFF0F0F2)
+        appTw.solid > 0.5f -> if (appDark) Color(0xFF1C1C20) else Color(0xFFF6F6FA)
+        else -> lerp(appCs.surfaceContainerHigh, appCs.primaryContainer, if (appDark) 0.30f else 0.18f)
+    }
+    val restingBarCorner = if (appTw.graphite > 0.5f) 20.dp else 29.dp
+    val restingArtCorner = if (appTw.graphite > 0.5f || appTw.solid > 0.5f) 10.dp else 20.dp
+    val restingPlayBg = when {
+        appTw.everything > 0.5f -> Color(Scheme.NOTHING_RED)
+        appTw.solid > 0.5f -> Color.Transparent
+        else -> appCs.primary
+    }
+    val restingPlayFg = when {
+        appTw.everything > 0.5f -> Color.White
+        appTw.solid > 0.5f -> appCs.onSurface
+        else -> appCs.onPrimary
+    }
+    val restingPlayCorner = if (appTw.graphite > 0.5f) 11.dp else 18.dp
 
     SonivaPlayerTheme {
         val cs = MaterialTheme.colorScheme
@@ -188,7 +302,24 @@ fun MobilePlayerMorphLayer(
 
         var outputChipRect by remember { mutableStateOf(Rect.Zero) }
         var bpmChipRect by remember { mutableStateOf(Rect.Zero) }
-        var targetJacketRect by remember { mutableStateOf(Rect.Zero) }
+        val fullRects = remember { FullPlayerMeasuredRects() }
+
+        // Track-change directional glide animation (`JacketSwipeMath` port)
+        var lastSeenVideoId by remember { mutableStateOf(song.videoId) }
+        var lastSeenQueueIdx by remember { mutableStateOf(playerUi.queueIndex) }
+        var trackSlideDir by remember { mutableStateOf(1f) }
+        val trackChangeAnim = remember { Animatable(0f) }
+        LaunchedEffect(song.videoId) {
+            if (song.videoId != lastSeenVideoId) {
+                trackSlideDir = if (playerUi.queueIndex >= lastSeenQueueIdx) 1f else -1f
+                lastSeenVideoId = song.videoId
+                lastSeenQueueIdx = playerUi.queueIndex
+                trackChangeAnim.snapTo(1f)
+                trackChangeAnim.animateTo(0f, M3.spatialDefault())
+            } else {
+                lastSeenQueueIdx = playerUi.queueIndex
+            }
+        }
 
         var showQuickEqSheet by remember { mutableStateOf(false) }
         var showLyricsOptsSheet by remember { mutableStateOf(false) }
@@ -221,7 +352,7 @@ fun MobilePlayerMorphLayer(
         }
 
         // Pause OR active seekbar scrubbing shrinks jacket 1.000 -> 0.925 and dims backdrop 0.30f!
-        val shouldShrinkJacket = (!playerUi.isPlaying || scrubPosMs != null) && !(stageTab != 0 && targetJacketRect.width < with(density) { 90.dp.toPx() })
+        val shouldShrinkJacket = (!playerUi.isPlaying || scrubPosMs != null) && !(stageTab != 0 && fullRects.jacket.width < with(density) { 90.dp.toPx() })
         val pauseDimP by animateFloatAsState(
             targetValue = if (shouldShrinkJacket) 1f else 0f,
             animationSpec = M3.spatialDefault(),
@@ -273,7 +404,7 @@ fun MobilePlayerMorphLayer(
             val winH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
             val isPortrait = maxHeight > maxWidth
 
-            val fallbackBarW = min(with(density) { 380.dp.toPx() }, winW * 0.5f)
+            val fallbackBarW = min(with(density) { 332.dp.toPx() }, winW * 0.5f)
             val fallbackBarH = with(density) { 58.dp.toPx() }
             val fallbackBarBottom = winH - with(density) { 14.dp.toPx() }
             val startBarRect = if (!stageGeo.playBarRect.isEmpty) {
@@ -294,13 +425,91 @@ fun MobilePlayerMorphLayer(
                 val aTop = startBarRect.center.y - aSz * 0.5f
                 Rect(aLeft, aTop, aLeft + aSz, aTop + aSz)
             }
+            val startPlayRect = if (!stageGeo.playBarPlayRect.isEmpty) {
+                stageGeo.playBarPlayRect
+            } else {
+                val sz = with(density) { 36.dp.toPx() }
+                val right = startBarRect.right - with(density) { 41.dp.toPx() }
+                Rect(right - sz, startBarRect.center.y - sz * 0.5f, right, startBarRect.center.y + sz * 0.5f)
+            }
+            val startPrevRect = if (!stageGeo.playBarPrevRect.isEmpty) {
+                stageGeo.playBarPrevRect
+            } else {
+                val sz = with(density) { 30.dp.toPx() }
+                val right = startPlayRect.left - with(density) { 2.dp.toPx() }
+                Rect(right - sz, startBarRect.center.y - sz * 0.5f, right, startBarRect.center.y + sz * 0.5f)
+            }
+            val startNextRect = if (!stageGeo.playBarNextRect.isEmpty) {
+                stageGeo.playBarNextRect
+            } else {
+                val sz = with(density) { 30.dp.toPx() }
+                val left = startPlayRect.right + with(density) { 2.dp.toPx() }
+                Rect(left, startBarRect.center.y - sz * 0.5f, left + sz, startBarRect.center.y + sz * 0.5f)
+            }
+            val startTitleRect = if (!stageGeo.playBarTitleRect.isEmpty) {
+                stageGeo.playBarTitleRect
+            } else {
+                val l = startArtRect.right + with(density) { 10.dp.toPx() }
+                val r = (startPrevRect.left - with(density) { 8.dp.toPx() }).coerceAtLeast(l + 48f)
+                Rect(l, startBarRect.center.y - with(density) { 15.dp.toPx() }, r, startBarRect.center.y + with(density) { 2.dp.toPx() })
+            }
+            val startArtistRect = if (!stageGeo.playBarArtistRect.isEmpty) {
+                stageGeo.playBarArtistRect
+            } else {
+                Rect(startTitleRect.left, startTitleRect.bottom, startTitleRect.right, startTitleRect.bottom + with(density) { 15.dp.toPx() })
+            }
+            val startProgRect = if (!stageGeo.playBarProgressRect.isEmpty) {
+                stageGeo.playBarProgressRect
+            } else {
+                val ins = with(density) { 20.dp.toPx() }
+                Rect(startBarRect.left + ins, startBarRect.bottom - 5f, startBarRect.right - ins, startBarRect.bottom - 2f)
+            }
 
-            val fullRect = Rect(0f, 0f, winW, winH)
-            val shellRect = lerpRect(startBarRect, fullRect, p)
+            val fullWindowRect = Rect(0f, 0f, winW, winH)
+            val fallbackDestArt = run {
+                val side = min(winW * 0.42f, winH * 0.62f)
+                val cx = if (isPortrait) winW * 0.5f else winW * 0.25f
+                val cy = if (isPortrait) winH * 0.34f else winH * 0.47f
+                Rect(cx - side * 0.5f, cy - side * 0.5f, cx + side * 0.5f, cy + side * 0.5f)
+            }
+            val destArtRaw = if (!fullRects.jacket.isEmpty) fullRects.jacket else fallbackDestArt
+            val destArtScaled = scaleRectAroundCenter(destArtRaw, jacketScale)
+            val destTitle = if (!fullRects.title.isEmpty) fullRects.title else Rect(winW * 0.52f, winH * 0.40f, winW * 0.85f, winH * 0.45f)
+            val destArtist = if (!fullRects.artist.isEmpty) fullRects.artist else Rect(destTitle.left, destTitle.bottom + 4f, destTitle.right, destTitle.bottom + 26f)
+            val destSeek = if (!fullRects.seek.isEmpty) fullRects.seek else Rect(winW * 0.52f, winH * 0.55f, winW * 0.94f, winH * 0.60f)
+            val destPlay = if (!fullRects.play.isEmpty) fullRects.play else Rect(winW * 0.70f, winH * 0.65f, winW * 0.70f + 68f, winH * 0.65f + 68f)
+            val destPrev = if (!fullRects.prev.isEmpty) fullRects.prev else Rect(destPlay.left - 66f, destPlay.center.y - 25f, destPlay.left - 16f, destPlay.center.y + 25f)
+            val destNext = if (!fullRects.next.isEmpty) fullRects.next else Rect(destPlay.right + 16f, destPlay.center.y - 25f, destPlay.right + 66f, destPlay.center.y + 25f)
+
+            val shared = DesktopPlayerMorphMath.compute(
+                p = p,
+                barShell = startBarRect,
+                barArt = startArtRect,
+                barTitle = startTitleRect,
+                barArtist = startArtistRect,
+                barProg = startProgRect,
+                barPrev = startPrevRect,
+                barPlay = startPlayRect,
+                barNext = startNextRect,
+                fullShell = fullWindowRect,
+                fullArt = destArtScaled,
+                fullTitle = destTitle,
+                fullArtist = destArtist,
+                fullSeek = destSeek,
+                fullPrev = destPrev,
+                fullPlay = destPlay,
+                fullNext = destNext,
+                arcLiftPx = with(density) { 14.dp.toPx() },
+                clearanceGapPx = with(density) { 14.dp.toPx() },
+            )
+
+            val tc = p.coerceIn(0f, 1f)
+            val settled = p >= 0.997f
+            val extrasAlpha = ((tc - 0.36f) / 0.64f).coerceIn(0f, 1f)
+            val extrasSlidePx = (1f - extrasAlpha) * with(density) { 12.dp.toPx() }
+            val shellRect = shared.shell
             val targetWinCorner = if (isMaximized) 0.dp else M3.XL
-            val shellCorner = lerp(29.dp, targetWinCorner, p.coerceIn(0f, 1f))
-            val contentAlpha = ((p - 0.16f) / 0.72f).coerceIn(0f, 1f)
-            val miniOverlayAlpha = (1f - p * 3.8f).coerceIn(0f, 1f)
+            val shellCorner = lerp(restingBarCorner, targetWinCorner, tc)
 
             val shellLeftDp = with(density) { shellRect.left.toDp() }
             val shellTopDp = with(density) { shellRect.top.toDp() }
@@ -314,7 +523,7 @@ fun MobilePlayerMorphLayer(
                     .offset(x = shellLeftDp, y = shellTopDp)
                     .size(width = shellWDp, height = shellHDp)
                     .clip(RoundedCornerShape(shellCorner))
-                    .background(lerp(restingBarTint, stageBaseBg, p.coerceIn(0f, 1f)))
+                    .background(lerp(restingBarTint, stageBaseBg, tc))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -323,20 +532,13 @@ fun MobilePlayerMorphLayer(
                     ),
             ) {
                 if (isEvStage) {
-                    // Nothing OS Industrial Dot-Matrix Backdrop (supports both OLED Dark #000000 & Paper Light #F2F2F2!)
-                    val dotCol = cs.onSurface.copy(alpha = 0.12f * p.coerceIn(0f, 1f))
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val step = 20.dp.toPx()
-                        var y = step * 0.5f
-                        while (y < size.height) {
-                            var x = step * 0.5f
-                            while (x < size.width) {
-                                drawCircle(dotCol, 0.9.dp.toPx(), Offset(x, y))
-                                x += step
-                            }
-                            y += step
-                        }
-                    }
+                    // Nothing OS Industrial Dot-Matrix Backdrop (1-draw-call GPU ShaderBrush!)
+                    val dotBrush = rememberEverythingDotBrush(
+                        dotColor = cs.onSurface.copy(alpha = 0.12f * tc),
+                        stepDp = 20.dp,
+                        radiusDp = 0.9.dp,
+                    )
+                    Box(modifier = Modifier.fillMaxSize().background(dotBrush))
                 } else {
                     // Blurred Artwork Backdrop (smoothly crossfaded across track switches!) + Mobile 3-Stop Vertical Scrim
                     if (DesktopMaterialThemeState.blurEnabled || isSolidJacket) {
@@ -345,7 +547,7 @@ fun MobilePlayerMorphLayer(
                             animationSpec = tween(480),
                             label = "plBlurCrossfade",
                         ) { bmp ->
-                            val effBlurA = (if (isSolidJacket) 0.94f else blurAlpha) * p.coerceIn(0f, 1f)
+                            val effBlurA = (if (isSolidJacket) 0.94f else blurAlpha) * tc
                             if (bmp != null && effBlurA > 0.01f) {
                                 Image(
                                     bitmap = bmp,
@@ -359,7 +561,7 @@ fun MobilePlayerMorphLayer(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .graphicsLayer { alpha = p.coerceIn(0f, 1f) }
+                            .graphicsLayer { alpha = tc }
                             .background(
                                 Brush.verticalGradient(
                                     0.00f to lerp(cs.surface, cs.primaryContainer, 0.36f).copy(alpha = if (isSolidJacket) 0.28f else if (DesktopMaterialThemeState.blurEnabled) 0.48f else 0.96f),
@@ -373,7 +575,7 @@ fun MobilePlayerMorphLayer(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .graphicsLayer { alpha = p.coerceIn(0f, 1f) }
+                            .graphicsLayer { alpha = tc }
                             .background(
                                 Brush.verticalGradient(
                                     0.25f to Color.Transparent,
@@ -383,12 +585,12 @@ fun MobilePlayerMorphLayer(
                             ),
                     )
                 }
-                val dimVeil = (if (DesktopMaterialThemeState.isEverythingPlayerLight()) 0.12f else 0.30f) * pauseDimP * p.coerceIn(0f, 1f)
+                val dimVeil = (if (DesktopMaterialThemeState.isEverythingPlayerLight()) 0.12f else 0.30f) * pauseDimP * tc
                 if (dimVeil > 0.004f) {
                     Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = dimVeil)))
                 }
 
-                // Live Real-time Audio Spectrum Backdrop (renders dot-matrix LED columns with Signal Red peaks in Everything Ctrl!)
+                // Live Real-time Audio Spectrum Backdrop
                 if (Prefs.spectrumEnabled && p > 0.15f) {
                     PlayerBackdropSpectrum(
                         accentColor = if (isEvCtrl) cs.onSurface else cs.primary,
@@ -398,36 +600,15 @@ fun MobilePlayerMorphLayer(
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .fillMaxHeight(0.58f)
-                            .graphicsLayer { alpha = p.coerceIn(0f, 1f) },
+                            .graphicsLayer { alpha = tc },
                     )
-                }
-
-                // Mini-bar text ghost during the earliest 25% of the morph so there is zero blank flash
-                if (miniOverlayAlpha > 0.01f) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer { alpha = miniOverlayAlpha }
-                            .padding(start = 58.dp, end = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(song.title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = appCs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(song.artistText, fontSize = 11.5.sp, color = appCs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
                 }
             }
 
-            // 2) Full Player Foreground Content (laid out at full window coordinates so targetJacketRect is exact!)
-            val showInLayoutArt = p >= 0.996f
+            // 2) Full Player Foreground Layout (stationary resting coordinates from frame 1 so all 7 measured rects are exact!)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer {
-                        alpha = contentAlpha
-                        translationY = (1f - p) * with(density) { 26.dp.toPx() }
-                    }
                     // Clear transparent 42dp top window chrome AND always-visible 86dp bottom dock!
                     .padding(
                         top = (SONIVA_TITLEBAR_HEIGHT_DP + 2).dp,
@@ -446,13 +627,17 @@ fun MobilePlayerMorphLayer(
                         artCorner = baseArtCorner,
                         solidFeather = solidFeatherStrength,
                         jacketScale = jacketScale,
-                        showInLayoutArt = showInLayoutArt,
+                        settled = settled,
+                        extrasAlpha = extrasAlpha,
+                        extrasSlidePx = extrasSlidePx,
+                        trackChangeP = trackChangeAnim.value,
+                        trackSlideDir = trackSlideDir,
                         hideOutputChip = activeChipPopup == ChipPopupKind.OUTPUT,
                         hideBpmChip = activeChipPopup == ChipPopupKind.BPM,
                         seekFlashText = seekFlashText,
                         onSeekFlash = { seekFlashText = it },
                         onScrubChange = { scrubPosMs = it },
-                        onJacketPositioned = { targetJacketRect = it },
+                        fullRects = fullRects,
                         onOutputChipPositioned = { outputChipRect = it },
                         onBpmChipPositioned = { bpmChipRect = it },
                         onOpenOutputPopup = { activeChipPopup = ChipPopupKind.OUTPUT },
@@ -475,13 +660,17 @@ fun MobilePlayerMorphLayer(
                         artCorner = baseArtCorner,
                         solidFeather = solidFeatherStrength,
                         jacketScale = jacketScale,
-                        showInLayoutArt = showInLayoutArt,
+                        settled = settled,
+                        extrasAlpha = extrasAlpha,
+                        extrasSlidePx = extrasSlidePx,
+                        trackChangeP = trackChangeAnim.value,
+                        trackSlideDir = trackSlideDir,
                         hideOutputChip = activeChipPopup == ChipPopupKind.OUTPUT,
                         hideBpmChip = activeChipPopup == ChipPopupKind.BPM,
                         seekFlashText = seekFlashText,
                         onSeekFlash = { seekFlashText = it },
                         onScrubChange = { scrubPosMs = it },
-                        onJacketPositioned = { targetJacketRect = it },
+                        fullRects = fullRects,
                         onOutputChipPositioned = { outputChipRect = it },
                         onBpmChipPositioned = { bpmChipRect = it },
                         onOpenOutputPopup = { activeChipPopup = ChipPopupKind.OUTPUT },
@@ -498,38 +687,232 @@ fun MobilePlayerMorphLayer(
                 }
             }
 
-            // 3) Single Shared Flying Artwork during Bar <-> Full Player morph (p < 0.996f)
-            if (!showInLayoutArt) {
-                val destArt = if (!targetJacketRect.isEmpty) {
-                    targetJacketRect
-                } else {
-                    val side = min(winW * 0.42f, winH * 0.62f)
-                    val cx = if (isPortrait) winW * 0.5f else winW * 0.25f
-                    val cy = if (isPortrait) winH * 0.34f else winH * 0.47f
-                    Rect(cx - side * 0.5f, cy - side * 0.5f, cx + side * 0.5f, cy + side * 0.5f)
-                }
-                val scaledDest = scaleRectAroundCenter(destArt, jacketScale)
-                val flyRect = lerpRect(startArtRect, scaledDest, p)
-                val endCorner = if (isPortrait && stageTab != 0) 10.dp else baseArtCorner
-                val flyCorner = lerp(20.dp, endCorner, p.coerceIn(0f, 1f))
+            // 3) Single Shared 7-Part Flight Layer during Bar <-> Full Player morph (p < 0.997f):
+            //    Reuses the exact same visual parts (Artwork, Title, Artist, Seekbar, Prev, Play/Pause, Next) with ZERO crossfade duplication!
+            if (!settled) {
+                val stageOpen = stageTab != 0
+                val isLeanCtrl = PlayerTheme.isLeanCtrl(ctrlTheme)
+                val isSolidCtrl = PlayerTheme.isSolidCtrl(ctrlTheme)
+                val endCorner = if (isPortrait && stageOpen) 10.dp else baseArtCorner
+                val flyCorner = lerp(restingArtCorner, endCorner, tc)
 
+                // (a) Shared Artwork
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(flyRect.left.roundToInt(), flyRect.top.roundToInt()) }
+                        .offset { IntOffset(shared.art.left.roundToInt(), shared.art.top.roundToInt()) }
                         .size(
-                            width = with(density) { flyRect.width.coerceAtLeast(1f).toDp() },
-                            height = with(density) { flyRect.height.coerceAtLeast(1f).toDp() },
+                            width = with(density) { shared.art.width.coerceAtLeast(1f).toDp() },
+                            height = with(density) { shared.art.height.coerceAtLeast(1f).toDp() },
                         ),
                 ) {
-                    SonivaArtwork(
-                        url = song.thumb,
-                        modifier = Modifier.fillMaxSize(),
-                        cornerRadius = flyCorner,
-                        fetchSizePx = 640,
-                        extractSeed = true,
-                        onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                    if (isEvJacket && tc > 0.25f && !(isPortrait && stageOpen)) {
+                        ThemedPlayerJacketStage(
+                            song = song,
+                            playerUi = playerUi,
+                            displayPosMs = displayPosMs,
+                            artCorner = flyCorner,
+                            solidFeather = solidFeatherStrength * tc,
+                            seekFlashText = null,
+                        )
+                    } else {
+                        SonivaArtwork(
+                            url = song.thumb,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .fourSidedFeatherMask(
+                                    strength = if (isSolidJacket && !(isPortrait && stageOpen)) solidFeatherStrength * tc else 0f,
+                                    horizontalSpanFrac = 0.19f,
+                                    verticalSpanFrac = 0.19f,
+                                ),
+                            cornerRadius = flyCorner,
+                            fetchSizePx = 680,
+                            extractSeed = true,
+                            onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                        )
+                    }
+                }
+
+                // (b) Shared Title & Shared Artist
+                val fullTitleSp = when {
+                    isPortrait && stageOpen -> 17.5f
+                    isPortrait -> 24f
+                    stageOpen -> 18f
+                    else -> 25f
+                }
+                val fullArtistSp = when {
+                    isPortrait && stageOpen -> 13.5f
+                    isPortrait -> 16f
+                    stageOpen -> 13f
+                    else -> 15.5f
+                }
+                val liveTitleSp = (13.5f + (fullTitleSp - 13.5f) * tc).sp
+                val liveArtistSp = (11.5f + (fullArtistSp - 11.5f) * tc).sp
+                val liveTitleCol = lerp(appCs.onSurface, cs.onSurface, tc)
+                val subText = when {
+                    playerUi.state == PState.ERROR -> playerUi.errorMsg ?: "再生エラー"
+                    playerUi.state == PState.LOADING -> "読み込み中…"
+                    else -> song.artistText
+                }
+                val liveArtistCol = if (playerUi.state == PState.ERROR) {
+                    lerp(appCs.error, cs.error, tc)
+                } else {
+                    lerp(appCs.onSurfaceVariant, cs.onSurfaceVariant, tc)
+                }
+                // In Portrait with stage closed, title/artist stay visible all the way; in Portrait with stage open they fly to top mini-header!
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(shared.title.left.roundToInt(), shared.title.top.roundToInt()) }
+                        .width(with(density) { shared.title.width.coerceAtLeast(32f).toDp() }),
+                ) {
+                    Text(
+                        text = song.title,
+                        fontSize = liveTitleSp,
+                        fontFamily = if (isEvCtrl && tc > 0.5f) SonivaFonts.mono else SonivaFonts.sans,
+                        fontWeight = if (tc < 0.35f || isLeanCtrl) FontWeight.Medium else FontWeight.Bold,
+                        color = liveTitleCol,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(shared.artist.left.roundToInt(), shared.artist.top.roundToInt()) }
+                        .width(with(density) { shared.artist.width.coerceAtLeast(32f).toDp() }),
+                ) {
+                    Text(
+                        text = subText,
+                        fontSize = liveArtistSp,
+                        color = liveArtistCol,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                // (c) Shared Progress Line <-> Wavy Seekbar
+                val progFrac = if (playerUi.durationMs > 0L) (displayPosMs.toFloat() / playerUi.durationMs).coerceIn(0f, 1f) else 0f
+                val bufFrac = playerUi.bufferedFraction.coerceIn(0f, 1f)
+                val barProgCol = if (appTw.everything > 0.5f) Color(Scheme.NOTHING_RED) else appCs.primary
+                val fullProgCol = when {
+                    isEvCtrl || isLeanCtrl -> cs.onSurface
+                    isSolidCtrl -> Color.White
+                    else -> cs.primary
+                }
+                val morphProgCol = lerp(barProgCol, fullProgCol, tc)
+                val morphTrackCol = lerp(appCs.onSurface.copy(alpha = 0.14f), cs.onSurface.copy(alpha = 0.18f), tc)
+                Canvas(
+                    modifier = Modifier
+                        .offset { IntOffset(shared.seek.left.roundToInt(), shared.seek.top.roundToInt()) }
+                        .size(
+                            width = with(density) { shared.seek.width.coerceAtLeast(8f).toDp() },
+                            height = with(density) { shared.seek.height.coerceAtLeast(3f).toDp() },
+                        ),
+                ) {
+                    val pad = 8.dp.toPx() * tc
+                    val x0 = pad
+                    val x1 = (size.width - pad).coerceAtLeast(x0 + 2f)
+                    val span = x1 - x0
+                    val cy = size.height * 0.5f
+                    val fullTrackPx = when {
+                        isSolidCtrl -> 5.5.dp.toPx()
+                        isLeanCtrl -> 1.5.dp.toPx()
+                        isEvCtrl -> 2.2.dp.toPx()
+                        else -> 4.dp.toPx()
+                    }
+                    val trackH = 2.4.dp.toPx() + (fullTrackPx - 2.4.dp.toPx()) * tc
+                    val thumbX = x0 + span * progFrac
+                    drawRoundRect(morphTrackCol, Offset(x0, cy - trackH * 0.5f), Size(span, trackH), CornerRadius(trackH, trackH))
+                    if (bufFrac > 0.01f) {
+                        drawRoundRect(
+                            morphProgCol.copy(alpha = 0.32f),
+                            Offset(x0, cy - trackH * 0.5f),
+                            Size((span * bufFrac).coerceAtLeast(trackH), trackH),
+                            CornerRadius(trackH, trackH),
+                        )
+                    }
+                    if (progFrac > 0.003f) {
+                        drawRoundRect(
+                            morphProgCol,
+                            Offset(x0, cy - trackH * 0.5f),
+                            Size((thumbX - x0).coerceAtLeast(trackH), trackH),
+                            CornerRadius(trackH, trackH),
+                        )
+                    }
+                    if (tc > 0.12f && !isSolidCtrl) {
+                        when {
+                            isEvCtrl -> drawCircle(Color(Scheme.NOTHING_RED), radius = 5.5.dp.toPx() * tc, center = Offset(thumbX, cy))
+                            isLeanCtrl -> {
+                                val th = 18.dp.toPx() * tc
+                                drawRect(morphProgCol, Offset(thumbX - 0.8.dp.toPx(), cy - th * 0.5f), Size(1.6.dp.toPx(), th))
+                            }
+                            else -> {
+                                val tw = 4.dp.toPx() * tc
+                                val th = 22.dp.toPx() * tc
+                                drawRoundRect(morphProgCol, Offset(thumbX - tw * 0.5f, cy - th * 0.5f), Size(tw, th), CornerRadius(tw, tw))
+                            }
+                        }
+                    }
+                }
+
+                // (d) Shared Prev / Play-Pause / Next Transport Buttons
+                val fullSkipBg = when {
+                    isSolidCtrl || isLeanCtrl -> Color.Transparent
+                    isEvCtrl -> cs.inverseSurface
+                    else -> cs.secondaryContainer
+                }
+                val fullSkipFg = when {
+                    isSolidCtrl -> Color.White
+                    isLeanCtrl -> cs.onSurface
+                    isEvCtrl -> cs.inverseOnSurface
+                    else -> cs.onSecondaryContainer
+                }
+                val fullPlayBg = when {
+                    isSolidCtrl || isLeanCtrl -> Color.Transparent
+                    isEvCtrl -> Color(Scheme.NOTHING_RED)
+                    else -> cs.primary
+                }
+                val fullPlayFg = when {
+                    isSolidCtrl || isEvCtrl -> Color.White
+                    isLeanCtrl -> cs.onSurface
+                    else -> cs.onPrimary
+                }
+                val morphSkipBg = lerp(Color.Transparent, fullSkipBg, tc)
+                val morphSkipFg = lerp(appCs.onSurface, fullSkipFg, tc)
+                val morphPlayBg = lerp(restingPlayBg, fullPlayBg, tc)
+                val morphPlayFg = lerp(restingPlayFg, fullPlayFg, tc)
+                val leanRingAlpha = if (isLeanCtrl) 0.75f * tc else 0f
+
+                SharedFlyingTransportUnit(
+                    rect = shared.prev,
+                    iconPath = Ic.PREV,
+                    iconFrac = if (isSolidCtrl) 0.52f + 0.10f * tc else 0.50f,
+                    bg = morphSkipBg,
+                    fg = morphSkipFg,
+                    corner = with(density) { (shared.prev.width * 0.5f).toDp() },
+                    ringColor = cs.onSurface.copy(alpha = leanRingAlpha * 0.85f),
+                )
+                val endPlayCorner = if (!isSolidCtrl && !isLeanCtrl && !isEvCtrl && playerUi.isPlaying) {
+                    with(density) { (shared.play.width * 0.34f).toDp() }
+                } else {
+                    with(density) { (shared.play.width * 0.5f).toDp() }
+                }
+                SharedFlyingTransportUnit(
+                    rect = shared.play,
+                    iconPath = if (playerUi.isPlaying) Ic.PAUSE else Ic.PLAY,
+                    iconFrac = if (isSolidCtrl) 0.56f + 0.10f * tc else 0.48f,
+                    bg = morphPlayBg,
+                    fg = morphPlayFg,
+                    corner = lerp(restingPlayCorner, endPlayCorner, tc),
+                    ringColor = cs.onSurface.copy(alpha = leanRingAlpha),
+                )
+                SharedFlyingTransportUnit(
+                    rect = shared.next,
+                    iconPath = Ic.NEXT,
+                    iconFrac = if (isSolidCtrl) 0.52f + 0.10f * tc else 0.50f,
+                    bg = morphSkipBg,
+                    fg = morphSkipFg,
+                    corner = with(density) { (shared.next.width * 0.5f).toDp() },
+                    ringColor = cs.onSurface.copy(alpha = leanRingAlpha * 0.85f),
+                )
             }
 
             // 4) Mobile ChipMorphPopup Container-Transform Overlay (Output Device & BPM/Key Chips)
@@ -741,13 +1124,17 @@ private fun LandscapeFiftyFiftyPlayerContent(
     artCorner: Dp,
     solidFeather: Float,
     jacketScale: Float,
-    showInLayoutArt: Boolean,
+    settled: Boolean,
+    extrasAlpha: Float,
+    extrasSlidePx: Float,
+    trackChangeP: Float,
+    trackSlideDir: Float,
     hideOutputChip: Boolean,
     hideBpmChip: Boolean,
     seekFlashText: String?,
     onSeekFlash: (String) -> Unit,
     onScrubChange: (Long?) -> Unit,
-    onJacketPositioned: (Rect) -> Unit,
+    fullRects: FullPlayerMeasuredRects,
     onOutputChipPositioned: (Rect) -> Unit,
     onBpmChipPositioned: (Rect) -> Unit,
     onOpenOutputPopup: () -> Unit,
@@ -761,16 +1148,26 @@ private fun LandscapeFiftyFiftyPlayerContent(
     snack: SonivaSnackController,
 ) {
     val cs = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val artTheme = DesktopMaterialThemeState.playerArtTheme
+    val isMatArt = artTheme == PlayerTheme.MATERIAL
+    val extrasMod = Modifier.graphicsLayer {
+        alpha = extrasAlpha
+        translationY = extrasSlidePx
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        PlayerTopHeaderBar(
-            queueTitle = playerUi.queueTitle,
-            stageTab = stageTab,
-            hasOutputOverride = playerUi.outputName != null,
-            onCollapse = onCollapse,
-            onOpenEqOrLyricsOpts = onOpenEqOrLyricsOpts,
-            onOpenOutput = onOpenOutputPopup,
-            onOpenMore = onOpenMore,
-        )
+        Box(modifier = extrasMod) {
+            PlayerTopHeaderBar(
+                queueTitle = playerUi.queueTitle,
+                stageTab = stageTab,
+                hasOutputOverride = playerUi.outputName != null,
+                onCollapse = onCollapse,
+                onOpenEqOrLyricsOpts = onOpenEqOrLyricsOpts,
+                onOpenOutput = onOpenOutputPopup,
+                onOpenMore = onOpenMore,
+            )
+        }
 
         Spacer(Modifier.height(6.dp))
 
@@ -788,14 +1185,19 @@ private fun LandscapeFiftyFiftyPlayerContent(
                 contentAlignment = Alignment.Center,
             ) {
                 val jacketSide = minOf(maxWidth, maxHeight)
+                val trackSlidePx = with(density) { 22.dp.toPx() } * trackChangeP * trackSlideDir
+                val trackScale = 1f - 0.042f * trackChangeP
+                val trackTilt = if (isMatArt) 1.5f * trackChangeP * trackSlideDir else 0f
                 Box(
                     modifier = Modifier
                         .size(jacketSide)
-                        .onGloballyPositioned { onJacketPositioned(it.boundsInWindow()) }
+                        .onGloballyPositioned { fullRects.jacket = it.boundsInWindow() }
                         .graphicsLayer {
-                            scaleX = jacketScale
-                            scaleY = jacketScale
-                            alpha = if (showInLayoutArt) 1f else 0f
+                            scaleX = jacketScale * trackScale
+                            scaleY = jacketScale * trackScale
+                            translationX = if (settled) trackSlidePx else 0f
+                            rotationZ = if (settled) trackTilt else 0f
+                            alpha = if (settled) (1f - 0.25f * trackChangeP) else 0f
                         }
                         .pointerInput(song.videoId) {
                             detectTapGestures(
@@ -843,7 +1245,7 @@ private fun LandscapeFiftyFiftyPlayerContent(
                     visible = stageOpen,
                     enter = expandVertically(M3.liquid()) + fadeIn(M3.effectsDefault()),
                     exit = shrinkVertically(M3.spatialDefault()) + fadeOut(tween(150)),
-                    modifier = Modifier.weight(1f, fill = true).fillMaxWidth(),
+                    modifier = Modifier.weight(1f, fill = true).fillMaxWidth().then(extrasMod),
                 ) {
                     Box(modifier = Modifier.fillMaxSize().padding(bottom = 8.dp)) {
                         PlayerInlineStageContent(
@@ -858,6 +1260,7 @@ private fun LandscapeFiftyFiftyPlayerContent(
                 }
 
                 // Controls Block (always present on the right half!)
+                val metaSlidePx = with(density) { 12.dp.toPx() } * trackChangeP * trackSlideDir
                 Column(
                     modifier = Modifier
                         .then(if (!stageOpen) Modifier.weight(1f) else Modifier)
@@ -871,34 +1274,62 @@ private fun LandscapeFiftyFiftyPlayerContent(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .graphicsLayer {
+                                    translationX = if (settled) metaSlidePx else 0f
+                                    alpha = if (settled) (1f - 0.35f * trackChangeP) else 0f
+                                },
+                        ) {
                             val isLeanCtrl = PlayerTheme.isLeanCtrl(DesktopMaterialThemeState.playerCtrlTheme)
                             val isEvCtrl = PlayerTheme.isEverythingCtrl(DesktopMaterialThemeState.playerCtrlTheme)
-                            SonivaDraggableMarqueeText(
-                                text = song.title,
-                                fontSize = if (stageOpen) 18.sp else 25.sp,
-                                fontWeight = if (isLeanCtrl) FontWeight.Medium else FontWeight.Bold,
-                                fontFamily = if (isEvCtrl) SonivaFonts.mono else SonivaFonts.sans,
-                                color = cs.onSurface,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(Modifier.height(if (stageOpen) 1.dp else 4.dp))
-                            PlayerSubtitleArtistLine(
-                                song = song,
-                                playerUi = playerUi,
-                                fontSize = if (stageOpen) 13.sp else 15.5.sp,
-                                onBrowseAndCollapse = onBrowseAndCollapse,
-                            )
-                        }
-                        PlayerLikeButton(song = song, liked = liked, playerUi = playerUi, snack = snack, compact = stageOpen)
-                        if (!stageOpen) {
-                            SonivaIconBtn(Ic.PLAYLIST_ADD, size = 40.dp, iconSize = 21.dp, contentColor = cs.onSurfaceVariant) {
-                                Player.addToQueue(song)
-                                snack.show("キューの末尾に追加しました")
+                            val animTitleSp by animateFloatAsState(if (stageOpen) 18f else 25f, M3.spatialDefault(), label = "plTitleSp")
+                            val animSubSp by animateFloatAsState(if (stageOpen) 13f else 15.5f, M3.spatialDefault(), label = "plSubSp")
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onGloballyPositioned { fullRects.title = it.boundsInWindow() },
+                            ) {
+                                SonivaDraggableMarqueeText(
+                                    text = song.title,
+                                    fontSize = animTitleSp.sp,
+                                    fontWeight = if (isLeanCtrl) FontWeight.Medium else FontWeight.Bold,
+                                    fontFamily = if (isEvCtrl) SonivaFonts.mono else SonivaFonts.sans,
+                                    color = cs.onSurface,
+                                    marqueeActive = settled,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
                             }
-                            if (!LocalTrackMeta.isLocal(song.videoId)) {
-                                SonivaIconBtn(Ic.SHARE, size = 40.dp, iconSize = 19.dp, contentColor = cs.onSurfaceVariant) {
-                                    copyTrackUrlToClipboard(song, snack)
+                            Spacer(Modifier.height(if (stageOpen) 1.dp else 4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onGloballyPositioned { fullRects.artist = it.boundsInWindow() },
+                            ) {
+                                PlayerSubtitleArtistLine(
+                                    song = song,
+                                    playerUi = playerUi,
+                                    fontSize = animSubSp.sp,
+                                    onBrowseAndCollapse = onBrowseAndCollapse,
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = extrasMod,
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            PlayerLikeButton(song = song, liked = liked, playerUi = playerUi, snack = snack, compact = stageOpen)
+                            if (!stageOpen) {
+                                SonivaIconBtn(Ic.PLAYLIST_ADD, size = 40.dp, iconSize = 21.dp, contentColor = cs.onSurfaceVariant) {
+                                    Player.addToQueue(song)
+                                    snack.show("キューの末尾に追加しました")
+                                }
+                                if (!LocalTrackMeta.isLocal(song.videoId)) {
+                                    SonivaIconBtn(Ic.SHARE, size = 40.dp, iconSize = 19.dp, contentColor = cs.onSurfaceVariant) {
+                                        copyTrackUrlToClipboard(song, snack)
+                                    }
                                 }
                             }
                         }
@@ -909,6 +1340,7 @@ private fun LandscapeFiftyFiftyPlayerContent(
                         visible = !stageOpen,
                         enter = expandVertically(M3.spatialDefault()) + fadeIn(M3.effectsDefault()),
                         exit = shrinkVertically(M3.spatialFast()) + fadeOut(tween(120)),
+                        modifier = extrasMod,
                     ) {
                         PlayerThreeChipsRow(
                             song = song,
@@ -926,22 +1358,29 @@ private fun LandscapeFiftyFiftyPlayerContent(
 
                     Spacer(Modifier.height(if (stageOpen) 4.dp else 8.dp))
 
-                    // Wavy / Waveform Seekbar + Live Scrubbing Timestamps
+                    // Wavy / Waveform Seekbar (shared!) + Live Scrubbing Timestamps (full-player extra!)
                     Column {
-                        SonivaWavySeekBar(
-                            positionMs = playerUi.positionMs,
-                            durationMs = playerUi.durationMs,
-                            bufferedFraction = playerUi.bufferedFraction,
-                            isPlaying = playerUi.isPlaying,
-                            waveform = playerUi.currentWaveform,
-                            showWaveform = Prefs.seekWaveform && !stageOpen,
-                            waveformPos = Prefs.seekWaveformPos,
-                            onSeekMs = { Player.seekTo(it) },
-                            onScrubStateChange = onScrubChange,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { fullRects.seek = it.boundsInWindow() }
+                                .graphicsLayer { alpha = if (settled) 1f else 0f },
+                        ) {
+                            SonivaWavySeekBar(
+                                positionMs = playerUi.positionMs,
+                                durationMs = playerUi.durationMs,
+                                bufferedFraction = playerUi.bufferedFraction,
+                                isPlaying = playerUi.isPlaying,
+                                waveform = playerUi.currentWaveform,
+                                showWaveform = Prefs.seekWaveform && !stageOpen,
+                                waveformPos = Prefs.seekWaveformPos,
+                                onSeekMs = { Player.seekTo(it) },
+                                onScrubStateChange = onScrubChange,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp).then(extrasMod),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(fmtTimeMs(displayPosMs), fontSize = 11.5.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
@@ -951,20 +1390,29 @@ private fun LandscapeFiftyFiftyPlayerContent(
 
                     Spacer(Modifier.height(if (stageOpen) 6.dp else 14.dp))
 
+                    val animPlaySz by animateDpAsState(if (stageOpen) 52.dp else 68.dp, M3.spatialDefault(), label = "plPlaySz")
+                    val animSkipSz by animateDpAsState(if (stageOpen) 40.dp else 50.dp, M3.spatialDefault(), label = "plSkipSz")
+                    val animEdgeSz by animateDpAsState(if (stageOpen) 34.dp else 40.dp, M3.spatialDefault(), label = "plEdgeSz")
+
                     PlayerTransportRow(
                         playerUi = playerUi,
-                        playSize = if (stageOpen) 50.dp else 68.dp,
-                        skipSize = if (stageOpen) 40.dp else 50.dp,
-                        edgeSize = if (stageOpen) 34.dp else 40.dp,
+                        playSize = animPlaySz,
+                        skipSize = animSkipSz,
+                        edgeSize = animEdgeSz,
+                        settled = settled,
+                        extrasAlpha = extrasAlpha,
+                        fullRects = fullRects,
                     )
                 }
 
                 Spacer(Modifier.height(12.dp))
 
-                PlayerBottomTabStrip(
-                    activeStage = stageTab,
-                    onToggleStage = onToggleStage,
-                )
+                Box(modifier = extrasMod) {
+                    PlayerBottomTabStrip(
+                        activeStage = stageTab,
+                        onToggleStage = onToggleStage,
+                    )
+                }
             }
         }
     }
@@ -972,10 +1420,7 @@ private fun LandscapeFiftyFiftyPlayerContent(
 
 /**
  * Mobile Portrait Full Player (`height > width`):
- *  - Replicates Mobile `PlayerView.kt` Portrait layout & drawer header morph:
- *    - When `stageTab == 0`: Top bar -> Large 1:1 28dp Jacket -> Title/Actions -> 3-Chip Row -> WavySeek -> 74/54/42dp Transport -> `[次に再生 | 歌詞 | 関連]`.
- *    - When `stageTab != 0`: Jacket shrinks & glides to `50dp` top-left header next to Title/Artist + `Ic.DOWN` collapse stage button,
- *      inline Queue/Lyrics/Related fills the middle, while Seekbar, Transport & Tab Strip remain stationary at the bottom!
+ *  - Replicates Mobile `PlayerView.kt` Portrait layout & drawer header morph with 100% shared-element continuity!
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -988,13 +1433,17 @@ private fun PortraitMobilePlayerContent(
     artCorner: Dp,
     solidFeather: Float,
     jacketScale: Float,
-    showInLayoutArt: Boolean,
+    settled: Boolean,
+    extrasAlpha: Float,
+    extrasSlidePx: Float,
+    trackChangeP: Float,
+    trackSlideDir: Float,
     hideOutputChip: Boolean,
     hideBpmChip: Boolean,
     seekFlashText: String?,
     onSeekFlash: (String) -> Unit,
     onScrubChange: (Long?) -> Unit,
-    onJacketPositioned: (Rect) -> Unit,
+    fullRects: FullPlayerMeasuredRects,
     onOutputChipPositioned: (Rect) -> Unit,
     onBpmChipPositioned: (Rect) -> Unit,
     onOpenOutputPopup: () -> Unit,
@@ -1009,7 +1458,12 @@ private fun PortraitMobilePlayerContent(
     snack: SonivaSnackController,
 ) {
     val cs = MaterialTheme.colorScheme
+    val density = LocalDensity.current
     val stageOpen = stageTab != 0
+    val extrasMod = Modifier.graphicsLayer {
+        alpha = extrasAlpha
+        translationY = extrasSlidePx
+    }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -1025,15 +1479,17 @@ private fun PortraitMobilePlayerContent(
             label = "portraitHeaderMorph",
         ) { inDrawer ->
             if (!inDrawer) {
-                PlayerTopHeaderBar(
-                    queueTitle = playerUi.queueTitle,
-                    stageTab = 0,
-                    hasOutputOverride = playerUi.outputName != null,
-                    onCollapse = onCollapse,
-                    onOpenEqOrLyricsOpts = onOpenEqOrLyricsOpts,
-                    onOpenOutput = onOpenOutputPopup,
-                    onOpenMore = onOpenMore,
-                )
+                Box(modifier = extrasMod) {
+                    PlayerTopHeaderBar(
+                        queueTitle = playerUi.queueTitle,
+                        stageTab = 0,
+                        hasOutputOverride = playerUi.outputName != null,
+                        onCollapse = onCollapse,
+                        onOpenEqOrLyricsOpts = onOpenEqOrLyricsOpts,
+                        onOpenOutput = onOpenOutputPopup,
+                        onOpenMore = onOpenMore,
+                    )
+                }
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth().height(58.dp),
@@ -1043,8 +1499,8 @@ private fun PortraitMobilePlayerContent(
                     Box(
                         modifier = Modifier
                             .size(50.dp)
-                            .onGloballyPositioned { onJacketPositioned(it.boundsInWindow()) }
-                            .graphicsLayer { alpha = if (showInLayoutArt) 1f else 0f }
+                            .onGloballyPositioned { fullRects.jacket = it.boundsInWindow() }
+                            .graphicsLayer { alpha = if (settled) 1f else 0f }
                             .pointerHoverIcon(PointerIcon.Hand)
                             .clickable(onClick = onCloseStage),
                     ) {
@@ -1055,25 +1511,41 @@ private fun PortraitMobilePlayerContent(
                             fetchSizePx = 220,
                         )
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        SonivaDraggableMarqueeText(
-                            text = song.title,
-                            fontSize = 17.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = cs.onSurface,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .graphicsLayer { alpha = if (settled) 1f else 0f },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { fullRects.title = it.boundsInWindow() },
+                        ) {
+                            SonivaDraggableMarqueeText(
+                                text = song.title,
+                                fontSize = 17.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                                marqueeActive = settled,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         Text(
                             text = song.artistText,
                             fontSize = 13.5.sp,
                             color = cs.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { fullRects.artist = it.boundsInWindow() },
                         )
                     }
-                    val eqOrLyrIcon = if (stageTab == 2) Ic.SETTINGS else Ic.EQUALIZER
-                    SonivaIconBtn(eqOrLyrIcon, size = 40.dp, iconSize = 20.dp, contentColor = cs.onSurface, onClick = onOpenEqOrLyricsOpts)
-                    SonivaIconBtn(Ic.DOWN, size = 40.dp, iconSize = 24.dp, contentColor = cs.onSurface, onClick = onCloseStage)
+                    Row(modifier = extrasMod) {
+                        val eqOrLyrIcon = if (stageTab == 2) Ic.SETTINGS else Ic.EQUALIZER
+                        SonivaIconBtn(eqOrLyrIcon, size = 40.dp, iconSize = 20.dp, contentColor = cs.onSurface, onClick = onOpenEqOrLyricsOpts)
+                        SonivaIconBtn(Ic.DOWN, size = 40.dp, iconSize = 24.dp, contentColor = cs.onSurface, onClick = onCloseStage)
+                    }
                 }
             }
         }
@@ -1088,14 +1560,17 @@ private fun PortraitMobilePlayerContent(
         ) {
             if (!stageOpen) {
                 val side = minOf(maxWidth - 16.dp, maxHeight)
+                val trackSlidePx = with(density) { 20.dp.toPx() } * trackChangeP * trackSlideDir
+                val trackScale = 1f - 0.04f * trackChangeP
                 Box(
                     modifier = Modifier
                         .size(side.coerceAtLeast(140.dp))
-                        .onGloballyPositioned { onJacketPositioned(it.boundsInWindow()) }
+                        .onGloballyPositioned { fullRects.jacket = it.boundsInWindow() }
                         .graphicsLayer {
-                            scaleX = jacketScale
-                            scaleY = jacketScale
-                            alpha = if (showInLayoutArt) 1f else 0f
+                            scaleX = jacketScale * trackScale
+                            scaleY = jacketScale * trackScale
+                            translationX = if (settled) trackSlidePx else 0f
+                            alpha = if (settled) (1f - 0.25f * trackChangeP) else 0f
                         }
                         .pointerInput(song.videoId) {
                             detectTapGestures(
@@ -1127,14 +1602,16 @@ private fun PortraitMobilePlayerContent(
                     )
                 }
             } else {
-                PlayerInlineStageContent(
-                    stageTab = stageTab,
-                    song = song,
-                    playerUi = playerUi,
-                    onImportLrc = onImportLrc,
-                    onBrowseAndCollapse = onBrowseAndCollapse,
-                    snack = snack,
-                )
+                Box(modifier = Modifier.fillMaxSize().then(extrasMod)) {
+                    PlayerInlineStageContent(
+                        stageTab = stageTab,
+                        song = song,
+                        playerUi = playerUi,
+                        onImportLrc = onImportLrc,
+                        onBrowseAndCollapse = onBrowseAndCollapse,
+                        snack = snack,
+                    )
+                }
             }
         }
 
@@ -1153,45 +1630,66 @@ private fun PortraitMobilePlayerContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        SonivaDraggableMarqueeText(
-                            text = song.title,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = cs.onSurface,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .graphicsLayer { alpha = if (settled) 1f else 0f },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { if (!stageOpen) fullRects.title = it.boundsInWindow() },
+                        ) {
+                            SonivaDraggableMarqueeText(
+                                text = song.title,
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                                marqueeActive = settled,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         Spacer(Modifier.height(2.dp))
-                        PlayerSubtitleArtistLine(
-                            song = song,
-                            playerUi = playerUi,
-                            fontSize = 16.sp,
-                            onBrowseAndCollapse = onBrowseAndCollapse,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { if (!stageOpen) fullRects.artist = it.boundsInWindow() },
+                        ) {
+                            PlayerSubtitleArtistLine(
+                                song = song,
+                                playerUi = playerUi,
+                                fontSize = 16.sp,
+                                onBrowseAndCollapse = onBrowseAndCollapse,
+                            )
+                        }
                     }
-                    PlayerLikeButton(song = song, liked = liked, playerUi = playerUi, snack = snack, compact = false)
-                    SonivaIconBtn(Ic.PLAYLIST_ADD, size = 40.dp, iconSize = 21.dp, contentColor = cs.onSurfaceVariant) {
-                        Player.addToQueue(song)
-                        snack.show("キューの末尾に追加しました")
-                    }
-                    if (!LocalTrackMeta.isLocal(song.videoId)) {
-                        SonivaIconBtn(Ic.SHARE, size = 40.dp, iconSize = 19.dp, contentColor = cs.onSurfaceVariant) {
-                            copyTrackUrlToClipboard(song, snack)
+                    Row(modifier = extrasMod) {
+                        PlayerLikeButton(song = song, liked = liked, playerUi = playerUi, snack = snack, compact = false)
+                        SonivaIconBtn(Ic.PLAYLIST_ADD, size = 40.dp, iconSize = 21.dp, contentColor = cs.onSurfaceVariant) {
+                            Player.addToQueue(song)
+                            snack.show("キューの末尾に追加しました")
+                        }
+                        if (!LocalTrackMeta.isLocal(song.videoId)) {
+                            SonivaIconBtn(Ic.SHARE, size = 40.dp, iconSize = 19.dp, contentColor = cs.onSurfaceVariant) {
+                                copyTrackUrlToClipboard(song, snack)
+                            }
                         }
                     }
                 }
 
-                PlayerThreeChipsRow(
-                    song = song,
-                    playerUi = playerUi,
-                    displayPosMs = displayPosMs,
-                    hideOutputChip = hideOutputChip,
-                    hideBpmChip = hideBpmChip,
-                    onOutputChipPositioned = onOutputChipPositioned,
-                    onBpmChipPositioned = onBpmChipPositioned,
-                    onOpenOutputPopup = onOpenOutputPopup,
-                    onOpenBpmPopup = onOpenBpmPopup,
-                )
+                Box(modifier = extrasMod) {
+                    PlayerThreeChipsRow(
+                        song = song,
+                        playerUi = playerUi,
+                        displayPosMs = displayPosMs,
+                        hideOutputChip = hideOutputChip,
+                        hideBpmChip = hideBpmChip,
+                        onOutputChipPositioned = onOutputChipPositioned,
+                        onBpmChipPositioned = onBpmChipPositioned,
+                        onOpenOutputPopup = onOpenOutputPopup,
+                        onOpenBpmPopup = onOpenBpmPopup,
+                    )
+                }
             }
         }
 
@@ -1202,20 +1700,27 @@ private fun PortraitMobilePlayerContent(
             modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            SonivaWavySeekBar(
-                positionMs = playerUi.positionMs,
-                durationMs = playerUi.durationMs,
-                bufferedFraction = playerUi.bufferedFraction,
-                isPlaying = playerUi.isPlaying,
-                waveform = playerUi.currentWaveform,
-                showWaveform = Prefs.seekWaveform && !stageOpen,
-                waveformPos = Prefs.seekWaveformPos,
-                onSeekMs = { Player.seekTo(it) },
-                onScrubStateChange = onScrubChange,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onGloballyPositioned { fullRects.seek = it.boundsInWindow() }
+                    .graphicsLayer { alpha = if (settled) 1f else 0f },
+            ) {
+                SonivaWavySeekBar(
+                    positionMs = playerUi.positionMs,
+                    durationMs = playerUi.durationMs,
+                    bufferedFraction = playerUi.bufferedFraction,
+                    isPlaying = playerUi.isPlaying,
+                    waveform = playerUi.currentWaveform,
+                    showWaveform = Prefs.seekWaveform && !stageOpen,
+                    waveformPos = Prefs.seekWaveformPos,
+                    onSeekMs = { Player.seekTo(it) },
+                    onScrubStateChange = onScrubChange,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp).then(extrasMod),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(fmtTimeMs(displayPosMs), fontSize = 11.5.sp, fontFamily = SonivaFonts.mono, color = cs.onSurfaceVariant)
@@ -1224,20 +1729,59 @@ private fun PortraitMobilePlayerContent(
 
             Spacer(Modifier.height(10.dp))
 
+            val animPlaySz by animateDpAsState(if (stageOpen) 58.dp else 74.dp, M3.spatialDefault(), label = "ptPlaySz")
+            val animSkipSz by animateDpAsState(if (stageOpen) 46.dp else 54.dp, M3.spatialDefault(), label = "ptSkipSz")
+
             PlayerTransportRow(
                 playerUi = playerUi,
-                playSize = if (stageOpen) 58.dp else 74.dp,
-                skipSize = if (stageOpen) 46.dp else 54.dp,
+                playSize = animPlaySz,
+                skipSize = animSkipSz,
                 edgeSize = 42.dp,
+                settled = settled,
+                extrasAlpha = extrasAlpha,
+                fullRects = fullRects,
             )
 
             Spacer(Modifier.height(12.dp))
 
-            PlayerBottomTabStrip(
-                activeStage = stageTab,
-                onToggleStage = onToggleStage,
-            )
+            Box(modifier = extrasMod) {
+                PlayerBottomTabStrip(
+                    activeStage = stageTab,
+                    onToggleStage = onToggleStage,
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun SharedFlyingTransportUnit(
+    rect: Rect,
+    iconPath: String,
+    iconFrac: Float,
+    bg: Color,
+    fg: Color,
+    corner: Dp,
+    ringColor: Color,
+) {
+    val density = LocalDensity.current
+    val wDp = with(density) { rect.width.coerceAtLeast(1f).toDp() }
+    val hDp = with(density) { rect.height.coerceAtLeast(1f).toDp() }
+    val shape = RoundedCornerShape(corner)
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
+            .size(width = wDp, height = hDp)
+            .clip(shape)
+            .background(bg)
+            .then(if (ringColor.alpha > 0.01f) Modifier.border(1.5.dp, ringColor, shape) else Modifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        SonivaIcon(
+            pathData = iconPath,
+            modifier = Modifier.size((wDp * iconFrac).coerceAtLeast(12.dp)),
+            tint = fg,
+        )
     }
 }
 
@@ -1826,7 +2370,8 @@ private fun PlayerChipMorphPopupOverlay(
 
                         ChipPopupKind.BPM -> {
                             val b = playerUi.currentBpm ?: return@Column
-                            val liveBpm = b.bpmAt(displayPosMs).roundToInt()
+                            val exactBpm = b.bpmAt(displayPosMs)
+                            val hasFraction = abs(exactBpm - exactBpm.roundToInt()) >= 0.05f
                             val camelot = CamelotKey.toCamelot(b.key)
                             val amber = Color(0xFFFFC145)
 
@@ -1848,12 +2393,11 @@ private fun PlayerChipMorphPopupOverlay(
                                 }
 
                                 Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(
-                                        text = "$liveBpm",
-                                        fontSize = 54.sp,
-                                        lineHeight = 56.sp,
+                                    DesktopOdometerText(
+                                        targetValue = if (hasFraction) exactBpm else exactBpm.roundToInt().toFloat(),
+                                        tenthsReveal = if (hasFraction) detailAlpha else 0f,
+                                        fontSize = 50.sp,
                                         fontWeight = FontWeight.Bold,
-                                        fontFamily = SonivaFonts.mono,
                                         color = if (b.source.isLocal) amber else cs.onSurface,
                                     )
                                     Text(
@@ -1978,13 +2522,29 @@ private fun PlayerLikeButton(
 ) {
     if (LocalTrackMeta.isLocal(song.videoId)) return
     val cs = MaterialTheme.colorScheme
+    val popScale = remember { Animatable(1f) }
+    var prevLiked by remember(song.videoId) { mutableStateOf(liked) }
+    LaunchedEffect(liked) {
+        if (liked != prevLiked) {
+            prevLiked = liked
+            if (liked) {
+                popScale.snapTo(0.76f)
+                popScale.animateTo(1f, spring(dampingRatio = 0.46f, stiffness = 420f))
+            }
+        }
+    }
     SonivaIconBtn(
         iconPath = if (liked) Ic.FAV else Ic.FAV_O,
         size = if (compact) 34.dp else 40.dp,
         iconSize = if (compact) 19.dp else 22.dp,
         contentColor = if (liked) cs.primary else cs.onSurfaceVariant,
+        modifier = Modifier.graphicsLayer {
+            scaleX = popScale.value
+            scaleY = popScale.value
+        },
     ) {
         SonivaRuntime.bg({
+            DesktopBootstrap.awaitServicesReady()
             if (SoundCloud.isTrack(song.videoId)) SoundCloud.like(SoundCloud.trackId(song.videoId), !liked)
             else YTM.like(song.videoId, !liked)
         }) { r ->
@@ -2051,14 +2611,19 @@ private fun PlayerTransportRow(
     playSize: Dp,
     skipSize: Dp,
     edgeSize: Dp,
+    settled: Boolean = true,
+    extrasAlpha: Float = 1f,
+    fullRects: FullPlayerMeasuredRects? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val ctrlTheme = DesktopMaterialThemeState.playerCtrlTheme
     val isSolid = PlayerTheme.isSolidCtrl(ctrlTheme)
     val isLean = PlayerTheme.isLeanCtrl(ctrlTheme)
     val isEv = PlayerTheme.isEverythingCtrl(ctrlTheme)
+    val isMaterial = !isSolid && !isLean && !isEv
     val redCol = Color(Scheme.NOTHING_RED)
     val edgeActiveCol = if (isEv) redCol else cs.primary
+    val sharedVis = if (settled) 1f else 0f
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -2071,6 +2636,7 @@ private fun PlayerTransportRow(
             iconSize = 20.dp,
             containerColor = if (playerUi.shuffle) edgeActiveCol.copy(alpha = 0.18f) else Color.Transparent,
             contentColor = if (playerUi.shuffle) edgeActiveCol else cs.onSurfaceVariant,
+            modifier = Modifier.graphicsLayer { alpha = extrasAlpha },
         ) { Player.toggleShuffle() }
 
         Row(
@@ -2100,6 +2666,9 @@ private fun PlayerTransportRow(
                 contentColor = skipFg,
                 borderColor = skipBorder,
                 borderWidth = skipBorderW,
+                modifier = Modifier
+                    .onGloballyPositioned { fullRects?.prev = it.boundsInWindow() }
+                    .graphicsLayer { alpha = sharedVis },
             ) { Player.previous() }
 
             val playBg = when {
@@ -2115,16 +2684,58 @@ private fun PlayerTransportRow(
             val playBorder = if (isLean) cs.onSurface.copy(alpha = 0.85f) else Color.Transparent
             val playBorderW = if (isLean) 1.6.dp else 0.dp
             val playIconDp = if (isSolid) (playSize.value * 0.66f).dp else (playSize.value * 0.46f).dp
+            // Material 3 Expressive: Circle when paused <-> soft squircle when playing!
+            val playCorner by animateDpAsState(
+                targetValue = if (isMaterial && playerUi.isPlaying) (playSize * 0.34f) else (playSize * 0.5f),
+                animationSpec = M3.spatialFast(),
+                label = "plCornerMorph",
+            )
+            val playInteraction = remember { MutableInteractionSource() }
+            val playHovered by playInteraction.collectIsHoveredAsState()
+            val playPressed by playInteraction.collectIsPressedAsState()
+            val playScale by animateFloatAsState(
+                targetValue = when {
+                    playPressed -> 0.89f
+                    playHovered -> 1.05f
+                    else -> 1f
+                },
+                animationSpec = M3.spatialFast(),
+                label = "plBtnScale",
+            )
+            val playShape = RoundedCornerShape(playCorner)
 
-            SonivaIconBtn(
-                iconPath = if (playerUi.isPlaying) Ic.PAUSE else Ic.PLAY,
-                size = playSize,
-                iconSize = playIconDp,
-                containerColor = playBg,
-                contentColor = playFg,
-                borderColor = playBorder,
-                borderWidth = playBorderW,
-            ) { Player.toggle() }
+            Box(
+                modifier = Modifier
+                    .size(playSize)
+                    .onGloballyPositioned { fullRects?.play = it.boundsInWindow() }
+                    .graphicsLayer {
+                        alpha = sharedVis
+                        scaleX = playScale
+                        scaleY = playScale
+                    }
+                    .clip(playShape)
+                    .background(playBg)
+                    .then(if (playBorderW > 0.dp) Modifier.border(playBorderW, playBorder, playShape) else Modifier)
+                    .hoverable(playInteraction)
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .clickable(interactionSource = playInteraction, indication = null) { Player.toggle() },
+                contentAlignment = Alignment.Center,
+            ) {
+                AnimatedContent(
+                    targetState = playerUi.isPlaying,
+                    transitionSpec = {
+                        (scaleIn(M3.spatialFast(), initialScale = 0.68f) + fadeIn(tween(110)))
+                            .togetherWith(scaleOut(tween(90), targetScale = 0.68f) + fadeOut(tween(90)))
+                    },
+                    label = "playPauseIconMorph",
+                ) { playing ->
+                    SonivaIcon(
+                        pathData = if (playing) Ic.PAUSE else Ic.PLAY,
+                        modifier = Modifier.size(playIconDp),
+                        tint = playFg,
+                    )
+                }
+            }
 
             SonivaIconBtn(
                 iconPath = Ic.NEXT,
@@ -2134,6 +2745,9 @@ private fun PlayerTransportRow(
                 contentColor = skipFg,
                 borderColor = skipBorder,
                 borderWidth = skipBorderW,
+                modifier = Modifier
+                    .onGloballyPositioned { fullRects?.next = it.boundsInWindow() }
+                    .graphicsLayer { alpha = sharedVis },
             ) { Player.next() }
         }
 
@@ -2143,6 +2757,7 @@ private fun PlayerTransportRow(
             iconSize = 20.dp,
             containerColor = if (playerUi.repeat != Repeat.OFF) edgeActiveCol.copy(alpha = 0.18f) else Color.Transparent,
             contentColor = if (playerUi.repeat != Repeat.OFF) edgeActiveCol else cs.onSurfaceVariant,
+            modifier = Modifier.graphicsLayer { alpha = extrasAlpha },
         ) { Player.cycleRepeat() }
     }
 }

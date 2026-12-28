@@ -370,21 +370,14 @@ private fun MiniHomeReplicaCard(
                 shape = winShape,
             ),
     ) {
-        // Nothing OS Dot-Matrix Canvas in Everything AppTheme!
+        // Nothing OS Dot-Matrix Canvas in Everything AppTheme (1-draw-call GPU ShaderBrush!)
         if (tw.everything > 0.05f) {
-            val dotCol = cs.onSurface.copy(alpha = 0.13f * tw.everything)
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val step = 10.dp.toPx()
-                var y = step * 0.5f
-                while (y < size.height) {
-                    var x = step * 0.5f
-                    while (x < size.width) {
-                        drawCircle(dotCol, 0.7.dp.toPx(), Offset(x, y))
-                        x += step
-                    }
-                    y += step
-                }
-            }
+            val dotBrush = rememberEverythingDotBrush(
+                dotColor = cs.onSurface.copy(alpha = 0.13f * tw.everything),
+                stepDp = 10.dp,
+                radiusDp = 0.7.dp,
+            )
+            Box(modifier = Modifier.fillMaxSize().background(dotBrush))
         }
 
         Column(
@@ -706,20 +699,13 @@ private fun MiniNowPlayingReplicaCard(
                 .border(1.dp, if (isEvStage) cs.outline else cs.outlineVariant.copy(alpha = 0.45f), shape),
         ) {
             if (isEvStage) {
-                // Nothing OS Dot-Matrix Field
-                val dotCol = cs.onSurface.copy(alpha = 0.14f)
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val step = 10.dp.toPx()
-                    var y = step * 0.5f
-                    while (y < size.height) {
-                        var x = step * 0.5f
-                        while (x < size.width) {
-                            drawCircle(dotCol, 0.7.dp.toPx(), Offset(x, y))
-                            x += step
-                        }
-                        y += step
-                    }
-                }
+                // Nothing OS Dot-Matrix Field (1-draw-call GPU ShaderBrush!)
+                val dotBrush = rememberEverythingDotBrush(
+                    dotColor = cs.onSurface.copy(alpha = 0.14f),
+                    stepDp = 10.dp,
+                    radiusDp = 0.7.dp,
+                )
+                Box(modifier = Modifier.fillMaxSize().background(dotBrush))
             } else {
                 if ((DesktopMaterialThemeState.blurEnabled || isSolidArt) && blurBmp != null) {
                     Image(

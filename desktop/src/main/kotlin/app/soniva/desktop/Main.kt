@@ -3,12 +3,26 @@ package app.soniva.desktop
 import app.soniva.SonivaRuntime
 import app.soniva.desktop.ui.DesktopMaterialThemeState
 import app.soniva.desktop.ui.SONIVA_DESKTOP_VERSION
+import app.soniva.desktop.ui.SonivaBrandIcon
+import app.soniva.desktop.ui.SonivaFonts
+import app.soniva.desktop.ui.SonivaIconCache
 import app.soniva.desktop.ui.launchSonivaDesktopApp
+import app.soniva.ui.Ic
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 fun main(args: Array<String>) {
+    if ("--dump-cds" in args) {
+        // Warm core + Compose + Skia vector/font classes for AppCDS archive generation during packaging
+        DesktopBootstrap.init(headless = true)
+        DesktopMaterialThemeState.syncFromPrefs()
+        DesktopMaterialThemeState.currentCoreScheme()
+        SonivaBrandIcon.vector
+        SonivaFonts.typography
+        listOf(Ic.PLAY, Ic.PAUSE, Ic.HOME, Ic.SEARCH, Ic.LIBRARY, Ic.SETTINGS).forEach { SonivaIconCache.vectorFor(it) }
+        return
+    }
     if ("--check" in args) {
         DesktopBootstrap.init(headless = true)
         println("Soniva Desktop OK ($SONIVA_DESKTOP_VERSION)")
@@ -38,8 +52,10 @@ fun main(args: Array<String>) {
         return
     }
 
+    // Fast non-blocking startup: open Compose window immediately while TLS/stores warm up in background!
     DesktopBootstrap.init(
         headless = false,
+        asyncServices = true,
         onMonochromeChanged = { active -> DesktopMaterialThemeState.monochromeAdaptive = active },
     )
     launchSonivaDesktopApp()

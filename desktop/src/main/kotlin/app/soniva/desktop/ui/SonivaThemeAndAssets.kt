@@ -30,19 +30,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageShader
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.Font
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,6 +57,7 @@ import app.soniva.AppTheme
 import app.soniva.PlayerTheme
 import app.soniva.Prefs
 import app.soniva.SonivaRuntime
+import app.soniva.desktop.DesktopBootstrap
 import app.soniva.desktop.DesktopLocalLibrary
 import app.soniva.net.Http
 import app.soniva.player.LocalTrackMeta
@@ -62,11 +70,15 @@ import okhttp3.Request
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.ImageInfo
+import org.jetbrains.skia.Paint
+import org.jetbrains.skia.SamplingMode
 import java.io.File
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import org.jetbrains.skia.Image as SkiaImage
 
 /**
@@ -75,9 +87,9 @@ import org.jetbrains.skia.Image as SkiaImage
  */
 @Immutable
 data class AppThemeWeights(
-    val material: Float = 1f,
+    val material: Float = 0f,
     val solid: Float = 0f,
-    val graphite: Float = 0f,
+    val graphite: Float = 1f,
     val everything: Float = 0f,
 ) {
     val nonMaterial: Float get() = (solid + graphite + everything).coerceIn(0f, 1f)
@@ -146,30 +158,46 @@ data class PlayerThemeWeights(
 val LocalAppThemeWeights = compositionLocalOf { AppThemeWeights() }
 val LocalPlayerThemeWeights = compositionLocalOf { PlayerThemeWeights() }
 
-/** Live reactive theme state driven directly by :core [Scheme] + dynamic artwork seed (`Theme.kt` parity). */
+/**
+ * Live reactive theme state driven directly by :core [Scheme] + dynamic artwork seed (`Theme.kt` parity).
+ * PC Default: `AppTheme.GRAPHITE` (dark monochrome `#0A0A0A` / `#161616` surfaces) + Soniva purple accent (`#6750A4`),
+ * plus FHD-optimized `1.16x` UI density scaling so 1920x1080 monitors never crush CJK typography or artwork!
+ */
 object DesktopMaterialThemeState {
     private const val KEY_TAB_LABELS = "desktop_show_tab_labels"
     private const val KEY_WM_MANAGED = "desktop_wm_managed"
+    private const val KEY_UI_SCALE_IDX = "desktop_ui_scale_idx"
 
-    var appTheme by mutableStateOf(Prefs.appTheme)
+    const val DEFAULT_FHD_UI_SCALE = 1.16f
+    private val UI_SCALE_LEVELS = floatArrayOf(1.00f, 1.16f, 1.28f)
+
+    var appTheme by mutableStateOf(AppTheme.GRAPHITE)
     var playerArtTheme by mutableStateOf(Prefs.playerArtTheme)
     var playerCtrlTheme by mutableStateOf(Prefs.playerCtrlTheme)
     var tabBarStyle by mutableStateOf(Prefs.tabBarStyle)
     var showTabLabels by mutableStateOf(true)
     var wmManaged by mutableStateOf(false)
-    var themeMode by mutableStateOf(Prefs.themeMode) // 0=System, 1=Light, 2=Dark
-    var seedColor by mutableStateOf(Prefs.seedColor)
-    var dynamicPlayer by mutableStateOf(Prefs.dynamicPlayer)
+    /** 0 = コンパクト (100%), 1 = 標準 FHD最適化 (116%, default), 2 = 大きめ (128%). */
+    var uiScaleIndex by mutableStateOf(1)
+    var themeMode by mutableStateOf(2) // 0=System, 1=Light, 2=Dark
+    var seedColor by mutableStateOf(0xFF6750A4.toInt())
+    var dynamicPlayer by mutableStateOf(false)
     var blurEnabled by mutableStateOf(Prefs.blur)
     var adaptiveSeed by mutableStateOf<Int?>(null)
     var monochromeAdaptive by mutableStateOf(false)
     var prefsRev by mutableStateOf(0)
+    /** Incremented ONLY when the user explicitly switches theme/mode/seed to trigger Mobile's 0.986->1.0 pulse! */
+    var themeTransitionToken by mutableStateOf(0)
+        private set
 
-    /** Exact mobile Theme.seeds order from SettingsScreen.kt. */
+    val uiScaleFactor: Float
+        get() = UI_SCALE_LEVELS.getOrElse(uiScaleIndex.coerceIn(0, UI_SCALE_LEVELS.lastIndex)) { DEFAULT_FHD_UI_SCALE }
+
+    /** Exact mobile Theme.seeds order from SettingsScreen.kt (0xFF6750A4 purple is index 2, default on PC). */
     val seedPalette = intArrayOf(
+        0xFF6750A4.toInt(),
         0xFF007AFF.toInt(),
         0xFFFA2D48.toInt(),
-        0xFF6750A4.toInt(),
         0xFF3F51B5.toInt(),
         0xFF00639B.toInt(),
         0xFF006A60.toInt(),
@@ -179,19 +207,28 @@ object DesktopMaterialThemeState {
         0xFF5F6368.toInt(),
     )
 
-    private val systemDark: Boolean by lazy { detectOsDarkMode() }
+    @Volatile private var systemDarkCached: Boolean = true
+    @Volatile private var systemDarkProbed: Boolean = false
 
-    fun syncFromPrefs() {
-        appTheme = Prefs.appTheme
+    fun syncFromPrefs(triggerThemePulse: Boolean = false) {
+        val prevTheme = appTheme
+        val prevMode = themeMode
+        val prevSeed = seedColor
+        appTheme = if (Prefs.prefStore.contains("app_theme")) Prefs.appTheme else AppTheme.GRAPHITE
         playerArtTheme = Prefs.playerArtTheme
         playerCtrlTheme = Prefs.playerCtrlTheme
         tabBarStyle = Prefs.tabBarStyle
         showTabLabels = Prefs.prefStore.getBoolean(KEY_TAB_LABELS, true)
         wmManaged = Prefs.prefStore.getBoolean(KEY_WM_MANAGED, false)
+        uiScaleIndex = Prefs.prefStore.getInt(KEY_UI_SCALE_IDX, 1).coerceIn(0, UI_SCALE_LEVELS.lastIndex)
         themeMode = Prefs.themeMode
         seedColor = Prefs.seedColor
-        dynamicPlayer = Prefs.dynamicPlayer
+        dynamicPlayer = if (Prefs.prefStore.contains("dyn_player")) Prefs.dynamicPlayer else false
         blurEnabled = Prefs.blur
+        if (themeMode == 0 && !systemDarkProbed) probeOsDarkModeAsync()
+        if (triggerThemePulse || (prefsRev > 0 && (prevTheme != appTheme || prevMode != themeMode || prevSeed != seedColor))) {
+            themeTransitionToken++
+        }
         prefsRev++
     }
 
@@ -207,12 +244,22 @@ object DesktopMaterialThemeState {
         prefsRev++
     }
 
+    fun setUiScaleIndexPref(idx: Int) {
+        val c = idx.coerceIn(0, UI_SCALE_LEVELS.lastIndex)
+        Prefs.prefStore.putInt(KEY_UI_SCALE_IDX, c)
+        uiScaleIndex = c
+        prefsRev++
+    }
+
     fun isDark(): Boolean {
         val _r = prefsRev
         return when (themeMode) {
             1 -> false
             2 -> true
-            else -> systemDark
+            else -> {
+                if (!systemDarkProbed) probeOsDarkModeAsync()
+                systemDarkCached
+            }
         }
     }
 
@@ -238,7 +285,8 @@ object DesktopMaterialThemeState {
     /**
      * Exact mobile `Theme.buildActivePlayerScheme` (`Theme.kt:94-103`):
      *  - `Everything` Jacket respects Light/Dark mode (`!isDark()` -> crisp white `#FFFFFF` hardware plinth on `#F2F2F2`).
-     *  - `Material` / `Solid` / `Lean` remain dark-first and isolated from `AppTheme`!
+     *  - When `AppTheme` is `Graphite` and Player Jacket/Ctrl are default `Material` with `dynamicPlayer == false`,
+     *    uses `Scheme.graphite(effectiveSeed(), true)` so the player also honors the dark monochrome + purple Graphite aesthetic!
      */
     fun isEverythingPlayerLight(): Boolean = PlayerTheme.isEverythingArt(playerArtTheme) && !isDark()
 
@@ -249,11 +297,23 @@ object DesktopMaterialThemeState {
             PlayerTheme.isEverythingArt(playerArtTheme) || PlayerTheme.isEverythingCtrl(playerCtrlTheme) -> Scheme.everything(dark)
             isMonochromeActive() -> Scheme.monochrome(dark)
             PlayerTheme.isSolidCtrl(playerCtrlTheme) -> Scheme.solid(effectiveSeed(), dark)
+            AppTheme.isGraphite(appTheme) && !dynamicPlayer -> Scheme.graphite(effectiveSeed(), dark)
             else -> Scheme(effectiveSeed(), dark)
         }
     }
 
-    private fun detectOsDarkMode(): Boolean {
+    private fun probeOsDarkModeAsync() {
+        systemDarkProbed = true
+        SonivaRuntime.io.execute {
+            val detected = detectOsDarkModeBlocking()
+            if (detected != systemDarkCached) {
+                systemDarkCached = detected
+                SonivaRuntime.ui { prefsRev++ }
+            }
+        }
+    }
+
+    private fun detectOsDarkModeBlocking(): Boolean {
         val os = System.getProperty("os.name", "").lowercase()
         return try {
             when {
@@ -326,18 +386,18 @@ object SonivaFonts {
         }
         val labelTrack = if (isEverything) 0.5.sp else 0.sp
         return Typography(
-            displaySmall = TextStyle(fontFamily = sans, fontWeight = FontWeight.Bold, fontSize = 30.sp, lineHeight = 36.sp, letterSpacing = headTrack),
-            headlineMedium = TextStyle(fontFamily = sans, fontWeight = FontWeight.Bold, fontSize = 24.sp, lineHeight = 30.sp, letterSpacing = headTrack),
-            headlineSmall = TextStyle(fontFamily = sans, fontWeight = FontWeight.SemiBold, fontSize = 20.sp, lineHeight = 26.sp, letterSpacing = headTrack * 0.5f),
-            titleLarge = TextStyle(fontFamily = sans, fontWeight = FontWeight.SemiBold, fontSize = 18.sp, lineHeight = 24.sp),
-            titleMedium = TextStyle(fontFamily = sans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 21.sp),
-            titleSmall = TextStyle(fontFamily = sans, fontWeight = FontWeight.Medium, fontSize = 13.5.sp, lineHeight = 18.sp),
-            bodyLarge = TextStyle(fontFamily = sans, fontWeight = FontWeight.Normal, fontSize = 14.5.sp, lineHeight = 21.sp),
-            bodyMedium = TextStyle(fontFamily = sans, fontWeight = FontWeight.Normal, fontSize = 13.sp, lineHeight = 19.sp),
-            bodySmall = TextStyle(fontFamily = sans, fontWeight = FontWeight.Normal, fontSize = 12.sp, lineHeight = 16.sp),
-            labelLarge = TextStyle(fontFamily = labelFam, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, lineHeight = 18.sp, letterSpacing = labelTrack),
-            labelMedium = TextStyle(fontFamily = labelFam, fontWeight = FontWeight.Medium, fontSize = 11.5.sp, lineHeight = 15.sp, letterSpacing = labelTrack),
-            labelSmall = TextStyle(fontFamily = mono, fontWeight = FontWeight.Normal, fontSize = 10.5.sp, lineHeight = 14.sp, letterSpacing = labelTrack),
+            displaySmall = TextStyle(fontFamily = sans, fontWeight = FontWeight.Bold, fontSize = 31.sp, lineHeight = 38.sp, letterSpacing = headTrack),
+            headlineMedium = TextStyle(fontFamily = sans, fontWeight = FontWeight.Bold, fontSize = 25.sp, lineHeight = 32.sp, letterSpacing = headTrack),
+            headlineSmall = TextStyle(fontFamily = sans, fontWeight = FontWeight.SemiBold, fontSize = 21.sp, lineHeight = 27.sp, letterSpacing = headTrack * 0.5f),
+            titleLarge = TextStyle(fontFamily = sans, fontWeight = FontWeight.SemiBold, fontSize = 18.5.sp, lineHeight = 25.sp),
+            titleMedium = TextStyle(fontFamily = sans, fontWeight = FontWeight.SemiBold, fontSize = 15.5.sp, lineHeight = 22.sp),
+            titleSmall = TextStyle(fontFamily = sans, fontWeight = FontWeight.Medium, fontSize = 14.sp, lineHeight = 19.sp),
+            bodyLarge = TextStyle(fontFamily = sans, fontWeight = FontWeight.Normal, fontSize = 15.sp, lineHeight = 22.sp),
+            bodyMedium = TextStyle(fontFamily = sans, fontWeight = FontWeight.Normal, fontSize = 13.5.sp, lineHeight = 20.sp),
+            bodySmall = TextStyle(fontFamily = sans, fontWeight = FontWeight.Normal, fontSize = 12.2.sp, lineHeight = 17.sp),
+            labelLarge = TextStyle(fontFamily = labelFam, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, lineHeight = 18.sp, letterSpacing = labelTrack),
+            labelMedium = TextStyle(fontFamily = labelFam, fontWeight = FontWeight.Medium, fontSize = 12.sp, lineHeight = 16.sp, letterSpacing = labelTrack),
+            labelSmall = TextStyle(fontFamily = mono, fontWeight = FontWeight.Normal, fontSize = 11.sp, lineHeight = 15.sp, letterSpacing = labelTrack),
         )
     }
 }
@@ -379,12 +439,18 @@ fun Scheme.toComposeColorScheme(): ColorScheme {
 }
 
 /**
- * Single-spring App Theme Transition (`Theme.kt:52-64` port):
- * Replaces 27 separate `animateColorAsState` animations with ONE unified spring driving both
- * `Scheme.lerp(fromScheme, toScheme, t)` and [AppThemeWeights], eliminating root recomposition storms!
+ * Single-spring App Theme Transition (`Theme.kt:52-64` + `MainActivity.refreshAppTheme` port):
+ *  - Applies FHD-calibrated [LocalDensity] scaling (`1.16x` default) so text, jackets & controls are crisp and generous!
+ *  - Drives `Scheme.lerp` + [AppThemeWeights] from a single spring!
  */
 @Composable
 fun SonivaMaterialTheme(content: @Composable () -> Unit) {
+    val baseDensity = LocalDensity.current
+    val scale = DesktopMaterialThemeState.uiScaleFactor
+    val scaledDensity = remember(baseDensity.density, baseDensity.fontScale, scale) {
+        Density(density = baseDensity.density * scale, fontScale = baseDensity.fontScale)
+    }
+
     val targetScheme = DesktopMaterialThemeState.currentCoreScheme()
     val targetWeights = AppThemeWeights.targetFor(DesktopMaterialThemeState.appTheme)
     val targetKey = Triple(
@@ -419,7 +485,10 @@ fun SonivaMaterialTheme(content: @Composable () -> Unit) {
         else -> SonivaFonts.typography
     }
 
-    CompositionLocalProvider(LocalAppThemeWeights provides liveWeights) {
+    CompositionLocalProvider(
+        LocalDensity provides scaledDensity,
+        LocalAppThemeWeights provides liveWeights,
+    ) {
         MaterialTheme(
             colorScheme = liveScheme,
             typography = typo,
@@ -428,10 +497,7 @@ fun SonivaMaterialTheme(content: @Composable () -> Unit) {
     }
 }
 
-/**
- * Single-spring Player Theme Transition (`Theme.kt:94-103` port):
- * Animates both [Scheme.lerp] and [PlayerThemeWeights] across Material / Solid / Lean / Everything!
- */
+/** Single-spring Player Theme Transition (`Theme.kt:94-103` port). */
 @Composable
 fun SonivaPlayerTheme(content: @Composable () -> Unit) {
     val targetScheme = DesktopMaterialThemeState.currentPlayerScheme()
@@ -476,6 +542,26 @@ fun SonivaPlayerTheme(content: @Composable () -> Unit) {
             typography = typo,
             content = content,
         )
+    }
+}
+
+/** GPU-tiled 1-draw-call `ShaderBrush` for Nothing OS / Everything dot-matrix canvas (replaces 6,000 CPU drawCircle calls!). */
+@Composable
+fun rememberEverythingDotBrush(dotColor: Color, stepDp: Dp = 20.dp, radiusDp: Dp = 0.85.dp): Brush {
+    val density = LocalDensity.current
+    val stepPx = with(density) { stepDp.roundToPx().coerceAtLeast(6) }
+    val radPx = with(density) { radiusDp.toPx().coerceAtLeast(0.6f) }
+    val argb = dotColor.toArgb()
+    return remember(stepPx, radPx, argb) {
+        val tileBmp = org.jetbrains.skia.Surface.makeRasterN32Premul(stepPx, stepPx).use { surf ->
+            val p = Paint().apply {
+                color = argb
+                isAntiAlias = true
+            }
+            surf.canvas.drawCircle(stepPx * 0.5f, stepPx * 0.5f, radPx, p)
+            surf.makeImageSnapshot().toComposeImageBitmap()
+        }
+        ShaderBrush(ImageShader(tileBmp, TileMode.Repeated, TileMode.Repeated))
     }
 }
 
@@ -525,37 +611,65 @@ fun SonivaIcon(
     )
 }
 
-/** The mobile launcher icon (app/src/main/res/drawable/ic_launcher_bg + ic_launcher_fg), cropped to its 72dp safe zone. */
+/**
+ * PC Special Monochrome Edition Soniva Brand Icon (`黒背景グレーアイコン`):
+ *  - Obsidian black squircle (`#0F0F12`) + subtle `#2A2A32` rim + cool brushed silver-gray scallop (`#D0D0D8`)!
+ *  - Mathematically centered on the scallop's true bounding-box center `(54.89, 53.72)` -> `(36.0, 36.0)`!
+ */
 object SonivaBrandIcon {
     const val COOKIE_PATH = "M54,30 C57.5,30 59,33.5 62,35 C65,36.5 69,35 71,38 C73,41 71,44.5 72,48 C73,51.5 77,53.5 77,57 C77,60.5 73,62 71.5,65 C70,68 71.5,72 68.5,74 C65.5,76 62,73.5 58.5,74 C55,74.5 53,78 49.5,77.5 C46,77 45,72.5 42,70.5 C39,68.5 35,69 33.5,65.5 C32,62 35.5,59.5 35.5,56 C35.5,52.5 31.5,49.5 33,46 C34.5,42.5 38.5,42.5 40.5,39.5 C42.5,36.5 42,32.5 45.5,31 C49,29.5 50.5,30 54,30 Z"
     const val PLAY_PATH = "M49,44 L49,66 C49,67.5 50.5,68.3 52,67.5 L66.5,56.6 C67.6,55.8 67.6,54.2 66.5,53.4 L52,42.5 C50.5,41.7 49,42.5 49,44 Z"
     private const val SQUIRCLE = "M34,18 L74,18 C82.8,18 90,25.2 90,34 L90,74 C90,82.8 82.8,90 74,90 L34,90 C25.2,90 18,82.8 18,74 L18,34 C18,25.2 25.2,18 34,18 Z"
-    val BG = Color(0xFF381E72)
-    val FG = Color(0xFFD0BCFF)
+    val BG = Color(0xFF0F0F12)
+    val RIM = Color(0xFF2C2C34)
+    val FG = Color(0xFFD0D0D8)
 
     val vector: ImageVector by lazy {
-        ImageVector.Builder("soniva_icon", 72.dp, 72.dp, 72f, 72f).apply {
+        ImageVector.Builder("soniva_mono_icon", 72.dp, 72.dp, 72f, 72f).apply {
             addGroup(translationX = -18f, translationY = -18f)
-            addPath(PathParser().parsePathString(SQUIRCLE).toNodes(), fill = SolidColor(BG))
+            addPath(
+                pathData = PathParser().parsePathString(SQUIRCLE).toNodes(),
+                fill = SolidColor(BG),
+                stroke = SolidColor(RIM),
+                strokeLineWidth = 1.6f,
+            )
+            clearGroup()
+            // Exact optical center of COOKIE_PATH (54.89, 53.72) aligned to (36.0, 36.0)!
+            addGroup(translationX = 36f - 54.89f, translationY = 36f - 53.72f)
             addPath(PathParser().parsePathString(COOKIE_PATH).toNodes(), fill = SolidColor(FG))
             addPath(PathParser().parsePathString(PLAY_PATH).toNodes(), fill = SolidColor(BG))
+            clearGroup()
+        }.build()
+    }
+
+    /** Logo-only mark (no outer squircle box) for rotating monochrome MorphBlob hero stages! */
+    val logoOnlyVector: ImageVector by lazy {
+        ImageVector.Builder("soniva_mono_mark", 56.dp, 56.dp, 56f, 56f).apply {
+            addGroup(translationX = 28f - 54.89f, translationY = 28f - 53.72f)
+            addPath(PathParser().parsePathString(COOKIE_PATH).toNodes(), fill = SolidColor(Color(0xFFDDDDE4)))
+            addPath(PathParser().parsePathString(PLAY_PATH).toNodes(), fill = SolidColor(Color(0xFF141418)))
             clearGroup()
         }.build()
     }
 }
 
 @Composable
-fun SonivaAppIcon(size: Dp = 24.dp, modifier: Modifier = Modifier) {
-    Image(rememberVectorPainter(SonivaBrandIcon.vector), contentDescription = "Soniva", modifier = modifier.size(size))
+fun SonivaAppIcon(size: Dp = 24.dp, logoOnly: Boolean = false, modifier: Modifier = Modifier) {
+    val vec = if (logoOnly) SonivaBrandIcon.logoOnlyVector else SonivaBrandIcon.vector
+    Image(rememberVectorPainter(vec), contentDescription = "Soniva", modifier = modifier.size(size))
 }
 
-/** Async Skia GPU image cache + disk cache + artwork seed extractor + blurred backdrop builder. */
+/**
+ * Async Skia GPU image cache + disk cache + artwork seed extractor + blurred backdrop builder.
+ * Downscales oversized decoded bitmaps to [sizePx] on the background IO thread so scrolling lists
+ * never upload or sample 1200x1200+ textures on 48dp thumbnails!
+ */
 object DesktopArtCache {
     data class LoadedArt(val bitmap: ImageBitmap, val seed: Int?)
 
     private val mem: MutableMap<String, LoadedArt> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, LoadedArt>(120, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LoadedArt>?): Boolean = size > 120
+        object : LinkedHashMap<String, LoadedArt>(160, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LoadedArt>?): Boolean = size > 160
         },
     )
     private val blurMem: MutableMap<String, ImageBitmap> = Collections.synchronizedMap(
@@ -582,11 +696,13 @@ object DesktopArtCache {
         mem[key]?.let { if (!extractSeed || it.seed != null) { onReady(it); return } }
 
         SonivaRuntime.io.execute {
+            DesktopBootstrap.awaitServicesReady()
             val loaded = try {
                 val bytes = fetchBytes(url, sizePx) ?: return@execute SonivaRuntime.ui { onReady(null) }
                 val skImg = SkiaImage.makeFromEncoded(bytes)
                 val seed = if (extractSeed) extractSeedFromSkia(skImg) else null
-                val res = LoadedArt(skImg.toComposeImageBitmap(), seed)
+                val composeBmp = downscaleIfOversized(skImg, sizePx)
+                val res = LoadedArt(composeBmp, seed)
                 mem[key] = res
                 res
             } catch (_: Throwable) { null }
@@ -594,10 +710,31 @@ object DesktopArtCache {
         }
     }
 
+    private fun downscaleIfOversized(img: SkiaImage, targetPx: Int): ImageBitmap {
+        val cap = (targetPx * 1.25f).roundToInt().coerceAtLeast(64)
+        val maxDim = max(img.width, img.height)
+        if (maxDim <= cap) return img.toComposeImageBitmap()
+        val ratio = targetPx.toFloat() / maxDim.toFloat()
+        val dstW = (img.width * ratio).roundToInt().coerceAtLeast(16)
+        val dstH = (img.height * ratio).roundToInt().coerceAtLeast(16)
+        return org.jetbrains.skia.Surface.makeRasterN32Premul(dstW, dstH).use { surf ->
+            surf.canvas.drawImageRect(
+                img,
+                org.jetbrains.skia.Rect.makeWH(img.width.toFloat(), img.height.toFloat()),
+                org.jetbrains.skia.Rect.makeWH(dstW.toFloat(), dstH.toFloat()),
+                SamplingMode.LINEAR,
+                null,
+                true,
+            )
+            surf.makeImageSnapshot().toComposeImageBitmap()
+        }
+    }
+
     fun loadBlurredBackdropAsync(url: String?, onReady: (ImageBitmap?) -> Unit) {
         if (url.isNullOrBlank()) { onReady(null); return }
         blurMem[url]?.let { onReady(it); return }
         SonivaRuntime.io.execute {
+            DesktopBootstrap.awaitServicesReady()
             val bmp = try {
                 val bytes = fetchBytes(url, 160) ?: return@execute SonivaRuntime.ui { onReady(null) }
                 val skImg = SkiaImage.makeFromEncoded(bytes)
@@ -691,7 +828,7 @@ fun SonivaArtwork(
     }
     val alpha by animateFloatAsState(
         targetValue = if (art != null) 1f else 0f,
-        animationSpec = tween(260, easing = FastOutSlowInEasing),
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
         label = "artAlpha",
     )
     val shape = if (circle) CircleShape else RoundedCornerShape(cornerRadius)

@@ -3,6 +3,7 @@ package app.soniva.desktop.ui
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -17,8 +18,6 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -73,6 +72,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -107,6 +107,7 @@ import androidx.compose.ui.window.WindowScope
 import app.soniva.PlayerTheme
 import app.soniva.Prefs
 import app.soniva.WaveformPos
+import app.soniva.net.GitHubUpdater
 import app.soniva.player.PState
 import app.soniva.player.Player
 import app.soniva.ui.ColorMath
@@ -116,6 +117,7 @@ import app.soniva.ui.Scheme
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -430,7 +432,7 @@ private fun rememberDockSurfaceStyle(darkBackdropOverride: Boolean?): Triple<Col
 
 /**
  * Bottom Floating Dock:
- *  [ フローティングタブバー (ホーム | 検索 | ライブラリ) ] — [ 再生バー (常時表示) ] — [ 音量スライダー (幅拡大 + フォーカス時%表示) ] — [ 設定ボタン (一番右端) ]
+ *  [ フローティングタブバー (ホーム | 検索 | ライブラリ) ] — [ 再生バー (常時表示・再生画面と7パーツ完全共有) ] — [ 音量スライダー (中央寄り配置 + 上部オドメーターチップ) ] — [ 設定ボタン (一番右端) ]
  */
 @Composable
 fun SonivaFloatingBottomDock(
@@ -450,21 +452,28 @@ fun SonivaFloatingBottomDock(
     val p = playerExpandP.coerceIn(0f, 1f)
     val dockAlpha = if (hiddenForEasterEgg) 0f else 1f
     val onFullPlayer = p > 0.55f
-    val playBarAlpha = if (hiddenForEasterEgg) 0f else (1f - p * 3.6f).coerceIn(0f, 1f)
+    // Hide the resting dock PlayBar immediately once MobilePlayerMorphLayer takes over its 7 shared parts (zero ghosting!)
+    val hasMorphTakeover = p > 0.002f && playerUi.current != null
+    val playBarAlpha = when {
+        hiddenForEasterEgg -> 0f
+        hasMorphTakeover -> 0f
+        else -> (1f - p * 3.6f).coerceIn(0f, 1f)
+    }
 
     BoxWithConstraints(
         modifier = modifier.fillMaxWidth(),
         contentAlignment = Alignment.Center,
     ) {
-        val compactWindow = maxWidth < 860.dp
-        val ultraCompact = maxWidth < 620.dp
+        val compactWindow = maxWidth < 880.dp
+        val ultraCompact = maxWidth < 640.dp
         val restingBarW = when {
-            ultraCompact -> 200.dp
-            compactWindow -> 262.dp
-            else -> 368.dp
+            ultraCompact -> 192.dp
+            compactWindow -> 246.dp
+            else -> 332.dp
         }
         val currentBarSlotW = lerp(restingBarW, 0.dp, p)
-        val barGapW = lerp(10.dp, 0.dp, p)
+        val dockGap = if (ultraCompact) 6.dp else 8.dp
+        val barGapW = lerp(dockGap, 0.dp, p)
 
         val appCs = MaterialTheme.colorScheme
         val plSch = DesktopMaterialThemeState.currentPlayerScheme()
@@ -494,7 +503,7 @@ fun SonivaFloatingBottomDock(
         MaterialTheme(colorScheme = dockCs, typography = MaterialTheme.typography) {
             Row(
                 modifier = Modifier
-                    .padding(horizontal = if (ultraCompact) 10.dp else 20.dp, vertical = 14.dp)
+                    .padding(horizontal = if (ultraCompact) 10.dp else 18.dp, vertical = 14.dp)
                     .graphicsLayer { alpha = dockAlpha },
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
@@ -519,16 +528,16 @@ fun SonivaFloatingBottomDock(
                         FloatingPlayBar(
                             playerUi = playerUi,
                             stageGeo = stageGeo,
-                            recordRestingBounds = p < 0.035f,
+                            recordRestingBounds = p <= 0.002f,
                             visibleAlpha = playBarAlpha,
-                            interactive = p < 0.05f && !hiddenForEasterEgg,
+                            interactive = p < 0.04f && !hiddenForEasterEgg,
                             onExpand = onExpandPlayer,
                             modifier = Modifier.width(restingBarW),
                         )
                     }
                 }
 
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(dockGap))
 
                 FloatingVolumePill(
                     volume = playerUi.masterVolume,
@@ -539,7 +548,7 @@ fun SonivaFloatingBottomDock(
                     onVolumeChange = onVolumeChange,
                 )
 
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(dockGap))
 
                 FloatingSettingsButton(
                     selected = !onFullPlayer && !hasBrowse && activeTab == DesktopTab.SETTINGS,
@@ -777,10 +786,29 @@ fun FloatingPlayBar(
     val progBuf = progActive.copy(alpha = 0.32f)
     val progTrack = cs.onSurface.copy(alpha = if (dark) 0.15f else 0.11f)
 
+    val density = LocalDensity.current
+    val progressInsetPx = with(density) { (if (isGr) 16.dp else 24.dp).toPx() }
+    val progressHeightPx = with(density) { (if (isEv) 2.dp else 2.5.dp).toPx() }
+    val progressBottomOffsetPx = with(density) { 3.dp.toPx() }
+
     Box(
         modifier = modifier
             .height(58.dp)
-            .onGloballyPositioned { if (recordRestingBounds) stageGeo.playBarRect = it.boundsInWindow() }
+            .onGloballyPositioned { coords ->
+                if (recordRestingBounds) {
+                    val b = coords.boundsInWindow()
+                    stageGeo.playBarRect = b
+                    val x0 = b.left + progressInsetPx
+                    val x1 = (b.right - progressInsetPx).coerceAtLeast(x0 + 2f)
+                    val cy = b.bottom - progressBottomOffsetPx
+                    stageGeo.playBarProgressRect = Rect(
+                        left = x0,
+                        top = cy - progressHeightPx * 0.5f,
+                        right = x1,
+                        bottom = cy + progressHeightPx * 0.5f,
+                    )
+                }
+            }
             .graphicsLayer {
                 alpha = visibleAlpha
                 scaleX = pillScale
@@ -859,15 +887,21 @@ fun FloatingPlayBar(
                 verticalArrangement = Arrangement.Center,
             ) {
                 if (song != null) {
-                    SonivaDraggableMarqueeText(
-                        text = song.title,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = cs.onSurface,
-                        marqueeActive = interactive,
-                        onClick = if (interactive) onExpand else null,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onGloballyPositioned { if (recordRestingBounds) stageGeo.playBarTitleRect = it.boundsInWindow() },
+                    ) {
+                        SonivaDraggableMarqueeText(
+                            text = song.title,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = cs.onSurface,
+                            marqueeActive = interactive,
+                            onClick = if (interactive) onExpand else null,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     val sub = when {
                         playerUi.state == PState.ERROR -> playerUi.errorMsg ?: "再生エラー"
                         playerUi.state == PState.LOADING -> "読み込み中…"
@@ -880,6 +914,9 @@ fun FloatingPlayBar(
                         color = if (playerUi.state == PState.ERROR) cs.error else cs.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onGloballyPositioned { if (recordRestingBounds) stageGeo.playBarArtistRect = it.boundsInWindow() },
                     )
                 } else {
                     Text(
@@ -906,7 +943,13 @@ fun FloatingPlayBar(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 val ctrlTint = if (hasSong) cs.onSurface else cs.onSurfaceVariant.copy(alpha = 0.38f)
-                SonivaIconBtn(Ic.PREV, size = 30.dp, iconSize = 15.5.dp, contentColor = ctrlTint) {
+                SonivaIconBtn(
+                    iconPath = Ic.PREV,
+                    size = 30.dp,
+                    iconSize = 15.5.dp,
+                    contentColor = ctrlTint,
+                    modifier = Modifier.onGloballyPositioned { if (recordRestingBounds) stageGeo.playBarPrevRect = it.boundsInWindow() },
+                ) {
                     if (interactive && hasSong) Player.previous()
                 }
                 SonivaIconBtn(
@@ -916,8 +959,15 @@ fun FloatingPlayBar(
                     containerColor = playBtnBg,
                     contentColor = playBtnFg,
                     cornerRadius = if (isGr) 11.dp else 18.dp,
+                    modifier = Modifier.onGloballyPositioned { if (recordRestingBounds) stageGeo.playBarPlayRect = it.boundsInWindow() },
                 ) { if (interactive && hasSong) Player.toggle() }
-                SonivaIconBtn(Ic.NEXT, size = 30.dp, iconSize = 15.5.dp, contentColor = ctrlTint) {
+                SonivaIconBtn(
+                    iconPath = Ic.NEXT,
+                    size = 30.dp,
+                    iconSize = 15.5.dp,
+                    contentColor = ctrlTint,
+                    modifier = Modifier.onGloballyPositioned { if (recordRestingBounds) stageGeo.playBarNextRect = it.boundsInWindow() },
+                ) {
                     if (interactive && hasSong) Player.next()
                 }
             }
@@ -926,9 +976,10 @@ fun FloatingPlayBar(
 }
 
 /**
- * Widened Volume Slider Pill positioned right of 再生バー (`168.dp`, +1 icon width wider than before!):
- *  - Hovering, keyboard-focusing, dragging, or mouse-wheel scrolling smoothly reveals the current volume
- *    percentage (`"75%"` / `"0%"`) right inside the pill (`タブバー横の音量バーはフォーカス当てると現在の音量が見えるようにしてください`).
+ * Balanced Volume Slider Pill + Floating Mechanical Odometer Percentage Chip ABOVE the bar:
+ *  - Clean symmetric width (`146.dp` desktop / `118.dp` compact) without right-heavy inline `%` space.
+ *  - Hovering, focusing, dragging, wheel-scrolling, or muting smoothly pops a stadium chip ABOVE the bar
+ *    whose `0..100%` digits roll on the exact same cylindrical drum odometer as BPM!
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -952,141 +1003,186 @@ fun FloatingVolumePill(
     val hovered by pillInteraction.collectIsHoveredAsState()
     var focused by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
-    var wheelToken by remember { mutableStateOf(0) }
-    var wheelReveal by remember { mutableStateOf(false) }
+    var revealToken by remember { mutableStateOf(0) }
+    var transientReveal by remember { mutableStateOf(false) }
+    var initialSeenVol by remember { mutableStateOf(effVol) }
 
-    LaunchedEffect(wheelToken) {
-        if (wheelToken == 0) return@LaunchedEffect
-        wheelReveal = true
+    LaunchedEffect(effVol) {
+        if (abs(effVol - initialSeenVol) > 0.004f) {
+            initialSeenVol = effVol
+            revealToken++
+        }
+    }
+    LaunchedEffect(revealToken) {
+        if (revealToken == 0) return@LaunchedEffect
+        transientReveal = true
         delay(1250L)
-        wheelReveal = false
+        transientReveal = false
     }
 
-    val showPercent = hovered || focused || dragging || wheelReveal
-    val pctWidth by animateDpAsState(if (showPercent) 38.dp else 0.dp, M3.spatialFast(), label = "volPctW")
-    val pctAlpha by animateFloatAsState(if (showPercent) 1f else 0f, tween(150), label = "volPctA")
+    val showChip = hovered || focused || dragging || transientReveal
+    val chipAlpha by animateFloatAsState(if (showChip) 1f else 0f, M3.effectsFast(), label = "volChipA")
+    val chipScale by animateFloatAsState(if (showChip) 1f else 0.85f, M3.spatialFast(), label = "volChipSc")
+    val chipSlideY by animateDpAsState(if (showChip) (-42).dp else (-28).dp, M3.spatialFast(), label = "volChipY")
+
     val isEv = tw.everything > 0.5f
+    val isGr = tw.graphite > 0.5f
     val isSolid = tw.solid > 0.5f
     val activeCol = if (isEv) Color(Scheme.NOTHING_RED) else cs.primary
     val trackCol = cs.onSurface.copy(alpha = 0.17f)
+    val pctFloat = (effVol * 100f).coerceIn(0f, 100f)
+    val isZeroOrMuted = muted || pctFloat < 0.5f
 
-    Row(
+    Box(
         modifier = Modifier
-            .width(if (compact) 136.dp else 168.dp)
-            .height(58.dp)
-            .shadow(10.dp, pillShape, ambientColor = Color.Black.copy(alpha = 0.24f), spotColor = Color.Black.copy(alpha = 0.28f))
-            .clip(pillShape)
-            .background(dockFill)
-            .border(
-                width = 1.dp,
-                color = if (showPercent) activeCol.copy(alpha = 0.55f) else dockBorder,
-                shape = pillShape,
-            )
-            .hoverable(pillInteraction)
-            .onFocusChanged { focused = it.hasFocus }
-            .focusable()
-            .onPointerEvent(PointerEventType.Scroll) { ev ->
-                val dy = ev.changes.firstOrNull()?.scrollDelta?.y ?: 0f
-                if (abs(dy) > 0.01f) {
-                    val base = if (muted) 0f else volume
-                    val next = (base - dy * 0.05f).coerceIn(0f, 1f)
-                    wheelToken++
-                    onVolumeChange(next)
-                }
-            }
-            .padding(start = 8.dp, end = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .width(if (compact) 118.dp else 146.dp)
+            .height(58.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        SonivaIconBtn(
-            iconPath = if (muted || effVol <= 0.005f) IC_VOLUME_MUTE else IC_VOLUME_UP,
-            size = 34.dp,
-            iconSize = 18.dp,
-            contentColor = if (muted || effVol <= 0.005f) cs.error else if (showPercent) cs.onSurface else cs.onSurfaceVariant,
-            onClick = onToggleMute,
-        )
-
-        Canvas(
+        Row(
             modifier = Modifier
-                .weight(1f)
-                .height(30.dp)
-                .pointerHoverIcon(PointerIcon.Hand)
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onPress = { off ->
-                            dragging = true
-                            onVolumeChange((off.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
-                            tryAwaitRelease()
-                            dragging = false
-                        },
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { off ->
-                            dragging = true
-                            onVolumeChange((off.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
-                        },
-                        onHorizontalDrag = { change, _ ->
-                            change.consume()
-                            onVolumeChange((change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
-                        },
-                        onDragEnd = { dragging = false },
-                        onDragCancel = { dragging = false },
-                    )
-                },
-        ) {
-            val cy = size.height * 0.5f
-            val h = when {
-                isSolid -> if (showPercent) 6.5.dp.toPx() else 5.dp.toPx()
-                isEv -> 2.5.dp.toPx()
-                else -> 5.dp.toPx()
-            }
-            val w = size.width.coerceAtLeast(1f)
-            val fillW = w * animVol.coerceIn(0f, 1f)
-            drawRoundRect(trackCol, Offset(0f, cy - h * 0.5f), Size(w, h), CornerRadius(h, h))
-            if (fillW > 1f) {
-                val barCol = if (isEv) cs.onSurface else activeCol
-                drawRoundRect(barCol, Offset(0f, cy - h * 0.5f), Size(fillW.coerceAtLeast(h), h), CornerRadius(h, h))
-            }
-            when {
-                isEv -> {
-                    val r = if (dragging) 6.5.dp.toPx() else 5.dp.toPx()
-                    val tx = fillW.coerceIn(r, (w - r).coerceAtLeast(r))
-                    drawCircle(Color(Scheme.NOTHING_RED), radius = r, center = Offset(tx, cy))
-                }
-                isSolid -> {
-                    val r = if (dragging) 7.5.dp.toPx() else if (showPercent) 6.5.dp.toPx() else 0f
-                    if (r > 0.5f) {
-                        val tx = fillW.coerceIn(r, (w - r).coerceAtLeast(r))
-                        drawCircle(Color.Black.copy(alpha = 0.25f), radius = r + 1.2f, center = Offset(tx, cy + 1f))
-                        drawCircle(Color.White, radius = r, center = Offset(tx, cy))
+                .fillMaxSize()
+                .shadow(10.dp, pillShape, ambientColor = Color.Black.copy(alpha = 0.24f), spotColor = Color.Black.copy(alpha = 0.28f))
+                .clip(pillShape)
+                .background(dockFill)
+                .border(
+                    width = 1.dp,
+                    color = if (showChip) activeCol.copy(alpha = 0.55f) else dockBorder,
+                    shape = pillShape,
+                )
+                .hoverable(pillInteraction)
+                .onFocusChanged { focused = it.hasFocus }
+                .focusable()
+                .onPointerEvent(PointerEventType.Scroll) { ev ->
+                    val dy = ev.changes.firstOrNull()?.scrollDelta?.y ?: 0f
+                    if (abs(dy) > 0.01f) {
+                        val base = if (muted) 0f else volume
+                        val next = (base - dy * 0.05f).coerceIn(0f, 1f)
+                        revealToken++
+                        onVolumeChange(next)
                     }
                 }
-                else -> {
-                    val thW = if (dragging) 2.6.dp.toPx() else 3.5.dp.toPx()
-                    val thH = if (showPercent) 18.dp.toPx() else 15.dp.toPx()
-                    val tx = fillW.coerceIn(thW * 0.5f, (w - thW * 0.5f).coerceAtLeast(thW * 0.5f))
-                    drawRoundRect(activeCol, Offset(tx - thW * 0.5f, cy - thH * 0.5f), Size(thW, thH), CornerRadius(thW, thW))
+                .padding(start = 8.dp, end = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SonivaIconBtn(
+                iconPath = if (isZeroOrMuted) IC_VOLUME_MUTE else IC_VOLUME_UP,
+                size = 34.dp,
+                iconSize = 18.dp,
+                contentColor = if (isZeroOrMuted) cs.error else if (showChip) cs.onSurface else cs.onSurfaceVariant,
+                onClick = {
+                    revealToken++
+                    onToggleMute()
+                },
+            )
+
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(30.dp)
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onPress = { off ->
+                                dragging = true
+                                onVolumeChange((off.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
+                                tryAwaitRelease()
+                                dragging = false
+                            },
+                        )
+                    }
+                    .pointerInput(Unit) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { off ->
+                                dragging = true
+                                onVolumeChange((off.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
+                            },
+                            onHorizontalDrag = { change, _ ->
+                                change.consume()
+                                onVolumeChange((change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
+                            },
+                            onDragEnd = { dragging = false },
+                            onDragCancel = { dragging = false },
+                        )
+                    },
+            ) {
+                val cy = size.height * 0.5f
+                val h = when {
+                    isSolid -> if (showChip) 6.5.dp.toPx() else 5.dp.toPx()
+                    isEv -> 2.5.dp.toPx()
+                    else -> 5.dp.toPx()
+                }
+                val w = size.width.coerceAtLeast(1f)
+                val fillW = w * animVol.coerceIn(0f, 1f)
+                drawRoundRect(trackCol, Offset(0f, cy - h * 0.5f), Size(w, h), CornerRadius(h, h))
+                if (fillW > 1f) {
+                    val barCol = if (isEv) cs.onSurface else activeCol
+                    drawRoundRect(barCol, Offset(0f, cy - h * 0.5f), Size(fillW.coerceAtLeast(h), h), CornerRadius(h, h))
+                }
+                when {
+                    isEv -> {
+                        val r = if (dragging) 6.5.dp.toPx() else 5.dp.toPx()
+                        val tx = fillW.coerceIn(r, (w - r).coerceAtLeast(r))
+                        drawCircle(Color(Scheme.NOTHING_RED), radius = r, center = Offset(tx, cy))
+                    }
+                    isSolid -> {
+                        val r = if (dragging) 7.5.dp.toPx() else if (showChip) 6.5.dp.toPx() else 0f
+                        if (r > 0.5f) {
+                            val tx = fillW.coerceIn(r, (w - r).coerceAtLeast(r))
+                            drawCircle(Color.Black.copy(alpha = 0.25f), radius = r + 1.2f, center = Offset(tx, cy + 1f))
+                            drawCircle(Color.White, radius = r, center = Offset(tx, cy))
+                        }
+                    }
+                    else -> {
+                        val thW = if (dragging) 2.6.dp.toPx() else 3.5.dp.toPx()
+                        val thH = if (showChip) 18.dp.toPx() else 15.dp.toPx()
+                        val tx = fillW.coerceIn(thW * 0.5f, (w - thW * 0.5f).coerceAtLeast(thW * 0.5f))
+                        drawRoundRect(activeCol, Offset(tx - thW * 0.5f, cy - thH * 0.5f), Size(thW, thH), CornerRadius(thW, thW))
+                    }
                 }
             }
         }
 
-        if (pctWidth > 0.5.dp) {
-            val pctInt = (effVol * 100f).roundToInt().coerceIn(0, 100)
-            Box(
+        // Floating Stadium Chip ABOVE Volume Bar with Mechanical Odometer Counter!
+        if (chipAlpha > 0.01f) {
+            val floatShape = RoundedCornerShape(if (isGr) 11.dp else 99.dp)
+            var rollDim by remember { mutableStateOf(0f) }
+            val rollScale = DesktopOdometerMath.chipRollScale(rollDim)
+            Row(
                 modifier = Modifier
-                    .width(pctWidth)
-                    .graphicsLayer { alpha = pctAlpha },
-                contentAlignment = Alignment.CenterEnd,
+                    .align(Alignment.TopCenter)
+                    .offset(y = chipSlideY)
+                    .graphicsLayer {
+                        alpha = chipAlpha
+                        scaleX = chipScale * rollScale
+                        scaleY = chipScale * rollScale
+                    }
+                    .height(31.dp)
+                    .shadow(8.dp, floatShape, ambientColor = Color.Black.copy(alpha = 0.28f))
+                    .clip(floatShape)
+                    .background(cs.surfaceContainerHighest)
+                    .border(
+                        width = 1.dp,
+                        color = if (isZeroOrMuted) cs.error.copy(alpha = 0.55f) else activeCol.copy(alpha = 0.55f),
+                        shape = floatShape,
+                    )
+                    .padding(horizontal = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Text(
-                    text = "$pctInt%",
-                    fontSize = 11.5.sp,
-                    fontFamily = SonivaFonts.mono,
+                SonivaIcon(
+                    pathData = if (isZeroOrMuted) IC_VOLUME_MUTE else IC_VOLUME_UP,
+                    modifier = Modifier.size(13.5.dp),
+                    tint = if (isZeroOrMuted) cs.error else activeCol,
+                )
+                DesktopOdometerText(
+                    targetValue = pctFloat.roundToInt().toFloat(),
+                    suffix = "%",
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (muted || pctInt == 0) cs.error else activeCol,
-                    maxLines = 1,
+                    color = if (isZeroOrMuted) cs.error else cs.onSurface,
+                    onRollProgress = { rollDim = it },
                 )
             }
         }
@@ -1943,10 +2039,274 @@ fun SonivaWavySeekBar(
     }
 }
 
-/** Mobile rolling BPM chip with press bounce & bounds reporting for ChipMorphPopup container transform. */
+/**
+ * Pure-Kotlin cylindrical drum odometer math ported from Mobile `BpmCounterMath` (`PlayerView.kt:274-628`):
+ *  - Every digit column rotates independently on a 3D vertical drum (`drumScaleY = 1 - 0.22 * u^2`, `sin(u * PI/2)`).
+ *  - Propagates carries across `9 -> 0` boundaries (`59 -> 60`, `99 -> 100`, `159 -> 160`) with C0 continuity in both
+ *    upward and downward rolling directions, plus smooth `.1` decimal column reveal for BPM popup inspection!
+ */
+object DesktopOdometerMath {
+    data class ColumnSample(
+        val lowerChar: Char,
+        val upperChar: Char,
+        val fraction: Float,
+        val widthFrac: Float = 1f,
+        val alpha: Float = 1f,
+    )
+
+    fun smoothstep(t: Float): Float {
+        val x = t.coerceIn(0f, 1f)
+        return x * x * (3f - 2f * x)
+    }
+
+    fun drumScaleY(u: Float): Float = (1f - 0.22f * u * u).coerceIn(0.45f, 1f)
+
+    fun drumOffsetY(u: Float, radiusPx: Float): Float =
+        (sin(u.coerceIn(-1f, 1f) * (PI * 0.5)).toFloat()) * radiusPx
+
+    fun drumGlyphAlpha(u: Float): Float = (1f - smoothstep(abs(u).coerceIn(0f, 1f))).coerceIn(0f, 1f)
+
+    fun chipRollScale(rollDimP: Float): Float = 1f - 0.065f * rollDimP.coerceIn(0f, 1f)
+
+    /**
+     * Samples continuous cylindrical drum columns for [displayValue].
+     * When [tenthsReveal] > 0, smoothly reveals a `.d` tenths column (`0f` = integer only, `1f` = full `.d`).
+     */
+    fun sampleColumns(displayValue: Float, tenthsReveal: Float = 0f): List<ColumnSample> {
+        val safeVal = displayValue.coerceAtLeast(0f)
+        val decP = smoothstep(tenthsReveal.coerceIn(0f, 1f))
+
+        if (decP <= 0.002f) {
+            return sampleIntegerUnits(safeVal, minDigits = 1)
+        }
+
+        // Full tenths mode or morphing between integer chip & tenths popup
+        val scaledTenths = safeVal * 10f
+        val baseTenths = floor(scaledTenths.toDouble()).toLong().coerceAtLeast(0L)
+        val remTenths = (scaledTenths - baseTenths.toFloat()).coerceIn(0f, 0.9999f)
+
+        // Integer part rolls ONLY when tenths digit crosses 9 -> 0 (carry into ones place!)
+        val intCols = sampleIntegerFromScaled(baseTenths = baseTenths, rem = remTenths)
+        val tLow = ('0'.code + (baseTenths % 10L).toInt()).toChar()
+        val tHigh = ('0'.code + ((baseTenths + 1L) % 10L).toInt()).toChar()
+
+        val out = ArrayList<ColumnSample>(intCols.size + 2)
+        out.addAll(intCols)
+        out.add(ColumnSample('.', '.', fraction = 0f, widthFrac = decP, alpha = decP))
+        out.add(ColumnSample(tLow, tHigh, fraction = remTenths, widthFrac = decP, alpha = decP))
+        return out
+    }
+
+    private fun sampleIntegerUnits(v: Float, minDigits: Int): List<ColumnSample> {
+        val base = floor(v.toDouble()).toLong().coerceAtLeast(0L)
+        val rem = (v - base.toFloat()).coerceIn(0f, 0.9999f)
+        val upper = base + 1L
+        val maxDigits = maxOf(minDigits, upper.toString().length)
+        val pow10 = LongArray(maxDigits + 1).also { arr ->
+            arr[0] = 1L
+            for (i in 1..maxDigits) arr[i] = arr[i - 1] * 10L
+        }
+
+        val cols = ArrayList<ColumnSample>(maxDigits)
+        for (k in (maxDigits - 1) downTo 0) {
+            val div = pow10[k]
+            val lowVal = base / div
+            val highVal = upper / div
+            if (lowVal == 0L && highVal == 0L && k >= minDigits) continue
+            if (lowVal == 0L && highVal > 0L && k >= minDigits) {
+                // Leading digit emerging (e.g. 99 -> 100) or collapsing (100 -> 99)
+                if (rem <= 0.001f) continue
+                val s = smoothstep(rem)
+                val upCh = ('0'.code + (highVal % 10L).toInt()).toChar()
+                cols.add(ColumnSample(' ', upCh, fraction = rem, widthFrac = s, alpha = s))
+            } else {
+                val lowCh = ('0'.code + (lowVal % 10L).toInt()).toChar()
+                val highCh = ('0'.code + (highVal % 10L).toInt()).toChar()
+                val frac = if (lowVal != highVal) rem else 0f
+                cols.add(ColumnSample(lowCh, highCh, fraction = frac, widthFrac = 1f, alpha = 1f))
+            }
+        }
+        if (cols.isEmpty()) cols.add(ColumnSample('0', '0', 0f))
+        return cols
+    }
+
+    private fun sampleIntegerFromScaled(baseTenths: Long, rem: Float): List<ColumnSample> {
+        val baseInt = baseTenths / 10L
+        val upperInt = (baseTenths + 1L) / 10L
+        if (baseInt == upperInt) {
+            val str = baseInt.toString()
+            return str.map { ch -> ColumnSample(ch, ch, fraction = 0f) }
+        }
+        // Carry propagated from tenths 9 -> 0 into integer digits!
+        return sampleIntegerUnits(baseInt.toFloat() + rem, minDigits = 1)
+    }
+}
+
+/**
+ * Mechanical Cylindrical Drum Odometer Counter used by both BPM (`RollingBpmPill`, BPM Popup Hero)
+ * and the Floating Volume Percentage Chip above the dock volume bar!
+ */
+@Composable
+fun DesktopOdometerText(
+    targetValue: Float,
+    tenthsReveal: Float = 0f,
+    suffix: String = "",
+    fontSize: TextUnit = 12.sp,
+    fontWeight: FontWeight = FontWeight.SemiBold,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+    suffixColor: Color = color,
+    onRollProgress: ((Float) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val animVal = remember { Animatable(targetValue) }
+
+    LaunchedEffect(targetValue) {
+        val delta = abs(targetValue - animVal.value)
+        when {
+            delta < 0.001f -> animVal.snapTo(targetValue)
+            delta > 45f -> {
+                // Cap huge jumps (e.g. initial load 0 -> 158) to last 14 units so roll stays crisp & readable
+                val lead = if (targetValue > animVal.value) targetValue - 12f else targetValue + 12f
+                animVal.snapTo(lead)
+                animVal.animateTo(targetValue, spring(dampingRatio = 0.96f, stiffness = 150f))
+            }
+            delta <= 2.2f -> animVal.animateTo(targetValue, spring(dampingRatio = 1f, stiffness = 320f))
+            else -> animVal.animateTo(targetValue, spring(dampingRatio = 0.95f, stiffness = 165f))
+        }
+    }
+
+    val isRolling = abs(targetValue - animVal.value) > 0.045f
+    val rollDimP by animateFloatAsState(
+        targetValue = if (isRolling) 1f else 0f,
+        animationSpec = if (isRolling) tween(90) else tween(220),
+        label = "odoDimP",
+    )
+    LaunchedEffect(rollDimP) { onRollProgress?.invoke(rollDimP) }
+
+    val baseStyle = remember(fontSize, fontWeight) {
+        TextStyle(
+            fontFamily = SonivaFonts.mono,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+        )
+    }
+    val digitMeasure = remember(baseStyle) { measurer.measure("8", style = baseStyle, maxLines = 1, softWrap = false) }
+    val dotMeasure = remember(baseStyle) { measurer.measure(".", style = baseStyle, maxLines = 1, softWrap = false) }
+    val suffixMeasure = remember(suffix, baseStyle) {
+        if (suffix.isEmpty()) null else measurer.measure(suffix, style = baseStyle, maxLines = 1, softWrap = false)
+    }
+    val glyphCache = remember(baseStyle) {
+        HashMap<Char, androidx.compose.ui.text.TextLayoutResult>(14).apply {
+            for (c in '0'..'9') put(c, measurer.measure(c.toString(), style = baseStyle, maxLines = 1, softWrap = false))
+            put('.', dotMeasure)
+        }
+    }
+
+    val digitW = digitMeasure.size.width.toFloat().coerceAtLeast(4f)
+    val dotW = dotMeasure.size.width.toFloat().coerceAtLeast(2f)
+    val glyphH = digitMeasure.size.height.toFloat().coerceAtLeast(8f)
+    val suffixW = suffixMeasure?.size?.width?.toFloat() ?: 0f
+
+    val cols = DesktopOdometerMath.sampleColumns(animVal.value, tenthsReveal)
+    val colsWidthPx = cols.sumOf { col ->
+        val w = if (col.lowerChar == '.' && col.upperChar == '.') dotW else digitW
+        (w * col.widthFrac).toDouble()
+    }.toFloat()
+    val totalWidthDp = with(density) { (colsWidthPx + suffixW + 1f).toDp() }
+    val boxHeightDp = with(density) { (glyphH * 1.24f).toDp() }
+    val textDimFactor = 1f - 0.16f * rollDimP
+
+    Canvas(
+        modifier = modifier
+            .size(width = totalWidthDp, height = boxHeightDp)
+            .graphicsLayer { clip = true },
+    ) {
+        val cy = size.height * 0.5f
+        val drumRadius = glyphH * 0.72f
+        var cursorX = 0f
+
+        for (col in cols) {
+            val slotBaseW = if (col.lowerChar == '.' && col.upperChar == '.') dotW else digitW
+            val slotW = slotBaseW * col.widthFrac
+            if (slotW <= 0.25f || col.alpha <= 0.004f) {
+                cursorX += slotW
+                continue
+            }
+            val f = col.fraction.coerceIn(0f, 1f)
+            if (f <= 0.001f || col.lowerChar == col.upperChar) {
+                val lay = glyphCache[col.lowerChar]
+                if (lay != null) {
+                    val gx = cursorX + (slotW - lay.size.width) * 0.5f
+                    val gy = cy - lay.size.height * 0.5f
+                    drawText(
+                        textLayoutResult = lay,
+                        color = color.copy(alpha = (color.alpha * col.alpha * textDimFactor).coerceIn(0f, 1f)),
+                        topLeft = Offset(gx, gy),
+                    )
+                }
+            } else {
+                // Lower digit rotating UP out of view (u in [-1, 0])
+                if (col.lowerChar != ' ') {
+                    val uLow = -f
+                    val aLow = DesktopOdometerMath.drumGlyphAlpha(uLow) * col.alpha * textDimFactor
+                    val layLow = glyphCache[col.lowerChar]
+                    if (layLow != null && aLow > 0.005f) {
+                        val sy = DesktopOdometerMath.drumScaleY(uLow)
+                        val dy = DesktopOdometerMath.drumOffsetY(uLow, drumRadius)
+                        val gx = cursorX + (slotW - layLow.size.width) * 0.5f
+                        val gy = cy + dy - (layLow.size.height * sy) * 0.5f
+                        drawContext.canvas.save()
+                        drawContext.canvas.translate(gx, gy)
+                        drawContext.canvas.scale(1f, sy)
+                        drawText(
+                            textLayoutResult = layLow,
+                            color = color.copy(alpha = (color.alpha * aLow).coerceIn(0f, 1f)),
+                            topLeft = Offset.Zero,
+                        )
+                        drawContext.canvas.restore()
+                    }
+                }
+                // Upper digit rotating UP from bottom into center (u in [0, 1])
+                if (col.upperChar != ' ') {
+                    val uUp = 1f - f
+                    val aUp = DesktopOdometerMath.drumGlyphAlpha(uUp) * col.alpha * textDimFactor
+                    val layUp = glyphCache[col.upperChar]
+                    if (layUp != null && aUp > 0.005f) {
+                        val sy = DesktopOdometerMath.drumScaleY(uUp)
+                        val dy = DesktopOdometerMath.drumOffsetY(uUp, drumRadius)
+                        val gx = cursorX + (slotW - layUp.size.width) * 0.5f
+                        val gy = cy + dy - (layUp.size.height * sy) * 0.5f
+                        drawContext.canvas.save()
+                        drawContext.canvas.translate(gx, gy)
+                        drawContext.canvas.scale(1f, sy)
+                        drawText(
+                            textLayoutResult = layUp,
+                            color = color.copy(alpha = (color.alpha * aUp).coerceIn(0f, 1f)),
+                            topLeft = Offset.Zero,
+                        )
+                        drawContext.canvas.restore()
+                    }
+                }
+            }
+            cursorX += slotW
+        }
+
+        if (suffixMeasure != null) {
+            drawText(
+                textLayoutResult = suffixMeasure,
+                color = suffixColor,
+                topLeft = Offset(cursorX, cy - suffixMeasure.size.height * 0.5f),
+            )
+        }
+    }
+}
+
+/** Mobile rolling BPM chip with cylindrical drum odometer, subtle roll scale, & bounds reporting for ChipMorphPopup! */
 @Composable
 fun RollingBpmPill(
-    bpmInt: Int,
+    bpmValue: Float,
     isLocalEstimate: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
@@ -1957,11 +2317,13 @@ fun RollingBpmPill(
     val amber = Color(0xFFFFC145)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.94f else 1f, M3.spatialFast(), label = "bpmChSc")
+    var rollDimP by remember { mutableStateOf(0f) }
+    val pressScale by animateFloatAsState(if (pressed) 0.94f else 1f, M3.spatialFast(), label = "bpmChSc")
+    val effScale = pressScale * DesktopOdometerMath.chipRollScale(rollDimP)
 
     Row(
         modifier = modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .graphicsLayer { scaleX = effScale; scaleY = effScale }
             .height(28.dp)
             .clip(CircleShape)
             .background(if (isEv) cs.surfaceContainer else cs.onSurface.copy(alpha = 0.11f))
@@ -1987,19 +2349,124 @@ fun RollingBpmPill(
                 else -> cs.primary
             },
         )
-        AnimatedContent(
-            targetState = bpmInt,
-            transitionSpec = {
-                val up = targetState >= initialState
-                (slideInVertically(tween(240)) { if (up) it / 2 else -it / 2 } + fadeIn(tween(220)))
-                    .togetherWith(slideOutVertically(tween(200)) { if (up) -it / 2 else it / 2 } + fadeOut(tween(180)))
-            },
-            label = "bpmRoll",
-        ) { v ->
-            Text(
-                text = "$v BPM",
-                style = MaterialTheme.typography.labelMedium.copy(fontFamily = SonivaFonts.mono, fontWeight = FontWeight.SemiBold),
-                color = if (isLocalEstimate) amber else cs.onSurface,
+        DesktopOdometerText(
+            targetValue = bpmValue.roundToInt().toFloat(),
+            suffix = " BPM",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (isLocalEstimate) amber else cs.onSurface,
+            suffixColor = if (isLocalEstimate) amber else cs.onSurface.copy(alpha = 0.88f),
+            onRollProgress = { rollDimP = it },
+        )
+    }
+}
+
+/** Backwards-compatible int overload for callers passing rounded BPM. */
+@Composable
+fun RollingBpmPill(
+    bpmInt: Int,
+    isLocalEstimate: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+) = RollingBpmPill(bpmValue = bpmInt.toFloat(), isLocalEstimate = isLocalEstimate, modifier = modifier, onClick = onClick)
+
+/**
+ * Mobile FORM Version Channel Chip (`Widgets2.kt:379-442` port):
+ * Renders `"BETA 1"`, `"ALPHA 2"`, `"RC 1"`, `"DEV 1"` across Material / Solid / Graphite / Everything!
+ */
+@Composable
+fun SonivaVersionChannelChip(
+    label: String,
+    channel: String,
+    emphasized: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val tw = LocalAppThemeWeights.current
+    val isEv = tw.everything > 0.5f
+    val isGr = tw.graphite > 0.5f
+    val ch = channel.lowercase()
+
+    val (bg, fg, borderCol) = when {
+        isEv -> if (emphasized || ch == "dev" || ch == "alpha") {
+            Triple(Color(Scheme.NOTHING_RED), Color.White, Color.Transparent)
+        } else {
+            Triple(cs.surfaceContainerHighest, cs.onSurface, cs.outline)
+        }
+        emphasized -> Triple(cs.primary, cs.onPrimary, Color.Transparent)
+        ch == "rc" -> Triple(
+            cs.secondaryContainer,
+            cs.onSecondaryContainer,
+            if (isGr) cs.outlineVariant else Color.Transparent,
+        )
+        ch == "alpha" || ch == "dev" -> Triple(
+            cs.tertiaryContainer,
+            cs.onTertiaryContainer,
+            if (isGr) cs.tertiary.copy(alpha = 0.35f) else Color.Transparent,
+        )
+        else -> Triple(
+            if (isGr) lerp(cs.surfaceContainerHighest, cs.primary, 0.24f) else cs.primaryContainer,
+            if (isGr) cs.primary else cs.onPrimaryContainer,
+            if (isGr) cs.primary.copy(alpha = 0.38f) else Color.Transparent,
+        )
+    }
+    val shape = RoundedCornerShape(if (isGr) 6.dp else 99.dp)
+
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .then(if (borderCol != Color.Transparent) Modifier.border(1.dp, borderCol, shape) else Modifier)
+            .padding(horizontal = 7.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            lineHeight = 13.sp,
+            fontFamily = SonivaFonts.mono,
+            fontWeight = FontWeight.Bold,
+            color = fg,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * Mobile `VersionBadgeRow` (`Widgets2.kt:445-485` port):
+ * Splits `"FORM 00.01.000-beta.1"` into clean base `"FORM 00.01.000"` + styled `"BETA 1"` channel chip!
+ */
+@Composable
+fun SonivaVersionBadgeRow(
+    version: String,
+    compact: Boolean = false,
+    addVPrefix: Boolean = true,
+    emphasizedChip: Boolean = false,
+    fontSize: TextUnit = 12.5.sp,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+    modifier: Modifier = Modifier,
+) {
+    val split = remember(version, compact, addVPrefix) {
+        GitHubUpdater.splitDisplay(version, compact = compact, addVPrefix = addVPrefix)
+    }
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = split.base,
+            fontSize = fontSize,
+            fontFamily = SonivaFonts.mono,
+            fontWeight = FontWeight.SemiBold,
+            color = color,
+            maxLines = 1,
+        )
+        if (!split.chip.isNullOrBlank()) {
+            SonivaVersionChannelChip(
+                label = split.chip!!,
+                channel = split.channel,
+                emphasized = emphasizedChip,
             )
         }
     }

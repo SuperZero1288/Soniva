@@ -1,8 +1,10 @@
 package app.soniva.desktop
 
+import app.soniva.AppTheme
 import app.soniva.DiscordPlaybackSnapshot
 import app.soniva.PlatformBridge
 import app.soniva.PrefStore
+import app.soniva.Prefs
 import app.soniva.SonivaRuntime
 import app.soniva.model.SetlistStore
 import app.soniva.model.Song
@@ -206,27 +208,67 @@ object DesktopTicker {
 
 object DesktopBootstrap {
     @Volatile private var initialized = false
+    @Volatile private var servicesReady = false
+    private val servicesLatch = java.util.concurrent.CountDownLatch(1)
     private var prefStore: FilePrefStore? = null
+
+    /** Applies PC-specific dark monochrome Graphite + purple accent defaults on a fresh desktop profile. */
+    fun ensureDesktopThemeDefaults(store: PrefStore) {
+        if (!store.contains("app_theme")) {
+            store.putInt("app_theme", AppTheme.GRAPHITE)
+        }
+        if (!store.contains("theme_mode")) {
+            store.putInt("theme_mode", 2) // Dark
+        }
+        if (!store.contains("seed")) {
+            store.putInt("seed", 0xFF6750A4.toInt()) // Soniva signature purple accent
+        }
+        if (!store.contains("dyn_player")) {
+            // Keep default dark monochrome Graphite + purple palette stable unless user enables dynamic artwork colors
+            store.putBoolean("dyn_player", false)
+        }
+    }
 
     @Synchronized
     fun init(
         filesDir: File = DesktopPaths.filesDir(),
         cacheDir: File = DesktopPaths.cacheDir(),
         headless: Boolean = false,
+        asyncServices: Boolean = false,
         onMonochromeChanged: ((Boolean) -> Unit)? = null,
     ) {
-        if (initialized) return
+        if (initialized) {
+            if (!asyncServices) awaitServicesReady()
+            return
+        }
         val store = FilePrefStore(File(filesDir, "prefs.json"))
+        ensureDesktopThemeDefaults(store)
         prefStore = store
         SonivaRuntime.init(DesktopPlatformBridge(filesDir, cacheDir, headless), store)
         DesktopTicker.install(headless)
         Player.installHost(DesktopPlayerHost(DesktopMasterMixer.shared, onMonochromeChanged))
-        CustomEqStore.initAndSyncActive()
-        Http.init(cacheDir)
-        LocalLyricsStore.initDir(File(filesDir, "local_lrc"))
-        BpmProvider.init(filesDir)
-        WaveformProvider.init(filesDir)
-        SetlistStore.init(filesDir)
+
+        val initServices = Runnable {
+            try {
+                CustomEqStore.initAndSyncActive()
+                LocalLyricsStore.initDir(File(filesDir, "local_lrc"))
+                BpmProvider.init(filesDir)
+                WaveformProvider.init(filesDir)
+                SetlistStore.init(filesDir)
+                Http.init(cacheDir)
+                if (!headless) DesktopWinWmControl.warmUpAsync()
+            } finally {
+                servicesReady = true
+                servicesLatch.countDown()
+            }
+        }
+
+        if (asyncServices && !headless) {
+            SonivaRuntime.io.execute(initServices)
+        } else {
+            initServices.run()
+        }
+
         Runtime.getRuntime().addShutdownHook(Thread {
             try { Player.stop() } catch (_: Throwable) { }
             try { DesktopDiscordIpc.disconnect() } catch (_: Throwable) { }
@@ -236,18 +278,29 @@ object DesktopBootstrap {
         initialized = true
     }
 
+    fun awaitServicesReady(timeoutMs: Long = 5000L) {
+        if (servicesReady) return
+        try { servicesLatch.await(timeoutMs, TimeUnit.MILLISECONDS) } catch (_: Throwable) { }
+    }
+
     fun flushPrefs() { prefStore?.flushSync() }
 }
 
 /**
- * Windows native HWND style switcher allowing users to toggle whether tiling Window Managers
- * (GlazeWM / Komorebi / FancyZones) manage Soniva's window or leave it floating freely.
+ * Windows native HWND style & DWM corner switcher:
+ *  - Preserves Windows Taskbar & Alt+Tab icon at all times (`WS_EX_APPWINDOW` without `WS_EX_TOOLWINDOW`).
+ *  - Toggles tiling-WM management (`WS_THICKFRAME`) and applies Win11 hardware DWM rounded corners (`DWMWCP_ROUND`).
  */
 object DesktopWinWmControl {
     @Volatile private var extracted: String? = null
 
     val isWindows: Boolean
         get() = System.getProperty("os.name", "").lowercase().contains("win")
+
+    fun warmUpAsync() {
+        if (!isWindows || extracted != null) return
+        SonivaRuntime.io.execute { helperPath() }
+    }
 
     private fun helperPath(): String? {
         if (!isWindows) return null
@@ -263,18 +316,28 @@ object DesktopWinWmControl {
         } catch (_: Throwable) { null }
     }
 
-    fun apply(hwnd: Long, wmManaged: Boolean, logicalW: Int = 1240, logicalH: Int = 780) {
+    fun applyAsync(
+        hwnd: Long,
+        wmManaged: Boolean,
+        logicalW: Int = 1360,
+        logicalH: Int = 840,
+        maximized: Boolean = false,
+        recenter: Boolean = false,
+    ) {
         if (!isWindows || hwnd == 0L) return
-        val exe = helperPath() ?: return
-        try {
-            val p = ProcessBuilder(
-                exe,
-                hwnd.toString(),
-                if (wmManaged) "1" else "0",
-                logicalW.toString(),
-                logicalH.toString(),
-            ).start()
-            p.waitFor(1500, TimeUnit.MILLISECONDS)
-        } catch (_: Throwable) { }
+        SonivaRuntime.io.execute {
+            val exe = helperPath() ?: return@execute
+            try {
+                ProcessBuilder(
+                    exe,
+                    hwnd.toString(),
+                    if (wmManaged) "1" else "0",
+                    logicalW.toString(),
+                    logicalH.toString(),
+                    if (maximized) "1" else "0",
+                    if (recenter) "1" else "0",
+                ).start().waitFor(1200, TimeUnit.MILLISECONDS)
+            } catch (_: Throwable) { }
+        }
     }
 }

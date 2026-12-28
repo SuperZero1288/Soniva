@@ -109,13 +109,47 @@ val packageAppImage = tasks.register<Exec>("packageAppImage") {
         "--main-jar", mainJarName,
         "--main-class", "app.soniva.desktop.MainKt",
         "--dest", outDir.absolutePath,
+        "--java-options", "-Xms96m",
         "--java-options", "-Xmx512m",
+        "--java-options", "-XX:+UseG1GC",
+        "--java-options", "-Xshare:auto",
+        "--java-options", "-XX:SharedArchiveFile=\$APPDIR/soniva.jsa",
+        "--java-options", "-Dsun.java2d.d3d=false",
+        "--java-options", "-Dsun.java2d.opengl=false",
         "--java-options", "-Dskiko.vsync.enabled=true",
     )
     if (isWin && winIco.isFile) {
         cmd += listOf("--icon", winIco.absolutePath)
     }
     commandLine(cmd)
+    doLast {
+        // Generate base CDS (classes.jsa) + dynamic AppCDS (soniva.jsa) using the packaged native launcher itself
+        // so the archived classpath matches Soniva.cfg 100% jar-for-jar!
+        val launcher = File(outDir, if (isWin) "Soniva/Soniva.exe" else "Soniva/bin/Soniva")
+        val cfgFile = File(outDir, "Soniva/app/Soniva.cfg")
+        val jsaFile = File(outDir, "Soniva/app/soniva.jsa")
+        val baseJsa = File(outDir, if (isWin) "Soniva/runtime/bin/server/classes.jsa" else "Soniva/runtime/lib/server/classes.jsa")
+        if (launcher.isFile && cfgFile.isFile) {
+            val origCfg = cfgFile.readText(Charsets.UTF_8)
+            try {
+                if (!baseJsa.isFile) {
+                    baseJsa.parentFile?.mkdirs()
+                    val dumpBaseCfg = origCfg
+                        .replace("java-options=-Xshare:auto", "java-options=-Xshare:dump")
+                        .replace("java-options=-XX:SharedArchiveFile=\$APPDIR/soniva.jsa", "java-options=-XX:SharedArchiveFile=${baseJsa.absolutePath}")
+                    cfgFile.writeText(dumpBaseCfg, Charsets.UTF_8)
+                    ProcessBuilder(launcher.absolutePath, "--dump-cds").redirectErrorStream(true).start().waitFor()
+                }
+                val dumpAppCfg = origCfg
+                    .replace("java-options=-XX:SharedArchiveFile=\$APPDIR/soniva.jsa", "java-options=-XX:ArchiveClassesAtExit=${jsaFile.absolutePath}")
+                cfgFile.writeText(dumpAppCfg, Charsets.UTF_8)
+                ProcessBuilder(launcher.absolutePath, "--dump-cds").redirectErrorStream(true).start().waitFor()
+            } catch (_: Throwable) {
+            } finally {
+                cfgFile.writeText(origCfg, Charsets.UTF_8)
+            }
+        }
+    }
 }
 
 // Custom GPU-accelerated WPF Windows single-EXE installer (fixed size, WM-immune, custom chrome, update/downgrade/uninstall)

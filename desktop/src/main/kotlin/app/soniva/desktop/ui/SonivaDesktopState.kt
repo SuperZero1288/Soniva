@@ -73,10 +73,16 @@ class SonivaSnackController {
     }
 }
 
-/** Measured screen-space bounds of the bottom dock & hero logo for shared-element morphs and SUPERNOVA. */
+/** Measured window-space bounds of the 7 shared `再生バー` parts, bottom dock, and hero logo for seamless morphs. */
 class DesktopStageGeometry {
     var playBarRect by mutableStateOf(Rect.Zero)
     var playBarArtRect by mutableStateOf(Rect.Zero)
+    var playBarTitleRect by mutableStateOf(Rect.Zero)
+    var playBarArtistRect by mutableStateOf(Rect.Zero)
+    var playBarProgressRect by mutableStateOf(Rect.Zero)
+    var playBarPrevRect by mutableStateOf(Rect.Zero)
+    var playBarPlayRect by mutableStateOf(Rect.Zero)
+    var playBarNextRect by mutableStateOf(Rect.Zero)
     var tabBarRect by mutableStateOf(Rect.Zero)
     var aboutLogoRect by mutableStateOf(Rect.Zero)
 }

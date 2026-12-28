@@ -10,6 +10,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -162,9 +164,11 @@ fun DesktopSettingsScreen(
     playerUi: SonivaPlayerUiState,
     stageGeo: DesktopStageGeometry,
     snack: SonivaSnackController,
+    updater: DesktopUpdateController,
     requestedCategory: DesktopSettingsCat? = null,
     onConsumeRequestedCategory: () -> Unit = {},
     onSyncedChanged: () -> Unit,
+    onReopenSetupWizard: () -> Unit = {},
     onStartSupernova: () -> Unit = {},
     onReleaseSupernovaHold: () -> Unit = {},
 ) {
@@ -196,13 +200,15 @@ fun DesktopSettingsScreen(
 
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedContent(
-            targetState = currentCat,
+            targetState = currentCat to catStack.size,
             transitionSpec = {
-                (fadeIn(M3.effectsDefault()) + scaleIn(M3.spatialFast(), initialScale = 0.975f))
-                    .togetherWith(fadeOut(tween(140)))
+                val pushing = targetState.second >= initialState.second
+                val dir = if (pushing) 1 else -1
+                (slideInHorizontally(M3.spatialDefault()) { dir * (it / 14) } + fadeIn(tween(180)))
+                    .togetherWith(slideOutHorizontally(M3.spatialFast()) { -dir * (it / 20) } + fadeOut(tween(120)))
             },
             label = "settingsNav",
-        ) { cat ->
+        ) { (cat, _) ->
             when (cat) {
                 null -> SettingsHubPage(
                     playerUi = playerUi,
@@ -242,6 +248,8 @@ fun DesktopSettingsScreen(
                         DesktopSettingsCat.OTHER -> AboutSonivaPage(
                             stageGeo = stageGeo,
                             snack = snack,
+                            updater = updater,
+                            onReopenSetupWizard = onReopenSetupWizard,
                             onStartSupernova = onStartSupernova,
                             onReleaseSupernovaHold = onReleaseSupernovaHold,
                         )
@@ -1471,6 +1479,7 @@ private fun AppearanceControlsColumn(
 ) {
     val cs = MaterialTheme.colorScheme
     var appThemePicker by remember { mutableStateOf(AppTheme.pickerIndex(Prefs.appTheme)) }
+    var uiScaleIdx by remember { mutableStateOf(DesktopMaterialThemeState.uiScaleIndex) }
     var showTabText by remember { mutableStateOf(DesktopMaterialThemeState.showTabLabels) }
     var wmManaged by remember { mutableStateOf(DesktopMaterialThemeState.wmManaged) }
     var artTheme by remember { mutableStateOf(Prefs.playerArtTheme) }
@@ -1498,9 +1507,9 @@ private fun AppearanceControlsColumn(
     var seedCol by remember { mutableStateOf(Prefs.seedColor) }
     var blurOn by remember { mutableStateOf(Prefs.blur) }
 
-    fun applyAppearance(focus: PreviewFocus) {
+    fun applyAppearance(focus: PreviewFocus, pulse: Boolean = false) {
         DesktopBootstrap.flushPrefs()
-        DesktopMaterialThemeState.syncFromPrefs()
+        DesktopMaterialThemeState.syncFromPrefs(triggerThemePulse = pulse)
         onFocus(focus)
     }
 
@@ -1522,7 +1531,17 @@ private fun AppearanceControlsColumn(
             ) { idx ->
                 appThemePicker = idx
                 Prefs.appTheme = AppTheme.fromPickerIndex(idx)
-                applyAppearance(PreviewFocus.FULL)
+                applyAppearance(PreviewFocus.FULL, pulse = true)
+            }
+            SettingsSegmentBlock(
+                caption = "UIスケール（FHDモニター最適化）",
+                options = listOf("コンパクト (100%)", "標準 (116%)", "大きめ (128%)"),
+                selectedIndex = uiScaleIdx,
+            ) { idx ->
+                uiScaleIdx = idx
+                DesktopMaterialThemeState.setUiScaleIndexPref(idx)
+                DesktopBootstrap.flushPrefs()
+                onFocus(PreviewFocus.FULL)
             }
             SettingsSwitchRow(
                 icon = Ic.HOME,
@@ -1670,7 +1689,7 @@ private fun AppearanceControlsColumn(
             ) { idx ->
                 themeModeUi = idx
                 Prefs.themeMode = when (idx) { 0 -> 1; 1 -> 2; else -> 0 }
-                applyAppearance(PreviewFocus.FULL)
+                applyAppearance(PreviewFocus.FULL, pulse = true)
             }
 
             if (AppTheme.isEverything(Prefs.appTheme)) {
@@ -1714,7 +1733,7 @@ private fun AppearanceControlsColumn(
                                         .then(if (sel) Modifier.border(2.5.dp, cs.onSurface, RoundedCornerShape(swCorner.dp)) else Modifier)
                                         .pointerHoverIcon(PointerIcon.Hand)
                                         .clickable {
-                                            seedCol = argb; Prefs.seedColor = argb; applyAppearance(PreviewFocus.FULL)
+                                            seedCol = argb; Prefs.seedColor = argb; applyAppearance(PreviewFocus.FULL, pulse = true)
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -2839,12 +2858,15 @@ private fun DesktopStudioEqRack(
 private fun AboutSonivaPage(
     stageGeo: DesktopStageGeometry,
     snack: SonivaSnackController,
+    updater: DesktopUpdateController,
+    onReopenSetupWizard: () -> Unit,
     onStartSupernova: () -> Unit,
     onReleaseSupernovaHold: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val tw = LocalAppThemeWeights.current
     val scope = rememberCoroutineScope()
-    var updateSub by remember { mutableStateOf("クリックして最新リリースを確認") }
+    var autoUpdateOn by remember { mutableStateOf(Prefs.autoUpdateCheck) }
     var cacheTick by remember { mutableStateOf(0) }
     val cacheMb = remember(cacheTick) {
         val bytes = dirBytes(SonivaRuntime.cacheDir)
@@ -2854,28 +2876,43 @@ private fun AboutSonivaPage(
     val wmf = remember { WinMediaFoundationLocator.find() }
     var logoHolding by remember { mutableStateOf(false) }
     val logoPressScale by animateFloatAsState(if (logoHolding) 0.90f else 1f, M3.spatialFast(), label = "aboutLogoSc")
+    val heroShape = RoundedCornerShape(tw.cardRadiusDp.coerceAtLeast(20f).dp)
 
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(M3.XXL))
+                .clip(heroShape)
                 .background(
-                    Brush.linearGradient(
-                        listOf(
-                            lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.55f),
-                            lerp(cs.surfaceContainerHigh, cs.tertiaryContainer, 0.42f),
-                            cs.surfaceContainerHigh,
-                        ),
-                    ),
+                    if (tw.graphite > 0.5f || tw.everything > 0.5f) {
+                        Brush.linearGradient(
+                            listOf(
+                                lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.28f),
+                                cs.surfaceContainer,
+                                cs.surfaceContainerLow,
+                            ),
+                        )
+                    } else {
+                        Brush.linearGradient(
+                            listOf(
+                                lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.55f),
+                                lerp(cs.surfaceContainerHigh, cs.tertiaryContainer, 0.42f),
+                                cs.surfaceContainerHigh,
+                            ),
+                        )
+                    },
+                )
+                .then(
+                    if (tw.graphite > 0.4f || tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, heroShape)
+                    else Modifier,
                 )
                 .padding(vertical = 32.dp, horizontal = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // 86dp Circular Hero Logo — Holding >= 220ms triggers the SUPERNOVA Easter Egg!
+            // 88dp Monochrome Hero Logo — Holding >= 220ms triggers the SUPERNOVA Easter Egg!
             Box(
                 modifier = Modifier
-                    .size(86.dp)
+                    .size(88.dp)
                     .onGloballyPositioned { stageGeo.aboutLogoRect = it.boundsInWindow() }
                     .graphicsLayer { scaleX = logoPressScale; scaleY = logoPressScale }
                     .pointerHoverIcon(PointerIcon.Hand)
@@ -2899,32 +2936,33 @@ private fun AboutSonivaPage(
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(CircleShape)
-                        .background(cs.primaryContainer),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    SonivaAppIcon(size = 86.dp)
-                }
+                SonivaAppIcon(size = 86.dp)
             }
 
             Spacer(Modifier.height(14.dp))
             Text("Soniva", style = MaterialTheme.typography.displaySmall, color = cs.onSurface)
             Spacer(Modifier.height(8.dp))
-            Box(
-                modifier = Modifier.clip(CircleShape).background(cs.surface.copy(alpha = 0.55f)).padding(horizontal = 14.dp, vertical = 5.dp),
+            val badgeShape = RoundedCornerShape(if (tw.graphite > 0.5f) 11.dp else 99.dp)
+            Row(
+                modifier = Modifier
+                    .clip(badgeShape)
+                    .background(cs.surface.copy(alpha = 0.72f))
+                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), badgeShape)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = "FORM ${GitHubUpdater.formatDisplay(SONIVA_DESKTOP_VERSION)}  •  ${AppTheme.label(Prefs.appTheme)}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = cs.onSurface,
+                SonivaVersionBadgeRow(
+                    version = DesktopOnboardingGate.CURRENT_FORM_VERSION,
+                    compact = false,
+                    emphasizedChip = true,
+                    fontSize = 12.5.sp,
                 )
+                Text("• ${AppTheme.label(Prefs.appTheme)}", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
             }
             Spacer(Modifier.height(18.dp))
             Row(
-                modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
+                modifier = Modifier.fillMaxWidth().widthIn(max = 540.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
                 HeroStatItem("プラットフォーム", System.getProperty("os.name", "Desktop"))
@@ -2938,42 +2976,46 @@ private fun AboutSonivaPage(
         }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            BentoActionTile(
-                icon = Ic.REFRESH,
-                title = "更新を確認",
-                sub = updateSub,
-                modifier = Modifier.weight(1f),
+            val tileShape = RoundedCornerShape(tw.cardRadiusDp.dp)
+            val updInteraction = remember { MutableInteractionSource() }
+            val updHovered by updInteraction.collectIsHoveredAsState()
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(tileShape)
+                    .background(if (updHovered) cs.surfaceContainerHigh else cs.surfaceContainer)
+                    .then(if (tw.everything > 0.4f || tw.graphite > 0.4f) Modifier.border(1.dp, cs.outlineVariant, tileShape) else Modifier)
+                    .hoverable(updInteraction)
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .clickable(interactionSource = updInteraction, indication = null) { updater.runManualCheck() }
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                updateSub = "GitHub Releases を確認中…"
-                SonivaRuntime.bg({
-                    GitHubUpdater.checkForUpdate(SONIVA_DESKTOP_VERSION, assetPicker = { GitHubUpdater.pickBestDesktopAsset(it) })
-                }) { r ->
-                    when (val res = r.getOrNull()) {
-                        is GitHubUpdater.UpdateResult.UpToDate -> updateSub = "最新バージョンです (${res.currentVersion})"
-                        is GitHubUpdater.UpdateResult.Available -> {
-                            updateSub = "新バージョン利用可能: ${res.tag}"
-                            val url = res.apkUrl; val name = res.apkName
-                            if (url != null && name != null && name.endsWith(".exe", true)) {
-                                updateSub = "ダウンロード中: $name…"
-                                SonivaRuntime.bg({
-                                    GitHubUpdater.downloadAsset(File(SonivaRuntime.cacheDir, "updates"), url, name, { _, _ -> }, { false })
-                                }) { dr ->
-                                    dr.onSuccess { exe ->
-                                        ProcessBuilder(exe.absolutePath, "/silent", "/relaunch").start()
-                                        DesktopBootstrap.flushPrefs(); Player.stop(); System.exit(0)
-                                    }.onFailure { updateSub = "失敗: ${it.message}" }
-                                }
-                            } else {
-                                try { Desktop.getDesktop().browse(URI(res.htmlUrl)) } catch (_: Throwable) { }
-                            }
-                        }
-                        is GitHubUpdater.UpdateResult.NoReleases -> updateSub = "公開リリースなし"
-                        is GitHubUpdater.UpdateResult.RateLimited -> updateSub = "レート制限中"
-                        is GitHubUpdater.UpdateResult.Failed -> updateSub = "失敗: ${res.reason}"
-                        null -> updateSub = "確認できませんでした"
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SonivaIcon(Ic.REFRESH, modifier = Modifier.size(22.dp), tint = cs.primary)
+                    val avail = updater.latestAvailable
+                    SonivaVersionBadgeRow(
+                        version = avail?.version ?: DesktopOnboardingGate.CURRENT_FORM_VERSION,
+                        compact = true,
+                        emphasizedChip = avail != null,
+                        fontSize = 11.5.sp,
+                        color = if (avail != null) cs.primary else cs.onSurfaceVariant,
+                    )
                 }
+                Text("更新を確認", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                Text(
+                    text = updater.statusSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (updater.latestAvailable != null) cs.primary else cs.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
+
             BentoActionTile(
                 icon = Ic.DELETE,
                 title = "キャッシュ容量",
@@ -2992,8 +3034,41 @@ private fun AboutSonivaPage(
             }
         }
 
+        M3SettingsGroup("アップデートと初期設定") {
+            SettingsSwitchRow(
+                icon = Ic.SPARKLE,
+                title = "起動時に更新を自動確認",
+                sub = "新しいリリースが公開されたときにお知らせします（6時間間隔）",
+                checked = autoUpdateOn,
+            ) { on ->
+                autoUpdateOn = on
+                Prefs.autoUpdateCheck = on
+                if (!on) Prefs.skippedUpdateTag = ""
+                DesktopBootstrap.flushPrefs()
+            }
+            SettingsClickRow(
+                icon = Ic.PALETTE,
+                title = "初期設定ウィザードを開く",
+                sub = "外観・サービス統合・アカウント連携のガイドを再表示します",
+                showChevron = true,
+                iconTint = cs.primary,
+                onClick = onReopenSetupWizard,
+            )
+        }
+
         M3SettingsGroup("環境と仕様") {
-            SettingsInfoRow("バージョン", "FORM $SONIVA_DESKTOP_VERSION")
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("バージョン", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                SonivaVersionBadgeRow(
+                    version = DesktopOnboardingGate.CURRENT_FORM_VERSION,
+                    compact = false,
+                    fontSize = 13.sp,
+                )
+            }
             SettingsInfoRow("OS / アーキテクチャ", "${System.getProperty("os.name")} (${System.getProperty("os.arch")})")
             SettingsInfoRow("音声デコーダー", ff ?: if (wmf != null) "Windows Media Foundation（内蔵 AAC / MP3 / Opus / FLAC）" else "WAV/AIFF 内蔵（FFmpeg 未検出）")
             SettingsInfoRow("設定保存先", app.soniva.desktop.DesktopPaths.filesDir().absolutePath)

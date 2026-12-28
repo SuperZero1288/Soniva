@@ -1,11 +1,19 @@
 package app.soniva.desktop.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -52,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -81,6 +90,7 @@ import app.soniva.desktop.DesktopLocalLibrary
 import app.soniva.model.Album
 import app.soniva.model.Artist
 import app.soniva.model.BrowsePage
+import app.soniva.model.Category
 import app.soniva.model.HomePage
 import app.soniva.model.Item
 import app.soniva.model.Playlist
@@ -97,7 +107,9 @@ import app.soniva.ui.HomeCategoryBg
 import app.soniva.ui.HomeLayoutStore
 import app.soniva.ui.Ic
 import app.soniva.ui.SeasonStyle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import java.awt.FileDialog
 import java.awt.Frame
 import java.io.File
@@ -133,7 +145,7 @@ fun DesktopMediaCard(
 
     Column(
         modifier = Modifier
-            .width(166.dp)
+            .width(174.dp)
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(RoundedCornerShape(M3.LI))
             .background(cardBg)
@@ -144,7 +156,7 @@ fun DesktopMediaCard(
             }
             .padding(10.dp),
     ) {
-        Box(modifier = Modifier.size(146.dp)) {
+        Box(modifier = Modifier.size(154.dp)) {
             SonivaArtwork(
                 url = item.thumb,
                 modifier = Modifier.fillMaxSize(),
@@ -244,7 +256,7 @@ fun DesktopTrackRow(
         }
         SonivaArtwork(
             url = song.thumb,
-            modifier = Modifier.size(46.dp),
+            modifier = Modifier.size(48.dp),
             cornerRadius = 10.dp,
             fetchSizePx = 128,
         )
@@ -319,6 +331,7 @@ fun DesktopHomeScreen(
     LaunchedEffect(refreshKey, reloadNonce, effSvc, playerUi.ytmLoggedIn, playerUi.scLoggedIn, Prefs.localMediaEnabled) {
         loading = true
         SonivaRuntime.bg({
+            DesktopBootstrap.awaitServicesReady()
             val wantYtm = effSvc == -1 || effSvc == ServicePolicy.SVC_YTM
             val wantSc = effSvc == -1 || effSvc == ServicePolicy.SVC_SC
             val wantLoc = Prefs.localMediaEnabled && (effSvc == -1 || effSvc == ServicePolicy.SVC_LOCAL)
@@ -979,21 +992,144 @@ private fun ShelfPageDots(
 @Composable
 fun FilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
-    val bg by animateColorAsState(if (selected) cs.secondaryContainer else cs.surfaceContainerHigh, tween(150), label = "pillBg")
-    val fg by animateColorAsState(if (selected) cs.onSecondaryContainer else cs.onSurfaceVariant, tween(150), label = "pillFg")
+    val tw = LocalAppThemeWeights.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> 0.94f
+            selected -> 1.02f
+            hovered -> 1.01f
+            else -> 1f
+        },
+        animationSpec = M3.spatialFast(),
+        label = "pillSc",
+    )
+    val bg by animateColorAsState(
+        targetValue = when {
+            selected && tw.everything > 0.5f -> cs.inverseSurface
+            selected -> cs.secondaryContainer
+            hovered -> cs.surfaceContainerHighest
+            else -> cs.surfaceContainerHigh
+        },
+        animationSpec = tween(150),
+        label = "pillBg",
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            selected && tw.everything > 0.5f -> cs.inverseOnSurface
+            selected && tw.graphite > 0.5f -> cs.primary
+            selected -> cs.onSecondaryContainer
+            hovered -> cs.onSurface
+            else -> cs.onSurfaceVariant
+        },
+        animationSpec = tween(150),
+        label = "pillFg",
+    )
+    val shape = RoundedCornerShape(if (tw.graphite > 0.5f) 11.dp else 99.dp)
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(99.dp))
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(shape)
             .background(bg)
+            .then(
+                if (tw.graphite > 0.5f || tw.everything > 0.5f) {
+                    Modifier.border(
+                        width = 1.dp,
+                        color = if (selected && tw.graphite > 0.5f) cs.primary.copy(alpha = 0.45f) else cs.outlineVariant.copy(alpha = 0.6f),
+                        shape = shape,
+                    )
+                } else Modifier,
+            )
+            .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 7.dp),
     ) {
-        Text(label, style = MaterialTheme.typography.labelLarge, color = fg)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium),
+            color = fg,
+        )
     }
 }
 
-/** Modern Search Screen (YouTube Music + SoundCloud + Local). */
+/** Mobile `Reveal.cascade` staggered item entrance (`Kit.kt` / `SearchScreen.kt` port). */
+@Composable
+private fun SonivaCascadeItem(
+    cascadeKey: Any,
+    index: Int,
+    content: @Composable () -> Unit,
+) {
+    val progress = remember(cascadeKey) { Animatable(0f) }
+    LaunchedEffect(cascadeKey) {
+        progress.snapTo(0f)
+        val staggerMs = (index.coerceIn(0, 10) * 22L)
+        if (staggerMs > 0L) delay(staggerMs)
+        progress.animateTo(1f, M3.spatialDefault())
+    }
+    val p = progress.value.coerceIn(0f, 1f)
+    Box(
+        modifier = Modifier.graphicsLayer {
+            alpha = p
+            translationY = (1f - p) * 20f
+            val sc = 0.982f + 0.018f * p
+            scaleX = sc
+            scaleY = sc
+        },
+    ) {
+        content()
+    }
+}
+
+private object DesktopSearchHistoryStore {
+    private const val MAX_ITEMS = 10
+
+    fun load(): List<String> = try {
+        val arr = JSONArray(Prefs.searchHistory.ifBlank { "[]" })
+        buildList {
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.isNotEmpty() && s !in this) add(s)
+            }
+        }
+    } catch (_: Throwable) { emptyList() }
+
+    fun push(query: String): List<String> {
+        val q = query.trim()
+        if (q.isEmpty()) return load()
+        val next = (listOf(q) + load().filterNot { it.equals(q, ignoreCase = true) }).take(MAX_ITEMS)
+        save(next)
+        return next
+    }
+
+    fun remove(query: String): List<String> {
+        val next = load().filterNot { it == query }
+        save(next)
+        return next
+    }
+
+    fun clear(): List<String> {
+        save(emptyList())
+        return emptyList()
+    }
+
+    private fun save(list: List<String>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it) }
+        Prefs.searchHistory = arr.toString()
+        DesktopBootstrap.flushPrefs()
+    }
+}
+
+/**
+ * Animated Modern Search Screen (`SearchScreen.kt` port: YouTube Music + SoundCloud + Local):
+ *  - Focus-reactive morphing search bar + animated clear (`×`) button.
+ *  - Live debounced search suggestions (`YTM.suggestions` + local/history matches) dropping smoothly below the bar.
+ *  - Empty-query landing page with removable Recent Searches & staggered YTM Mood/Genre grid (`SonivaCascadeItem`).
+ *  - Staggered cascade reveal across search result shelves!
+ */
 @Composable
 fun DesktopSearchScreen(
     playerUi: SonivaPlayerUiState,
@@ -1002,17 +1138,66 @@ fun DesktopSearchScreen(
 ) {
     val _rev = DesktopMaterialThemeState.prefsRev
     val cs = MaterialTheme.colorScheme
+    val tw = LocalAppThemeWeights.current
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(0) } // 0 All, 1 YTM, 2 SoundCloud, 3 Local
     var loading by remember { mutableStateOf(false) }
     var results by remember { mutableStateOf<List<Shelf>>(emptyList()) }
     var searchedQuery by remember { mutableStateOf("") }
+    var searchFocused by remember { mutableStateOf(false) }
+    var history by remember { mutableStateOf(DesktopSearchHistoryStore.load()) }
+    var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
+    var suppressSuggestions by remember { mutableStateOf(false) }
+    var moodCategories by remember { mutableStateOf<List<Category>>(emptyList()) }
+
+    // Load Moods / Genres landing grid asynchronously once
+    LaunchedEffect(Unit) {
+        if (!ServicePolicy.ytmEnabled()) return@LaunchedEffect
+        SonivaRuntime.bg({
+            DesktopBootstrap.awaitServicesReady()
+            val shelves = try { YTM.moods() } catch (_: Throwable) { emptyList() }
+            val cats = shelves.flatMap { it.items.filterIsInstance<Category>() }
+            if (cats.isNotEmpty()) cats.take(18)
+            else try {
+                YTM.home(null).chips.take(14).map { Category(it.title, it.browseId, it.params, 0) }
+            } catch (_: Throwable) { emptyList() }
+        }) { r ->
+            moodCategories = r.getOrNull().orEmpty()
+        }
+    }
+
+    // Live 220ms debounced autocomplete suggestions while typing
+    LaunchedEffect(query, suppressSuggestions) {
+        val q = query.trim()
+        if (q.isEmpty() || suppressSuggestions) {
+            suggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(220L)
+        val histMatches = history.filter { it.contains(q, ignoreCase = true) && !it.equals(q, ignoreCase = true) }.take(3)
+        SonivaRuntime.bg({
+            DesktopBootstrap.awaitServicesReady()
+            val remote = if (ServicePolicy.ytmEnabled()) {
+                try { YTM.suggestions(q) } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+            (histMatches + remote).distinct().filterNot { it.equals(q, ignoreCase = true) }.take(7)
+        }) { r ->
+            if (query.trim() == q && !suppressSuggestions) {
+                suggestions = r.getOrNull().orEmpty()
+            }
+        }
+    }
 
     fun executeSearch(q: String = query.trim()) {
         if (q.isEmpty()) return
+        query = q
+        suppressSuggestions = true
+        suggestions = emptyList()
+        history = DesktopSearchHistoryStore.push(q)
         searchedQuery = q
         loading = true
         SonivaRuntime.bg({
+            DesktopBootstrap.awaitServicesReady()
             val out = ArrayList<Shelf>()
             if ((filter == 0 || filter == 1) && ServicePolicy.ytmEnabled()) {
                 try {
@@ -1041,41 +1226,139 @@ fun DesktopSearchScreen(
         }
     }
 
+    val barShape = RoundedCornerShape(if (tw.graphite > 0.5f) 16.dp else 99.dp)
+    val barBg by animateColorAsState(
+        targetValue = if (searchFocused) cs.surfaceContainerHighest else cs.surfaceContainerHigh,
+        animationSpec = tween(180),
+        label = "srchBarBg",
+    )
+    val barBorderCol by animateColorAsState(
+        targetValue = if (searchFocused) cs.primary.copy(alpha = 0.78f) else cs.outlineVariant.copy(alpha = 0.45f),
+        animationSpec = tween(180),
+        label = "srchBarBd",
+    )
+    val barScale by animateFloatAsState(
+        targetValue = if (searchFocused) 1.005f else 1f,
+        animationSpec = M3.spatialFast(),
+        label = "srchBarSc",
+    )
+    val searchIconTint by animateColorAsState(
+        targetValue = if (searchFocused || query.isNotEmpty()) cs.primary else cs.onSurfaceVariant,
+        animationSpec = tween(160),
+        label = "srchIcCol",
+    )
+
     Column(modifier = Modifier.fillMaxSize().padding(start = 32.dp, end = 32.dp, top = TOP_CHROME_CLEARANCE, bottom = 18.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(50.dp)
-                .clip(RoundedCornerShape(99.dp))
-                .background(cs.surfaceContainerHigh)
-                .border(1.dp, cs.outlineVariant.copy(alpha = 0.40f), RoundedCornerShape(99.dp))
-                .padding(horizontal = 18.dp),
+                .height(52.dp)
+                .graphicsLayer { scaleX = barScale; scaleY = barScale }
+                .clip(barShape)
+                .background(barBg)
+                .border(if (searchFocused) 1.6.dp else 1.dp, barBorderCol, barShape)
+                .padding(start = 18.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            SonivaIcon(Ic.SEARCH, modifier = Modifier.size(20.dp), tint = cs.onSurfaceVariant)
+            SonivaIcon(Ic.SEARCH, modifier = Modifier.size(20.dp), tint = searchIconTint)
             Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (query.isEmpty()) {
-                    Text("曲名・アーティスト・アルバムを検索 (Enter)", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant.copy(alpha = 0.7f))
+                    Text(
+                        text = "曲名・アーティスト・アルバムを検索 (Enter)",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = cs.onSurfaceVariant.copy(alpha = 0.68f),
+                    )
                 }
                 BasicTextField(
                     value = query,
-                    onValueChange = { query = it },
+                    onValueChange = {
+                        query = it
+                        suppressSuggestions = false
+                        if (it.isEmpty()) {
+                            results = emptyList()
+                            searchedQuery = ""
+                        }
+                    },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = cs.onSurface),
                     cursorBrush = SolidColor(cs.primary),
-                    modifier = Modifier.fillMaxWidth().onPreviewKeyEvent { ev ->
-                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.Enter) {
-                            executeSearch()
-                            true
-                        } else false
-                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { searchFocused = it.isFocused }
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type == KeyEventType.KeyDown && ev.key == Key.Enter) {
+                                executeSearch()
+                                true
+                            } else false
+                        },
                 )
             }
-            if (query.isNotEmpty()) {
-                SonivaIconBtn(Ic.CLOSE, size = 30.dp, iconSize = 16.dp) { query = ""; results = emptyList(); searchedQuery = "" }
+            AnimatedVisibility(
+                visible = query.isNotEmpty(),
+                enter = scaleIn(M3.spatialFast(), initialScale = 0.7f) + fadeIn(tween(120)),
+                exit = scaleOut(tween(100), targetScale = 0.7f) + fadeOut(tween(100)),
+            ) {
+                SonivaIconBtn(Ic.CLOSE, size = 32.dp, iconSize = 16.dp) {
+                    query = ""
+                    suggestions = emptyList()
+                    results = emptyList()
+                    searchedQuery = ""
+                }
             }
             SonivaPillButton("検索", primary = true) { executeSearch() }
+        }
+
+        // Smooth inline autocomplete dropdown while typing
+        val showSuggestions = suggestions.isNotEmpty() && (searchFocused || results.isEmpty())
+        AnimatedVisibility(
+            visible = showSuggestions,
+            enter = expandVertically(M3.spatialDefault()) + fadeIn(M3.effectsDefault()),
+            exit = shrinkVertically(M3.spatialFast()) + fadeOut(tween(110)),
+        ) {
+            val cardShape = RoundedCornerShape(tw.cardRadiusDp.coerceAtMost(20f).dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+                    .clip(cardShape)
+                    .background(cs.surfaceContainer)
+                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), cardShape)
+                    .padding(vertical = 6.dp),
+            ) {
+                suggestions.forEach { sug ->
+                    val inHist = history.any { it.equals(sug, ignoreCase = true) }
+                    val rowInteraction = remember { MutableInteractionSource() }
+                    val rowHovered by rowInteraction.collectIsHoveredAsState()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (rowHovered) cs.surfaceContainerHigh else Color.Transparent)
+                            .hoverable(rowInteraction)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(interactionSource = rowInteraction, indication = null) {
+                                executeSearch(sug)
+                            }
+                            .padding(horizontal = 18.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SonivaIcon(
+                            pathData = if (inHist) Ic.HISTORY else Ic.SEARCH,
+                            modifier = Modifier.size(16.dp),
+                            tint = if (rowHovered) cs.primary else cs.onSurfaceVariant,
+                        )
+                        Text(
+                            text = sug,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = if (rowHovered) FontWeight.SemiBold else FontWeight.Normal),
+                            color = cs.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
         }
 
         Spacer(Modifier.height(12.dp))
@@ -1114,34 +1397,170 @@ fun DesktopSearchScreen(
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             if (loading) {
-                item { Text("「$searchedQuery」を検索中…", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant) }
-            } else if (results.isEmpty() && searchedQuery.isNotEmpty()) {
-                item { Text("一致する結果が見つかりませんでした", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant) }
-            } else {
-                items(results) { sh ->
-                    if (sh.items.isEmpty()) return@items
-                    val songs = sh.items.filterIsInstance<Song>()
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(sh.title.ifBlank { "検索結果" }, style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
-                        if (sh.isSongList) {
-                            songs.forEachIndexed { idx, sg ->
-                                DesktopTrackRow(
-                                    song = sg,
-                                    index = idx,
-                                    currentVideoId = playerUi.current?.videoId,
-                                    onPlay = { Player.playQueue(songs, idx, "検索: $searchedQuery") },
-                                    onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
-                                )
+                item {
+                    SonivaCascadeItem(cascadeKey = "loading:$searchedQuery", index = 0) {
+                        Text("「$searchedQuery」を検索中…", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant)
+                    }
+                }
+            } else if (searchedQuery.isEmpty() && results.isEmpty()) {
+                // Empty Search Landing: Recent Searches + Staggered Mood & Genre Grid
+                if (history.isNotEmpty()) {
+                    item {
+                        SonivaCascadeItem(cascadeKey = "hist", index = 0) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("最近の検索", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                    Text(
+                                        text = "すべて消去",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = cs.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .pointerHoverIcon(PointerIcon.Hand)
+                                            .clickable { history = DesktopSearchHistoryStore.clear() }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(history, key = { it }) { item ->
+                                        val pillShape = RoundedCornerShape(if (tw.graphite > 0.5f) 11.dp else 99.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(pillShape)
+                                                .background(cs.surfaceContainerHigh)
+                                                .border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), pillShape)
+                                                .pointerHoverIcon(PointerIcon.Hand)
+                                                .clickable { executeSearch(item) }
+                                                .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            SonivaIcon(Ic.HISTORY, modifier = Modifier.size(14.dp), tint = cs.primary)
+                                            Text(item, style = MaterialTheme.typography.labelLarge, color = cs.onSurface)
+                                            SonivaIconBtn(Ic.CLOSE, size = 20.dp, iconSize = 12.dp) {
+                                                history = DesktopSearchHistoryStore.remove(item)
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        } else {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                items(sh.items) { it -> DesktopMediaCard(it, songs, onBrowse) }
+                        }
+                    }
+                }
+                if (moodCategories.isNotEmpty()) {
+                    item {
+                        SonivaCascadeItem(cascadeKey = "moodHdr", index = 1) {
+                            Text("ムードとジャンル", style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
+                        }
+                    }
+                    itemsIndexed(moodCategories.chunked(3)) { rowIdx, rowCats ->
+                        SonivaCascadeItem(cascadeKey = "moodRow:$rowIdx", index = rowIdx + 2) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                rowCats.forEach { cat ->
+                                    SearchMoodCard(
+                                        category = cat,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { onBrowse(BrowseRoute(cat.browseId, cat.params, cat.title, null)) },
+                                    )
+                                }
+                                repeat((3 - rowCats.size).coerceAtLeast(0)) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (results.isEmpty() && searchedQuery.isNotEmpty()) {
+                item {
+                    SonivaCascadeItem(cascadeKey = "empty:$searchedQuery", index = 0) {
+                        Text("一致する結果が見つかりませんでした", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant)
+                    }
+                }
+            } else {
+                itemsIndexed(results) { shIdx, sh ->
+                    if (sh.items.isEmpty()) return@itemsIndexed
+                    val songs = sh.items.filterIsInstance<Song>()
+                    SonivaCascadeItem(cascadeKey = "$searchedQuery:$filter:$shIdx", index = shIdx) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(sh.title.ifBlank { "検索結果" }, style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
+                            if (sh.isSongList) {
+                                songs.forEachIndexed { idx, sg ->
+                                    DesktopTrackRow(
+                                        song = sg,
+                                        index = idx,
+                                        currentVideoId = playerUi.current?.videoId,
+                                        onPlay = { Player.playQueue(songs, idx, "検索: $searchedQuery") },
+                                        onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
+                                    )
+                                }
+                            } else {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    items(sh.items) { it -> DesktopMediaCard(it, songs, onBrowse) }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SearchMoodCard(
+    category: Category,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val tw = LocalAppThemeWeights.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> 0.96f
+            hovered -> 1.022f
+            else -> 1f
+        },
+        animationSpec = M3.spatialFast(),
+        label = "moodSc",
+    )
+    val stripeColor = if (category.color != 0) Color(category.color or (0xFF shl 24)) else cs.primary
+    val shape = RoundedCornerShape(tw.cardRadiusDp.coerceAtMost(18f).dp)
+    Row(
+        modifier = modifier
+            .height(58.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(shape)
+            .background(if (hovered) cs.surfaceContainerHigh else cs.surfaceContainer)
+            .border(1.dp, cs.outlineVariant.copy(alpha = 0.48f), shape)
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .width(5.dp)
+                .height(58.dp)
+                .background(stripeColor),
+        )
+        Text(
+            text = category.title,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = cs.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 14.dp),
+        )
     }
 }
 
@@ -1163,6 +1582,7 @@ fun DesktopBrowseScreen(
         loading = true
         DesktopArtCache.loadBlurredBackdropAsync(route.thumb) { blurBg = it }
         SonivaRuntime.bg({
+            DesktopBootstrap.awaitServicesReady()
             if (SoundCloud.isPlaylist(route.browseId)) SoundCloud.playlist(SoundCloud.playlistId(route.browseId))
             else YTM.browse(route.browseId, route.params)
         }) { r ->
@@ -1298,13 +1718,17 @@ fun DesktopLibraryScreen(
         when (tab) {
             0 -> if (Prefs.loggedIn) {
                 loading = true
-                SonivaRuntime.bg({ YTM.library("FEmusic_liked_playlists").first }) {
+                SonivaRuntime.bg({
+                    DesktopBootstrap.awaitServicesReady()
+                    YTM.library("FEmusic_liked_playlists").first
+                }) {
                     ytmItems = it.getOrNull().orEmpty(); loading = false
                 }
             }
             1 -> if (Prefs.scLoggedIn) {
                 loading = true
                 SonivaRuntime.bg({
+                    DesktopBootstrap.awaitServicesReady()
                     val likes = try { SoundCloud.likedTracks() } catch (_: Throwable) { emptyList() }
                     val pls = try { SoundCloud.userPlaylists() } catch (_: Throwable) { emptyList() }
                     likes to pls
