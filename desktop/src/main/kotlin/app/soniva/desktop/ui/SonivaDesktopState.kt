@@ -141,9 +141,14 @@ class SonivaPlayerUiState {
     }
 
     fun tickProgress() {
-        positionMs = Player.position
-        durationMs = Player.duration
-        bufferedFraction = Player.bufferedFraction
+        val pos = Player.position
+        if (kotlin.math.abs(pos - positionMs) >= 32L || (pos == 0L && positionMs != 0L)) {
+            positionMs = pos
+        }
+        val dur = Player.duration
+        if (dur != durationMs) durationMs = dur
+        val buf = Player.bufferedFraction
+        if (kotlin.math.abs(buf - bufferedFraction) >= 0.004f) bufferedFraction = buf
         if (Player.currentBpm != currentBpm) currentBpm = Player.currentBpm
         if (Player.currentLyrics != currentLyrics) currentLyrics = Player.currentLyrics
         if (Player.lyricsResolved != lyricsResolved) lyricsResolved = Player.lyricsResolved

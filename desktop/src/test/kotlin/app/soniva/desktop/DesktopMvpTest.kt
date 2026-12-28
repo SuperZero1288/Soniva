@@ -1,15 +1,22 @@
 package app.soniva.desktop
 
 import app.soniva.AppTheme
+import app.soniva.PlayerTheme
 import app.soniva.Prefs
 import app.soniva.SonivaRuntime
+import app.soniva.desktop.ui.AppThemeWeights
+import app.soniva.desktop.ui.DesktopEqStudioLogic
 import app.soniva.desktop.ui.DesktopMaterialThemeState
+import app.soniva.desktop.ui.DesktopPreviewMath
 import app.soniva.desktop.ui.DesktopSettingsCat
 import app.soniva.desktop.ui.DesktopTitleScrollMath
+import app.soniva.desktop.ui.PlayerThemeWeights
 import app.soniva.desktop.ui.SonivaBrandIcon
 import app.soniva.desktop.ui.SonivaIconCache
 import app.soniva.desktop.ui.SonivaSnackController
+import app.soniva.player.CustomEqStore
 import app.soniva.player.DseeMode
+import app.soniva.player.EqPresets
 import app.soniva.player.PState
 import app.soniva.player.Player
 import app.soniva.player.PlayerListener
@@ -314,6 +321,39 @@ class DesktopMvpTest {
             assertFalse("WM influence toggle must default to OFF (false)", DesktopMaterialThemeState.wmManaged)
             assertEquals(10f, DesktopTitleScrollMath.wrapOffset(210f, 200f), 0.01f)
             assertEquals(175f, DesktopTitleScrollMath.wrapOffset(-25f, 200f), 0.01f)
+
+            // Verify single-spring 4-theme simplex weights & Light/Dark Everything player isolation!
+            val wMid = AppThemeWeights.lerp(AppThemeWeights.targetFor(AppTheme.MATERIAL), AppThemeWeights.targetFor(AppTheme.SOLID), 0.5f)
+            assertEquals(1f, wMid.material + wMid.solid + wMid.graphite + wMid.everything, 0.001f)
+            assertEquals(0.5f, wMid.solid, 0.001f)
+            Prefs.playerArtTheme = PlayerTheme.EVERYTHING
+            DesktopMaterialThemeState.themeMode = 1 // Light mode
+            DesktopMaterialThemeState.syncFromPrefs()
+            DesktopMaterialThemeState.themeMode = 1
+            assertTrue("Everything jacket must honor Light mode plinth", DesktopMaterialThemeState.isEverythingPlayerLight())
+            assertFalse("Light Everything player scheme must be light", DesktopMaterialThemeState.currentPlayerScheme().dark)
+            Prefs.playerArtTheme = PlayerTheme.MATERIAL
+            DesktopMaterialThemeState.syncFromPrefs()
+            val pw = PlayerThemeWeights.targetFor(PlayerTheme.EVERYTHING, PlayerTheme.LEAN)
+            assertEquals(1f, pw.evArt, 0.001f)
+            assertEquals(1f, pw.leanCtrl, 0.001f)
+
+            // Verify horizontal-first dual preview framing math
+            assertTrue(DesktopPreviewMath.DEFAULT_LANDSCAPE_ASPECT > 1.6f)
+            assertTrue(DesktopPreviewMath.stackHorizontalsVertically(480f, 540f))
+            assertFalse(DesktopPreviewMath.stackHorizontalsVertically(760f, 232f))
+
+            // Verify PC Studio EQ zero-popup auto-forking from built-in preset & in-place custom update!
+            CustomEqStore.initAndSyncActive()
+            val boosted = FloatArray(EqPresets.BAND_COUNT) { if (it == 0) 6.5f else 0f }
+            val forked = DesktopEqStudioLogic.ensureEditableCustomPreset(selectedId = 0, newBands = boosted, preferredColorIdx = 2)
+            assertTrue("Built-in preset edit must auto-fork to custom ID", EqPresets.isCustomId(forked.id))
+            assertEquals(2, forked.colorIdx)
+            assertEquals(6.5f, EqPresets.parseBands(forked.bandsRaw)[0], 0.01f)
+            val tweaked = FloatArray(EqPresets.BAND_COUNT) { if (it == 9) 4.0f else 0f }
+            val updatedInPlace = DesktopEqStudioLogic.ensureEditableCustomPreset(selectedId = forked.id, newBands = tweaked, preferredColorIdx = 2)
+            assertEquals("Editing an active custom preset must update in-place without extra forks", forked.id, updatedInPlace.id)
+            assertEquals(4.0f, EqPresets.parseBands(updatedInPlace.bandsRaw)[9], 0.01f)
             assertEquals(Ic.FAV to false, SonivaSnackController.inferMobileSnackIcon("高く評価しました"))
             assertEquals(Ic.WARNING to true, SonivaSnackController.inferMobileSnackIcon("読み込みに失敗しました"))
             assertEquals(Ic.EQUALIZER to false, SonivaSnackController.inferMobileSnackIcon("イコライザを更新"))

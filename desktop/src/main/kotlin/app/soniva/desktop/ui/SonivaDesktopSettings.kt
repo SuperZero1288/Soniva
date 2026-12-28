@@ -726,11 +726,14 @@ private fun UnifiedAccountHubCard(
     }
     val chevronRot by animateFloatAsState(if (expanded) 180f else 0f, M3.spatialFast(), label = "accChev")
 
+    val tw = LocalAppThemeWeights.current
+    val hubShape = RoundedCornerShape(tw.cardRadiusDp.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(M3.XL))
+            .clip(hubShape)
             .background(cs.surfaceContainer)
+            .then(if (tw.everything > 0.4f || tw.graphite > 0.4f) Modifier.border(1.dp, cs.outlineVariant, hubShape) else Modifier)
             .padding(vertical = 10.dp),
     ) {
         Row(
@@ -860,17 +863,20 @@ private fun CategoryHubTile(
     onClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val tw = LocalAppThemeWeights.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.96f else if (hovered) 1.015f else 1f, M3.spatialFast(), label = "tileSc")
     val bg by animateColorAsState(if (hovered) cs.surfaceContainerHigh else cs.surfaceContainer, tween(150), label = "tileBg")
+    val tileShape = RoundedCornerShape(tw.cardRadiusDp.dp)
 
     Column(
         modifier = modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(RoundedCornerShape(M3.XL))
+            .clip(tileShape)
             .background(bg)
+            .then(if (tw.everything > 0.4f || tw.graphite > 0.4f) Modifier.border(1.dp, cs.outlineVariant, tileShape) else Modifier)
             .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -901,7 +907,7 @@ private fun SettingsSubPageScaffold(
     content: @Composable () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    val maxW = if (cat == DesktopSettingsCat.OTHER || cat == DesktopSettingsCat.EQUALIZER) 860.dp else 720.dp
+    val maxW = if (cat == DesktopSettingsCat.EQUALIZER) 980.dp else if (cat == DesktopSettingsCat.OTHER) 860.dp else 720.dp
     val listState = rememberLazyListState()
 
     LazyColumn(
@@ -2014,11 +2020,44 @@ private fun PlaybackSettingsPage(
 }
 
 // ============================================================================
-// 6) EQUALIZER SUB-PAGE (Refined 10-Band GraphicEqView + Mobile Custom EQ BottomSheet)
+// 6) EQUALIZER SUB-PAGE (Dedicated PC-Optimized Studio Equalizer — ZERO Modal Popups!)
 // ============================================================================
+
+/** Pure-Kotlin helper powering zero-friction PC Equalizer auto-forking & cloning. */
+object DesktopEqStudioLogic {
+    /**
+     * Ensures an editable [CustomEqStore.Entry] is active when the user drags/scrolls any band:
+     * if [selectedId] is already a custom preset, updates its bands in-place; if [selectedId] is a
+     * built-in preset, automatically forks & activates `"${presetName} カスタム"` with zero popups!
+     */
+    fun ensureEditableCustomPreset(
+        selectedId: Int,
+        newBands: FloatArray,
+        preferredColorIdx: Int,
+    ): CustomEqStore.Entry {
+        val raw = EqPresets.serializeBands(newBands)
+        val existing = CustomEqStore.list().firstOrNull { it.id == selectedId }
+        if (existing != null) {
+            CustomEqStore.updateBands(existing.id, raw)
+            Prefs.eqPreset = existing.id
+            Prefs.eqCustomBands = raw
+            Prefs.eqEnabled = true
+            return CustomEqStore.list().first { it.id == existing.id }
+        }
+        val baseName = EqPresets.ALL.firstOrNull { it.id == selectedId }?.name ?: "フラット"
+        val forkName = "$baseName カスタム"
+        val created = CustomEqStore.create(forkName, preferredColorIdx, raw)
+        Prefs.eqPreset = created.id
+        Prefs.eqCustomBands = created.bandsRaw
+        Prefs.eqEnabled = true
+        return created
+    }
+}
+
 @Composable
 private fun EqualizerSettingsPage(snack: SonivaSnackController) {
     val cs = MaterialTheme.colorScheme
+    val tw = LocalAppThemeWeights.current
     LaunchedEffect(Unit) { CustomEqStore.initAndSyncActive() }
 
     var eqOn by remember { mutableStateOf(Prefs.eqEnabled) }
@@ -2029,12 +2068,13 @@ private fun EqualizerSettingsPage(snack: SonivaSnackController) {
         mutableStateOf(EqPresets.uiBandsFor(selectedId).toList())
     }
 
-    // Unified Mobile Bottom Sheet for Creating a New Custom OR Editing Name & Color of an Existing Custom!
-    var sheetOpen by remember { mutableStateOf(false) }
-    var editingCustomId by remember { mutableStateOf<Int?>(null) } // null = create new, non-null = edit meta
-    var sheetName by remember { mutableStateOf("") }
-    var sheetColorIdx by remember { mutableStateOf(0) }
-    var sheetSeedBands by remember { mutableStateOf(FloatArray(EqPresets.BAND_COUNT)) }
+    val activeCustom = customs.firstOrNull { it.id == selectedId }
+    var draftName by remember(selectedId, activeCustom?.name) {
+        mutableStateOf(activeCustom?.name ?: EqPresets.statusSummary(true, selectedId))
+    }
+    var nextColorIdx by remember(selectedId, activeCustom?.colorIdx) {
+        mutableStateOf(activeCustom?.colorIdx ?: (customs.size % EqPresets.CUSTOM_PALETTE.size))
+    }
 
     fun notifyEq(showChip: Boolean = true) {
         val delayMs = Player.refreshAudioEffectsAndEstimateDelayMs()
@@ -2043,160 +2083,253 @@ private fun EqualizerSettingsPage(snack: SonivaSnackController) {
         if (showChip) snack.showEffectApply("イコライザ", delayMs)
     }
 
-    fun openCreateCustomSheet() {
-        editingCustomId = null
-        sheetName = "カスタム ${customs.size + 1}"
-        sheetColorIdx = customs.size % EqPresets.CUSTOM_PALETTE.size
-        sheetSeedBands = EqPresets.uiBandsFor(selectedId).copyOf()
-        sheetOpen = true
-    }
-
-    fun openEditCustomSheet(entry: CustomEqStore.Entry) {
-        editingCustomId = entry.id
-        sheetName = entry.name
-        sheetColorIdx = entry.colorIdx
-        sheetSeedBands = EqPresets.parseBands(entry.bandsRaw)
-        sheetOpen = true
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        M3SettingsGroup("イコライザー") {
-            SettingsSwitchRow(Ic.EQUALIZER, "イコライザーを使用", "プリセットカードや保存したカスタムで10バンド音質を調整", eqOn) {
-                eqOn = it; Prefs.eqEnabled = it; notifyEq(showChip = true)
-            }
+    fun createNewCustomFromCurrent(cloneCurrent: Boolean) {
+        val seedArray = if (cloneCurrent) bands.toFloatArray() else FloatArray(EqPresets.BAND_COUNT) { 0f }
+        val baseLabel = if (cloneCurrent) {
+            (activeCustom?.name ?: EqPresets.ALL.firstOrNull { it.id == selectedId }?.name ?: "カスタム") + " のコピー"
+        } else {
+            "カスタム ${customs.size + 1}"
         }
+        val colIdx = (customs.size) % EqPresets.CUSTOM_PALETTE.size
+        val created = CustomEqStore.create(baseLabel, colIdx, EqPresets.serializeBands(seedArray))
+        customs = CustomEqStore.list()
+        selectedId = created.id
+        eqOn = true
+        Prefs.eqPreset = created.id
+        Prefs.eqCustomBands = created.bandsRaw
+        Prefs.eqEnabled = true
+        bands = seedArray.toList()
+        draftName = created.name
+        nextColorIdx = created.colorIdx
+        notifyEq(showChip = true)
+    }
 
-        // Smooth Collapsible 10-Band Graphic EQ Editor at top when a Custom preset is active
-        // (or 1-click "このプリセットからカスタム作成" bar when a built-in preset is selected!)
-        val isCustomSelected = EqPresets.isCustomId(selectedId)
-        AnimatedVisibility(
-            visible = isCustomSelected,
-            enter = expandVertically(M3.spatialDefault()) + fadeIn(M3.effectsDefault()),
-            exit = shrinkVertically(M3.spatialFast()) + fadeOut(tween(140)),
-        ) {
-            val activeCustom = customs.firstOrNull { it.id == selectedId }
-            val curveCol = Color(EqPresets.cardColorFor(selectedId))
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(M3.XL))
-                    .background(cs.surfaceContainer)
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Box(modifier = Modifier.size(14.dp).clip(CircleShape).background(curveCol))
-                        Text(activeCustom?.name ?: "カスタム", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = cs.onSurface)
-                        if (activeCustom != null) {
-                            FilterPill("名前・色", false) { openEditCustomSheet(activeCustom) }
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(modifier = Modifier.width(196.dp)) {
-                            M3ConnectedGroup(
-                                options = listOf("1本ずつ", "曲線描き"),
-                                selectedIndex = if (curveMode) 1 else 0,
-                                onSelect = { i ->
-                                    curveMode = (i == 1)
-                                    Prefs.eqCurveMode = curveMode
-                                    DesktopBootstrap.flushPrefs()
-                                },
-                            )
-                        }
-                        FilterPill("0dB リセット", false) {
-                            val flat = List(EqPresets.BAND_COUNT) { 0f }
-                            bands = flat
-                            val raw = EqPresets.serializeBands(flat.toFloatArray())
-                            Prefs.eqCustomBands = raw
-                            if (activeCustom != null) {
-                                CustomEqStore.updateBands(activeCustom.id, raw)
-                                customs = CustomEqStore.list()
-                            }
-                            notifyEq(showChip = true)
-                        }
-                    }
-                }
+    val accentCol = if (activeCustom != null) {
+        Color(EqPresets.customColor(activeCustom.colorIdx))
+    } else {
+        Color(EqPresets.cardColorFor(selectedId))
+    }
+    val rackShape = RoundedCornerShape(tw.cardRadiusDp.dp)
 
-                MobileGraphicEqEditor(
-                    bands = bands,
-                    accent = curveCol,
-                    curveDrawMode = curveMode,
-                    onBandsChanged = { updated, finished ->
-                        bands = updated
-                        val raw = EqPresets.serializeBands(updated.toFloatArray())
-                        Prefs.eqCustomBands = raw
-                        if (!eqOn) {
-                            eqOn = true
-                            Prefs.eqEnabled = true
-                        }
-                        if (activeCustom != null) {
-                            CustomEqStore.updateBands(activeCustom.id, raw)
-                            if (finished) customs = CustomEqStore.list()
-                        }
-                        if (finished) notifyEq(showChip = true) else Player.refreshAudioEffects()
-                    },
+    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        // 1) ALWAYS-VISIBLE PC STUDIO 10-BAND GRAPHIC & CURVE RACK (Zero Modal Popups!)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(rackShape)
+                .background(cs.surfaceContainer)
+                .border(
+                    width = 1.dp,
+                    color = if (eqOn) accentCol.copy(alpha = 0.48f) else cs.outlineVariant.copy(alpha = 0.45f),
+                    shape = rackShape,
                 )
-            }
-        }
-
-        if (!isCustomSelected) {
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // Studio Top Bar: Master Switch + Inline Editable Name + Action Buttons
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(M3.LI))
-                    .background(cs.surfaceContainer)
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("選択中: ${EqPresets.statusSummary(true, selectedId)}", style = MaterialTheme.typography.titleSmall, color = cs.onSurface)
-                    Text("現在のカーブをベースに10バンドを自由に調整できます", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                }
-                SonivaPillButton("カスタムして調整", Ic.CURVE, primary = false, tonal = true) {
-                    openCreateCustomSheet()
-                }
-            }
-        }
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    M3Switch(
+                        checked = eqOn,
+                        onCheckedChange = {
+                            eqOn = it
+                            Prefs.eqEnabled = it
+                            notifyEq(showChip = true)
+                        },
+                    )
 
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("カスタム", style = MaterialTheme.typography.titleSmall, color = cs.primary, modifier = Modifier.padding(start = 8.dp))
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.35f), modifier = Modifier.weight(1f))
-        }
-
-        val customItems = listOf<CustomEqStore.Entry?>(null) + customs
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            customItems.chunked(3).forEach { rowEntries ->
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    rowEntries.forEach { entry ->
-                        if (entry == null) {
-                            val addInteraction = remember { MutableInteractionSource() }
-                            val addHovered by addInteraction.collectIsHoveredAsState()
-                            val addScale by animateFloatAsState(if (addHovered) 1.02f else 1f, M3.spatialFast(), label = "addEqSc")
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(92.dp)
-                                    .graphicsLayer { scaleX = addScale; scaleY = addScale }
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(if (addHovered) cs.surfaceContainerHigh else cs.surfaceContainer)
-                                    .border(1.3.dp, cs.primary.copy(alpha = 0.72f), RoundedCornerShape(16.dp))
-                                    .hoverable(addInteraction)
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                                    .clickable(interactionSource = addInteraction, indication = null, onClick = ::openCreateCustomSheet),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    SonivaIcon(Ic.ADD, modifier = Modifier.size(19.dp), tint = cs.primary)
-                                    Text("新しいカスタム", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), color = cs.primary)
+                    if (activeCustom != null) {
+                        // Direct Inline Editable Name Field for Active Custom Preset!
+                        Row(
+                            modifier = Modifier
+                                .widthIn(min = 180.dp, max = 290.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(cs.surfaceContainerHigh)
+                                .border(1.dp, accentCol.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(accentCol))
+                            BasicTextField(
+                                value = draftName,
+                                onValueChange = { next ->
+                                    draftName = next
+                                    val trimmed = next.trim()
+                                    if (trimmed.isNotEmpty()) {
+                                        CustomEqStore.updateMeta(activeCustom.id, trimmed, activeCustom.colorIdx)
+                                        customs = CustomEqStore.list()
+                                        DesktopBootstrap.flushPrefs()
+                                    }
+                                },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.titleSmall.copy(
+                                    color = cs.onSurface,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                cursorBrush = SolidColor(accentCol),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    } else {
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(modifier = Modifier.size(11.dp).clip(CircleShape).background(accentCol))
+                                Text(
+                                    text = EqPresets.statusSummary(true, selectedId),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = cs.onSurface,
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(cs.secondaryContainer)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text("内蔵プリセット", style = MaterialTheme.typography.labelSmall, color = cs.onSecondaryContainer)
                                 }
                             }
-                        } else {
+                            Text(
+                                text = "スライダーやホイールを動かすと自動でカスタム保存されます",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SonivaPillButton("新規作成", Ic.ADD, primary = false, tonal = true) {
+                        createNewCustomFromCurrent(cloneCurrent = false)
+                    }
+                    SonivaPillButton("複製", Ic.CURVE, primary = false, tonal = true) {
+                        createNewCustomFromCurrent(cloneCurrent = true)
+                    }
+                    FilterPill("0dB フラット", false) {
+                        val flat = FloatArray(EqPresets.BAND_COUNT) { 0f }
+                        val target = DesktopEqStudioLogic.ensureEditableCustomPreset(selectedId, flat, nextColorIdx)
+                        customs = CustomEqStore.list()
+                        selectedId = target.id
+                        eqOn = true
+                        bands = flat.toList()
+                        notifyEq(showChip = true)
+                    }
+                }
+            }
+
+            // Studio Second Bar: Inline 8-Color Swatch Strip + "1本ずつ / 曲線描き" Mode Switch + PC Shortcuts Hint
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Text("カラー", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+                    EqPresets.CUSTOM_PALETTE.forEachIndexed { idx, (_, argb) ->
+                        val curIdx = activeCustom?.colorIdx ?: nextColorIdx
+                        val sel = curIdx == idx
+                        val swSize by animateFloatAsState(if (sel) 24f else 19f, M3.spatialFast(), label = "eqSwSz")
+                        Box(
+                            modifier = Modifier
+                                .size(swSize.dp)
+                                .clip(CircleShape)
+                                .background(Color(argb))
+                                .then(if (sel) Modifier.border(2.dp, cs.onSurface, CircleShape) else Modifier)
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .clickable {
+                                    nextColorIdx = idx
+                                    if (activeCustom != null) {
+                                        val clean = draftName.trim().ifEmpty { activeCustom.name }
+                                        CustomEqStore.updateMeta(activeCustom.id, clean, idx)
+                                        customs = CustomEqStore.list()
+                                        DesktopBootstrap.flushPrefs()
+                                    } else {
+                                        val forked = DesktopEqStudioLogic.ensureEditableCustomPreset(
+                                            selectedId = selectedId,
+                                            newBands = bands.toFloatArray(),
+                                            preferredColorIdx = idx,
+                                        )
+                                        customs = CustomEqStore.list()
+                                        selectedId = forked.id
+                                        eqOn = true
+                                        DesktopBootstrap.flushPrefs()
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (sel) SonivaIcon(Ic.CHECK, modifier = Modifier.size(12.dp), tint = Color.White)
+                        }
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = "ホイール ±0.5dB • ダブルクリック 0dB",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant.copy(alpha = 0.8f),
+                    )
+                    Box(modifier = Modifier.width(204.dp)) {
+                        M3ConnectedGroup(
+                            options = listOf("1本ずつ", "曲線描き"),
+                            selectedIndex = if (curveMode) 1 else 0,
+                            onSelect = { i ->
+                                curveMode = (i == 1)
+                                Prefs.eqCurveMode = curveMode
+                                DesktopBootstrap.flushPrefs()
+                            },
+                        )
+                    }
+                }
+            }
+
+            // Interactive 10-Band PC Studio Fader + Smooth Logarithmic Frequency Curve Deck!
+            DesktopStudioEqRack(
+                bands = bands,
+                accent = accentCol,
+                eqEnabled = eqOn,
+                curveDrawMode = curveMode,
+                onBandsChanged = { updated, finished ->
+                    bands = updated
+                    val arr = updated.toFloatArray()
+                    val target = DesktopEqStudioLogic.ensureEditableCustomPreset(
+                        selectedId = selectedId,
+                        newBands = arr,
+                        preferredColorIdx = nextColorIdx,
+                    )
+                    if (!eqOn) eqOn = true
+                    if (selectedId != target.id || finished) {
+                        selectedId = target.id
+                        customs = CustomEqStore.list()
+                    }
+                    if (finished) notifyEq(showChip = true) else Player.refreshAudioEffects()
+                },
+            )
+        }
+
+        // 2) SAVED CUSTOM PRESETS GRID (Direct 1-Click Select / Delete — Zero Modals!)
+        if (customs.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("マイカスタム (${customs.size})", style = MaterialTheme.typography.titleSmall, color = cs.primary, modifier = Modifier.padding(start = 6.dp))
+                HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.35f), modifier = Modifier.weight(1f))
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                customs.chunked(3).forEach { rowEntries ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        rowEntries.forEach { entry ->
                             val entryBands = remember(entry.bandsRaw) { EqPresets.parseBands(entry.bandsRaw) }
                             EqPresetCard(
                                 name = entry.name,
@@ -2205,14 +2338,13 @@ private fun EqualizerSettingsPage(snack: SonivaSnackController) {
                                 selected = selectedId == entry.id,
                                 eqEnabled = eqOn,
                                 modifier = Modifier.weight(1f),
-                                onEdit = { openEditCustomSheet(entry) },
                                 onDelete = {
                                     CustomEqStore.delete(entry.id)
                                     customs = CustomEqStore.list()
                                     selectedId = Prefs.eqPreset
                                     bands = EqPresets.uiBandsFor(selectedId).toList()
                                     notifyEq(showChip = false)
-                                    snack.show("カスタムイコライザーを削除しました")
+                                    snack.show("「${entry.name}」を削除しました")
                                 },
                                 onClick = {
                                     selectedId = entry.id
@@ -2225,13 +2357,17 @@ private fun EqualizerSettingsPage(snack: SonivaSnackController) {
                                 },
                             )
                         }
+                        repeat(3 - rowEntries.size) { Spacer(Modifier.weight(1f)) }
                     }
-                    repeat(3 - rowEntries.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
 
-        Text("プリセット", style = MaterialTheme.typography.titleSmall, color = cs.primary, modifier = Modifier.padding(start = 8.dp, top = 4.dp))
+        // 3) BUILT-IN 12 PRESETS GRID
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("標準プリセット", style = MaterialTheme.typography.titleSmall, color = cs.primary, modifier = Modifier.padding(start = 6.dp))
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.35f), modifier = Modifier.weight(1f))
+        }
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             EqPresets.ALL.chunked(3).forEach { rowPresets ->
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2254,143 +2390,6 @@ private fun EqualizerSettingsPage(snack: SonivaSnackController) {
                         )
                     }
                     repeat(3 - rowPresets.size) { Spacer(Modifier.weight(1f)) }
-                }
-            }
-        }
-    }
-
-    // Mobile BottomSheet for Creating or Editing Custom EQ (`SettingsScreen.kt` 2x4 palette + curve preview!)
-    SonivaBottomSheet(
-        visible = sheetOpen,
-        onDismiss = { sheetOpen = false },
-        maxWidth = 480.dp,
-    ) {
-        val isCreate = editingCustomId == null
-        val chosenCol = Color(EqPresets.customColor(sheetColorIdx))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column {
-                Text(
-                    text = if (isCreate) "新しいカスタムイコライザー" else "名前とカードの色を変更",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = cs.onSurface,
-                )
-                if (isCreate) {
-                    Text(
-                        text = "ベース波形: ${EqPresets.statusSummary(true, selectedId)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = cs.onSurfaceVariant,
-                    )
-                }
-            }
-            // Live mini frequency curve badge reflecting chosen card color & seed bands!
-            EqCurvePreviewBanner(
-                bands = sheetSeedBands,
-                cardColor = chosenCol,
-                modifier = Modifier.width(96.dp).height(44.dp),
-            )
-        }
-
-        Spacer(Modifier.height(14.dp))
-        Text("プリセット名", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
-        Spacer(Modifier.height(6.dp))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(cs.surfaceContainerHighest)
-                .border(1.dp, chosenCol.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                .padding(horizontal = 14.dp, vertical = 13.dp),
-        ) {
-            if (sheetName.isEmpty()) {
-                Text("カスタム名を入力", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant.copy(alpha = 0.6f))
-            }
-            BasicTextField(
-                value = sheetName,
-                onValueChange = { sheetName = it },
-                singleLine = true,
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = cs.onSurface, fontWeight = FontWeight.Medium),
-                cursorBrush = SolidColor(chosenCol),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        Spacer(Modifier.height(16.dp))
-        Text("カードの色", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
-        Spacer(Modifier.height(10.dp))
-
-        // Mobile 2x4 38dp Palette Swatches with morphing squircle selection!
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            EqPresets.CUSTOM_PALETTE.toList().chunked(4).forEachIndexed { rowIdx, rowCols ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    rowCols.forEachIndexed { cIdx, (label, argb) ->
-                        val paletteIdx = rowIdx * 4 + cIdx
-                        val sel = sheetColorIdx == paletteIdx
-                        val corner by animateFloatAsState(if (sel) 12f else 19f, M3.spatialFast(), label = "eqPalC")
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(42.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (sel) Color(argb).copy(alpha = 0.22f) else cs.surfaceContainer)
-                                .then(if (sel) Modifier.border(1.5.dp, Color(argb), RoundedCornerShape(14.dp)) else Modifier)
-                                .pointerHoverIcon(PointerIcon.Hand)
-                                .clickable { sheetColorIdx = paletteIdx }
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(24.dp)
-                                    .clip(RoundedCornerShape(corner.dp))
-                                    .background(Color(argb)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (sel) SonivaIcon(Ic.CHECK, modifier = Modifier.size(14.dp), tint = Color.White)
-                            }
-                            Text(label, style = MaterialTheme.typography.labelMedium, color = cs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(20.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
-        ) {
-            SonivaPillButton("キャンセル", primary = false, tonal = true) { sheetOpen = false }
-            SonivaPillButton(if (isCreate) "作成して調整" else "保存", Ic.CHECK, primary = true) {
-                val cleanName = sheetName.trim().ifEmpty { "カスタム ${customs.size + 1}" }
-                if (isCreate) {
-                    val seedRaw = EqPresets.serializeBands(sheetSeedBands)
-                    val created = CustomEqStore.create(cleanName, sheetColorIdx, seedRaw)
-                    customs = CustomEqStore.list()
-                    selectedId = created.id
-                    eqOn = true
-                    Prefs.eqPreset = created.id
-                    Prefs.eqCustomBands = created.bandsRaw
-                    Prefs.eqEnabled = true
-                    bands = EqPresets.parseBands(created.bandsRaw).toList()
-                    sheetOpen = false
-                    notifyEq(showChip = true)
-                } else {
-                    val id = editingCustomId!!
-                    CustomEqStore.updateMeta(id, cleanName, sheetColorIdx)
-                    customs = CustomEqStore.list()
-                    DesktopBootstrap.flushPrefs()
-                    DesktopMaterialThemeState.syncFromPrefs()
-                    sheetOpen = false
-                    snack.show("「$cleanName」を更新しました")
                 }
             }
         }
@@ -2434,24 +2433,29 @@ private fun EqPresetCard(
     selected: Boolean,
     eqEnabled: Boolean,
     modifier: Modifier,
-    onEdit: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val tw = LocalAppThemeWeights.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val scale by animateFloatAsState(if (hovered) 1.015f else 1f, M3.spatialFast(), label = "eqCardSc")
     val bg = if (selected) {
-        lerp(cs.surfaceContainerHigh, cardColor, if (eqEnabled) 0.26f else 0.14f)
+        lerp(cs.surfaceContainerHigh, cardColor, if (eqEnabled) 0.24f else 0.13f)
     } else if (hovered) cs.surfaceContainerHigh else cs.surfaceContainer
+    val cardShape = RoundedCornerShape(if (tw.graphite > 0.5f || tw.everything > 0.5f) 12.dp else 16.dp)
 
     Column(
         modifier = modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(RoundedCornerShape(16.dp))
+            .clip(cardShape)
             .background(bg)
-            .then(if (selected) Modifier.border(1.5.dp, cardColor.copy(alpha = 0.85f), RoundedCornerShape(16.dp)) else Modifier)
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = if (selected) cardColor.copy(alpha = 0.88f) else cs.outlineVariant.copy(alpha = 0.35f),
+                shape = cardShape,
+            )
             .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -2461,7 +2465,7 @@ private fun EqPresetCard(
         EqCurvePreviewBanner(
             bands = bands,
             cardColor = cardColor,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
+            modifier = Modifier.fillMaxWidth().height(46.dp),
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2469,15 +2473,8 @@ private fun EqPresetCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(name, style = MaterialTheme.typography.titleSmall, color = cs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            if ((onEdit != null || onDelete != null) && hovered) {
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    if (onEdit != null) {
-                        SonivaIconBtn(Ic.SETTINGS, size = 24.dp, iconSize = 13.5.dp, contentColor = cs.onSurfaceVariant, onClick = onEdit)
-                    }
-                    if (onDelete != null) {
-                        SonivaIconBtn(Ic.DELETE, size = 24.dp, iconSize = 14.dp, contentColor = cs.error, onClick = onDelete)
-                    }
-                }
+            if (onDelete != null && hovered) {
+                SonivaIconBtn(Ic.DELETE, size = 24.dp, iconSize = 14.dp, contentColor = cs.error, onClick = onDelete)
             } else if (selected) {
                 SonivaIcon(Ic.CHECK, modifier = Modifier.size(16.dp), tint = cardColor)
             }
@@ -2486,18 +2483,18 @@ private fun EqPresetCard(
 }
 
 /**
- * Refined Mobile 10-Band `GraphicEqView` (`SettingsScreen.kt`):
- *  - Smooth 230ms animated band transitions on preset/reset changes, instant 0ms tracking while dragging!
- *  - `"1本ずつ"`: locks to the grabbed band for the entire drag + mouse-wheel scroll adjusts hovered band `±0.5 dB`!
- *  - `"曲線描き"`: linearly interpolates across skipped intermediate bands on fast swipes!
- *  - Magnetic `0 dB` detent (`|rawDb| < 0.42f -> 0f`), active column highlight, dashed horizontal dB guide,
- *    ring thumb halo, floating top `"1k Hz  +4.5 dB"` capsule pill, and bottom per-band freq + dB readout!
+ * PC-Optimized 10-Band Studio Graphic + Logarithmic Frequency Curve Equalizer Rack:
+ *  - Left dB reference column (`+12`, `+6`, `0 dB`, `-6`, `-12`)
+ *  - Smooth 96-point logarithmic frequency response curve (`EqPresets.gainAtHz`) + glowing fader rails & studio caps!
+ *  - `"1本ずつ"` (locks grabbed band + mouse-wheel `±0.5 dB`) vs `"曲線描き"` (freehand curve painting across bands).
+ *  - Double-click any band OR click its bottom dB readout to snap that band to `0.0 dB`!
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun MobileGraphicEqEditor(
+private fun DesktopStudioEqRack(
     bands: List<Float>,
     accent: Color,
+    eqEnabled: Boolean,
     curveDrawMode: Boolean,
     onBandsChanged: (List<Float>, Boolean) -> Unit,
 ) {
@@ -2507,270 +2504,327 @@ private fun MobileGraphicEqEditor(
     var hoveredBand by remember { mutableStateOf(-1) }
     var canvasWidthPx by remember { mutableStateOf(1f) }
 
-    // Smoothly animate bands when switching presets/resetting, snap immediately during active drag!
     val animBands = List(EqPresets.BAND_COUNT) { idx ->
         val target = bands.getOrElse(idx) { 0f }.coerceIn(-12f, 12f)
         val anim by animateFloatAsState(
             targetValue = target,
-            animationSpec = if (isDragging) tween(0) else tween(230),
+            animationSpec = if (isDragging) tween(0) else tween(210),
             label = "eqBand$idx",
         )
         anim
     }
+    val animBandsArray = FloatArray(EqPresets.BAND_COUNT) { animBands[it] }
 
     fun quantizeWithZeroDetent(rawDb: Float): Float {
-        if (abs(rawDb) < 0.42f) return 0f
+        if (abs(rawDb) < 0.38f) return 0f
         return ((rawDb * 2f).roundToInt() / 2f).coerceIn(-12f, 12f)
     }
 
     fun bandAtX(x: Float, width: Float): Int {
-        val left = 40f
-        val right = (width - 24f).coerceAtLeast(left + 1f)
+        val left = 26f
+        val right = (width - 26f).coerceAtLeast(left + 1f)
         val stepX = (right - left) / (EqPresets.BAND_COUNT - 1)
         return (((x - left) / stepX).roundToInt()).coerceIn(0, EqPresets.BAND_COUNT - 1)
     }
 
     val focusBand = if (activeBand in 0 until EqPresets.BAND_COUNT) activeBand else hoveredBand
-    val pillVisible = focusBand in 0 until EqPresets.BAND_COUNT
+    val effAccent = if (eqEnabled) accent else cs.onSurfaceVariant
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Floating active band readout capsule pill
-        Box(modifier = Modifier.fillMaxWidth().height(28.dp), contentAlignment = Alignment.Center) {
-            androidx.compose.animation.AnimatedVisibility(
-                visible = pillVisible,
-                enter = fadeIn(tween(120)) + scaleIn(M3.spatialFast(), initialScale = 0.9f),
-                exit = fadeOut(tween(140)),
-            ) {
-                val b = focusBand.coerceIn(0, EqPresets.BAND_COUNT - 1)
-                val db = bands.getOrElse(b) { 0f }
-                val dbTxt = if (db > 0f) "+%.1f dB".format(db) else "%.1f dB".format(db)
-                Row(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(accent.copy(alpha = 0.18f))
-                        .border(1.dp, accent.copy(alpha = 0.55f), CircleShape)
-                        .padding(horizontal = 14.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("${EqPresets.LABELS[b]} Hz", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = cs.onSurface)
-                    Text(dbTxt, style = MaterialTheme.typography.labelMedium.copy(fontFamily = SonivaFonts.mono, fontWeight = FontWeight.Bold), color = accent)
-                }
-            }
-        }
-
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(238.dp)
-                .onGloballyPositioned { canvasWidthPx = it.size.width.toFloat().coerceAtLeast(1f) }
-                .clip(RoundedCornerShape(18.dp))
-                .background(cs.surfaceContainerLow)
-                .pointerHoverIcon(PointerIcon.Hand)
-                .onPointerEvent(PointerEventType.Move) { ev ->
-                    val pos = ev.changes.firstOrNull()?.position ?: return@onPointerEvent
-                    if (!isDragging) hoveredBand = bandAtX(pos.x, canvasWidthPx)
-                }
-                .onPointerEvent(PointerEventType.Exit) {
-                    if (!isDragging) hoveredBand = -1
-                }
-                .onPointerEvent(PointerEventType.Scroll) { ev ->
-                    val change = ev.changes.firstOrNull() ?: return@onPointerEvent
-                    val dy = change.scrollDelta.y
-                    if (abs(dy) > 0.01f) {
-                        val b = bandAtX(change.position.x, canvasWidthPx)
-                        hoveredBand = b
-                        val cur = bands.getOrElse(b) { 0f }
-                        val nextVal = (cur - dy.coerceIn(-1f, 1f) * 0.5f).let { ((it * 2f).roundToInt() / 2f).coerceIn(-12f, 12f) }
-                        val updated = bands.toMutableList()
-                        updated[b] = nextVal
-                        onBandsChanged(updated, true)
-                    }
-                }
-                .pointerInput(bands, curveDrawMode) {
-                    detectTapGestures { pos ->
-                        val top = 22f
-                        val bot = (size.height - 22f).coerceAtLeast(top + 1f)
-                        val b = bandAtX(pos.x, size.width.toFloat())
-                        val norm = 1f - ((pos.y - top) / (bot - top)).coerceIn(0f, 1f)
-                        val qDb = quantizeWithZeroDetent(-12f + norm * 24f)
-                        val next = bands.toMutableList()
-                        next[b] = qDb
-                        activeBand = b
-                        onBandsChanged(next, true)
-                        activeBand = -1
-                    }
-                }
-                .pointerInput(bands, curveDrawMode) {
-                    var curBands = bands.toMutableList()
-                    var prevBand = -1
-                    var prevDb = 0f
-
-                    fun applyAt(pos: Offset, initialDown: Boolean, finished: Boolean) {
-                        val top = 22f
-                        val bot = (size.height - 22f).coerceAtLeast(top + 1f)
-                        val norm = 1f - ((pos.y - top) / (bot - top)).coerceIn(0f, 1f)
-                        val qDb = quantizeWithZeroDetent(-12f + norm * 24f)
-
-                        val idx = if (!initialDown && !curveDrawMode && activeBand in 0 until EqPresets.BAND_COUNT) {
-                            activeBand
-                        } else {
-                            bandAtX(pos.x, size.width.toFloat())
-                        }
-                        activeBand = idx
-
-                        // Linearly interpolate skipped intermediate bands in "曲線描き" mode!
-                        if (curveDrawMode && !initialDown && prevBand in 0 until EqPresets.BAND_COUNT && abs(idx - prevBand) > 1) {
-                            val stepDir = if (idx > prevBand) 1 else -1
-                            val span = abs(idx - prevBand).toFloat()
-                            var k = prevBand + stepDir
-                            while (k != idx) {
-                                val frac = abs(k - prevBand) / span
-                                curBands[k] = quantizeWithZeroDetent(prevDb + (qDb - prevDb) * frac)
-                                k += stepDir
-                            }
-                        }
-                        curBands[idx] = qDb
-                        prevBand = idx
-                        prevDb = qDb
-                        onBandsChanged(curBands.toList(), finished)
-                    }
-
-                    detectDragGestures(
-                        onDragStart = { pos ->
-                            isDragging = true
-                            curBands = bands.toMutableList()
-                            prevBand = -1
-                            applyAt(pos, initialDown = true, finished = false)
-                        },
-                        onDrag = { change, _ ->
-                            change.consume()
-                            applyAt(change.position, initialDown = false, finished = false)
-                        },
-                        onDragEnd = {
-                            isDragging = false
-                            onBandsChanged(curBands.toList(), true)
-                            activeBand = -1
-                            prevBand = -1
-                        },
-                        onDragCancel = {
-                            isDragging = false
-                            activeBand = -1
-                            prevBand = -1
-                        },
-                    )
-                },
-        ) {
-            val left = 40f
-            val right = (size.width - 24f).coerceAtLeast(left + 1f)
-            val top = 22f
-            val bot = (size.height - 22f).coerceAtLeast(top + 1f)
-            val midY = (top + bot) * 0.5f
-            val halfSpanY = (bot - top) * 0.5f
-            val stepX = (right - left) / (EqPresets.BAND_COUNT - 1)
-
-            // Active / hovered column highlight band
-            if (focusBand in 0 until EqPresets.BAND_COUNT) {
-                val cx = left + stepX * focusBand
-                val colW = (stepX * 0.72f).coerceAtLeast(24f)
-                drawRoundRect(
-                    color = accent.copy(alpha = if (isDragging) 0.13f else 0.07f),
-                    topLeft = Offset(cx - colW * 0.5f, 8f),
-                    size = Size(colW, size.height - 16f),
-                    cornerRadius = CornerRadius(12f, 12f),
-                )
-            }
-
-            // Horizontal reference lines (-12, -6, 0, +6, +12 dB)
-            listOf(-1f, -0.5f, 0f, 0.5f, 1f).forEach { f ->
-                val y = midY - f * halfSpanY
-                drawLine(
-                    color = cs.outlineVariant.copy(alpha = if (f == 0f) 0.60f else 0.22f),
-                    start = Offset(left - 12f, y),
-                    end = Offset(right + 12f, y),
-                    strokeWidth = if (f == 0f) 1.6f else 1f,
-                )
-            }
-
-            // Dashed horizontal guideline at active band's dB level while dragging
-            if (focusBand in 0 until EqPresets.BAND_COUNT) {
-                val activeDb = animBands[focusBand].coerceIn(-12f, 12f)
-                val activeY = midY - (activeDb / 12f) * halfSpanY
-                drawLine(
-                    color = accent.copy(alpha = 0.48f),
-                    start = Offset(left - 8f, activeY),
-                    end = Offset(right + 8f, activeY),
-                    strokeWidth = 1.2f,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f),
-                )
-            }
-
-            // Vertical band stems + filled area under curve + smooth curve stroke
-            val areaPath = Path()
-            val strokePath = Path()
-            for (i in 0 until EqPresets.BAND_COUNT) {
-                val x = left + stepX * i
-                val db = animBands[i].coerceIn(-12f, 12f)
-                val y = midY - (db / 12f) * halfSpanY
-                drawLine(cs.outlineVariant.copy(alpha = 0.22f), Offset(x, top), Offset(x, bot), strokeWidth = 1f)
-                if (i == 0) {
-                    areaPath.moveTo(x, midY)
-                    areaPath.lineTo(x, y)
-                    strokePath.moveTo(x, y)
-                } else {
-                    areaPath.lineTo(x, y)
-                    strokePath.lineTo(x, y)
-                }
-                if (i == EqPresets.BAND_COUNT - 1) {
-                    areaPath.lineTo(x, midY)
-                    areaPath.close()
-                }
-            }
-            drawPath(areaPath, color = accent.copy(alpha = 0.12f))
-            drawPath(strokePath, color = accent, style = Stroke(width = 3.2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
-
-            // Band thumb nodes (+ glowing halo on active/hovered band!)
-            for (i in 0 until EqPresets.BAND_COUNT) {
-                val x = left + stepX * i
-                val db = animBands[i].coerceIn(-12f, 12f)
-                val y = midY - (db / 12f) * halfSpanY
-                val isFocus = i == focusBand
-                if (isFocus) {
-                    drawCircle(color = accent.copy(alpha = 0.26f), radius = 14f, center = Offset(x, y))
-                }
-                drawCircle(color = accent, radius = if (isFocus) 8f else 6.2f, center = Offset(x, y))
-                drawCircle(color = cs.surface, radius = if (isFocus) 3.4f else 2.6f, center = Offset(x, y))
-            }
-        }
-
-        // Bottom Frequency Labels + Per-Band Live dB Values
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 22.dp, end = 6.dp),
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Left dB Reference Scale Column
+            Column(
+                modifier = Modifier.width(42.dp).height(256.dp).padding(vertical = 14.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.End,
+            ) {
+                listOf("+12", "+6", "0 dB", "-6", "-12").forEach { lbl ->
+                    Text(
+                        text = lbl,
+                        fontSize = 10.5.sp,
+                        fontFamily = SonivaFonts.mono,
+                        fontWeight = if (lbl == "0 dB") FontWeight.Bold else FontWeight.Normal,
+                        color = if (lbl == "0 dB") cs.onSurface else cs.onSurfaceVariant.copy(alpha = 0.72f),
+                    )
+                }
+            }
+
+            // Main Studio Fader & Smooth Frequency Response Curve Canvas
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(256.dp)
+                    .onGloballyPositioned { canvasWidthPx = it.size.width.toFloat().coerceAtLeast(1f) }
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(cs.surfaceContainerLow)
+                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .onPointerEvent(PointerEventType.Move) { ev ->
+                        val pos = ev.changes.firstOrNull()?.position ?: return@onPointerEvent
+                        if (!isDragging) hoveredBand = bandAtX(pos.x, canvasWidthPx)
+                    }
+                    .onPointerEvent(PointerEventType.Exit) {
+                        if (!isDragging) hoveredBand = -1
+                    }
+                    .onPointerEvent(PointerEventType.Scroll) { ev ->
+                        val change = ev.changes.firstOrNull() ?: return@onPointerEvent
+                        val dy = change.scrollDelta.y
+                        if (abs(dy) > 0.01f) {
+                            val b = bandAtX(change.position.x, canvasWidthPx)
+                            hoveredBand = b
+                            val cur = bands.getOrElse(b) { 0f }
+                            val nextVal = (cur - dy.coerceIn(-1f, 1f) * 0.5f).let { ((it * 2f).roundToInt() / 2f).coerceIn(-12f, 12f) }
+                            val updated = bands.toMutableList()
+                            updated[b] = nextVal
+                            onBandsChanged(updated, true)
+                        }
+                    }
+                    .pointerInput(bands, curveDrawMode) {
+                        detectTapGestures(
+                            onDoubleTap = { pos ->
+                                val b = bandAtX(pos.x, size.width.toFloat())
+                                val next = bands.toMutableList()
+                                next[b] = 0f
+                                onBandsChanged(next, true)
+                            },
+                            onTap = { pos ->
+                                val top = 22f
+                                val bot = (size.height - 22f).coerceAtLeast(top + 1f)
+                                val b = bandAtX(pos.x, size.width.toFloat())
+                                val norm = 1f - ((pos.y - top) / (bot - top)).coerceIn(0f, 1f)
+                                val qDb = quantizeWithZeroDetent(-12f + norm * 24f)
+                                val next = bands.toMutableList()
+                                next[b] = qDb
+                                onBandsChanged(next, true)
+                            },
+                        )
+                    }
+                    .pointerInput(bands, curveDrawMode) {
+                        var curBands = bands.toMutableList()
+                        var prevBand = -1
+                        var prevDb = 0f
+
+                        fun applyAt(pos: Offset, initialDown: Boolean, finished: Boolean) {
+                            val top = 22f
+                            val bot = (size.height - 22f).coerceAtLeast(top + 1f)
+                            val norm = 1f - ((pos.y - top) / (bot - top)).coerceIn(0f, 1f)
+                            val qDb = quantizeWithZeroDetent(-12f + norm * 24f)
+
+                            val idx = if (!initialDown && !curveDrawMode && activeBand in 0 until EqPresets.BAND_COUNT) {
+                                activeBand
+                            } else {
+                                bandAtX(pos.x, size.width.toFloat())
+                            }
+                            activeBand = idx
+
+                            if (curveDrawMode && !initialDown && prevBand in 0 until EqPresets.BAND_COUNT && abs(idx - prevBand) > 1) {
+                                val stepDir = if (idx > prevBand) 1 else -1
+                                val span = abs(idx - prevBand).toFloat()
+                                var k = prevBand + stepDir
+                                while (k != idx) {
+                                    val frac = abs(k - prevBand) / span
+                                    curBands[k] = quantizeWithZeroDetent(prevDb + (qDb - prevDb) * frac)
+                                    k += stepDir
+                                }
+                            }
+                            curBands[idx] = qDb
+                            prevBand = idx
+                            prevDb = qDb
+                            onBandsChanged(curBands.toList(), finished)
+                        }
+
+                        detectDragGestures(
+                            onDragStart = { pos ->
+                                isDragging = true
+                                curBands = bands.toMutableList()
+                                prevBand = -1
+                                applyAt(pos, initialDown = true, finished = false)
+                            },
+                            onDrag = { change, _ ->
+                                change.consume()
+                                applyAt(change.position, initialDown = false, finished = false)
+                            },
+                            onDragEnd = {
+                                isDragging = false
+                                onBandsChanged(curBands.toList(), true)
+                                activeBand = -1
+                                prevBand = -1
+                            },
+                            onDragCancel = {
+                                isDragging = false
+                                activeBand = -1
+                                prevBand = -1
+                            },
+                        )
+                    },
+            ) {
+                val left = 26f
+                val right = (size.width - 26f).coerceAtLeast(left + 1f)
+                val top = 22f
+                val bot = (size.height - 22f).coerceAtLeast(top + 1f)
+                val midY = (top + bot) * 0.5f
+                val halfSpanY = (bot - top) * 0.5f
+                val stepX = (right - left) / (EqPresets.BAND_COUNT - 1)
+
+                // Active / hovered column highlight band
+                if (focusBand in 0 until EqPresets.BAND_COUNT) {
+                    val cx = left + stepX * focusBand
+                    val colW = (stepX * 0.74f).coerceAtLeast(24f)
+                    drawRoundRect(
+                        color = effAccent.copy(alpha = if (isDragging) 0.14f else 0.07f),
+                        topLeft = Offset(cx - colW * 0.5f, 8f),
+                        size = Size(colW, size.height - 16f),
+                        cornerRadius = CornerRadius(10f, 10f),
+                    )
+                }
+
+                // Horizontal reference lines (-12, -6, 0, +6, +12 dB)
+                listOf(-1f, -0.5f, 0f, 0.5f, 1f).forEach { f ->
+                    val y = midY - f * halfSpanY
+                    drawLine(
+                        color = cs.outlineVariant.copy(alpha = if (f == 0f) 0.65f else 0.22f),
+                        start = Offset(left - 14f, y),
+                        end = Offset(right + 14f, y),
+                        strokeWidth = if (f == 0f) 1.6f else 1f,
+                    )
+                }
+
+                // Dashed horizontal guideline at focused band's dB level
+                if (focusBand in 0 until EqPresets.BAND_COUNT) {
+                    val activeDb = animBands[focusBand].coerceIn(-12f, 12f)
+                    val activeY = midY - (activeDb / 12f) * halfSpanY
+                    drawLine(
+                        color = effAccent.copy(alpha = 0.52f),
+                        start = Offset(left - 10f, activeY),
+                        end = Offset(right + 10f, activeY),
+                        strokeWidth = 1.2f,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f),
+                    )
+                }
+
+                // Vertical Studio Fader Tracks + 0dB -> Current Gain Bars
+                for (i in 0 until EqPresets.BAND_COUNT) {
+                    val x = left + stepX * i
+                    val db = animBands[i].coerceIn(-12f, 12f)
+                    val y = midY - (db / 12f) * halfSpanY
+                    drawRoundRect(
+                        color = cs.onSurface.copy(alpha = 0.08f),
+                        topLeft = Offset(x - 2f, top),
+                        size = Size(4f, bot - top),
+                        cornerRadius = CornerRadius(2f, 2f),
+                    )
+                    val barTop = minOf(midY, y)
+                    val barH = abs(y - midY)
+                    if (barH > 1.5f) {
+                        drawRoundRect(
+                            color = effAccent.copy(alpha = 0.42f),
+                            topLeft = Offset(x - 2.2f, barTop),
+                            size = Size(4.4f, barH),
+                            cornerRadius = CornerRadius(2.2f, 2.2f),
+                        )
+                    }
+                }
+
+                // Smooth 96-Point Logarithmic Frequency Response Curve (`EqPresets.gainAtHz`)
+                val samples = 96
+                val minLn = ln(EqPresets.FREQS_HZ.first().toFloat())
+                val maxLn = ln(EqPresets.FREQS_HZ.last().toFloat())
+                val areaPath = Path()
+                val strokePath = Path()
+                for (s in 0..samples) {
+                    val t = s.toFloat() / samples
+                    val hz = exp(minLn + (maxLn - minLn) * t)
+                    val db = EqPresets.gainAtHz(animBandsArray, hz).coerceIn(-12f, 12f)
+                    val x = left + (right - left) * t
+                    val y = midY - (db / 12f) * halfSpanY
+                    if (s == 0) {
+                        areaPath.moveTo(x, midY)
+                        areaPath.lineTo(x, y)
+                        strokePath.moveTo(x, y)
+                    } else {
+                        areaPath.lineTo(x, y)
+                        strokePath.lineTo(x, y)
+                    }
+                    if (s == samples) {
+                        areaPath.lineTo(x, midY)
+                        areaPath.close()
+                    }
+                }
+                drawPath(areaPath, color = effAccent.copy(alpha = 0.13f))
+                drawPath(strokePath, color = effAccent, style = Stroke(width = 2.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+
+                // Studio Fader Thumb Caps
+                for (i in 0 until EqPresets.BAND_COUNT) {
+                    val x = left + stepX * i
+                    val db = animBands[i].coerceIn(-12f, 12f)
+                    val y = midY - (db / 12f) * halfSpanY
+                    val isFocus = i == focusBand
+                    if (isFocus) {
+                        drawCircle(color = effAccent.copy(alpha = 0.24f), radius = 15f, center = Offset(x, y))
+                    }
+                    val capW = if (isFocus) 22f else 18f
+                    val capH = if (isFocus) 11f else 9f
+                    drawRoundRect(
+                        color = effAccent,
+                        topLeft = Offset(x - capW * 0.5f, y - capH * 0.5f),
+                        size = Size(capW, capH),
+                        cornerRadius = CornerRadius(capH * 0.5f, capH * 0.5f),
+                    )
+                    drawLine(
+                        color = cs.surface,
+                        start = Offset(x - capW * 0.25f, y),
+                        end = Offset(x + capW * 0.25f, y),
+                        strokeWidth = 1.6f,
+                        cap = StrokeCap.Round,
+                    )
+                }
+            }
+        }
+
+        // Bottom Per-Band Interactive dB + Hz Readouts (Click any band readout to reset that band to 0.0 dB!)
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 54.dp, end = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             EqPresets.LABELS.forEachIndexed { idx, lbl ->
                 val isFocus = idx == focusBand
                 val db = bands.getOrElse(idx) { 0f }
-                val dbShort = when {
-                    abs(db) < 0.05f -> "0"
-                    db > 0f -> "+${if (db % 1f == 0f) db.toInt().toString() else "%.1f".format(db)}"
-                    else -> if (db % 1f == 0f) db.toInt().toString() else "%.1f".format(db)
+                val dbTxt = when {
+                    abs(db) < 0.05f -> "0.0"
+                    db > 0f -> "+%.1f".format(db)
+                    else -> "%.1f".format(db)
                 }
                 Column(
-                    modifier = Modifier.width(42.dp),
+                    modifier = Modifier
+                        .width(48.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isFocus) effAccent.copy(alpha = 0.14f) else Color.Transparent)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .clickable {
+                            if (abs(db) >= 0.05f) {
+                                val next = bands.toMutableList()
+                                next[idx] = 0f
+                                onBandsChanged(next, true)
+                            }
+                        }
+                        .padding(vertical = 3.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        text = dbShort,
-                        fontSize = 10.5.sp,
+                        text = dbTxt,
+                        fontSize = 11.sp,
                         fontFamily = SonivaFonts.mono,
                         fontWeight = if (isFocus || abs(db) > 0.05f) FontWeight.Bold else FontWeight.Normal,
-                        color = if (isFocus) accent else if (abs(db) > 0.05f) cs.onSurface else cs.onSurfaceVariant.copy(alpha = 0.65f),
+                        color = if (isFocus) effAccent else if (abs(db) > 0.05f) cs.onSurface else cs.onSurfaceVariant.copy(alpha = 0.65f),
                     )
                     Text(
-                        text = lbl,
+                        text = "${lbl}Hz",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = if (isFocus) FontWeight.Bold else FontWeight.Normal),
-                        color = if (isFocus) accent else cs.onSurfaceVariant,
+                        color = if (isFocus) effAccent else cs.onSurfaceVariant,
                     )
                 }
             }
@@ -2997,12 +3051,15 @@ private fun HeroStatItem(label: String, value: String) {
 @Composable
 private fun BentoActionTile(icon: String, title: String, sub: String, modifier: Modifier, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
+    val tw = LocalAppThemeWeights.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val tileShape = RoundedCornerShape(tw.cardRadiusDp.dp)
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(M3.XL))
+            .clip(tileShape)
             .background(if (hovered) cs.surfaceContainerHigh else cs.surfaceContainer)
+            .then(if (tw.everything > 0.4f || tw.graphite > 0.4f) Modifier.border(1.dp, cs.outlineVariant, tileShape) else Modifier)
             .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -3021,18 +3078,25 @@ private fun BentoActionTile(icon: String, title: String, sub: String, modifier: 
 @Composable
 private fun M3SettingsGroup(title: String, content: @Composable () -> Unit) {
     val cs = MaterialTheme.colorScheme
+    val tw = LocalAppThemeWeights.current
+    val groupShape = RoundedCornerShape(tw.cardRadiusDp.dp)
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = title,
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = cs.primary,
+            color = if (tw.everything > 0.5f) cs.onSurface else cs.primary,
             modifier = Modifier.padding(start = 14.dp, bottom = 8.dp),
         )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(M3.XL))
+                .clip(groupShape)
                 .background(cs.surfaceContainer)
+                .then(
+                    if (tw.everything > 0.4f || tw.graphite > 0.4f) {
+                        Modifier.border(1.dp, cs.outlineVariant, groupShape)
+                    } else Modifier,
+                )
                 .padding(vertical = 8.dp),
         ) {
             content()

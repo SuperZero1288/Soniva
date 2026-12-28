@@ -1210,9 +1210,10 @@ namespace SonivaInstaller {
             left.Children.Add(status);
 
             var verTag = new Border {
+                Height = 28,
                 CornerRadius = new CornerRadius(14),
                 Background = M3.Br(M3.SurfaceContainerHigh),
-                Padding = new Thickness(12, 6, 12, 6),
+                Padding = new Thickness(12, 0, 12, 0),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Child = Label("FORM " + payloadVer, 12, M3.Primary, FontWeights.SemiBold, new Thickness(0)),
             };
@@ -1489,10 +1490,14 @@ namespace SonivaInstaller {
                 row.Children.Add(MakeChannelChip(nextB.ChipText, false));
             }
 
+            // Exact Height * 0.5 CornerRadius guarantees true circular stadium capsule ends in WPF (never a stretched oval!)
             return new Border {
-                CornerRadius = new CornerRadius(99),
+                Height = 36,
+                CornerRadius = new CornerRadius(18),
                 Background = M3.Br(M3.SurfaceContainerHigh),
-                Padding = new Thickness(15, 8, 15, 8),
+                BorderBrush = M3.Br(M3.Alpha(M3.OutlineVariant, 0x66)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(15, 0, 15, 0),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Child = row,
             };
@@ -1502,10 +1507,11 @@ namespace SonivaInstaller {
             Color bg = muted ? M3.SurfaceContainerHighest : M3.PrimaryContainer;
             Color fg = muted ? M3.OnSurfaceVariant : M3.OnPrimaryContainer;
             return new Border {
-                CornerRadius = new CornerRadius(99),
+                Height = 20,
+                CornerRadius = new CornerRadius(10),
                 Background = M3.Br(bg),
-                Padding = new Thickness(7, 2, 7, 2),
-                Margin = new Thickness(5, 0, 0, 0),
+                Padding = new Thickness(8, 0, 8, 0),
+                Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = Label(label, 9.5, fg, FontWeights.Bold, new Thickness(0)),
             };

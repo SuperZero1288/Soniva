@@ -2,7 +2,6 @@ package app.soniva.desktop.ui
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -10,6 +9,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -25,7 +25,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
@@ -127,7 +126,7 @@ fun launchSonivaDesktopApp() = application {
     LaunchedEffect(Unit) {
         while (true) {
             playerUi.tickProgress()
-            delay(33L)
+            delay(if (playerUi.isPlaying) 40L else 250L)
         }
     }
 
@@ -208,40 +207,57 @@ fun launchSonivaDesktopApp() = application {
             label = "playerExpandP",
         )
 
-        // App-wide ModalBackdropDepth (`Kit.kt:711`): recedes & GPU-blurs underlying stage when any sheet/chip popup opens!
-        val modalOpen = DesktopModalDepthState.openCount > 0
+        // Lightweight GPU scale-only modal depth (zero full-window blur FBO allocation and never blurs internal sheets!)
+        val modalOpen = DesktopModalDepthState.openCount > 0 && playerExpanded
         val modalDepthP by animateFloatAsState(
             targetValue = if (modalOpen) 1f else 0f,
             animationSpec = spring(dampingRatio = 0.94f, stiffness = 220f),
             label = "modalDepthP",
         )
-        val stageBlurDp by animateDpAsState(
-            targetValue = if (modalOpen && DesktopMaterialThemeState.blurEnabled) 8.dp else 0.dp,
-            animationSpec = M3.effectsDefault(),
-            label = "modalBlurDp",
-        )
 
         SonivaMaterialTheme {
             val cs = MaterialTheme.colorScheme
+            val themeWeights = LocalAppThemeWeights.current
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(windowShape)
                     .background(cs.surface)
-                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.34f), windowShape),
+                    .border(
+                        width = if (themeWeights.everything > 0.4f || themeWeights.graphite > 0.4f) 1.2.dp else 1.dp,
+                        color = cs.outlineVariant.copy(alpha = 0.34f + 0.36f * (themeWeights.everything + themeWeights.graphite)),
+                        shape = windowShape,
+                    ),
             ) {
+                // Subtle Nothing OS industrial dot-matrix canvas when AppTheme == Everything!
+                if (themeWeights.everything > 0.02f) {
+                    val dotCol = cs.onSurface.copy(alpha = 0.11f * themeWeights.everything)
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val step = 20.dp.toPx()
+                        val r = 0.85.dp.toPx()
+                        var y = step * 0.5f
+                        while (y < size.height) {
+                            var x = step * 0.5f
+                            while (x < size.width) {
+                                drawCircle(dotCol, r, Offset(x, y))
+                                x += step
+                            }
+                            y += step
+                        }
+                    }
+                }
+
                 // 1) Main Underlying Workspace (fills 100% from y=0 behind transparent titlebar to bottom edge!)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            val sc = 1f - 0.032f * modalDepthP
+                            val sc = 1f - 0.022f * modalDepthP
                             scaleX = sc
                             scaleY = sc
                             translationX = supernovaTremor.x
                             translationY = supernovaTremor.y
-                        }
-                        .then(if (stageBlurDp > 0.2.dp) Modifier.blur(stageBlurDp) else Modifier),
+                        },
                 ) {
                     val currentBrowse = browseStack.lastOrNull()
                     AnimatedContent(

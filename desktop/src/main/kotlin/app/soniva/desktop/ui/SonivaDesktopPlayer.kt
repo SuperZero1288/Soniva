@@ -122,6 +122,7 @@ import app.soniva.player.SpectrumMath
 import app.soniva.player.SpectrumTap
 import app.soniva.ui.ColorMath
 import app.soniva.ui.Ic
+import app.soniva.ui.Scheme
 import kotlinx.coroutines.delay
 import java.awt.Desktop
 import java.awt.FileDialog
@@ -235,7 +236,13 @@ fun MobilePlayerMorphLayer(
             label = "plBlurA",
         )
 
-        val isSolidJacket = PlayerTheme.isSolidArt(Prefs.playerArtTheme)
+        val artTheme = DesktopMaterialThemeState.playerArtTheme
+        val ctrlTheme = DesktopMaterialThemeState.playerCtrlTheme
+        val isSolidJacket = PlayerTheme.isSolidArt(artTheme)
+        val isLeanJacket = PlayerTheme.isLeanArt(artTheme)
+        val isEvJacket = PlayerTheme.isEverythingArt(artTheme)
+        val isEvCtrl = PlayerTheme.isEverythingCtrl(ctrlTheme)
+        val isEvStage = isEvJacket || isEvCtrl
         val solidFeatherStrength by animateFloatAsState(
             targetValue = if (isSolidJacket) 1f else 0f,
             animationSpec = M3.spatialDefault(),
@@ -243,8 +250,8 @@ fun MobilePlayerMorphLayer(
         )
         val baseArtCorner = when {
             isSolidJacket -> 0.dp
-            PlayerTheme.isLeanArt(Prefs.playerArtTheme) -> 4.dp
-            PlayerTheme.isEverythingArt(Prefs.playerArtTheme) -> 12.dp
+            isLeanJacket -> 0.dp
+            isEvJacket -> 16.dp
             else -> M3.XL // Material 28.dp
         }
         val liked = song.videoId in playerUi.likedIds
@@ -301,12 +308,13 @@ fun MobilePlayerMorphLayer(
             val shellHDp = with(density) { shellRect.height.coerceAtLeast(1f).toDp() }
 
             // 1) Morphing Container Shell (expands from 再生バー bounds to 100% of window including y=0 titlebar!)
+            val stageBaseBg = if (isEvStage) cs.surface else lerp(cs.surface, cs.primaryContainer, 0.22f)
             Box(
                 modifier = Modifier
                     .offset(x = shellLeftDp, y = shellTopDp)
                     .size(width = shellWDp, height = shellHDp)
                     .clip(RoundedCornerShape(shellCorner))
-                    .background(lerp(restingBarTint, lerp(cs.surface, cs.primaryContainer, 0.22f), p.coerceIn(0f, 1f)))
+                    .background(lerp(restingBarTint, stageBaseBg, p.coerceIn(0f, 1f)))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -314,37 +322,54 @@ fun MobilePlayerMorphLayer(
                         onClick = {},
                     ),
             ) {
-                // Blurred Artwork Backdrop (smoothly crossfaded across track switches!) + Mobile 3-Stop Vertical Scrim + Pause/Scrub Dim
-                if (DesktopMaterialThemeState.blurEnabled || isSolidJacket) {
-                    Crossfade(
-                        targetState = blurBmp,
-                        animationSpec = tween(480),
-                        label = "plBlurCrossfade",
-                    ) { bmp ->
-                        val effBlurA = (if (isSolidJacket) 0.90f else blurAlpha) * p.coerceIn(0f, 1f)
-                        if (bmp != null && effBlurA > 0.01f) {
-                            Image(
-                                bitmap = bmp,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = effBlurA },
-                            )
+                if (isEvStage) {
+                    // Nothing OS Industrial Dot-Matrix Backdrop (supports both OLED Dark #000000 & Paper Light #F2F2F2!)
+                    val dotCol = cs.onSurface.copy(alpha = 0.12f * p.coerceIn(0f, 1f))
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val step = 20.dp.toPx()
+                        var y = step * 0.5f
+                        while (y < size.height) {
+                            var x = step * 0.5f
+                            while (x < size.width) {
+                                drawCircle(dotCol, 0.9.dp.toPx(), Offset(x, y))
+                                x += step
+                            }
+                            y += step
                         }
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = p.coerceIn(0f, 1f) }
-                        .background(
-                            Brush.verticalGradient(
-                                0.00f to lerp(cs.surface, cs.primaryContainer, 0.36f).copy(alpha = if (DesktopMaterialThemeState.blurEnabled) 0.48f else 0.96f),
-                                0.52f to lerp(cs.surface, cs.primaryContainer, 0.24f).copy(alpha = if (DesktopMaterialThemeState.blurEnabled) 0.72f else 0.98f),
-                                1.00f to lerp(cs.surfaceContainerLowest, cs.primaryContainer, 0.16f).copy(alpha = 0.95f),
+                } else {
+                    // Blurred Artwork Backdrop (smoothly crossfaded across track switches!) + Mobile 3-Stop Vertical Scrim
+                    if (DesktopMaterialThemeState.blurEnabled || isSolidJacket) {
+                        Crossfade(
+                            targetState = blurBmp,
+                            animationSpec = tween(480),
+                            label = "plBlurCrossfade",
+                        ) { bmp ->
+                            val effBlurA = (if (isSolidJacket) 0.94f else blurAlpha) * p.coerceIn(0f, 1f)
+                            if (bmp != null && effBlurA > 0.01f) {
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize().graphicsLayer { alpha = effBlurA },
+                                )
+                            }
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = p.coerceIn(0f, 1f) }
+                            .background(
+                                Brush.verticalGradient(
+                                    0.00f to lerp(cs.surface, cs.primaryContainer, 0.36f).copy(alpha = if (isSolidJacket) 0.28f else if (DesktopMaterialThemeState.blurEnabled) 0.48f else 0.96f),
+                                    0.52f to lerp(cs.surface, cs.primaryContainer, 0.24f).copy(alpha = if (isSolidJacket) 0.52f else if (DesktopMaterialThemeState.blurEnabled) 0.72f else 0.98f),
+                                    1.00f to lerp(cs.surfaceContainerLowest, cs.primaryContainer, 0.16f).copy(alpha = if (isSolidJacket) 0.86f else 0.95f),
+                                ),
                             ),
-                        ),
-                )
-                if (stageTab != 0 && p > 0.2f) {
+                    )
+                }
+                if (stageTab != 0 && p > 0.2f && !DesktopMaterialThemeState.isEverythingPlayerLight()) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -358,16 +383,17 @@ fun MobilePlayerMorphLayer(
                             ),
                     )
                 }
-                val dimVeil = 0.30f * pauseDimP * p.coerceIn(0f, 1f)
+                val dimVeil = (if (DesktopMaterialThemeState.isEverythingPlayerLight()) 0.12f else 0.30f) * pauseDimP * p.coerceIn(0f, 1f)
                 if (dimVeil > 0.004f) {
                     Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = dimVeil)))
                 }
 
-                // Live Real-time Audio Spectrum Backdrop
+                // Live Real-time Audio Spectrum Backdrop (renders dot-matrix LED columns with Signal Red peaks in Everything Ctrl!)
                 if (Prefs.spectrumEnabled && p > 0.15f) {
                     PlayerBackdropSpectrum(
-                        accentColor = cs.primary,
+                        accentColor = if (isEvCtrl) cs.onSurface else cs.primary,
                         isPlaying = playerUi.isPlaying,
+                        dotMatrixMode = isEvCtrl,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
@@ -791,17 +817,14 @@ private fun LandscapeFiftyFiftyPlayerContent(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    SonivaArtwork(
-                        url = song.thumb,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .fourSidedFeatherMask(strength = solidFeather, horizontalSpanFrac = 0.13f, verticalSpanFrac = 0.13f),
-                        cornerRadius = artCorner,
-                        fetchSizePx = 720,
-                        extractSeed = true,
-                        onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                    ThemedPlayerJacketStage(
+                        song = song,
+                        playerUi = playerUi,
+                        displayPosMs = displayPosMs,
+                        artCorner = artCorner,
+                        solidFeather = solidFeather,
+                        seekFlashText = seekFlashText,
                     )
-                    SeekFlashPill(seekFlashText)
                 }
             }
 
@@ -849,10 +872,13 @@ private fun LandscapeFiftyFiftyPlayerContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            val isLeanCtrl = PlayerTheme.isLeanCtrl(DesktopMaterialThemeState.playerCtrlTheme)
+                            val isEvCtrl = PlayerTheme.isEverythingCtrl(DesktopMaterialThemeState.playerCtrlTheme)
                             SonivaDraggableMarqueeText(
                                 text = song.title,
                                 fontSize = if (stageOpen) 18.sp else 25.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = if (isLeanCtrl) FontWeight.Medium else FontWeight.Bold,
+                                fontFamily = if (isEvCtrl) SonivaFonts.mono else SonivaFonts.sans,
                                 color = cs.onSurface,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1091,17 +1117,14 @@ private fun PortraitMobilePlayerContent(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    SonivaArtwork(
-                        url = song.thumb,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .fourSidedFeatherMask(strength = solidFeather, horizontalSpanFrac = 0.12f, verticalSpanFrac = 0.15f),
-                        cornerRadius = artCorner,
-                        fetchSizePx = 680,
-                        extractSeed = true,
-                        onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                    ThemedPlayerJacketStage(
+                        song = song,
+                        playerUi = playerUi,
+                        displayPosMs = displayPosMs,
+                        artCorner = artCorner,
+                        solidFeather = solidFeather,
+                        seekFlashText = seekFlashText,
                     )
-                    SeekFlashPill(seekFlashText)
                 }
             } else {
                 PlayerInlineStageContent(
@@ -1370,6 +1393,151 @@ private fun PlayerThreeChipsRow(
                 onClick = onOpenBpmPopup,
             )
         }
+    }
+}
+
+@Composable
+private fun ThemedPlayerJacketStage(
+    song: Song,
+    playerUi: SonivaPlayerUiState,
+    displayPosMs: Long,
+    artCorner: Dp,
+    solidFeather: Float,
+    seekFlashText: String?,
+) {
+    val cs = MaterialTheme.colorScheme
+    val artTheme = DesktopMaterialThemeState.playerArtTheme
+    val isEv = PlayerTheme.isEverythingArt(artTheme)
+    val isLean = PlayerTheme.isLeanArt(artTheme)
+    val isSolid = PlayerTheme.isSolidArt(artTheme)
+
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        when {
+            isEv -> {
+                // Exact Mobile `NothingArtHaloView` Hardware Plinth (`PlayerThemePreviewView.kt:1730-1855`):
+                // #0E0E0E (dark) / #FFFFFF (light) plinth + 4 outer corner registration L-brackets +
+                // top-left 2 micro-dots + top-right Signal Red #D71921 live LED + bottom 5-dot Glyph telemetry bar!
+                val plinthShape = RoundedCornerShape(24.dp)
+                val progFrac = if (playerUi.durationMs > 0L) (displayPosMs.toFloat() / playerUi.durationMs).coerceIn(0f, 1f) else 0f
+                val activeDot = (progFrac * 4.99f).toInt().coerceIn(0, 4)
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize(0.96f)
+                        .shadow(14.dp, plinthShape, ambientColor = Color.Black.copy(alpha = 0.28f))
+                        .clip(plinthShape)
+                        .background(cs.surfaceContainer)
+                        .border(1.2.dp, cs.outline, plinthShape)
+                        .padding(18.dp),
+                ) {
+                    val bracketCol = cs.outline
+                    val redCol = Color(Scheme.NOTHING_RED)
+                    val dotMuted = cs.onSurfaceVariant.copy(alpha = 0.42f)
+                    val onSurf = cs.onSurface
+                    val playing = playerUi.isPlaying
+
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val b = 14.dp.toPx()
+                        val sw = 1.6.dp.toPx()
+                        val w = size.width
+                        val h = size.height
+                        // 4 Corner Registration L-Brackets
+                        drawLine(bracketCol, Offset(0f, b), Offset(0f, 0f), sw)
+                        drawLine(bracketCol, Offset(0f, 0f), Offset(b, 0f), sw)
+                        drawLine(bracketCol, Offset(w - b, 0f), Offset(w, 0f), sw)
+                        drawLine(bracketCol, Offset(w, 0f), Offset(w, b), sw)
+                        drawLine(bracketCol, Offset(0f, h - b), Offset(0f, h), sw)
+                        drawLine(bracketCol, Offset(0f, h), Offset(b, h), sw)
+                        drawLine(bracketCol, Offset(w - b, h), Offset(w, h), sw)
+                        drawLine(bracketCol, Offset(w, h - b), Offset(w, h), sw)
+
+                        // Top-left 2 micro-dots + Top-right Signal Red live LED
+                        drawCircle(dotMuted, 3.dp.toPx(), Offset(10.dp.toPx(), 10.dp.toPx()))
+                        drawCircle(dotMuted, 3.dp.toPx(), Offset(20.dp.toPx(), 10.dp.toPx()))
+                        if (playing) {
+                            drawCircle(redCol.copy(alpha = 0.26f), 8.dp.toPx(), Offset(w - 12.dp.toPx(), 10.dp.toPx()))
+                        }
+                        drawCircle(if (playing) redCol else dotMuted, 4.5.dp.toPx(), Offset(w - 12.dp.toPx(), 10.dp.toPx()))
+
+                        // Bottom 5-dot Glyph telemetry bar
+                        val cy = h - 9.dp.toPx()
+                        for (i in 0 until 5) {
+                            val dx = w * 0.5f + (i - 2) * 14.dp.toPx()
+                            val col = when {
+                                i == activeDot -> redCol
+                                i < activeDot -> onSurf
+                                else -> dotMuted
+                            }
+                            drawCircle(col, if (i == activeDot) 3.4.dp.toPx() else 2.6.dp.toPx(), Offset(dx, cy))
+                        }
+                    }
+
+                    SonivaArtwork(
+                        url = song.thumb,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .fillMaxSize(0.82f)
+                            .border(1.dp, cs.outlineVariant, RoundedCornerShape(14.dp)),
+                        cornerRadius = 14.dp,
+                        fetchSizePx = 720,
+                        extractSeed = true,
+                        onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                    )
+                }
+            }
+            isLean -> {
+                // Crisp 0dp sharp studio vinyl sleeve (0.94x clean framing + razor-thin 1dp sleeve frame)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize(0.94f)
+                        .shadow(16.dp, RoundedCornerShape(0.dp), ambientColor = Color.Black.copy(alpha = 0.36f))
+                        .border(1.dp, Color.White.copy(alpha = 0.22f)),
+                ) {
+                    SonivaArtwork(
+                        url = song.thumb,
+                        modifier = Modifier.fillMaxSize(),
+                        cornerRadius = 0.dp,
+                        fetchSizePx = 720,
+                        extractSeed = true,
+                        onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                    )
+                }
+            }
+            isSolid -> {
+                // Full-bleed edge-stretched watercolor melt (no hard box border!)
+                SonivaArtwork(
+                    url = song.thumb,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .fourSidedFeatherMask(strength = solidFeather.coerceAtLeast(0.95f), horizontalSpanFrac = 0.19f, verticalSpanFrac = 0.19f),
+                    cornerRadius = 0.dp,
+                    fetchSizePx = 720,
+                    extractSeed = true,
+                    onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                )
+            }
+            else -> {
+                // Material 28dp rounded 1:1 jacket + soft ambient primary glow
+                val glow = cs.primary.copy(alpha = 0.22f)
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawCircle(
+                        brush = Brush.radialGradient(listOf(glow, Color.Transparent)),
+                        radius = min(size.width, size.height) * 0.56f,
+                    )
+                }
+                SonivaArtwork(
+                    url = song.thumb,
+                    modifier = Modifier
+                        .fillMaxSize(0.96f)
+                        .shadow(18.dp, RoundedCornerShape(artCorner), ambientColor = Color.Black.copy(alpha = 0.34f)),
+                    cornerRadius = artCorner,
+                    fetchSizePx = 720,
+                    extractSeed = true,
+                    onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
+                )
+            }
+        }
+        SeekFlashPill(seekFlashText)
     }
 }
 
@@ -1840,6 +2008,8 @@ private fun PlayerMetaChip(
     onClick: (() -> Unit)?,
 ) {
     val cs = MaterialTheme.colorScheme
+    val isEv = PlayerTheme.isEverythingCtrl(DesktopMaterialThemeState.playerCtrlTheme) ||
+        PlayerTheme.isEverythingArt(DesktopMaterialThemeState.playerArtTheme)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.94f else 1f, M3.spatialFast(), label = "metaChSc")
@@ -1849,7 +2019,8 @@ private fun PlayerMetaChip(
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .height(28.dp)
             .clip(CircleShape)
-            .background(cs.onSurface.copy(alpha = 0.11f))
+            .background(if (isEv) cs.surfaceContainer else cs.onSurface.copy(alpha = 0.11f))
+            .then(if (isEv) Modifier.border(1.dp, cs.outline, CircleShape) else Modifier)
             .then(
                 if (onClick != null) {
                     Modifier
@@ -1862,8 +2033,15 @@ private fun PlayerMetaChip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        SonivaIcon(icon, modifier = Modifier.size(14.dp), tint = iconTint)
-        Text(label, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = cs.onSurface)
+        SonivaIcon(icon, modifier = Modifier.size(14.dp), tint = if (isEv && onClick != null) Color(Scheme.NOTHING_RED) else iconTint)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontFamily = if (isEv) SonivaFonts.mono else SonivaFonts.sans,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = cs.onSurface,
+        )
     }
 }
 
@@ -1875,6 +2053,13 @@ private fun PlayerTransportRow(
     edgeSize: Dp,
 ) {
     val cs = MaterialTheme.colorScheme
+    val ctrlTheme = DesktopMaterialThemeState.playerCtrlTheme
+    val isSolid = PlayerTheme.isSolidCtrl(ctrlTheme)
+    val isLean = PlayerTheme.isLeanCtrl(ctrlTheme)
+    val isEv = PlayerTheme.isEverythingCtrl(ctrlTheme)
+    val redCol = Color(Scheme.NOTHING_RED)
+    val edgeActiveCol = if (isEv) redCol else cs.primary
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1884,36 +2069,71 @@ private fun PlayerTransportRow(
             iconPath = Ic.SHUFFLE,
             size = edgeSize,
             iconSize = 20.dp,
-            containerColor = if (playerUi.shuffle) cs.primary.copy(alpha = 0.18f) else Color.Transparent,
-            contentColor = if (playerUi.shuffle) cs.primary else cs.onSurfaceVariant,
+            containerColor = if (playerUi.shuffle) edgeActiveCol.copy(alpha = 0.18f) else Color.Transparent,
+            contentColor = if (playerUi.shuffle) edgeActiveCol else cs.onSurfaceVariant,
         ) { Player.toggleShuffle() }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (isSolid) 22.dp else 16.dp),
         ) {
+            val skipBg = when {
+                isSolid || isLean -> Color.Transparent
+                isEv -> cs.inverseSurface
+                else -> cs.secondaryContainer
+            }
+            val skipFg = when {
+                isSolid -> Color.White
+                isLean -> cs.onSurface
+                isEv -> cs.inverseOnSurface
+                else -> cs.onSecondaryContainer
+            }
+            val skipBorder = if (isLean) cs.onSurface.copy(alpha = 0.65f) else Color.Transparent
+            val skipBorderW = if (isLean) 1.5.dp else 0.dp
+            val skipIconDp = if (isSolid) (skipSize.value * 0.62f).dp else (skipSize.value * 0.48f).dp
+
             SonivaIconBtn(
                 iconPath = Ic.PREV,
                 size = skipSize,
-                iconSize = (skipSize.value * 0.48f).dp,
-                containerColor = cs.secondaryContainer,
-                contentColor = cs.onSecondaryContainer,
+                iconSize = skipIconDp,
+                containerColor = skipBg,
+                contentColor = skipFg,
+                borderColor = skipBorder,
+                borderWidth = skipBorderW,
             ) { Player.previous() }
+
+            val playBg = when {
+                isSolid || isLean -> Color.Transparent
+                isEv -> redCol
+                else -> cs.primary
+            }
+            val playFg = when {
+                isSolid || isEv -> Color.White
+                isLean -> cs.onSurface
+                else -> cs.onPrimary
+            }
+            val playBorder = if (isLean) cs.onSurface.copy(alpha = 0.85f) else Color.Transparent
+            val playBorderW = if (isLean) 1.6.dp else 0.dp
+            val playIconDp = if (isSolid) (playSize.value * 0.66f).dp else (playSize.value * 0.46f).dp
 
             SonivaIconBtn(
                 iconPath = if (playerUi.isPlaying) Ic.PAUSE else Ic.PLAY,
                 size = playSize,
-                iconSize = (playSize.value * 0.46f).dp,
-                containerColor = cs.primary,
-                contentColor = cs.onPrimary,
+                iconSize = playIconDp,
+                containerColor = playBg,
+                contentColor = playFg,
+                borderColor = playBorder,
+                borderWidth = playBorderW,
             ) { Player.toggle() }
 
             SonivaIconBtn(
                 iconPath = Ic.NEXT,
                 size = skipSize,
-                iconSize = (skipSize.value * 0.48f).dp,
-                containerColor = cs.secondaryContainer,
-                contentColor = cs.onSecondaryContainer,
+                iconSize = skipIconDp,
+                containerColor = skipBg,
+                contentColor = skipFg,
+                borderColor = skipBorder,
+                borderWidth = skipBorderW,
             ) { Player.next() }
         }
 
@@ -1921,19 +2141,21 @@ private fun PlayerTransportRow(
             iconPath = if (playerUi.repeat == Repeat.ONE) Ic.REPEAT_ONE else Ic.REPEAT,
             size = edgeSize,
             iconSize = 20.dp,
-            containerColor = if (playerUi.repeat != Repeat.OFF) cs.primary.copy(alpha = 0.18f) else Color.Transparent,
-            contentColor = if (playerUi.repeat != Repeat.OFF) cs.primary else cs.onSurfaceVariant,
+            containerColor = if (playerUi.repeat != Repeat.OFF) edgeActiveCol.copy(alpha = 0.18f) else Color.Transparent,
+            contentColor = if (playerUi.repeat != Repeat.OFF) edgeActiveCol else cs.onSurfaceVariant,
         ) { Player.cycleRepeat() }
     }
 }
 
-/** Mobile Player Bottom Tab Strip: [次に再生 | 歌詞 | 関連] with caterpillar dual-spring sliding pill. */
+/** Mobile Player Bottom Tab Strip: [次に再生 | 歌詞 | 関連] adapting across Dark / Light Everything / Material. */
 @Composable
 private fun PlayerBottomTabStrip(
     activeStage: Int,
     onToggleStage: (Int) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val isEv = PlayerTheme.isEverythingCtrl(DesktopMaterialThemeState.playerCtrlTheme) ||
+        PlayerTheme.isEverythingArt(DesktopMaterialThemeState.playerArtTheme)
     val items = remember {
         listOf(
             Triple(1, "次に再生", Ic.QUEUE),
@@ -1959,7 +2181,8 @@ private fun PlayerBottomTabStrip(
             .width(slotW * items.size + pad * 2)
             .height(42.dp)
             .clip(CircleShape)
-            .background(Color.White.copy(alpha = if (activeStage != 0) 0.10f else 0.14f)),
+            .background(if (isEv) cs.surfaceContainer else cs.onSurface.copy(alpha = if (activeStage != 0) 0.10f else 0.14f))
+            .then(if (isEv) Modifier.border(1.dp, cs.outline, CircleShape) else Modifier),
     ) {
         if (indAlpha > 0.01f) {
             val pillW = (animRight - animLeft).coerceAtLeast(24.dp)
@@ -1971,7 +2194,7 @@ private fun PlayerBottomTabStrip(
                     .height(34.dp)
                     .graphicsLayer { alpha = indAlpha }
                     .clip(CircleShape)
-                    .background(cs.primaryContainer),
+                    .background(if (isEv) cs.inverseSurface else cs.primaryContainer),
             )
         }
         Row(
@@ -1981,7 +2204,11 @@ private fun PlayerBottomTabStrip(
             items.forEachIndexed { idx, (id, label, icon) ->
                 val selected = selIdx == idx
                 val fg by animateColorAsState(
-                    targetValue = if (selected) cs.onPrimaryContainer else Color.White.copy(alpha = 0.88f),
+                    targetValue = when {
+                        selected && isEv -> cs.inverseOnSurface
+                        selected -> cs.onPrimaryContainer
+                        else -> cs.onSurface.copy(alpha = 0.88f)
+                    },
                     animationSpec = tween(150),
                     label = "plTabFg",
                 )
@@ -2003,6 +2230,7 @@ private fun PlayerBottomTabStrip(
                     Text(
                         text = label,
                         fontSize = 12.5.sp,
+                        fontFamily = if (isEv) SonivaFonts.mono else SonivaFonts.sans,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = fg,
                     )
@@ -2027,7 +2255,7 @@ private fun PlayerQueueStage(playerUi: SonivaPlayerUiState) {
         state = listState,
         modifier = Modifier
             .fillMaxSize()
-            .lazyListVerticalFadeMask(state = listState, topFade = 24.dp, bottomFade = 36.dp),
+            .playerStageVerticalFadeMask(state = listState, topFade = 24.dp, bottomFade = 36.dp),
         contentPadding = PaddingValues(vertical = 8.dp, horizontal = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -2155,7 +2383,7 @@ fun SyncedLyricsStage(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .lazyListVerticalFadeMask(state = listState, topFade = 28.dp, bottomFade = 42.dp)
+                .playerStageVerticalFadeMask(state = listState, topFade = 28.dp, bottomFade = 42.dp)
                 .then(
                     if (revealP < 0.992f) {
                         Modifier
@@ -2317,7 +2545,7 @@ private fun PlayerRelatedStage(
         state = relListState,
         modifier = Modifier
             .fillMaxSize()
-            .lazyListVerticalFadeMask(state = relListState, topFade = 24.dp, bottomFade = 36.dp),
+            .playerStageVerticalFadeMask(state = relListState, topFade = 24.dp, bottomFade = 36.dp),
         contentPadding = PaddingValues(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -2351,6 +2579,7 @@ fun PlayerBackdropSpectrum(
     accentColor: Color,
     isPlaying: Boolean,
     syntheticPreview: Boolean = false,
+    dotMatrixMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val _rev = DesktopMaterialThemeState.prefsRev
@@ -2377,6 +2606,14 @@ fun PlayerBackdropSpectrum(
     LaunchedEffect(isPlaying, syntheticPreview) {
         var lastNs = System.nanoTime()
         while (true) {
+            val nCur = Prefs.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_BARS)
+            var peak = 0f
+            for (i in 0 until nCur) if (liveBands[i] > peak) peak = liveBands[i]
+            if (!isPlaying && !syntheticPreview && peak < 0.003f) {
+                delay(120L)
+                lastNs = System.nanoTime()
+                continue
+            }
             withFrameNanos { nowNs ->
                 val dt = ((nowNs - lastNs) / 1_000_000_000f).coerceIn(0.004f, 0.08f)
                 lastNs = nowNs
@@ -2398,6 +2635,7 @@ fun PlayerBackdropSpectrum(
         }
     }
 
+    val redCol = Color(Scheme.NOTHING_RED)
     Canvas(modifier = modifier) {
         val _t = frameTick
         val n = Prefs.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_BARS)
@@ -2407,6 +2645,22 @@ fun PlayerBackdropSpectrum(
         val maxH = size.height * SpectrumParams.heightScale(Prefs.spectrumHeight)
         val baseAlpha = SpectrumParams.opacityScale(Prefs.spectrumOpacity)
         val motionBlur = Prefs.spectrumMotionBlur
+
+        if (dotMatrixMode) {
+            val dotR = (bw * 0.42f).coerceIn(1.5f, 4.2f)
+            val stepY = dotR * 2.65f
+            for (i in 0 until n) {
+                val cx = i * pitch + pitch * 0.5f
+                val h = (liveBands[i] * maxH).coerceAtLeast(0f)
+                val dots = (h / stepY).toInt()
+                for (d in 0 until dots) {
+                    val isPeak = d == dots - 1 && dots >= 3
+                    val col = if (isPeak) redCol.copy(alpha = (baseAlpha * 1.25f).coerceIn(0f, 1f)) else accentColor.copy(alpha = baseAlpha)
+                    drawCircle(col, dotR, Offset(cx, size.height - (d + 0.6f) * stepY))
+                }
+            }
+            return@Canvas
+        }
 
         for (i in 0 until n) {
             val x = i * pitch + (pitch - bw) * 0.5f
