@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -179,7 +180,7 @@ class _SonivaShellState extends State<SonivaShell>
   void _setPlayerExpanded(bool open) {
     _playerOpen = open;
     _expandCtrl.animateWith(SpringSimulation(
-      SonivaMotion.liquid,
+      SonivaMotion.playerExpand,
       _expandCtrl.value,
       open ? 1.0 : 0.0,
       _expandCtrl.velocity,
@@ -322,8 +323,8 @@ class _SonivaShellState extends State<SonivaShell>
                       duration: inBrowse
                           ? SonivaMotion.pageTransitionDur
                           : SonivaMotion.tabTransitionDur,
-                      switchInCurve: SonivaMotion.sharpEnter,
-                      switchOutCurve: SonivaMotion.sharpExit,
+                      switchInCurve: Curves.linear,
+                      switchOutCurve: Curves.linear,
                       layoutBuilder: (cur, prev) => Stack(
                         fit: StackFit.expand,
                         alignment: Alignment.topLeft,
@@ -566,169 +567,212 @@ class _SonivaShellState extends State<SonivaShell>
       ),
     );
 
-    // (2) Swipeable PlayBar — smoothly hands off its exact parts to the morph overlay!
-    final barW = dm.barW * (1.0 - p);
+    // (2) Swipeable PlayBar — smoothly shrinks to a 1-icon (64x64) toggle button in the dock when expanded!
+    //     Tapping that 1-icon PlayBar collapses Now Playing cleanly back into the full PlayBar!
+    final barW = lerpDouble(dm.barW, kDockHeight, p)!;
     final partsAtRest = p < 0.004;
-    Widget? playBar;
-    if (barW > 48 && p < 0.85) {
-      final cur = store.state.current;
-      final hasSong = cur != null;
-      playBar = ValueListenableBuilder<TickFrame>(
-        valueListenable: store.tickNotifier,
-        builder: (_, tk, _) {
-          final dur = math.max(1, store.state.dur);
-          final prog = hasSong ? (tk.pos / dur).clamp(0.0, 1.0) : 0.0;
-          final buf = hasSong ? tk.buf.clamp(0.0, 1.0) : 0.0;
-          return FrostedGlass(
-            borderRadius: BorderRadius.circular(kDockHeight * 0.5),
-            tint: cs.dockFill(isPlaybar: true),
-            blur: blur,
-            width: barW,
-            height: kDockHeight,
-            boxShadow: dockShadow,
-            child: Opacity(
-              opacity: partsAtRest ? 1.0 : 0.0,
-              child: Column(
-                children: [
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () => _setPlayerExpanded(true),
-                              onHorizontalDragEnd: (d) {
-                                final vx = d.primaryVelocity ?? 0;
-                                if (vx < -220) {
-                                  store.postAction({'cmd': 'next'});
-                                } else if (vx > 220) {
-                                  store.postAction({'cmd': 'prev'});
-                                }
-                              },
-                              child: Row(
-                                children: [
-                                  SonivaArt(
-                                    url: cur != null
-                                        ? store.artUrl(cur.th, size: 120)
-                                        : '',
-                                    headers: store.authHeaders,
-                                    size: 44,
-                                    radius: 22,
-                                    cs: cs,
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Column(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          cur?.t ?? '再生中の曲はありません',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontFamily: kFontSans,
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.w600,
-                                            color: cs.onSurface,
-                                          ),
+    final collapseBtnAlpha = ((p - 0.52) / 0.42).clamp(0.0, 1.0);
+    final cur = store.state.current;
+    final hasSong = cur != null;
+
+    final Widget playBar = ValueListenableBuilder<TickFrame>(
+      valueListenable: store.tickNotifier,
+      builder: (_, tk, _) {
+        final dur = math.max(1, store.state.dur);
+        final prog = hasSong ? (tk.pos / dur).clamp(0.0, 1.0) : 0.0;
+        final buf = hasSong ? tk.buf.clamp(0.0, 1.0) : 0.0;
+        return FrostedGlass(
+          borderRadius: BorderRadius.circular(kDockHeight * 0.5),
+          tint: cs.dockFill(isPlaybar: true),
+          blur: blur,
+          width: barW,
+          height: kDockHeight,
+          boxShadow: dockShadow,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // Full PlayBar content (visible at rest, smoothly hands off to shared-element morph!)
+              if (p < 0.25)
+                Opacity(
+                  opacity: partsAtRest ? 1.0 : 0.0,
+                  child: Column(
+                    children: [
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () => _setPlayerExpanded(true),
+                                  onHorizontalDragEnd: (d) {
+                                    final vx = d.primaryVelocity ?? 0;
+                                    if (vx < -220) {
+                                      store.postAction({'cmd': 'next'});
+                                    } else if (vx > 220) {
+                                      store.postAction({'cmd': 'prev'});
+                                    }
+                                  },
+                                  child: Row(
+                                    children: [
+                                      SonivaArt(
+                                        url: cur != null
+                                            ? store.artUrl(cur.th, size: 120)
+                                            : '',
+                                        headers: store.authHeaders,
+                                        size: 44,
+                                        radius: 22,
+                                        cs: cs,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              cur?.t ?? '再生中の曲はありません',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontFamily: kFontSans,
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w600,
+                                                color: cs.onSurface,
+                                              ),
+                                            ),
+                                            Text(
+                                              store.state.state == 'ERROR' &&
+                                                      store.state.error
+                                                          .isNotEmpty
+                                                  ? store.state.error
+                                                  : (cur?.displayArtist ??
+                                                      'ホームや検索から曲を選んで再生'),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontFamily: kFontSans,
+                                                fontSize: 12,
+                                                color:
+                                                    store.state.state == 'ERROR'
+                                                        ? cs.error
+                                                        : cs.onSurfaceVariant,
+                                              ),
+                                            ),
+                                          ],
                                         ),
-                                        Text(
-                                          store.state.state == 'ERROR' &&
-                                                  store.state.error.isNotEmpty
-                                              ? store.state.error
-                                              : (cur?.displayArtist ??
-                                                  'ホームや検索から曲を選んで再生'),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontFamily: kFontSans,
-                                            fontSize: 12,
-                                            color: store.state.state == 'ERROR'
-                                                ? cs.error
-                                                : cs.onSurfaceVariant,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
+                                      ),
+                                    ],
                                   ),
-                                ],
+                                ),
                               ),
-                            ),
+                              M3IconBtn(
+                                icon: Icons.skip_previous_rounded,
+                                size: 32,
+                                iconSize: 19,
+                                fg: hasSong
+                                    ? cs.onSurface
+                                    : cs.onSurfaceVariant
+                                        .withValues(alpha: 0.4),
+                                onTap: () => store.postAction({'cmd': 'prev'}),
+                              ),
+                              M3IconBtn(
+                                icon: tk.playing
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                size: 40,
+                                iconSize: 22,
+                                bg: hasSong ? cs.primary : cs.surfaceHighest,
+                                fg: hasSong
+                                    ? cs.onPrimary
+                                    : cs.onSurfaceVariant
+                                        .withValues(alpha: 0.55),
+                                radius: hasSong && tk.playing ? 13 : 20,
+                                onTap: () =>
+                                    store.postAction({'cmd': 'toggle'}),
+                              ),
+                              M3IconBtn(
+                                icon: Icons.skip_next_rounded,
+                                size: 32,
+                                iconSize: 19,
+                                fg: hasSong
+                                    ? cs.onSurface
+                                    : cs.onSurfaceVariant
+                                        .withValues(alpha: 0.4),
+                                onTap: () => store.postAction({'cmd': 'next'}),
+                              ),
+                            ],
                           ),
-                          M3IconBtn(
-                            icon: Icons.skip_previous_rounded,
-                            size: 32,
-                            iconSize: 19,
-                            fg: hasSong
-                                ? cs.onSurface
-                                : cs.onSurfaceVariant.withValues(alpha: 0.4),
-                            onTap: () => store.postAction({'cmd': 'prev'}),
-                          ),
-                          M3IconBtn(
-                            icon: tk.playing
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                            size: 40,
-                            iconSize: 22,
-                            bg: hasSong ? cs.primary : cs.surfaceHighest,
-                            fg: hasSong
-                                ? cs.onPrimary
-                                : cs.onSurfaceVariant.withValues(alpha: 0.55),
-                            radius: hasSong && tk.playing ? 13 : 20,
-                            onTap: () => store.postAction({'cmd': 'toggle'}),
-                          ),
-                          M3IconBtn(
-                            icon: Icons.skip_next_rounded,
-                            size: 32,
-                            iconSize: 19,
-                            fg: hasSong
-                                ? cs.onSurface
-                                : cs.onSurfaceVariant.withValues(alpha: 0.4),
-                            onTap: () => store.postAction({'cmd': 'next'}),
-                          ),
-                        ],
+                        ),
                       ),
-                    ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(26, 0, 26, 3.5),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(2),
+                          child: SizedBox(
+                            height: 3.0,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                ColoredBox(
+                                    color:
+                                        cs.onSurface.withValues(alpha: 0.14)),
+                                FractionallySizedBox(
+                                  alignment: Alignment.centerLeft,
+                                  widthFactor: buf,
+                                  child: ColoredBox(
+                                      color:
+                                          cs.primary.withValues(alpha: 0.30)),
+                                ),
+                                FractionallySizedBox(
+                                  alignment: Alignment.centerLeft,
+                                  widthFactor: prog,
+                                  child: ColoredBox(color: cs.primary),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(26, 0, 26, 3.5),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(2),
-                      child: SizedBox(
-                        height: 3.0,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            ColoredBox(
-                                color: cs.onSurface.withValues(alpha: 0.14)),
-                            FractionallySizedBox(
-                              alignment: Alignment.centerLeft,
-                              widthFactor: buf,
-                              child: ColoredBox(
-                                  color: cs.primary.withValues(alpha: 0.30)),
-                            ),
-                            FractionallySizedBox(
-                              alignment: Alignment.centerLeft,
-                              widthFactor: prog,
-                              child: ColoredBox(color: cs.primary),
-                            ),
-                          ],
+                ),
+
+              // 1-Icon Dock Collapse Button when Now Playing is open (tap to return to PlayBar!)
+              if (collapseBtnAlpha > 0.01)
+                Opacity(
+                  opacity: collapseBtnAlpha,
+                  child: Tooltip(
+                    message: '再生バーへ戻す',
+                    child: SpringPress(
+                      scaleTo: 0.88,
+                      onTap: () => _setPlayerExpanded(false),
+                      child: Center(
+                        child: Container(
+                          width: 48,
+                          height: 48,
+                          decoration: BoxDecoration(
+                            color: cs.secondaryContainer,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            Icons.keyboard_arrow_down_rounded,
+                            size: 27,
+                            color: cs.onSecondaryContainer,
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ],
-              ),
-            ),
-          );
-        },
-      );
-    }
+                ),
+            ],
+          ),
+        );
+      },
+    );
 
     // (3) Volume Pill + Floating 3D Cylindrical Odometer Chip ABOVE!
     final effVol = store.muted ? 0.0 : store.state.volume.clamp(0.0, 1.0);
@@ -886,10 +930,8 @@ class _SonivaShellState extends State<SonivaShell>
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         tabPill,
-        if (playBar != null) ...[
-          SizedBox(width: dm.gap),
-          playBar,
-        ],
+        SizedBox(width: dm.gap),
+        playBar,
         SizedBox(width: dm.gap),
         volWidget,
         SizedBox(width: dm.gap),

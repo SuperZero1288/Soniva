@@ -166,8 +166,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     return AnimatedSwitcher(
       duration: SonivaMotion.pageTransitionDur,
-      switchInCurve: SonivaMotion.sharpEnter,
-      switchOutCurve: SonivaMotion.sharpExit,
+      switchInCurve: Curves.linear,
+      switchOutCurve: Curves.linear,
       layoutBuilder: (cur, prev) => Stack(
         fit: StackFit.expand,
         alignment: Alignment.topLeft,

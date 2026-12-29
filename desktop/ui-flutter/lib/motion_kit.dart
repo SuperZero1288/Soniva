@@ -27,39 +27,69 @@ class SonivaMotion {
 
   /// Steep, decisive desktop entry curve (sharper acceleration & crisp settle than M3 mobile).
   static const Curve sharpEnter = Cubic(0.04, 0.94, 0.12, 1.0);
-  static const Curve sharpExit = Cubic(0.32, 0.0, 0.85, 0.18);
-  static const Duration tabTransitionDur = Duration(milliseconds: 220);
-  static const Duration pageTransitionDur = Duration(milliseconds: 230);
+  static const Curve sharpExit = Cubic(0.40, 0.0, 1.0, 1.0);
+  static const Duration tabTransitionDur = Duration(milliseconds: 250);
+  static const Duration pageTransitionDur = Duration(milliseconds: 260);
+  static const Duration subTabTransitionDur = Duration(milliseconds: 240);
 
+  /// Silky Apple/mobile Player expand/collapse spring (critically damped, buttery 120–240Hz!).
+  static final SpringDescription playerExpand = _from(215, 0.96);
+  static final SpringDescription pauseShrink = _from(185, 0.92);
   static final SpringDescription spatialFast = _from(480, 0.94);
   static final SpringDescription spatialDefault = _from(290, 0.94);
   static final SpringDescription spatialSlow = _from(175, 0.95);
   static final SpringDescription effectsFast = _from(1100, 1.0);
   static final SpringDescription effectsDefault = _from(480, 1.0);
   static final SpringDescription effectsSlow = _from(240, 1.0);
-  static final SpringDescription liquid = _from(240, 0.92);
-  static final SpringDescription liquidSoft = _from(170, 0.94);
+  static final SpringDescription liquid = _from(220, 0.93);
+  static final SpringDescription liquidSoft = _from(165, 0.94);
   static final SpringDescription themeMorph = _from(210, 0.96);
 }
 
-/// Mobile `MainActivity.switchTab` transition made sharper for desktop:
-/// incoming lifts crisply from +22px with fade + subtle scale; outgoing fades cleanly in place!
+/// Pure split-phase non-overlapping transition math (unit-tested):
+/// Exit completes cleanly in [0 .. split], Enter begins strictly at [split .. 1].
+/// Outgoing and incoming widgets NEVER both have opacity > 0 on the same frame!
+const double kNonOverlapSplit = 0.34;
+
+double splitPhaseProgress(double animValue, bool isIncoming) {
+  final v = animValue.clamp(0.0, 1.0);
+  if (isIncoming) {
+    return ((v - kNonOverlapSplit) / (1.0 - kNonOverlapSplit)).clamp(0.0, 1.0);
+  }
+  // For AnimatedSwitcher reverse, v runs 1.0 -> 0.0 as global t runs 0.0 -> 1.0.
+  // Exit occupies global t in [0.0 .. kNonOverlapSplit] <=> v in [1 - split .. 1.0].
+  return ((v - (1.0 - kNonOverlapSplit)) / kNonOverlapSplit).clamp(0.0, 1.0);
+}
+
+/// Non-overlapping mobile-inspired tab transition:
+/// Outgoing fades cleanly out first; then incoming lifts sharply from +18px with subtle scale!
 Widget buildSonivaTabTransition(Widget child, Animation<double> anim) {
   final isIncoming = anim.status != AnimationStatus.reverse;
   return AnimatedBuilder(
     animation: anim,
     builder: (_, c) {
-      final v = anim.value;
-      if (!isIncoming) {
-        return Opacity(opacity: (v * v).clamp(0.0, 1.0), child: c);
+      final t = splitPhaseProgress(anim.value, isIncoming);
+      if (t <= 0.001) {
+        return IgnorePointer(child: Opacity(opacity: 0.0, child: c));
       }
-      final dy = (1.0 - v) * 22.0;
-      final sc = 0.986 + 0.014 * v;
+      if (!isIncoming) {
+        final outE = SonivaMotion.sharpExit.transform(1.0 - t);
+        return IgnorePointer(
+          child: Opacity(
+            opacity: (1.0 - outE).clamp(0.0, 1.0),
+            child: Transform.translate(
+              offset: Offset(0, -outE * 8.0),
+              child: c,
+            ),
+          ),
+        );
+      }
+      final e = SonivaMotion.sharpEnter.transform(t);
       return Opacity(
-        opacity: v.clamp(0.0, 1.0),
+        opacity: e.clamp(0.0, 1.0),
         child: Transform.translate(
-          offset: Offset(0, dy),
-          child: Transform.scale(scale: sc, child: c),
+          offset: Offset(0, (1.0 - e) * 18.0),
+          child: Transform.scale(scale: 0.986 + 0.014 * e, child: c),
         ),
       );
     },
@@ -67,25 +97,36 @@ Widget buildSonivaTabTransition(Widget child, Animation<double> anim) {
   );
 }
 
-/// Mobile `MainActivity.push / pop` transition made sharper for desktop:
-/// pushing page enters crisply from +16% while old page stays nearly anchored (-4%), never sliding wildly away!
+/// Non-overlapping directional page push/pop transition (Browse, Settings sub-pages, 3-tabs):
+/// Outgoing exits cleanly BEFORE incoming enters — zero ghosted text overlap!
 Widget buildSonivaPageTransition(
     Widget child, Animation<double> anim, bool forward) {
   final isIncoming = anim.status != AnimationStatus.reverse;
+  final dir = forward ? 1.0 : -1.0;
   return AnimatedBuilder(
     animation: anim,
     builder: (_, c) {
-      final v = anim.value;
-      final double dxFrac;
-      if (isIncoming) {
-        dxFrac = forward ? (1.0 - v) * 0.14 : -(1.0 - v) * 0.04;
-      } else {
-        dxFrac = forward ? -(1.0 - v) * 0.04 : (1.0 - v) * 0.16;
+      final t = splitPhaseProgress(anim.value, isIncoming);
+      if (t <= 0.001) {
+        return IgnorePointer(child: Opacity(opacity: 0.0, child: c));
       }
+      if (!isIncoming) {
+        final outE = SonivaMotion.sharpExit.transform(1.0 - t);
+        return IgnorePointer(
+          child: Opacity(
+            opacity: (1.0 - outE).clamp(0.0, 1.0),
+            child: FractionalTranslation(
+              translation: Offset(-0.045 * dir * outE, 0),
+              child: c,
+            ),
+          ),
+        );
+      }
+      final e = SonivaMotion.sharpEnter.transform(t);
       return Opacity(
-        opacity: (isIncoming ? v : v * v).clamp(0.0, 1.0),
+        opacity: e.clamp(0.0, 1.0),
         child: FractionalTranslation(
-          translation: Offset(dxFrac, 0),
+          translation: Offset(0.085 * dir * (1.0 - e), 0),
           child: c,
         ),
       );
@@ -141,13 +182,16 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
     super.oldPosition,
   });
 
+  static const double _omega = 16.0;
   Ticker? _ticker;
   double _target = 0.0;
+  double _velocity = 0.0;
   bool _animating = false;
   Duration _lastTick = Duration.zero;
 
   void _stopWheel() {
     _animating = false;
+    _velocity = 0.0;
     _ticker?.stop();
   }
 
@@ -163,22 +207,26 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
   @override
   void pointerScroll(double delta) {
     if (delta.abs() < 0.01 || !hasPixels) return;
-    final scaled = delta * 1.15;
+    final scaled = delta * 1.18;
     final cur = pixels;
     if (!_animating) {
       _target = cur;
+      _velocity = 0.0;
     } else {
       final rem = _target - cur;
       if ((rem > 1.0 && scaled < 0) || (rem < -1.0 && scaled > 0)) {
         _target = cur;
+        _velocity *= 0.25;
       }
     }
     _target = (_target + scaled).clamp(minScrollExtent, maxScrollExtent);
-    if ((_target - cur).abs() < 0.2) return;
-    _animating = true;
-    _lastTick = Duration.zero;
-    _ticker ??= context.vsync.createTicker(_onTick);
-    if (!_ticker!.isActive) _ticker!.start();
+    if ((_target - cur).abs() < 0.15 && _velocity.abs() < 1.0) return;
+    if (!_animating) {
+      _animating = true;
+      _lastTick = Duration.zero;
+      _ticker ??= context.vsync.createTicker(_onTick);
+      if (!_ticker!.isActive) _ticker!.start();
+    }
   }
 
   void _onTick(Duration elapsed) {
@@ -187,20 +235,28 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
       return;
     }
     final dt = _lastTick == Duration.zero
-        ? (1.0 / 120.0)
-        : ((elapsed - _lastTick).inMicroseconds / 1e6).clamp(0.001, 0.035);
+        ? (1.0 / 90.0)
+        : ((elapsed - _lastTick).inMicroseconds / 1e6).clamp(0.001, 0.032);
     _lastTick = elapsed;
 
     _target = _target.clamp(minScrollExtent, maxScrollExtent);
     final cur = pixels;
-    final diff = _target - cur;
-    if (diff.abs() < 0.25) {
-      setPixels(_target);
+    final x = cur - _target;
+    if (x.abs() < 0.2 && _velocity.abs() < 4.0) {
+      if (cur != _target) setPixels(_target);
       _stopWheel();
       return;
     }
-    final follow = 1.0 - math.exp(-18.5 * dt);
-    final next = (cur + diff * follow).clamp(minScrollExtent, maxScrollExtent);
+    // Exact analytical critically-damped 2nd-order spring (C1 velocity continuity: zero wheel-notch hitch!).
+    final expTerm = math.exp(-_omega * dt);
+    final c2 = _velocity + _omega * x;
+    final nextX = (x + c2 * dt) * expTerm;
+    _velocity = (_velocity - c2 * _omega * dt) * expTerm;
+    final next = (_target + nextX).clamp(minScrollExtent, maxScrollExtent);
+    if ((next == minScrollExtent && _target <= minScrollExtent) ||
+        (next == maxScrollExtent && _target >= maxScrollExtent)) {
+      _velocity = 0.0;
+    }
     setPixels(next);
   }
 
@@ -279,7 +335,7 @@ class _SmoothDesktopScrollState extends State<SmoothDesktopScroll> {
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
-      child: widget.child,
+      child: RepaintBoundary(child: widget.child),
     );
 
     if (widget.axis == Axis.vertical) {
@@ -446,7 +502,16 @@ class _SpringPressState extends State<SpringPress>
   }
 }
 
-/// Real GPU frosted glass surface (`BackdropFilter` when `blur == true`).
+/// Exact mobile `Blur.kt` 1.35x saturation boost matrix (Android `ColorMatrix.setSaturation(1.35f)`).
+const List<double> _kFrostSat135 = [
+  1.27545, -0.25025, -0.02520, 0, 0,
+  -0.07455, 1.09975, -0.02520, 0, 0,
+  -0.07455, -0.25025, 1.32480, 0, 0,
+  0, 0, 0, 1, 0,
+];
+
+/// Authentic mobile Material 3 Expressive creamy matte frosted blur (`Blur.kt` `GlassLayout`):
+/// 1.35x saturation boost + deep Gaussian blur + tonal tint + ZERO border outline!
 class FrostedGlass extends StatelessWidget {
   final Widget child;
   final BorderRadius borderRadius;
@@ -464,7 +529,7 @@ class FrostedGlass extends StatelessWidget {
     required this.borderRadius,
     required this.tint,
     required this.blur,
-    this.sigma = 20,
+    this.sigma = 28,
     this.boxShadow,
     this.padding,
     this.width,
@@ -478,14 +543,8 @@ class FrostedGlass extends StatelessWidget {
       height: height,
       padding: padding,
       decoration: BoxDecoration(
-        color: blur ? tint.withValues(alpha: 0.72) : tint,
+        color: blur ? tint.withValues(alpha: 0.64) : tint,
         borderRadius: borderRadius,
-        border: blur
-            ? Border.all(
-                color: Colors.white.withValues(alpha: 0.08),
-                width: 0.8,
-              )
-            : null,
       ),
       child: child,
     );
@@ -494,7 +553,10 @@ class FrostedGlass extends StatelessWidget {
       borderRadius: borderRadius,
       child: blur
           ? BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+              filter: ImageFilter.compose(
+                outer: const ColorFilter.matrix(_kFrostSat135),
+                inner: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+              ),
               child: inner,
             )
           : inner,

@@ -148,7 +148,8 @@ void main() {
 
     // Appearance split page shows live preview & WM toggle
     store.openSettingsPage(SettingsPage.appearance);
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
     expect(find.text('ウィンドウマネージャーの影響を受ける'), findsOneWidget);
     expect(find.text('ライブプレビュー'), findsOneWidget);
 
@@ -175,6 +176,67 @@ void main() {
     expect(find.byType(M3LoadingIndicator), findsOneWidget);
     final headerY = tester.getTopLeft(find.text('こんにちは')).dy;
     expect(headerY, lessThan(100.0));
+    store.dispose();
+  });
+
+  test('splitPhaseProgress guarantees zero outgoing/incoming overlap on every frame', () {
+    for (int i = 0; i <= 100; i++) {
+      final u = i / 100.0;
+      final outP = splitPhaseProgress(1.0 - u, false);
+      final inP = splitPhaseProgress(u, true);
+      expect(outP * inP, 0.0, reason: 'Overlap detected at u=$u');
+    }
+    expect(splitPhaseProgress(1.0, false), 1.0);
+    expect(splitPhaseProgress(0.0, true), 0.0);
+    expect(splitPhaseProgress(1.0, true), 1.0);
+  });
+
+  test('canLikeSong blocks unauthenticated and local likes matching mobile', () {
+    const ytmSong = Song(v: 'dQw4w9WgXcQ', t: 'YTM Track');
+    const scSong = Song(v: 'sc:12345', t: 'SC Track');
+    const localSong = Song(v: 'local:/music/a.flac', t: 'Local Track');
+
+    expect(canLikeSong(ytmSong, const AuthInfo()), isFalse);
+    expect(canLikeSong(ytmSong, const AuthInfo(ytmLoggedIn: true)), isTrue);
+    expect(canLikeSong(scSong, const AuthInfo(ytmLoggedIn: true)), isFalse);
+    expect(canLikeSong(scSong, const AuthInfo(scLoggedIn: true)), isTrue);
+    expect(
+      canLikeSong(localSong, const AuthInfo(ytmLoggedIn: true, scLoggedIn: true)),
+      isFalse,
+    );
+  });
+
+  testWidgets('PlayBar expands to Now Playing with 3 action buttons and 1-icon dock collapse pill',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = const EngineState(
+        current: Song(v: 'vid1', t: 'Break The Silence', artistText: 'かめりあ'),
+        dur: 240000,
+      );
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // Tap PlayBar to expand into Now Playing
+    await tester.tap(find.text('Break The Silence').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    // 1-icon dock return button + all 3 mobile action buttons are present
+    expect(find.byTooltip('再生バーへ戻す'), findsOneWidget);
+    expect(find.byTooltip('ログインすると高評価できます'), findsOneWidget);
+    expect(find.byTooltip('セットリスト・キューに追加'), findsOneWidget);
+    expect(find.byTooltip('リンクを共有'), findsOneWidget);
+
+    // Tapping 1-icon dock return pill collapses smoothly back to PlayBar
+    await tester.tap(find.byTooltip('再生バーへ戻す'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(find.byTooltip('再生バーへ戻す'), findsNothing);
     store.dispose();
   });
 }

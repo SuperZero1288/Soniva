@@ -563,7 +563,7 @@ class HomeScreen extends StatelessWidget {
                 const SizedBox(height: 22),
               ],
 
-              // Shelves (edge-to-edge backgrounds + Mix/Trending side-by-side pairing!)
+              // Shelves (edge-to-edge backgrounds + Mix/Trending side-by-side paired bento with matched heights!)
               for (final row in rows) ...[
                 if (wide && row.isPaired)
                   Row(
@@ -576,6 +576,7 @@ class HomeScreen extends StatelessWidget {
                           shelfIdx: row.primaryIdx,
                           shelf: row.primaryShelf,
                           cs: cs,
+                          fixedBoxHeight: 404.0,
                         ),
                       ),
                       const SizedBox(width: 18),
@@ -586,6 +587,7 @@ class HomeScreen extends StatelessWidget {
                           shelfIdx: row.secondaryIdx!,
                           shelf: row.secondaryShelf!,
                           cs: cs,
+                          fixedBoxHeight: 404.0,
                         ),
                       ),
                     ],
@@ -799,12 +801,14 @@ class _HomeShelfSection extends StatelessWidget {
   final int shelfIdx;
   final Shelf shelf;
   final SonivaScheme cs;
+  final double? fixedBoxHeight;
 
   const _HomeShelfSection({
     required this.store,
     required this.shelfIdx,
     required this.shelf,
     required this.cs,
+    this.fixedBoxHeight,
   });
 
   @override
@@ -844,6 +848,8 @@ class _HomeShelfSection extends StatelessWidget {
             Flexible(
               child: Text(
                 shelf.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontFamily: kFontSans,
                   fontSize: 20,
@@ -877,157 +883,63 @@ class _HomeShelfSection extends StatelessWidget {
 
     Widget body;
     if ((shelf.isSongList || shelf.listStyle) && shelfSongs.isNotEmpty) {
-      body = LayoutBuilder(builder: (_, box) {
-        final cols = box.maxWidth >= 980 ? 3 : box.maxWidth >= 640 ? 2 : 1;
-        const rowsPerCol = 4;
-        final perPage = cols * rowsPerCol;
-        final totalPages = math.max(1, (shelfSongs.length + perPage - 1) ~/ perPage);
-        final curPage = (store.mixPages[shelfIdx] ?? 0).clamp(0, totalPages - 1);
-        final start = curPage * perPage;
-        final end = math.min(start + perPage, shelfSongs.length);
-
-        void stepPage(int delta) {
-          store.setMixPage(shelfIdx, (curPage + delta + totalPages) % totalPages);
-        }
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(child: titleBlock),
-                if (totalPages > 1) ...[
-                  M3IconBtn(
-                    icon: Icons.chevron_left_rounded,
-                    size: 34,
-                    iconSize: 20,
-                    bg: cs.surfaceHigh,
-                    fg: cs.onSurface,
-                    onTap: () => stepPage(-1),
-                  ),
-                  const SizedBox(width: 6),
-                  M3IconBtn(
-                    icon: Icons.chevron_right_rounded,
-                    size: 34,
-                    iconSize: 20,
-                    bg: cs.surfaceHigh,
-                    fg: cs.onSurface,
-                    onTap: () => stepPage(1),
-                  ),
-                ],
-              ],
-            ),
-            const SizedBox(height: 12),
-            GestureDetector(
-              onHorizontalDragEnd: totalPages > 1
-                  ? (d) {
-                      final vx = d.primaryVelocity ?? 0;
-                      if (vx < -220) stepPage(1);
-                      if (vx > 220) stepPage(-1);
-                    }
-                  : null,
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 220),
-                switchInCurve: SonivaMotion.sharpEnter,
-                switchOutCurve: SonivaMotion.sharpExit,
-                transitionBuilder: (child, anim) =>
-                    buildSonivaTabTransition(child, anim),
-                child: Row(
-                  key: ValueKey('mix_${shelfIdx}_$curPage'),
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    for (int c = 0; c < cols; c++) ...[
-                      if (c > 0) const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          children: [
-                            for (int r = 0; r < rowsPerCol; r++)
-                              if (start + c * rowsPerCol + r < end)
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 4),
-                                  child: SongRowTile(
-                                    store: store,
-                                    song: shelfSongs[start + c * rowsPerCol + r],
-                                    queueSongs: shelfSongs,
-                                    index: start + c * rowsPerCol + r,
-                                    queueTitle: shelf.title,
-                                    cs: cs,
-                                    compact: true,
-                                  ),
-                                ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            if (totalPages > 1) ...[
-              const SizedBox(height: 10),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  for (int p = 0; p < totalPages; p++)
-                    GestureDetector(
-                      onTap: () => store.setMixPage(shelfIdx, p),
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 240),
-                        curve: Curves.easeOutCubic,
-                        margin: const EdgeInsets.symmetric(horizontal: 3),
-                        width: p == curPage ? 22 : 7,
-                        height: 7,
-                        decoration: BoxDecoration(
-                          color: p == curPage
-                              ? cs.primary
-                              : cs.onSurfaceVariant.withValues(alpha: 0.34),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          ],
-        );
-      });
+      body = _MixHorizontalPager(
+        store: store,
+        shelfIdx: shelfIdx,
+        shelfTitle: shelf.title,
+        songs: shelfSongs,
+        titleBlock: titleBlock,
+        cs: cs,
+      );
     } else {
+      final carousel = SizedBox(
+        width: double.infinity,
+        child: SmoothDesktopScroll(
+          axis: Axis.horizontal,
+          fadeSurface: shelfBg,
+          fadeStart: 16,
+          fadeEnd: 24,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final it in shelf.items) ...[
+                MediaCardTile(
+                  store: store,
+                  item: it,
+                  shelfSongs: shelfSongs,
+                  shelfTitle: shelf.title,
+                  cs: cs,
+                ),
+                const SizedBox(width: 6),
+              ],
+            ],
+          ),
+        ),
+      );
+
       body = Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           titleBlock,
           const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: SmoothDesktopScroll(
-              axis: Axis.horizontal,
-              fadeSurface: shelfBg,
-              fadeStart: 16,
-              fadeEnd: 24,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final it in shelf.items) ...[
-                    MediaCardTile(
-                      store: store,
-                      item: it,
-                      shelfSongs: shelfSongs,
-                      shelfTitle: shelf.title,
-                      cs: cs,
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                ],
-              ),
-            ),
-          ),
+          if (fixedBoxHeight != null)
+            Expanded(child: Align(alignment: Alignment.centerLeft, child: carousel))
+          else
+            carousel,
         ],
       );
     }
 
-    if (!useBox) return SizedBox(width: double.infinity, child: body);
+    if (!useBox) {
+      return SizedBox(
+        width: double.infinity,
+        height: fixedBoxHeight,
+        child: body,
+      );
+    }
     return Container(
       width: double.infinity,
+      height: fixedBoxHeight,
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         color: season == null ? shelfBg : null,
@@ -1042,6 +954,184 @@ class _HomeShelfSection extends StatelessWidget {
       ),
       child: body,
     );
+  }
+}
+
+/// True full-slide horizontal `PageView` pager for Song Mix / SoundCloud Trends lists:
+/// ZERO fade-out — pages slide physically edge-to-edge all the way off screen!
+class _MixHorizontalPager extends StatefulWidget {
+  final SonivaStore store;
+  final int shelfIdx;
+  final String shelfTitle;
+  final List<Song> songs;
+  final Widget titleBlock;
+  final SonivaScheme cs;
+
+  const _MixHorizontalPager({
+    required this.store,
+    required this.shelfIdx,
+    required this.shelfTitle,
+    required this.songs,
+    required this.titleBlock,
+    required this.cs,
+  });
+
+  @override
+  State<_MixHorizontalPager> createState() => _MixHorizontalPagerState();
+}
+
+class _MixHorizontalPagerState extends State<_MixHorizontalPager> {
+  late final PageController _pageCtrl = PageController(
+    initialPage: widget.store.mixPages[widget.shelfIdx] ?? 0,
+  );
+  int _curPage = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _curPage = widget.store.mixPages[widget.shelfIdx] ?? 0;
+  }
+
+  @override
+  void dispose() {
+    _pageCtrl.dispose();
+    super.dispose();
+  }
+
+  void _goToPage(int target, int totalPages) {
+    final next = target.clamp(0, totalPages - 1);
+    if (_pageCtrl.hasClients) {
+      _pageCtrl.animateToPage(
+        next,
+        duration: const Duration(milliseconds: 340),
+        curve: SonivaMotion.sharpEnter,
+      );
+    }
+    setState(() => _curPage = next);
+    widget.store.setMixPage(widget.shelfIdx, next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = widget.cs;
+    return LayoutBuilder(builder: (_, box) {
+      final cols = box.maxWidth >= 980 ? 3 : box.maxWidth >= 580 ? 2 : 1;
+      const rowsPerCol = 4;
+      final perPage = cols * rowsPerCol;
+      final totalPages =
+          math.max(1, (widget.songs.length + perPage - 1) ~/ perPage);
+      final activePage = _curPage.clamp(0, totalPages - 1);
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(child: widget.titleBlock),
+              if (totalPages > 1) ...[
+                M3IconBtn(
+                  icon: Icons.chevron_left_rounded,
+                  size: 34,
+                  iconSize: 20,
+                  bg: cs.surfaceHigh,
+                  fg: activePage > 0
+                      ? cs.onSurface
+                      : cs.onSurfaceVariant.withValues(alpha: 0.4),
+                  onTap: () => _goToPage(
+                    (activePage - 1 + totalPages) % totalPages,
+                    totalPages,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                M3IconBtn(
+                  icon: Icons.chevron_right_rounded,
+                  size: 34,
+                  iconSize: 20,
+                  bg: cs.surfaceHigh,
+                  fg: activePage < totalPages - 1
+                      ? cs.onSurface
+                      : cs.onSurfaceVariant.withValues(alpha: 0.4),
+                  onTap: () => _goToPage(
+                    (activePage + 1) % totalPages,
+                    totalPages,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 280,
+            child: PageView.builder(
+              controller: _pageCtrl,
+              itemCount: totalPages,
+              physics: const BouncingScrollPhysics(),
+              onPageChanged: (p) {
+                setState(() => _curPage = p);
+                widget.store.setMixPage(widget.shelfIdx, p);
+              },
+              itemBuilder: (_, pageIdx) {
+                final start = pageIdx * perPage;
+                final end = math.min(start + perPage, widget.songs.length);
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (int c = 0; c < cols; c++) ...[
+                      if (c > 0) const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          children: [
+                            for (int r = 0; r < rowsPerCol; r++)
+                              if (start + c * rowsPerCol + r < end)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 4),
+                                  child: SongRowTile(
+                                    store: widget.store,
+                                    song: widget.songs[start + c * rowsPerCol + r],
+                                    queueSongs: widget.songs,
+                                    index: start + c * rowsPerCol + r,
+                                    queueTitle: widget.shelfTitle,
+                                    cs: cs,
+                                    compact: true,
+                                  ),
+                                ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                );
+              },
+            ),
+          ),
+          if (totalPages > 1) ...[
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                for (int p = 0; p < totalPages; p++)
+                  GestureDetector(
+                    onTap: () => _goToPage(p, totalPages),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 240),
+                      curve: SonivaMotion.sharpEnter,
+                      margin: const EdgeInsets.symmetric(horizontal: 3),
+                      width: p == activePage ? 22 : 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: p == activePage
+                            ? cs.primary
+                            : cs.onSurfaceVariant.withValues(alpha: 0.34),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      );
+    });
   }
 }
 
@@ -1805,8 +1895,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
           const SizedBox(height: 18),
           AnimatedSwitcher(
             duration: SonivaMotion.tabTransitionDur,
-            switchInCurve: SonivaMotion.sharpEnter,
-            switchOutCurve: SonivaMotion.sharpExit,
+            switchInCurve: Curves.linear,
+            switchOutCurve: Curves.linear,
+            layoutBuilder: (cur, prev) => Stack(
+              alignment: Alignment.topLeft,
+              children: [...prev, ?cur],
+            ),
             transitionBuilder: (child, anim) =>
                 buildSonivaTabTransition(child, anim),
             child: KeyedSubtree(
