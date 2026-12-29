@@ -8,12 +8,6 @@
   const CHANNEL_LABEL = { dev: '開発版', alpha: 'アルファ版', beta: 'ベータ版', rc: 'RC 版' };
   const REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  const THEME_CAPTIONS = {
-    material: 'Material — Material 3 Expressive ベースのトーナル設計',
-    solid: 'Solid — HIG 準拠のフルブリード＆高コントラスト設計',
-    graphite: 'Graphite — 彩度を抑えたモノクローム＆ Geist 設計',
-    everything: 'Everything — ドットマトリクス＆ハードウェア調 UI',
-  };
   const THEME_META_COLOR = {
     material: '#131218',
     solid: '#000000',
@@ -41,13 +35,11 @@
   const root = document.documentElement;
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   const themeButtons = document.querySelectorAll('[data-theme-pick]');
-  const themeCaption = document.getElementById('themeCaption');
 
   function applyTheme(name) {
-    if (!THEME_CAPTIONS[name]) return;
+    if (!THEME_META_COLOR[name]) return;
     root.dataset.theme = name;
     if (metaTheme) metaTheme.setAttribute('content', THEME_META_COLOR[name]);
-    if (themeCaption) themeCaption.textContent = THEME_CAPTIONS[name];
     themeButtons.forEach((btn) => {
       const active = btn.dataset.themePick === name;
       btn.classList.toggle('is-active', active);
@@ -111,29 +103,21 @@
     if (demoProgress) demoProgress.style.width = `${Math.min(100, (elapsedSec / t.dur) * 100).toFixed(1)}%`;
   }
 
-  if (demoPlay) {
-    demoPlay.addEventListener('click', () => {
-      playing = !playing;
-      demoPlay.setAttribute('aria-pressed', String(playing));
-      if (!playing) {
-        specBars.forEach((b) => { b.style.height = '8%'; });
-      }
-    });
-  }
-  if (demoPrev) {
-    demoPrev.addEventListener('click', () => {
-      trackIdx = (trackIdx + DEMO_TRACKS.length - 1) % DEMO_TRACKS.length;
-      elapsedSec = 24;
-      renderTrack();
-    });
-  }
-  if (demoNext) {
-    demoNext.addEventListener('click', () => {
-      trackIdx = (trackIdx + 1) % DEMO_TRACKS.length;
-      elapsedSec = 18;
-      renderTrack();
-    });
-  }
+  demoPlay?.addEventListener('click', () => {
+    playing = !playing;
+    demoPlay.setAttribute('aria-pressed', String(playing));
+    if (!playing) specBars.forEach((b) => { b.style.height = '8%'; });
+  });
+  demoPrev?.addEventListener('click', () => {
+    trackIdx = (trackIdx + DEMO_TRACKS.length - 1) % DEMO_TRACKS.length;
+    elapsedSec = 24;
+    renderTrack();
+  });
+  demoNext?.addEventListener('click', () => {
+    trackIdx = (trackIdx + 1) % DEMO_TRACKS.length;
+    elapsedSec = 18;
+    renderTrack();
+  });
 
   if (!REDUCED_MOTION) {
     window.setInterval(() => {
@@ -152,12 +136,12 @@
     }, 250);
   }
 
-  // ---------- 3. 9 App Icon Colorways ----------
+  // ---------- 3. 9 App Icon Colorways (syncs BOTH header & hero logo!) ----------
   const swatchHost = document.getElementById('iconSwatches');
   const iconNameEl = document.getElementById('iconName');
-  const headerLogoBg = document.querySelector('.hd .logo-bg');
-  const headerLogoFlower = document.querySelector('.hd .logo-flower');
-  const headerLogoPlay = document.querySelector('.hd .logo-play');
+  const logoBgs = document.querySelectorAll('.soniva-logo-svg .logo-bg');
+  const logoFlowers = document.querySelectorAll('.soniva-logo-svg .logo-flower');
+  const logoPlays = document.querySelectorAll('.soniva-logo-svg .logo-play');
 
   if (swatchHost) {
     ICON_VARIANTS.forEach((v, idx) => {
@@ -175,15 +159,15 @@
           el.setAttribute('aria-checked', String(j === idx));
         });
         if (iconNameEl) iconNameEl.textContent = v.name;
-        if (headerLogoBg) headerLogoBg.setAttribute('fill', v.bg);
-        if (headerLogoFlower) headerLogoFlower.setAttribute('fill', v.flower);
-        if (headerLogoPlay) headerLogoPlay.setAttribute('fill', v.play);
+        logoBgs.forEach((el) => el.setAttribute('fill', v.bg));
+        logoFlowers.forEach((el) => el.setAttribute('fill', v.flower));
+        logoPlays.forEach((el) => el.setAttribute('fill', v.play));
       });
       swatchHost.appendChild(btn);
     });
   }
 
-  // ---------- 4. Record Widget & Tab Bar Interactive Demos ----------
+  // ---------- 4. Record Widget & Tab Bar Demos ----------
   const recWidget = document.getElementById('recordWidget');
   const recBgBtn = document.getElementById('recBgBtn');
   const recShapeBtn = document.getElementById('recShapeBtn');
@@ -218,8 +202,8 @@
     }
     if (recStateLabel) {
       recStateLabel.textContent = !recBg
-        ? '背景なし · 盤面のみ'
-        : `背景あり · ${recChip ? 'チップ' : 'カード'} · ${recNeedle ? '針あり' : '針なし'}`;
+        ? '背景なし・盤面のみ'
+        : `背景あり・${recChip ? 'チップ' : 'カード'}・${recNeedle ? '針あり' : '針なし'}`;
     }
   }
 
@@ -241,7 +225,7 @@
   tabDefBtn?.addEventListener('click', () => setTabDemo(false));
   tabFloatBtn?.addEventListener('click', () => setTabDemo(true));
 
-  // ---------- 5. 10-Band EQ & DSEE Interactive Demo ----------
+  // ---------- 5. 10-Band EQ & DSEE ----------
   const EQ_FREQS = ['31', '62', '125', '250', '500', '1K', '2K', '4K', '8K', '16K'];
   const EQ_PRESETS = {
     flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -270,7 +254,7 @@
   }
 
   if (eqHost) {
-    EQ_FREQS.forEach((freq, idx) => {
+    EQ_FREQS.forEach((freq) => {
       const col = document.createElement('div');
       col.className = 'eq-col';
 
@@ -328,8 +312,7 @@
   let dseeIdx = 1;
   dseeBtn?.addEventListener('click', () => {
     dseeIdx = (dseeIdx + 1) % DSEE_MODES.length;
-    const mode = DSEE_MODES[dseeIdx];
-    dseeBtn.textContent = mode;
+    dseeBtn.textContent = DSEE_MODES[dseeIdx];
     dseeBtn.classList.toggle('is-on', dseeIdx > 0);
     dseeBtn.setAttribute('aria-pressed', String(dseeIdx > 0));
   });
@@ -342,23 +325,23 @@
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      copyBtn.textContent = 'コピーしました';
+      copyBtn.textContent = 'コピー済み';
       window.setTimeout(() => { copyBtn.textContent = 'コピー'; }, 1600);
     } catch (_) {
-      copyBtn.textContent = '手動で選択';
+      copyBtn.textContent = '手動選択';
       window.setTimeout(() => { copyBtn.textContent = 'コピー'; }, 1600);
     }
   });
 
-  // ---------- 7. Live GitHub Releases Integration (FORM 1.0 + Safe Markdown Renderer) ----------
+  // ---------- 7. Live GitHub Releases Integration ----------
   function splitFormTag(tag) {
     const m = FORM_TAG_RE.exec(tag);
-    if (!m) return { base: tag, compactBase: tag, chip: null, channel: null };
+    if (!m) return { base: tag, chip: null, channel: null };
     const rawBody = tag.replace(/^FORM-/, '');
     const dash = rawBody.indexOf('-');
     const core = dash >= 0 ? rawBody.slice(0, dash) : rawBody;
     const chip = m[1] ? `${m[1].toUpperCase()} ${m[2]}` : null;
-    return { base: `FORM ${core}`, compactBase: core, chip, channel: m[1] || null };
+    return { base: `FORM ${core}`, chip, channel: m[1] || null };
   }
 
   function extractShaFromBody(body) {
@@ -368,7 +351,6 @@
   }
 
   function appendInlineNodes(parent, text) {
-    // Safe DOM construction (zero innerHTML from remote Markdown!)
     let i = 0;
     const n = text.length;
     let buf = '';
@@ -483,9 +465,7 @@
       rendered++;
     }
     closeList();
-    if (frag.childNodes.length > 0) {
-      container.replaceChildren(frag);
-    }
+    if (frag.childNodes.length > 0) container.replaceChildren(frag);
   }
 
   function pickLatestRelease(items) {
@@ -535,24 +515,23 @@
       else { el.hidden = true; }
     };
 
-    setText('navVerBase', parts.compactBase);
-    setChip('navVerChip');
     setText('heroVerBase', parts.base);
     setChip('heroVerChip');
     setText('dlVerBase', parts.base);
     setChip('dlVerChip');
     setText('specVersion', fullVer);
     setText('heroSize', `${rel.sizeMb} MB`);
-    setText('dlMeta', `${rel.dateStr || '公開中'} · ${rel.sizeMb} MB · Android 4.0+`);
+    setText('dlMeta', `${rel.dateStr || '公開中'}・${rel.sizeMb} MB・Android 4.0+`);
 
+    const label = `${CHANNEL_LABEL[rel.channel] || '最新版'}をダウンロード`;
     const heroDl = document.getElementById('heroDownload');
     if (heroDl) heroDl.href = rel.url;
-    setText('heroDownloadText', `${CHANNEL_LABEL[rel.channel] || '最新'} APK をダウンロード`);
+    setText('heroDownloadText', label);
 
     const dlBtn = document.getElementById('dlButton');
     if (dlBtn) dlBtn.href = rel.url;
-    setText('dlButtonText', `${CHANNEL_LABEL[rel.channel] || '最新'} APK をダウンロード`);
-    setText('shaFileLabel', `SHA-256 · ${rel.name}`);
+    setText('dlButtonText', label);
+    setText('shaFileLabel', `SHA-256（${rel.name}）`);
 
     const heroNotes = document.getElementById('heroNotes');
     if (heroNotes) heroNotes.href = tagUrl;
@@ -569,6 +548,6 @@
       if (Array.isArray(items)) applyRelease(pickLatestRelease(items));
     })
     .catch(() => {
-      // Static fallback links & checksum remain intact when offline or rate-limited
+      // Static fallback links & checksum remain intact
     });
 })();
