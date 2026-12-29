@@ -1,0 +1,72 @@
+# Maintainer: SuperZero1288
+# Arch Linux PKGBUILD for Soniva Desktop (Rust iced/wgpu UI + Headless JVM Audio/API Engine)
+# Optimized for Arch Linux + Hyprland (Wayland) + NVIDIA GPUs (zero WebKitGTK/GTK dependency).
+pkgname=soniva-desktop
+pkgver=00.01.000.beta.1
+_rawver='00.01.000-beta.1'
+pkgrel=1
+pkgdesc='Native GPU-accelerated desktop client for Soniva (YouTube Music, SoundCloud, Local Hi-Res DSEE/EQ)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/SuperZero1288/Soniva'
+license=('custom')
+depends=(
+    'java-runtime-headless>=17'
+    'ffmpeg'
+    'vulkan-icd-loader'
+    'wayland'
+    'libxkbcommon'
+    'alsa-lib'
+    'xdg-desktop-portal'
+)
+makedepends=(
+    'rust'
+    'cargo'
+    'jdk17-openjdk'
+)
+optdepends=(
+    'nvidia-utils: Vulkan hardware acceleration on NVIDIA GPUs (Hyprland/Wayland)'
+    'vulkan-radeon: Vulkan hardware acceleration on AMD GPUs'
+    'vulkan-intel: Vulkan hardware acceleration on Intel GPUs'
+    'pipewire-alsa: Low-latency PipeWire audio routing on Arch/Hyprland'
+    'xdg-desktop-portal-hyprland: Native file picker dialog under Hyprland'
+)
+options=('!lto')
+
+# Build directly from a local git checkout (`cd desktop/packaging/linux && makepkg -si`)
+_repo_root() {
+    cd "$startdir/../../.." && pwd
+}
+
+build() {
+    local root
+    root="$(_repo_root)"
+
+    cd "$root"
+    ./gradlew :desktop:prepareEngineLibs --no-daemon --console=plain
+
+    cd "$root/desktop/ui-rust"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build --release --locked 2>/dev/null || cargo build --release
+}
+
+check() {
+    local root
+    root="$(_repo_root)"
+    cd "$root/desktop/ui-rust"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo test --release
+}
+
+package() {
+    local root
+    root="$(_repo_root)"
+
+    install -Dm755 "$srcdir/target/release/soniva-ui" "$pkgdir/usr/bin/soniva"
+
+    install -dm755 "$pkgdir/usr/lib/soniva/engine"
+    install -Dm644 "$root/desktop/build/engine-libs/"*.jar "$pkgdir/usr/lib/soniva/engine/"
+
+    install -Dm644 "$startdir/soniva.desktop" "$pkgdir/usr/share/applications/soniva.desktop"
+    install -Dm644 "$startdir/app.soniva.desktop.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/app.soniva.desktop.svg"
+    install -Dm644 "$startdir/hyprland-soniva.conf" "$pkgdir/usr/share/doc/soniva/hyprland-soniva.conf"
+}

@@ -816,6 +816,52 @@ class DesktopMvpTest {
         DesktopRealtimeBpmTracker.reset()
     }
 
+    @Test
+    fun headlessEngineServerAuthenticatesAndServesStateAndActions() {
+        val dir = Files.createTempDirectory("soniva-engine-ipc-test").toFile()
+        val srv = DesktopEngineServer(requestedPort = 0, token = "testtoken123")
+        try {
+            val store = FilePrefStore(File(dir, "prefs.json"))
+            SonivaRuntime.init(DesktopPlatformBridge(dir, File(dir, "cache"), headless = true), store)
+            srv.start()
+            val base = "http://127.0.0.1:${srv.port}"
+
+            // 1) Unauthorized request must be rejected with HTTP 403
+            val unauth = java.net.URL("$base/api/state").openConnection() as java.net.HttpURLConnection
+            assertEquals(403, unauth.responseCode)
+            unauth.disconnect()
+
+            // 2) Authorized GET /api/state returns coreScheme, playerScheme, prefs, eqBuiltins
+            val authConn = (java.net.URL("$base/api/state").openConnection() as java.net.HttpURLConnection).apply {
+                setRequestProperty("X-Soniva-Token", "testtoken123")
+            }
+            assertEquals(200, authConn.responseCode)
+            val stateJson = org.json.JSONObject(authConn.inputStream.bufferedReader().readText())
+            authConn.disconnect()
+            assertTrue(stateJson.has("coreScheme"))
+            assertTrue(stateJson.has("playerScheme"))
+            assertTrue(stateJson.getJSONArray("eqBuiltins").length() >= 10)
+
+            // 3) Authorized POST /api/action updates prefs cleanly
+            val postConn = (java.net.URL("$base/api/action").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("X-Soniva-Token", "testtoken123")
+                setRequestProperty("Content-Type", "application/json")
+                outputStream.use { it.write("""{"cmd":"set_prefs","prefs":{"app_theme":2,"speed_dial_rows":4}}""".toByteArray()) }
+            }
+            assertEquals(200, postConn.responseCode)
+            val actJson = org.json.JSONObject(postConn.inputStream.bufferedReader().readText())
+            postConn.disconnect()
+            assertTrue(actJson.optBoolean("ok"))
+            assertEquals(2, actJson.getJSONObject("state").getJSONObject("prefs").getInt("app_theme"))
+            assertEquals(4, actJson.getJSONObject("state").getJSONObject("prefs").getInt("speed_dial_rows"))
+        } finally {
+            srv.stop()
+            dir.deleteRecursively()
+        }
+    }
+
     private fun writeSineWav(file: File, sampleRate: Int, channels: Int, durationSec: Double, freqHz: Double) {
         val totalFrames = (sampleRate * durationSec).toInt()
         val dataBytes = totalFrames * channels * 2

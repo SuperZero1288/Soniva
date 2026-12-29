@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Soniva
+GenericName=Music Player
+Comment=Native GPU-accelerated YouTube Music, SoundCloud & Local Hi-Res player
+Exec=/usr/bin/soniva
+Icon=app.soniva.desktop
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=music;youtube;soundcloud;player;audio;dsee;soniva;
+StartupNotify=true
+StartupWMClass=app.soniva.desktop

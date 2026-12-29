@@ -1,0 +1,1136 @@
+package app.soniva.desktop
+
+import app.soniva.AppTheme
+import app.soniva.PlayerTheme
+import app.soniva.Prefs
+import app.soniva.ServicePolicy
+import app.soniva.SonivaRuntime
+import app.soniva.SpectrumParams
+import app.soniva.auth.Accounts
+import app.soniva.model.Album
+import app.soniva.model.Artist
+import app.soniva.model.CamelotKey
+import app.soniva.model.Category
+import app.soniva.model.Item
+import app.soniva.model.Playlist
+import app.soniva.model.SetlistStore
+import app.soniva.model.Shelf
+import app.soniva.model.Song
+import app.soniva.model.TrackSource
+import app.soniva.net.BpmSource
+import app.soniva.net.GitHubUpdater
+import app.soniva.net.Http
+import app.soniva.net.LocalLyricsStore
+import app.soniva.net.LyricsProvider
+import app.soniva.net.SoundCloud
+import app.soniva.net.YTM
+import app.soniva.player.CustomEqStore
+import app.soniva.player.EqPresets
+import app.soniva.player.History
+import app.soniva.player.LocalTrackMeta
+import app.soniva.player.PState
+import app.soniva.player.Player
+import app.soniva.player.PlayerListener
+import app.soniva.player.Repeat
+import app.soniva.player.SpectrumMath
+import app.soniva.player.SpectrumTap
+import app.soniva.ui.ColorMath
+import app.soniva.ui.ImageUrls
+import app.soniva.ui.Scheme
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.URLDecoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import javax.imageio.ImageIO
+import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Headless loopback HTTP + SSE IPC bridge for the native Rust `iced` (`wgpu`) frontend:
+ *  - Strictly binds to `127.0.0.1` with a per-session cryptographic token (`X-Soniva-Token`).
+ *  - Zero AWT / Swing / Skiko / Compose dependency -> launches cleanly with `-Djava.awt.headless=true`
+ *    on Arch Linux + Hyprland + NVIDIA, Windows 11, and macOS!
+ *  - Pushes real-time 60 Hz playback progress, live PCM BPM tracking, and 48-band FFT audio spectrum
+ *    frames over SSE (`/api/stream`), plus exposes 100% of `:core` (YTM, SoundCloud, Local, DSP/DSEE/EQ,
+ *    Lyrics, BPM, Discord RPC, Accounts, Setlists, and GitHub Updater).
+ */
+class DesktopEngineServer(
+    requestedPort: Int = 0,
+    val token: String = generateToken(),
+    private val version: String = ENGINE_VERSION,
+) {
+    companion object {
+        const val ENGINE_VERSION = "00.01.000-beta.1"
+        private const val KEY_TAB_LABELS = "desktop_show_tab_labels"
+        private const val KEY_WM_MANAGED = "desktop_wm_managed"
+        private const val KEY_UI_SCALE_IDX = "desktop_ui_scale_idx"
+
+        fun generateToken(): String {
+            val bytes = ByteArray(16)
+            SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
+    }
+
+    private val server: HttpServer = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), requestedPort), 32)
+    private val httpPool = Executors.newCachedThreadPool { r -> Thread(r, "soniva-ipc-http").apply { isDaemon = true } }
+    private val tickExec = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "soniva-ipc-tick").apply { isDaemon = true } }
+    private val sseClients = CopyOnWriteArrayList<SseClient>()
+    private var tickFuture: ScheduledFuture<*>? = null
+
+    @Volatile private var adaptiveSeed: Int? = null
+    @Volatile private var monochromeAdaptive: Boolean = false
+    @Volatile private var liveAudioBpm: Float? = null
+    @Volatile private var lastTrackedVideoId: String? = null
+    @Volatile private var lastTickPosMs: Long = 0L
+    @Volatile private var lastLiveBpmPollMs: Long = 0L
+    @Volatile private var systemDarkCached: Boolean = true
+    @Volatile private var systemDarkProbed: Boolean = false
+
+    @Volatile private var authYtmCode: String? = null
+    @Volatile private var authYtmUrl: String? = null
+    @Volatile private var authYtmError: String? = null
+    @Volatile private var authYtmHandle: DesktopLogin.CancelHandle? = null
+    @Volatile private var lastUpdateJson: JSONObject? = null
+    @Volatile private var shutdownHookCallback: (() -> Unit)? = null
+
+    private val pcmBuf = FloatArray(SpectrumMath.FFT_SIZE)
+    private val reBuf = FloatArray(SpectrumMath.FFT_SIZE)
+    private val imBuf = FloatArray(SpectrumMath.FFT_SIZE)
+    private val logBands = FloatArray(SpectrumMath.MAX_BANDS)
+    private val arrangedBands = FloatArray(SpectrumMath.MAX_BANDS)
+    private val agcRef = floatArrayOf(0.08f)
+
+    private val artDiskDir: File get() = File(SonivaRuntime.cacheDir, "img").apply { mkdirs() }
+    private val seedCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    private class SseClient(val exchange: HttpExchange, val out: OutputStream) {
+        @Synchronized
+        fun send(event: String, data: String): Boolean = try {
+            val payload = "event: $event\ndata: $data\n\n".toByteArray(Charsets.UTF_8)
+            out.write(payload)
+            out.flush()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+
+        fun closeQuietly() {
+            try { out.close() } catch (_: Throwable) { }
+            try { exchange.close() } catch (_: Throwable) { }
+        }
+    }
+
+    private val playerListener = object : PlayerListener {
+        override fun onPlayerState() {
+            val cur = Player.current
+            if (cur?.videoId != lastTrackedVideoId) {
+                lastTrackedVideoId = cur?.videoId
+                lastTickPosMs = 0L
+                lastLiveBpmPollMs = 0L
+                liveAudioBpm = null
+                DesktopRealtimeBpmTracker.reset()
+                if (cur == null) {
+                    adaptiveSeed = null
+                    monochromeAdaptive = false
+                }
+            }
+            monochromeAdaptive = Player.currentLyrics?.subeanaStyle == true
+            broadcastStateAsync()
+        }
+    }
+
+    val port: Int get() = server.address.port
+
+    fun start(onShutdownRequested: (() -> Unit)? = null) {
+        shutdownHookCallback = onShutdownRequested
+        server.executor = httpPool
+        server.createContext("/api/state") { ex -> handleAuth(ex) { handleGetState(ex) } }
+        server.createContext("/api/stream") { ex -> handleAuth(ex) { handleSseStream(ex) } }
+        server.createContext("/api/art") { ex -> handleAuth(ex) { handleGetArt(ex) } }
+        server.createContext("/api/home") { ex -> handleAuth(ex) { handleGetHome(ex) } }
+        server.createContext("/api/search") { ex -> handleAuth(ex) { handleGetSearch(ex) } }
+        server.createContext("/api/suggest") { ex -> handleAuth(ex) { handleGetSuggest(ex) } }
+        server.createContext("/api/browse") { ex -> handleAuth(ex) { handleGetBrowse(ex) } }
+        server.createContext("/api/related") { ex -> handleAuth(ex) { handleGetRelated(ex) } }
+        server.createContext("/api/library") { ex -> handleAuth(ex) { handleGetLibrary(ex) } }
+        server.createContext("/api/action") { ex -> handleAuth(ex) { handlePostAction(ex) } }
+        server.start()
+
+        Player.addListener(playerListener)
+        SpectrumTap.activeReaders++
+        probeOsDarkModeAsync()
+
+        var idleSkip = 0
+        tickFuture = tickExec.scheduleAtFixedRate({
+            try {
+                val playing = Player.isPlaying
+                val pos = Player.position
+                if (abs(pos - lastTickPosMs) > 1500L && lastTickPosMs > 0L) {
+                    DesktopRealtimeBpmTracker.reset()
+                    lastLiveBpmPollMs = 0L
+                }
+                lastTickPosMs = pos
+
+                if (playing && Player.current != null && Player.currentBpm?.hasDynamicTimeline != true) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastLiveBpmPollMs >= 650L) {
+                        lastLiveBpmPollMs = now
+                        val est = DesktopRealtimeBpmTracker.estimateLiveBpm(anchorBpm = Player.currentBpm?.bpm)
+                        if (est != null && (liveAudioBpm == null || abs(est - liveAudioBpm!!) >= 0.4f)) {
+                            liveAudioBpm = est
+                        }
+                    }
+                }
+
+                if (sseClients.isEmpty()) return@scheduleAtFixedRate
+                if (!playing) {
+                    idleSkip++
+                    if (idleSkip < 15) return@scheduleAtFixedRate // ~250ms heartbeat when idle
+                }
+                idleSkip = 0
+
+                val tickJson = buildTickJson(pos, playing)
+                broadcast("tick", tickJson.toString())
+            } catch (_: Throwable) { }
+        }, 20L, 16L, TimeUnit.MILLISECONDS)
+    }
+
+    fun stop() {
+        try { Player.removeListener(playerListener) } catch (_: Throwable) { }
+        SpectrumTap.activeReaders = (SpectrumTap.activeReaders - 1).coerceAtLeast(0)
+        tickFuture?.cancel(true)
+        tickExec.shutdownNow()
+        sseClients.forEach { it.closeQuietly() }
+        sseClients.clear()
+        try { server.stop(0) } catch (_: Throwable) { }
+        httpPool.shutdownNow()
+    }
+
+    private fun handleAuth(ex: HttpExchange, block: () -> Unit) {
+        try {
+            val hdr = ex.requestHeaders.getFirst("X-Soniva-Token")
+            val qTok = parseQuery(ex.requestURI.rawQuery)["token"]
+            if (hdr != token && qTok != token) {
+                sendJson(ex, 403, JSONObject().put("error", "forbidden"))
+                return
+            }
+            block()
+        } catch (t: Throwable) {
+            try {
+                sendJson(ex, 500, JSONObject().put("error", t.message ?: t.javaClass.simpleName))
+            } catch (_: Throwable) { }
+        }
+    }
+
+    private fun broadcastStateAsync() {
+        if (sseClients.isEmpty()) return
+        SonivaRuntime.io.execute {
+            try {
+                broadcast("state", buildStateJson().toString())
+            } catch (_: Throwable) { }
+        }
+    }
+
+    private fun broadcast(event: String, data: String) {
+        for (client in sseClients) {
+            if (!client.send(event, data)) {
+                sseClients.remove(client)
+                client.closeQuietly()
+            }
+        }
+    }
+
+    private fun handleSseStream(ex: HttpExchange) {
+        ex.responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+        ex.responseHeaders.set("Cache-Control", "no-cache")
+        ex.responseHeaders.set("Connection", "keep-alive")
+        ex.sendResponseHeaders(200, 0L)
+        val client = SseClient(ex, ex.responseBody)
+        sseClients.add(client)
+        if (!client.send("state", buildStateJson().toString())) {
+            sseClients.remove(client)
+            client.closeQuietly()
+        }
+    }
+
+    private fun handleGetState(ex: HttpExchange) {
+        sendJson(ex, 200, buildStateJson())
+    }
+
+    private fun handleGetArt(ex: HttpExchange) {
+        val q = parseQuery(ex.requestURI.rawQuery)
+        val url = q["url"].orEmpty()
+        val sizePx = (q["size"]?.toIntOrNull() ?: 360).coerceIn(48, 1024)
+        val wantSeed = q["seed"] == "1"
+        if (url.isBlank()) {
+            sendJson(ex, 400, JSONObject().put("error", "missing url"))
+            return
+        }
+        val bytes = fetchArtworkBytes(url, sizePx)
+        if (bytes == null || bytes.isEmpty()) {
+            ex.sendResponseHeaders(404, -1L)
+            ex.close()
+            return
+        }
+        val seed = seedCache[url] ?: extractSeedHeadless(bytes)?.also { seedCache[url] = it }
+        if (wantSeed && seed != null && seed != adaptiveSeed) {
+            adaptiveSeed = seed
+            broadcastStateAsync()
+        }
+        val mime = if (bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte()) "image/png" else "image/jpeg"
+        ex.responseHeaders.set("Content-Type", mime)
+        ex.responseHeaders.set("Cache-Control", "public, max-age=86400")
+        if (seed != null) {
+            ex.responseHeaders.set("X-Soniva-Seed", "%08X".format(seed))
+        }
+        ex.sendResponseHeaders(200, bytes.size.toLong())
+        ex.responseBody.use { it.write(bytes) }
+    }
+
+    private fun handleGetHome(ex: HttpExchange) {
+        val q = parseQuery(ex.requestURI.rawQuery)
+        val moodParams = q["mood"]?.takeIf { it.isNotBlank() }
+        val home = try { YTM.home(moodParams) } catch (_: Throwable) { null }
+        val scShelves = if (ServicePolicy.scEnabled() && moodParams == null) {
+            try { SoundCloud.homeShelves(compact = false) } catch (_: Throwable) { emptyList() }
+        } else emptyList()
+        val localSongs = if (Prefs.localMediaEnabled && moodParams == null) {
+            try { DesktopLocalLibrary.scanAll() } catch (_: Throwable) { emptyList() }
+        } else emptyList()
+
+        val hist = History.list()
+        val mask = Prefs.speedDialMask
+        val speedDial = ArrayList<Song>()
+        val seenIds = HashSet<String>()
+        fun addSd(s: Song) {
+            if (speedDial.size >= 63) return
+            val kind = TrackSource.classify(s)
+            val allow = when (kind) {
+                TrackSource.Kind.LOCAL -> Prefs.localMediaEnabled && ((mask and 4) != 0)
+                TrackSource.Kind.SOUNDCLOUD -> ServicePolicy.scEnabled() && ((mask and 2) != 0)
+                else -> ServicePolicy.ytmEnabled() && ((mask and 1) != 0)
+            }
+            if (allow && seenIds.add(s.videoId)) speedDial.add(s)
+        }
+        hist.forEach(::addSd)
+        home?.shelves?.forEach { sh -> sh.items.filterIsInstance<Song>().forEach(::addSd) }
+        scShelves.forEach { sh -> sh.items.filterIsInstance<Song>().forEach(::addSd) }
+        localSongs.forEach(::addSd)
+
+        val allShelves = ArrayList<Shelf>()
+        home?.shelves?.let { allShelves.addAll(it) }
+        allShelves.addAll(scShelves)
+
+        val root = JSONObject().apply {
+            put("chips", JSONArray().apply {
+                home?.chips?.forEach { c ->
+                    put(JSONObject().put("title", c.title).put("params", c.params ?: "").put("browseId", c.browseId))
+                }
+            })
+            put("speedDial", JSONArray().apply { speedDial.forEach { put(songToJson(it)) } })
+            put("shelves", JSONArray().apply { allShelves.forEach { put(shelfToJson(it)) } })
+        }
+        sendJson(ex, 200, root)
+    }
+
+    private fun handleGetSearch(ex: HttpExchange) {
+        val q = parseQuery(ex.requestURI.rawQuery)["q"].orEmpty().trim()
+        if (q.isEmpty()) {
+            sendJson(ex, 200, JSONObject().put("shelves", JSONArray()).put("items", JSONArray()))
+            return
+        }
+        val shelves = ArrayList<Shelf>()
+        val items = ArrayList<Item>()
+        if (ServicePolicy.ytmEnabled()) {
+            try {
+                val res = YTM.search(q, null)
+                shelves.addAll(res.shelves)
+                items.addAll(res.items)
+            } catch (_: Throwable) { }
+        }
+        if (ServicePolicy.scEnabled()) {
+            try {
+                val sc = SoundCloud.searchTracks(q, limit = 20)
+                if (sc.isNotEmpty()) shelves.add(Shelf("SoundCloud", sc, listStyle = true))
+            } catch (_: Throwable) { }
+        }
+        if (Prefs.localMediaEnabled) {
+            val lq = q.lowercase()
+            val loc = DesktopLocalLibrary.scanAll().filter {
+                it.title.lowercase().contains(lq) || it.artistText.lowercase().contains(lq)
+            }
+            if (loc.isNotEmpty()) shelves.add(Shelf("ローカル音楽", loc, listStyle = true))
+        }
+        val root = JSONObject().apply {
+            put("shelves", JSONArray().apply { shelves.forEach { put(shelfToJson(it)) } })
+            put("items", JSONArray().apply { items.forEach { put(itemToJson(it)) } })
+        }
+        sendJson(ex, 200, root)
+    }
+
+    private fun handleGetSuggest(ex: HttpExchange) {
+        val q = parseQuery(ex.requestURI.rawQuery)["q"].orEmpty().trim()
+        val list = if (q.isBlank()) emptyList() else try { YTM.suggestions(q) } catch (_: Throwable) { emptyList() }
+        sendJson(ex, 200, JSONObject().put("suggestions", JSONArray(list)))
+    }
+
+    private fun handleGetBrowse(ex: HttpExchange) {
+        val q = parseQuery(ex.requestURI.rawQuery)
+        val id = q["id"].orEmpty()
+        val params = q["params"]?.takeIf { it.isNotBlank() }
+        val page = YTM.browse(id, params)
+        val root = JSONObject().apply {
+            put("title", page.title)
+            put("subtitle", page.subtitle)
+            put("secondSubtitle", page.secondSubtitle)
+            put("description", page.description)
+            put("thumb", page.thumb ?: "")
+            put("bannerThumb", page.bannerThumb ?: "")
+            put("isArtist", page.isArtist)
+            put("isAlbum", page.isAlbum)
+            put("songs", JSONArray().apply { page.songs.forEach { put(songToJson(it)) } })
+            put("shelves", JSONArray().apply { page.shelves.forEach { put(shelfToJson(it)) } })
+        }
+        sendJson(ex, 200, root)
+    }
+
+    private fun handleGetRelated(ex: HttpExchange) {
+        val id = parseQuery(ex.requestURI.rawQuery)["id"].orEmpty()
+        val shelves = when {
+            id.isBlank() -> emptyList()
+            SoundCloud.isTrack(id) -> {
+                val rel = try { SoundCloud.related(SoundCloud.trackId(id), limit = 20) } catch (_: Throwable) { emptyList() }
+                if (rel.isNotEmpty()) listOf(Shelf("関連トラック", rel, listStyle = true)) else emptyList()
+            }
+            else -> try { YTM.related(id) } catch (_: Throwable) { emptyList() }
+        }
+        sendJson(ex, 200, JSONObject().put("shelves", JSONArray().apply { shelves.forEach { put(shelfToJson(it)) } }))
+    }
+
+    private fun handleGetLibrary(ex: HttpExchange) {
+        val ytmItems = if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
+            try { YTM.library("FEmusic_liked_playlists").first } catch (_: Throwable) { emptyList() }
+        } else emptyList()
+        val ytmLiked = if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
+            try { YTM.browse("VLLM", null).songs } catch (_: Throwable) { emptyList() }
+        } else emptyList()
+        val scLiked = if (Prefs.scLoggedIn && ServicePolicy.scEnabled()) {
+            try { SoundCloud.likedTracks(limit = 50) } catch (_: Throwable) { emptyList() }
+        } else emptyList()
+        val localSongs = if (Prefs.localMediaEnabled) DesktopLocalLibrary.scanAll() else emptyList()
+        val setlists = SetlistStore.list()
+        val hist = History.list().take(40)
+
+        val root = JSONObject().apply {
+            put("ytmPlaylists", JSONArray().apply { ytmItems.forEach { put(itemToJson(it)) } })
+            put("ytmLiked", JSONArray().apply { ytmLiked.forEach { put(songToJson(it)) } })
+            put("scLiked", JSONArray().apply { scLiked.forEach { put(songToJson(it)) } })
+            put("localSongs", JSONArray().apply { localSongs.forEach { put(songToJson(it)) } })
+            put("history", JSONArray().apply { hist.forEach { put(songToJson(it)) } })
+            put("setlists", JSONArray().apply {
+                setlists.forEach { sl ->
+                    put(JSONObject().put("id", sl.id).put("name", sl.title).put("count", sl.songs.size)
+                        .put("songs", JSONArray().apply { sl.songs.forEach { put(songToJson(it)) } }))
+                }
+            })
+        }
+        sendJson(ex, 200, root)
+    }
+
+    private fun handlePostAction(ex: HttpExchange) {
+        val bodyStr = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+        val req = if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)
+        val cmd = req.optString("cmd")
+        val res = JSONObject().put("ok", true)
+
+        when (cmd) {
+            "play_queue" -> {
+                val arr = req.optJSONArray("songs") ?: JSONArray()
+                val songs = (0 until arr.length()).map { songFromJson(arr.getJSONObject(it)) }
+                val idx = req.optInt("index", 0).coerceIn(0, (songs.size - 1).coerceAtLeast(0))
+                val title = req.optString("title", "")
+                if (songs.isNotEmpty()) Player.playQueue(songs, idx, title)
+            }
+            "play_radio" -> {
+                val s = songFromJson(req.getJSONObject("song"))
+                Player.playRadio(s, title = req.optString("title", s.title))
+            }
+            "play_setlist" -> {
+                val id = req.optString("id")
+                SetlistStore.list().firstOrNull { it.id == id }?.let { Player.playSetlist(it, req.optInt("index", 0)) }
+            }
+            "toggle" -> Player.toggle()
+            "next" -> Player.next()
+            "prev" -> Player.previous()
+            "seek" -> Player.seekTo(req.optLong("ms", 0L))
+            "volume" -> Player.setMasterVolume(req.optDouble("value", 1.0).toFloat().coerceIn(0f, 1f))
+            "shuffle" -> Player.toggleShuffle()
+            "repeat" -> Player.cycleRepeat()
+            "queue_jump" -> Player.playAt(req.optInt("index", 0))
+            "queue_remove" -> Player.removeAt(req.optInt("index", 0))
+            "queue_next" -> Player.playNext(songFromJson(req.getJSONObject("song")))
+            "queue_add" -> Player.addToQueue(songFromJson(req.getJSONObject("song")))
+            "set_output" -> {
+                val name = req.optString("name", "").takeIf { it.isNotBlank() }
+                Player.setPreferredOutputName(name)
+            }
+            "like" -> {
+                val s = songFromJson(req.getJSONObject("song"))
+                val targetLiked = req.optBoolean("liked", true)
+                if (SoundCloud.isTrack(s.videoId)) SoundCloud.like(SoundCloud.trackId(s.videoId), targetLiked)
+                else YTM.like(s.videoId, targetLiked)
+                if (targetLiked) Player.likedIds.add(s.videoId) else Player.likedIds.remove(s.videoId)
+            }
+            "ensure_lyrics" -> Player.ensureLyrics()
+            "reload_lyrics" -> {
+                Player.current?.let { LyricsProvider.invalidate(it.videoId) }
+                Player.reloadCurrentLyrics()
+            }
+            "import_lrc" -> {
+                val vid = req.optString("videoId", Player.current?.videoId.orEmpty())
+                val path = req.optString("path")
+                val f = File(path)
+                if (vid.isNotBlank() && f.isFile) {
+                    val saved = LocalLyricsStore.save(vid, f.readBytes())
+                    if (saved != null) Player.reloadCurrentLyrics()
+                    res.put("imported", saved != null)
+                }
+            }
+            "delete_lrc" -> {
+                val vid = req.optString("videoId", Player.current?.videoId.orEmpty())
+                if (vid.isNotBlank()) {
+                    LocalLyricsStore.delete(vid)
+                    LyricsProvider.invalidate(vid)
+                    Player.reloadCurrentLyrics()
+                }
+            }
+            "set_prefs" -> {
+                val p = req.optJSONObject("prefs") ?: JSONObject()
+                var audioChanged = false
+                var discordChanged = false
+                p.keys().forEachRemaining { k ->
+                    when (k) {
+                        "app_theme" -> Prefs.appTheme = p.optInt(k)
+                        "player_art_theme" -> Prefs.playerArtTheme = p.optInt(k)
+                        "player_ctrl_theme" -> Prefs.playerCtrlTheme = p.optInt(k)
+                        "theme_mode" -> { Prefs.themeMode = p.optInt(k); if (Prefs.themeMode == 0) probeOsDarkModeAsync() }
+                        "seed" -> Prefs.seedColor = p.optInt(k)
+                        "dyn_player" -> Prefs.dynamicPlayer = p.optBoolean(k)
+                        "blur" -> Prefs.blur = p.optBoolean(k)
+                        "seek_waveform" -> { Prefs.seekWaveform = p.optBoolean(k); if (Prefs.seekWaveform) Player.ensureWaveform() }
+                        "seek_waveform_pos" -> Prefs.seekWaveformPos = p.optInt(k)
+                        "spectrum_enabled" -> Prefs.spectrumEnabled = p.optBoolean(k)
+                        "spectrum_layout" -> Prefs.spectrumLayout = p.optInt(k)
+                        "spectrum_motion_blur" -> Prefs.spectrumMotionBlur = p.optBoolean(k)
+                        "spectrum_density" -> Prefs.spectrumDensity = p.optInt(k)
+                        "spectrum_gap" -> Prefs.spectrumGap = p.optInt(k)
+                        "spectrum_height" -> Prefs.spectrumHeight = p.optInt(k)
+                        "spectrum_opacity" -> Prefs.spectrumOpacity = p.optInt(k)
+                        "spectrum_smooth_pct" -> Prefs.spectrumSmoothPct = p.optInt(k)
+                        "home_category_bg" -> Prefs.homeCategoryBg = p.optInt(k)
+                        "speed_dial_rows" -> Prefs.speedDialRows = p.optInt(k)
+                        "speed_dial_mask" -> Prefs.speedDialMask = p.optInt(k)
+                        "dsee_enabled" -> { Prefs.dseeEnabled = p.optBoolean(k); audioChanged = true }
+                        "dsee_mode" -> { Prefs.dseeMode = p.optInt(k); audioChanged = true }
+                        "eq_enabled" -> { Prefs.eqEnabled = p.optBoolean(k); audioChanged = true }
+                        "eq_preset" -> {
+                            val id = p.optInt(k)
+                            Prefs.eqPreset = id
+                            if (id <= CustomEqStore.BASE_ID) {
+                                CustomEqStore.get(id)?.let { Prefs.eqCustomBands = it.bandsRaw }
+                            }
+                            audioChanged = true
+                        }
+                        "eq_custom_bands" -> { Prefs.eqCustomBands = p.optString(k); audioChanged = true }
+                        "eq_curve_mode" -> Prefs.eqCurveMode = p.optBoolean(k)
+                        "normalize_audio" -> Prefs.normalizeAudio = p.optBoolean(k)
+                        "skip_outro_silence" -> Prefs.skipOutroSilence = p.optBoolean(k)
+                        "seek_step_sec" -> Prefs.seekStepSec = p.optInt(k)
+                        "local_media_enabled" -> Prefs.localMediaEnabled = p.optBoolean(k)
+                        "service_mode" -> Prefs.serviceMode = p.optInt(k)
+                        "single_service" -> Prefs.singleService = p.optInt(k)
+                        "show_source_chip" -> Prefs.showSourceChip = p.optBoolean(k)
+                        "lyrics_center_align" -> Prefs.lyricsCenterAlign = p.optBoolean(k)
+                        "lyrics_font_size" -> Prefs.lyricsFontSize = p.optInt(k)
+                        "dc_rpc" -> { Prefs.discordRpc = p.optBoolean(k); discordChanged = true }
+                        "dc_act_mode" -> { Prefs.discordActivityMode = p.optInt(k); discordChanged = true }
+                        "dc_act_name" -> { Prefs.discordActivityName = p.optString(k); discordChanged = true }
+                        "dc_show_art" -> { Prefs.discordShowArt = p.optBoolean(k); discordChanged = true }
+                        "dc_show_title" -> { Prefs.discordShowTitle = p.optBoolean(k); discordChanged = true }
+                        "dc_show_artist" -> { Prefs.discordShowArtist = p.optBoolean(k); discordChanged = true }
+                        "dc_show_album" -> { Prefs.discordShowAlbum = p.optBoolean(k); discordChanged = true }
+                        "dc_show_ts" -> { Prefs.discordShowTimestamps = p.optBoolean(k); discordChanged = true }
+                        "auto_update_check" -> Prefs.autoUpdateCheck = p.optBoolean(k)
+                        "stop_on_task_kill" -> Prefs.stopOnTaskKill = p.optBoolean(k)
+                        "setup_done" -> {
+                            Prefs.setupDone = p.optBoolean(k)
+                            if (Prefs.setupDone) Prefs.lastAppVersion = version
+                        }
+                        KEY_TAB_LABELS -> Prefs.prefStore.putBoolean(KEY_TAB_LABELS, p.optBoolean(k))
+                        KEY_WM_MANAGED -> Prefs.prefStore.putBoolean(KEY_WM_MANAGED, p.optBoolean(k))
+                        KEY_UI_SCALE_IDX -> Prefs.prefStore.putInt(KEY_UI_SCALE_IDX, p.optInt(k).coerceIn(0, 2))
+                    }
+                }
+                if (audioChanged) {
+                    res.put("effectDelayMs", Player.refreshAudioEffectsAndEstimateDelayMs())
+                }
+                if (discordChanged) {
+                    DesktopDiscordIpc.onPlayback(forceRefresh = true)
+                }
+                DesktopBootstrap.flushPrefs()
+            }
+            "eq_create_custom" -> {
+                val entry = CustomEqStore.create(
+                    name = req.optString("name", "カスタム"),
+                    colorIdx = req.optInt("colorIdx", 0),
+                    bandsRaw = req.optString("bands", CustomEqStore.FLAT_RAW),
+                )
+                Prefs.eqPreset = entry.id
+                Prefs.eqCustomBands = entry.bandsRaw
+                Prefs.eqEnabled = true
+                res.put("id", entry.id)
+                res.put("effectDelayMs", Player.refreshAudioEffectsAndEstimateDelayMs())
+                DesktopBootstrap.flushPrefs()
+            }
+            "eq_update_custom" -> {
+                val id = req.optInt("id", 0)
+                val bands = req.optString("bands", "")
+                if (bands.isNotEmpty() && id <= CustomEqStore.BASE_ID) {
+                    CustomEqStore.get(id)?.let {
+                        val updated = CustomEqStore.list().map { e -> if (e.id == id) e.copy(bandsRaw = bands) else e }
+                        Prefs.eqSavedCustomsJson = CustomEqStore.encodeJson(updated)
+                        Prefs.eqCustomBands = bands
+                        res.put("effectDelayMs", Player.refreshAudioEffectsAndEstimateDelayMs())
+                        DesktopBootstrap.flushPrefs()
+                    }
+                }
+            }
+            "eq_delete_custom" -> {
+                val id = req.optInt("id", 0)
+                val remain = CustomEqStore.list().filterNot { it.id == id }
+                Prefs.eqSavedCustomsJson = CustomEqStore.encodeJson(remain)
+                if (Prefs.eqPreset == id) Prefs.eqPreset = 0
+                Player.refreshAudioEffects()
+                DesktopBootstrap.flushPrefs()
+            }
+            "auth_ytm_start" -> {
+                authYtmHandle?.cancel()
+                authYtmError = null
+                authYtmCode = null
+                authYtmUrl = null
+                authYtmHandle = DesktopLogin.startGoogleBrowserLogin(
+                    onCodeReady = { code, url ->
+                        authYtmCode = code
+                        authYtmUrl = url
+                        broadcastStateAsync()
+                    },
+                    onComplete = { r ->
+                        authYtmCode = null
+                        authYtmUrl = null
+                        authYtmHandle = null
+                        r.onFailure { authYtmError = it.message ?: "ログインに失敗しました" }
+                        r.onSuccess {
+                            authYtmError = null
+                            Player.syncLikedIds()
+                            DesktopBootstrap.flushPrefs()
+                        }
+                        broadcastStateAsync()
+                    },
+                )
+            }
+            "auth_ytm_cancel" -> {
+                authYtmHandle?.cancel()
+                authYtmHandle = null
+                authYtmCode = null
+                authYtmUrl = null
+            }
+            "auth_ytm_switch" -> {
+                val id = req.optString("id")
+                Accounts.savedAccounts().firstOrNull { it.id == id }?.let {
+                    Accounts.switchTo(it)
+                    Player.syncLikedIds()
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "auth_ytm_logout" -> {
+                Accounts.signOutGoogle()
+                DesktopBootstrap.flushPrefs()
+            }
+            "auth_sc_token" -> {
+                val tok = req.optString("token").trim()
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var err: String? = null
+                Accounts.applySoundCloudToken(tok) { r ->
+                    r.onFailure { err = it.message ?: "トークンが無効です" }
+                    DesktopBootstrap.flushPrefs()
+                    latch.countDown()
+                }
+                latch.await(10, TimeUnit.SECONDS)
+                if (err != null) res.put("ok", false).put("error", err)
+            }
+            "auth_sc_logout" -> {
+                Accounts.signOutSoundCloud()
+                DesktopBootstrap.flushPrefs()
+            }
+            "local_add_dir" -> {
+                val dir = File(req.optString("path"))
+                if (dir.isDirectory) {
+                    DesktopLocalLibrary.addDirectory(dir)
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "local_remove_dir" -> {
+                val dir = File(req.optString("path"))
+                DesktopLocalLibrary.removeDirectory(dir)
+                DesktopBootstrap.flushPrefs()
+            }
+            "local_open_file" -> {
+                val f = File(req.optString("path"))
+                if (f.isFile) {
+                    val song = DesktopLocalLibrary.registerFile(f, persist = true)
+                    Player.playQueue(listOf(song), 0, song.title)
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "discord_reconnect" -> DesktopDiscordIpc.onPlayback(forceRefresh = true)
+            "check_update" -> {
+                val upd = GitHubUpdater.checkForUpdate(
+                    installedVersion = version,
+                    assetPicker = { assets -> GitHubUpdater.pickBestDesktopAsset(assets) },
+                )
+                lastUpdateJson = updateResultToJson(upd)
+                res.put("update", lastUpdateJson)
+            }
+            "clear_cache" -> {
+                try { artDiskDir.listFiles()?.forEach { it.delete() } } catch (_: Throwable) { }
+                seedCache.clear()
+            }
+            "open_url" -> DesktopLogin.openBrowser(req.optString("url"))
+            "shutdown" -> {
+                res.put("state", buildStateJson())
+                sendJson(ex, 200, res)
+                SonivaRuntime.io.execute { shutdownHookCallback?.invoke() }
+                return
+            }
+            else -> res.put("ok", false).put("error", "unknown cmd: $cmd")
+        }
+
+        val stateJson = buildStateJson()
+        res.put("state", stateJson)
+        sendJson(ex, 200, res)
+        broadcastStateAsync()
+    }
+
+    private fun buildTickJson(posMs: Long, playing: Boolean): JSONObject {
+        val bands = 48
+        if (playing) {
+            val sr = SpectrumTap.readSpeakerWindow(pcmBuf, SpectrumMath.FFT_SIZE)
+            if (sr > 0) {
+                SpectrumMath.fftLogBands(pcmBuf, sr, reBuf, imBuf, logBands, bands, agcRef)
+                SpectrumMath.arrangeLayout(logBands, Prefs.spectrumLayout, arrangedBands, bands)
+            } else {
+                arrangedBands.fill(0f, 0, bands)
+            }
+        } else {
+            arrangedBands.fill(0f, 0, bands)
+        }
+        val (bpmVal, bpmEst) = resolveLiveBpm(posMs)
+        return JSONObject().apply {
+            put("pos", posMs)
+            put("dur", Player.duration)
+            put("buf", Player.bufferedFraction.toDouble())
+            put("playing", playing)
+            if (bpmVal != null) {
+                put("liveBpm", bpmVal.toDouble())
+                put("liveBpmEst", bpmEst)
+            }
+            val arr = JSONArray()
+            for (i in 0 until bands) arr.put((arrangedBands[i] * 1000f).roundToInt() / 1000.0)
+            put("spec", arr)
+        }
+    }
+
+    private fun resolveLiveBpm(posMs: Long): Pair<Float?, Boolean> {
+        val ext = Player.currentBpm
+        if (ext != null && ext.hasDynamicTimeline) return ext.bpmAt(posMs) to false
+        val live = liveAudioBpm
+        if (live != null && live in 45f..250f) return live to (ext == null || ext.source.isLocal)
+        if (ext != null) return ext.bpmAt(posMs) to ext.source.isLocal
+        return null to false
+    }
+
+    private fun isDark(): Boolean = when (Prefs.themeMode) {
+        1 -> false
+        2 -> true
+        else -> systemDarkCached
+    }
+
+    private fun effectiveSeed(): Int = if (Prefs.dynamicPlayer && adaptiveSeed != null) adaptiveSeed!! else Prefs.seedColor
+    private fun isMono(): Boolean = Prefs.dynamicPlayer && monochromeAdaptive
+
+    private fun buildCoreScheme(): Scheme {
+        val dark = isDark()
+        return when {
+            AppTheme.isEverything(Prefs.appTheme) -> Scheme.everything(dark)
+            isMono() && AppTheme.isGraphite(Prefs.appTheme) -> Scheme.lerp(Scheme.graphite(0xFF808080.toInt(), dark), Scheme.monochrome(dark), 0.45f)
+            isMono() -> Scheme.monochrome(dark)
+            AppTheme.isGraphite(Prefs.appTheme) -> Scheme.graphite(effectiveSeed(), dark)
+            AppTheme.isSolid(Prefs.appTheme) -> Scheme.solid(effectiveSeed(), dark)
+            else -> Scheme(effectiveSeed(), dark)
+        }
+    }
+
+    private fun buildPlayerScheme(): Scheme {
+        val dark = isDark()
+        return when {
+            PlayerTheme.isEverythingArt(Prefs.playerArtTheme) -> Scheme.everything(dark)
+            isMono() -> Scheme.monochrome(dark)
+            PlayerTheme.isSolidCtrl(Prefs.playerCtrlTheme) -> Scheme.solid(effectiveSeed(), dark)
+            AppTheme.isGraphite(Prefs.appTheme) && !Prefs.dynamicPlayer -> Scheme.graphite(effectiveSeed(), dark)
+            else -> Scheme(effectiveSeed(), dark)
+        }
+    }
+
+    private fun schemeToJson(s: Scheme): JSONObject = JSONObject().apply {
+        put("dark", s.dark)
+        put("primary", s.primary)
+        put("onPrimary", s.onPrimary)
+        put("primaryContainer", s.primaryContainer)
+        put("onPrimaryContainer", s.onPrimaryContainer)
+        put("secondary", s.secondary)
+        put("onSecondary", s.onSecondary)
+        put("secondaryContainer", s.secondaryContainer)
+        put("onSecondaryContainer", s.onSecondaryContainer)
+        put("tertiary", s.tertiary)
+        put("onTertiary", s.onTertiary)
+        put("tertiaryContainer", s.tertiaryContainer)
+        put("onTertiaryContainer", s.onTertiaryContainer)
+        put("surface", s.surface)
+        put("surfaceContainerLowest", s.surfaceContainerLowest)
+        put("surfaceContainerLow", s.surfaceContainerLow)
+        put("surfaceContainer", s.surfaceContainer)
+        put("surfaceContainerHigh", s.surfaceContainerHigh)
+        put("surfaceContainerHighest", s.surfaceContainerHighest)
+        put("onSurface", s.onSurface)
+        put("onSurfaceVariant", s.onSurfaceVariant)
+        put("outline", s.outline)
+        put("outlineVariant", s.outlineVariant)
+        put("inverseSurface", s.inverseSurface)
+        put("inverseOnSurface", s.inverseOnSurface)
+        put("error", s.error)
+        put("onError", s.onError)
+    }
+
+    fun buildStateJson(): JSONObject {
+        val pos = Player.position
+        val (bpmVal, bpmEst) = resolveLiveBpm(pos)
+        val bpmObj = Player.currentBpm
+        val lyr = Player.currentLyrics
+        val wf = Player.currentWaveform
+        val cur = Player.current
+
+        return JSONObject().apply {
+            put("version", version)
+            put("os", System.getProperty("os.name", "Desktop"))
+            put("current", cur?.let(::songToJson) ?: JSONObject.NULL)
+            put("state", Player.state.name)
+            put("playing", Player.isPlaying)
+            put("pos", pos)
+            put("dur", Player.duration)
+            put("buf", Player.bufferedFraction.toDouble())
+            put("shuffle", Player.shuffle)
+            put("repeat", Player.repeat.name)
+            put("queueTitle", Player.queueTitle)
+            put("queueIndex", Player.index)
+            put("queue", JSONArray().apply { Player.queue.forEach { put(songToJson(it)) } })
+            put("likedIds", JSONArray(Player.likedIds.toList()))
+            put("relatedId", Player.currentRelatedId ?: "")
+            put("error", Player.error ?: "")
+            put("volume", Player.masterVolume.toDouble())
+            put("outputName", Player.preferredOutputName ?: "")
+            put("outputs", JSONArray(DesktopAudioOutputs.listOutputNames()))
+            put("hasLocalLyrics", cur != null && LocalLyricsStore.has(cur.videoId))
+
+            if (bpmVal != null) {
+                put("bpm", JSONObject().apply {
+                    put("value", bpmVal.toDouble())
+                    put("isEst", bpmEst)
+                    put("isLiveAudio", bpmObj?.hasDynamicTimeline != true && liveAudioBpm != null)
+                    put("hasTimeline", bpmObj?.hasDynamicTimeline == true)
+                    put("rangeSummary", bpmObj?.rangeSummary() ?: "")
+                    put("key", bpmObj?.key ?: "")
+                    put("camelot", bpmObj?.let { CamelotKey.toCamelot(it.key) } ?: "")
+                    put("sourceLabel", bpmObj?.source?.label ?: "リアルタイム音声解析（ローカル）")
+                    put("caution", if (bpmEst) BpmSource.LOCAL_CAUTION_NOTE else "")
+                })
+            }
+
+            put("lyricsResolved", Player.lyricsResolved)
+            if (lyr != null) {
+                put("lyrics", JSONObject().apply {
+                    put("synced", lyr.isSynced)
+                    put("formatLabel", lyr.formatLabel)
+                    put("plainText", lyr.plainText)
+                    put("footer", lyr.footer)
+                    put("lines", JSONArray().apply {
+                        lyr.lines.forEach { ln ->
+                            put(JSONObject().put("s", ln.startMs).put("e", ln.endMs).put("t", ln.text))
+                        }
+                    })
+                })
+            }
+
+            if (wf != null && wf.isNotEmpty()) {
+                val arr = JSONArray()
+                for (v in wf) arr.put((v * 1000f).roundToInt() / 1000.0)
+                put("waveform", arr)
+            }
+
+            put("prefs", JSONObject().apply {
+                put("app_theme", if (Prefs.prefStore.contains("app_theme")) Prefs.appTheme else AppTheme.GRAPHITE)
+                put("player_art_theme", Prefs.playerArtTheme)
+                put("player_ctrl_theme", Prefs.playerCtrlTheme)
+                put("theme_mode", Prefs.themeMode)
+                put("seed", Prefs.seedColor)
+                put("dyn_player", Prefs.dynamicPlayer)
+                put("blur", Prefs.blur)
+                put("seek_waveform", Prefs.seekWaveform)
+                put("seek_waveform_pos", Prefs.seekWaveformPos)
+                put("spectrum_enabled", Prefs.spectrumEnabled)
+                put("spectrum_layout", Prefs.spectrumLayout)
+                put("spectrum_motion_blur", Prefs.spectrumMotionBlur)
+                put("spectrum_density", Prefs.spectrumDensity)
+                put("spectrum_gap", Prefs.spectrumGap)
+                put("spectrum_height", Prefs.spectrumHeight)
+                put("spectrum_opacity", Prefs.spectrumOpacity)
+                put("spectrum_smooth_pct", Prefs.spectrumSmoothPct)
+                put("home_category_bg", Prefs.homeCategoryBg)
+                put("speed_dial_rows", Prefs.speedDialRows)
+                put("speed_dial_mask", Prefs.speedDialMask)
+                put("dsee_enabled", Prefs.dseeEnabled)
+                put("dsee_mode", Prefs.dseeMode)
+                put("eq_enabled", Prefs.eqEnabled)
+                put("eq_preset", Prefs.eqPreset)
+                put("eq_custom_bands", Prefs.eqCustomBands)
+                put("eq_curve_mode", Prefs.eqCurveMode)
+                put("normalize_audio", Prefs.normalizeAudio)
+                put("skip_outro_silence", Prefs.skipOutroSilence)
+                put("seek_step_sec", Prefs.seekStepSec)
+                put("local_media_enabled", Prefs.localMediaEnabled)
+                put("service_mode", Prefs.serviceMode)
+                put("single_service", Prefs.singleService)
+                put("show_source_chip", Prefs.showSourceChip)
+                put("lyrics_center_align", Prefs.lyricsCenterAlign)
+                put("lyrics_font_size", Prefs.lyricsFontSize)
+                put("dc_rpc", Prefs.discordRpc)
+                put("dc_act_mode", Prefs.discordActivityMode)
+                put("dc_act_name", Prefs.discordActivityName)
+                put("dc_show_art", Prefs.discordShowArt)
+                put("dc_show_title", Prefs.discordShowTitle)
+                put("dc_show_artist", Prefs.discordShowArtist)
+                put("dc_show_album", Prefs.discordShowAlbum)
+                put("dc_show_ts", Prefs.discordShowTimestamps)
+                put("auto_update_check", Prefs.autoUpdateCheck)
+                put("stop_on_task_kill", Prefs.stopOnTaskKill)
+                put("setup_done", Prefs.setupDone)
+                put("last_app_version", Prefs.lastAppVersion)
+                put(KEY_TAB_LABELS, Prefs.prefStore.getBoolean(KEY_TAB_LABELS, true))
+                put(KEY_WM_MANAGED, Prefs.prefStore.getBoolean(KEY_WM_MANAGED, false))
+                put(KEY_UI_SCALE_IDX, Prefs.prefStore.getInt(KEY_UI_SCALE_IDX, 1))
+            })
+
+            put("eqBuiltins", JSONArray().apply {
+                EqPresets.ALL.forEach { pr ->
+                    put(JSONObject().put("id", pr.id).put("name", pr.name).put("color", pr.cardColor)
+                        .put("bands", JSONArray().apply { pr.bands.forEach { put(it.toDouble()) } }))
+                }
+            })
+            put("eqCustoms", JSONArray().apply {
+                CustomEqStore.list().forEach { e ->
+                    put(JSONObject().put("id", e.id).put("name", e.name).put("colorIdx", e.colorIdx)
+                        .put("color", EqPresets.customColor(e.colorIdx))
+                        .put("bands", JSONArray().apply { EqPresets.parseBands(e.bandsRaw).forEach { put(it.toDouble()) } }))
+                }
+            })
+
+            put("auth", JSONObject().apply {
+                put("ytmLoggedIn", Prefs.loggedIn)
+                put("ytmName", Prefs.ytName)
+                put("ytmHandle", Prefs.ytHandle)
+                put("ytmPhoto", Prefs.ytPhoto)
+                put("ytmPendingCode", authYtmCode ?: "")
+                put("ytmPendingUrl", authYtmUrl ?: "")
+                put("ytmError", authYtmError ?: "")
+                put("ytmAccounts", JSONArray().apply {
+                    Accounts.savedAccounts().forEach { a ->
+                        put(JSONObject().put("id", a.id).put("name", a.name).put("handle", a.handle).put("photo", a.photo))
+                    }
+                })
+                put("scLoggedIn", Prefs.scLoggedIn)
+                put("scName", Prefs.scName)
+                put("scAvatar", Prefs.scAvatar)
+            })
+
+            put("discord", JSONObject().put("status", DesktopDiscordIpc.status).put("active", DesktopDiscordIpc.isActive))
+            put("watchedDirs", JSONArray(DesktopLocalLibrary.watchedDirectories().map { it.absolutePath }))
+            put("coreScheme", schemeToJson(buildCoreScheme()))
+            put("playerScheme", schemeToJson(buildPlayerScheme()))
+            lastUpdateJson?.let { put("update", it) }
+        }
+    }
+
+    private fun updateResultToJson(r: GitHubUpdater.UpdateResult): JSONObject = when (r) {
+        is GitHubUpdater.UpdateResult.Available -> JSONObject()
+            .put("status", "available")
+            .put("tag", r.tag)
+            .put("name", r.title)
+            .put("notes", r.notes)
+            .put("htmlUrl", r.htmlUrl)
+            .put("assetUrl", r.apkUrl ?: "")
+            .put("assetName", r.apkName ?: "")
+        is GitHubUpdater.UpdateResult.UpToDate -> JSONObject().put("status", "up_to_date").put("latest", r.latestVersion)
+        is GitHubUpdater.UpdateResult.NoReleases -> JSONObject().put("status", "up_to_date").put("latest", version)
+        is GitHubUpdater.UpdateResult.RateLimited -> JSONObject().put("status", "failed").put("error", "GitHub API レート制限中")
+        is GitHubUpdater.UpdateResult.Failed -> JSONObject().put("status", "failed").put("error", r.reason)
+    }
+
+    private fun songToJson(s: Song): JSONObject = s.toJson().apply {
+        put("artistText", s.artistText)
+        put("sourceChip", TrackSource.listChipLabel(s))
+        put("playerChip", TrackSource.playerChipLabel(s))
+        put("extra", s.extra)
+    }
+
+    private fun songFromJson(o: JSONObject): Song = Song.fromJson(o).copy(extra = o.optString("extra", ""))
+
+    private fun itemToJson(it: Item): JSONObject = when (it) {
+        is Song -> songToJson(it).put("kind", "song")
+        is Album -> JSONObject().put("kind", "album").put("browseId", it.browseId).put("title", it.title)
+            .put("subtitle", it.subtitle).put("thumb", it.thumb ?: "").put("year", it.year ?: "")
+        is Playlist -> JSONObject().put("kind", "playlist").put("browseId", it.browseId).put("title", it.title)
+            .put("subtitle", it.subtitle).put("thumb", it.thumb ?: "").put("isMix", it.isMix)
+        is Artist -> JSONObject().put("kind", "artist").put("browseId", it.browseId).put("title", it.title)
+            .put("subtitle", it.subtitle).put("thumb", it.thumb ?: "")
+        is Category -> JSONObject().put("kind", "category").put("browseId", it.browseId).put("params", it.params ?: "")
+            .put("title", it.title).put("color", it.color)
+    }
+
+    private fun shelfToJson(sh: Shelf): JSONObject = JSONObject().apply {
+        put("title", sh.title)
+        put("strapline", sh.strapline ?: "")
+        put("isSongList", sh.isSongList)
+        put("listStyle", sh.listStyle)
+        put("items", JSONArray().apply { sh.items.forEach { put(itemToJson(it)) } })
+    }
+
+    private fun fetchArtworkBytes(url: String, sizePx: Int): ByteArray? {
+        if (url.startsWith(LocalTrackMeta.ART_SCHEME)) {
+            return DesktopLocalLibrary.loadArtworkBytes(url)
+        }
+        val resolved = ImageUrls.sized(url, sizePx)
+        val f = File(artDiskDir, "${md5(resolved)}.img")
+        if (f.isFile && f.length() > 128L) {
+            try { return f.readBytes() } catch (_: Throwable) { }
+        }
+        return try {
+            val req = Request.Builder().url(resolved).header("User-Agent", Http.desktopUA).build()
+            Http.client.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) null
+                else r.body()?.bytes()?.takeIf { it.isNotEmpty() }?.also {
+                    try { f.writeBytes(it) } catch (_: Throwable) { }
+                }
+            }
+        } catch (_: Throwable) { null }
+    }
+
+    private fun extractSeedHeadless(bytes: ByteArray): Int? {
+        return try {
+            val img = ImageIO.read(ByteArrayInputStream(bytes)) ?: return null
+            val w = img.width; val h = img.height
+            if (w <= 0 || h <= 0) return null
+            val sz = 24
+            val sq = min(w, h)
+            val sx0 = (w - sq) / 2; val sy0 = (h - sq) / 2
+            val px = IntArray(sz * sz)
+            for (y in 0 until sz) {
+                val sy = sy0 + (y * sq) / sz
+                for (x in 0 until sz) {
+                    val sx = sx0 + (x * sq) / sz
+                    px[y * sz + x] = img.getRGB(sx.coerceIn(0, w - 1), sy.coerceIn(0, h - 1))
+                }
+            }
+            ColorMath.seedFromPixels(px)
+        } catch (_: Throwable) { null }
+    }
+
+    private fun probeOsDarkModeAsync() {
+        if (systemDarkProbed) return
+        systemDarkProbed = true
+        SonivaRuntime.io.execute {
+            val os = System.getProperty("os.name", "").lowercase()
+            val detected = try {
+                when {
+                    "win" in os -> {
+                        val p = ProcessBuilder("reg", "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme").start()
+                        val out = p.inputStream.bufferedReader().readText()
+                        p.waitFor(2, TimeUnit.SECONDS)
+                        !out.contains("0x1")
+                    }
+                    "mac" in os -> {
+                        val p = ProcessBuilder("defaults", "read", "-g", "AppleInterfaceStyle").start()
+                        val out = p.inputStream.bufferedReader().readText()
+                        p.waitFor(2, TimeUnit.SECONDS)
+                        out.contains("Dark", ignoreCase = true)
+                    }
+                    else -> {
+                        val gtk = System.getenv("GTK_THEME").orEmpty()
+                        if (gtk.isNotEmpty()) gtk.contains("dark", ignoreCase = true) else true
+                    }
+                }
+            } catch (_: Throwable) { true }
+            if (detected != systemDarkCached) {
+                systemDarkCached = detected
+                broadcastStateAsync()
+            }
+        }
+    }
+
+    private fun sendJson(ex: HttpExchange, code: Int, json: JSONObject) {
+        val bytes = json.toString().toByteArray(Charsets.UTF_8)
+        ex.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
+        ex.sendResponseHeaders(code, bytes.size.toLong())
+        ex.responseBody.use { it.write(bytes) }
+    }
+
+    private fun parseQuery(raw: String?): Map<String, String> {
+        if (raw.isNullOrEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (pair in raw.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq > 0) {
+                val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
+                val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+                out[k] = v
+            }
+        }
+        return out
+    }
+
+    private fun md5(s: String): String =
+        MessageDigest.getInstance("MD5").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+}

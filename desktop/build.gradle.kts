@@ -63,7 +63,7 @@ tasks.named("processResources") {
 }
 
 application {
-    mainClass.set("app.soniva.desktop.MainKt")
+    mainClass.set("app.soniva.desktop.EngineMainKt")
 }
 
 dependencies {
@@ -77,78 +77,71 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
 }
 
-// Collect runtime jars into build/jpackage-input for cross-platform app-image builds
-val prepareJpackageInput = tasks.register<Sync>("prepareJpackageInput") {
+// Minimal headless JVM engine jars for the native Rust + iced (wgpu) UI (explicit allowlist — zero Compose/Skiko/AWT jars)
+val prepareEngineLibs = tasks.register<Sync>("prepareEngineLibs") {
     dependsOn(tasks.jar)
     from(tasks.jar)
-    from(configurations.runtimeClasspath)
-    into(layout.buildDirectory.dir("jpackage-input"))
+    from(configurations.runtimeClasspath) {
+        include(
+            "core*.jar",
+            "kotlin-stdlib*.jar",
+            "annotations-*.jar",
+            "json-*.jar",
+            "okhttp-*.jar",
+            "okio-*.jar",
+        )
+    }
+    into(layout.buildDirectory.dir("engine-libs"))
 }
 
-// Self-contained app-image via JDK jlink + jpackage (no MSI)
-val packageAppImage = tasks.register<Exec>("packageAppImage") {
-    dependsOn(prepareJpackageInput)
+// Build native Rust + iced (wgpu / tiny-skia) frontend (Windows DX12, Linux Vulkan/Wayland/X11, macOS Metal)
+val buildRustUi = tasks.register<Exec>("buildRustUi") {
+    val uiDir = file("ui-rust")
+    workingDir = uiDir
+    val cargoBin = sequenceOf(
+        File(System.getProperty("user.home"), ".cargo/bin/" + if (isWindowsHost) "cargo.exe" else "cargo"),
+        File(if (isWindowsHost) "cargo.exe" else "cargo"),
+    ).firstOrNull { it.isFile }?.absolutePath ?: if (isWindowsHost) "cargo.exe" else "cargo"
+    commandLine(cargoBin, "build", "--release")
+}
+
+// Self-contained native app-image: Rust UI binary + minimal headless engine JARs + jlink headless JRE (no Compose/Skiko/MSI)
+val packageAppImage = tasks.register("packageAppImage") {
+    dependsOn(prepareEngineLibs, buildRustUi)
     val javaHome = System.getProperty("java.home")
-    val isWin = System.getProperty("os.name").lowercase().contains("win")
-    val jpackageBin = File(javaHome, "bin/" + if (isWin) "jpackage.exe" else "jpackage").absolutePath
-    val inputDir = layout.buildDirectory.dir("jpackage-input").get().asFile
-    val outDir = layout.buildDirectory.dir("dist/app-image").get().asFile
-    val mainJarName = tasks.jar.get().archiveFileName.get()
-    val winIco = file("icons/soniva.ico")
-    doFirst {
-        outDir.deleteRecursively()
-        outDir.mkdirs()
-    }
-    val cmd = mutableListOf(
-        jpackageBin,
-        "--type", "app-image",
-        "--name", "Soniva",
-        "--app-version", "0.1.0",
-        "--vendor", "SuperZero1288",
-        "--input", inputDir.absolutePath,
-        "--main-jar", mainJarName,
-        "--main-class", "app.soniva.desktop.MainKt",
-        "--dest", outDir.absolutePath,
-        "--java-options", "-Xms96m",
-        "--java-options", "-Xmx512m",
-        "--java-options", "-XX:+UseG1GC",
-        "--java-options", "-Xshare:auto",
-        "--java-options", "-XX:SharedArchiveFile=\$APPDIR/soniva.jsa",
-        "--java-options", "-Dsun.java2d.d3d=false",
-        "--java-options", "-Dsun.java2d.opengl=false",
-        "--java-options", "-Dskiko.vsync.enabled=true",
-    )
-    if (isWin && winIco.isFile) {
-        cmd += listOf("--icon", winIco.absolutePath)
-    }
-    commandLine(cmd)
+    val jlinkBin = File(javaHome, "bin/" + if (isWindowsHost) "jlink.exe" else "jlink").absolutePath
+    val engineLibsDir = layout.buildDirectory.dir("engine-libs").get().asFile
+    val rustBin = file("ui-rust/target/release/" + if (isWindowsHost) "soniva-ui.exe" else "soniva-ui")
+    val appDir = layout.buildDirectory.dir("dist/app-image/Soniva").get().asFile
     doLast {
-        // Generate base CDS (classes.jsa) + dynamic AppCDS (soniva.jsa) using the packaged native launcher itself
-        // so the archived classpath matches Soniva.cfg 100% jar-for-jar!
-        val launcher = File(outDir, if (isWin) "Soniva/Soniva.exe" else "Soniva/bin/Soniva")
-        val cfgFile = File(outDir, "Soniva/app/Soniva.cfg")
-        val jsaFile = File(outDir, "Soniva/app/soniva.jsa")
-        val baseJsa = File(outDir, if (isWin) "Soniva/runtime/bin/server/classes.jsa" else "Soniva/runtime/lib/server/classes.jsa")
-        if (launcher.isFile && cfgFile.isFile) {
-            val origCfg = cfgFile.readText(Charsets.UTF_8)
-            try {
-                if (!baseJsa.isFile) {
-                    baseJsa.parentFile?.mkdirs()
-                    val dumpBaseCfg = origCfg
-                        .replace("java-options=-Xshare:auto", "java-options=-Xshare:dump")
-                        .replace("java-options=-XX:SharedArchiveFile=\$APPDIR/soniva.jsa", "java-options=-XX:SharedArchiveFile=${baseJsa.absolutePath}")
-                    cfgFile.writeText(dumpBaseCfg, Charsets.UTF_8)
-                    ProcessBuilder(launcher.absolutePath, "--dump-cds").redirectErrorStream(true).start().waitFor()
-                }
-                val dumpAppCfg = origCfg
-                    .replace("java-options=-XX:SharedArchiveFile=\$APPDIR/soniva.jsa", "java-options=-XX:ArchiveClassesAtExit=${jsaFile.absolutePath}")
-                cfgFile.writeText(dumpAppCfg, Charsets.UTF_8)
-                ProcessBuilder(launcher.absolutePath, "--dump-cds").redirectErrorStream(true).start().waitFor()
-            } catch (_: Throwable) {
-            } finally {
-                cfgFile.writeText(origCfg, Charsets.UTF_8)
-            }
+        require(rustBin.isFile) { "Rust UI binary not found at ${rustBin.absolutePath}" }
+        appDir.deleteRecursively()
+        appDir.mkdirs()
+
+        // 1) Native GPU-accelerated Rust UI entry binary (instant launch, embedded icon)
+        val outExe = File(appDir, if (isWindowsHost) "Soniva.exe" else "soniva")
+        rustBin.copyTo(outExe, overwrite = true)
+        if (!isWindowsHost) outExe.setExecutable(true)
+
+        // 2) Minimal headless JVM engine JARs (~4 MB instead of ~75 MB with Compose/Skiko)
+        val outEngine = File(appDir, "engine").apply { mkdirs() }
+        engineLibsDir.listFiles { f -> f.isFile && f.extension == "jar" }?.forEach { jar ->
+            jar.copyTo(File(outEngine, jar.name), overwrite = true)
         }
+
+        // 3) Minimal headless jlink runtime (javax.sound.sampled + javax.imageio + HttpServer + TLS)
+        val runtimeDir = File(appDir, "runtime")
+        val proc = ProcessBuilder(
+            jlinkBin,
+            "--add-modules", "java.base,java.logging,java.desktop,java.net.http,jdk.httpserver,jdk.crypto.ec,java.management",
+            "--strip-debug",
+            "--no-header-files",
+            "--no-man-pages",
+            "--compress=zip-6",
+            "--output", runtimeDir.absolutePath,
+        ).inheritIO().start()
+        val rc = proc.waitFor()
+        if (rc != 0) error("jlink failed with exit code $rc")
     }
 }
 
