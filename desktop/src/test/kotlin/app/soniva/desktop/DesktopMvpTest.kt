@@ -8,6 +8,7 @@ import app.soniva.Prefs
 import app.soniva.SonivaRuntime
 import app.soniva.desktop.ui.AppThemeWeights
 import app.soniva.desktop.ui.DesktopEqStudioLogic
+import app.soniva.desktop.ui.DesktopHomePreviewGridMath
 import app.soniva.desktop.ui.DesktopJacketSwipeMath
 import app.soniva.desktop.ui.DesktopMaterialThemeState
 import app.soniva.desktop.ui.DesktopOdometerMath
@@ -15,6 +16,7 @@ import app.soniva.desktop.ui.DesktopOnboardingGate
 import app.soniva.desktop.ui.DesktopPlayerMorphMath
 import app.soniva.desktop.ui.DesktopPreviewMath
 import app.soniva.desktop.ui.DesktopSettingsCat
+import app.soniva.desktop.ui.DesktopSmoothScrollMath
 import app.soniva.desktop.ui.DesktopSongMixColumnsMath
 import app.soniva.desktop.ui.DesktopSupernovaShakeMath
 import app.soniva.desktop.ui.DesktopTitleScrollMath
@@ -681,6 +683,33 @@ class DesktopMvpTest {
             DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 0.95f, false, 6f) >
                 DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 0.35f, false, 6f))
         assertEquals("Act 3 Home reassembly must have zero shake", 0f, DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 1f, true, 6f), 0.001f)
+
+        // 6) macOS smooth vertical wheel scroll integrator converges monotonically at 120Hz/240Hz without overshoot
+        var rem = 240f
+        var traveled = 0f
+        var prevStep = Float.MAX_VALUE
+        repeat(60) {
+            val (step, nextRem) = DesktopSmoothScrollMath.step(rem, dtSec = 1f / 144f)
+            assertTrue("Smooth scroll step must stay positive and non-overshooting", step >= 0f && nextRem >= 0f)
+            if (rem > DesktopSmoothScrollMath.SETTLE_EPS_PX * 2f) {
+                assertTrue("Exponential velocity must decay smoothly", step <= prevStep + 0.01f)
+            }
+            prevStep = step
+            traveled += step
+            rem = nextRem
+        }
+        assertEquals("Smooth scroll must converge to exact target distance", 240f, traveled + rem, 0.05f)
+        assertTrue("Most of 240px impulse should settle within ~0.42s", rem < 1.5f)
+
+        // 7) Home preview Speed Dial tiles must overflow past the right edge of the Home card (`外まで並んでる感じ`)
+        for (lp in listOf(0f, 1f)) {
+            val grid = DesktopHomePreviewGridMath.computeOverflowing(
+                cardW = 320f, u = 1f, lp = lp, leftPad = 11f, gridTop = 60f, maxGridH = 140f, rows = 3,
+            )
+            val rightmost = grid.tiles.maxOf { it.left + it.size }
+            assertTrue("Preview Speed Dial must extend past card right edge (320f) at lp=$lp, got $rightmost", rightmost > 320f)
+            assertTrue("Preview Speed Dial must include the Dice tile", grid.tiles.any { it.id == DesktopHomePreviewGridMath.DICE_ID })
+        }
     }
 
     private fun writeSineWav(file: File, sampleRate: Int, channels: Int, durationSec: Double, freqHz: Double) {

@@ -478,10 +478,10 @@ fun Scheme.toComposeColorScheme(): ColorScheme {
 }
 
 /**
- * Fast Zero-Churn App Theme Provider:
- *  - Applies FHD-calibrated [LocalDensity] scaling (`1.16x` default).
- *  - Updates [MaterialTheme] `ColorScheme` in ONE single state commit (eliminating 60-144 Hz full-tree `ColorScheme`
- *    recomposition lag during theme switches!) while GPU scale/pulse handles the transition at 0% CPU cost!
+ * Mobile-Faithful Smooth App Theme Provider (`Theme.kt:51-67, 134-186` port):
+ *  - Smoothly morphs ALL `Scheme` colors (`Scheme.lerp`) and 4-theme simplex weights (`AppThemeWeights.lerp`)
+ *    along Mobile's critically-damped non-bouncy spring (`damping = 0.98f`, ZERO `"ぽよん"` scale bounce!)
+ *  - Zero per-frame cost at rest (animates ONLY during the ~280ms transition window when theme/mode/seed changes!).
  */
 @Composable
 fun SonivaMaterialTheme(content: @Composable () -> Unit) {
@@ -495,24 +495,75 @@ fun SonivaMaterialTheme(content: @Composable () -> Unit) {
     val targetWeights = remember(DesktopMaterialThemeState.appTheme) {
         AppThemeWeights.targetFor(DesktopMaterialThemeState.appTheme)
     }
-    val composeScheme = remember(
+
+    var fromScheme by remember { mutableStateOf(targetScheme) }
+    var toScheme by remember { mutableStateOf(targetScheme) }
+    var fromWeights by remember { mutableStateOf(targetWeights) }
+    var toWeights by remember { mutableStateOf(targetWeights) }
+    val morphAnim = remember { Animatable(1f) }
+
+    val targetKey = remember(
         targetScheme.seed,
         targetScheme.dark,
         targetScheme.primary,
         targetScheme.surface,
         targetScheme.surfaceContainer,
+        targetWeights,
     ) {
-        targetScheme.toComposeColorScheme()
+        arrayOf(
+            targetScheme.seed,
+            targetScheme.dark,
+            targetScheme.primary,
+            targetScheme.surface,
+            targetScheme.surfaceContainer,
+            targetWeights,
+        ).contentHashCode()
+    }
+
+    LaunchedEffect(targetKey) {
+        val curT = morphAnim.value.coerceIn(0f, 1f)
+        val curSch = if (curT >= 0.996f) toScheme else Scheme.lerp(fromScheme, toScheme, curT)
+        val curW = if (curT >= 0.996f) toWeights else AppThemeWeights.lerp(fromWeights, toWeights, curT)
+        val changed = curSch.surface != targetScheme.surface ||
+            curSch.primary != targetScheme.primary ||
+            curSch.surfaceContainer != targetScheme.surfaceContainer ||
+            curSch.dark != targetScheme.dark ||
+            curW != targetWeights
+        if (!changed) return@LaunchedEffect
+        fromScheme = curSch
+        toScheme = targetScheme
+        fromWeights = curW
+        toWeights = targetWeights
+        morphAnim.snapTo(0f)
+        val stiffness = when {
+            targetWeights.everything > 0.5f -> 210f
+            targetWeights.graphite > 0.5f -> 190f
+            else -> 165f
+        }
+        morphAnim.animateTo(1f, spring(dampingRatio = 0.98f, stiffness = stiffness))
+    }
+
+    val t = morphAnim.value.coerceIn(0f, 1f)
+    val activeScheme = if (t >= 0.996f) toScheme else Scheme.lerp(fromScheme, toScheme, t)
+    val activeWeights = if (t >= 0.996f) toWeights else AppThemeWeights.lerp(fromWeights, toWeights, t)
+    val composeScheme = remember(
+        activeScheme.surface,
+        activeScheme.primary,
+        activeScheme.surfaceContainer,
+        activeScheme.surfaceContainerHigh,
+        activeScheme.dark,
+    ) {
+        activeScheme.toComposeColorScheme()
     }
     val typo = when {
-        targetWeights.everything > 0.55f -> SonivaFonts.everythingTypography
-        targetWeights.graphite > 0.55f -> SonivaFonts.graphiteTypography
+        activeWeights.everything > 0.55f -> SonivaFonts.everythingTypography
+        activeWeights.graphite > 0.55f -> SonivaFonts.graphiteTypography
         else -> SonivaFonts.typography
     }
 
     CompositionLocalProvider(
         LocalDensity provides scaledDensity,
-        LocalAppThemeWeights provides targetWeights,
+        LocalAppThemeWeights provides activeWeights,
     ) {
         MaterialTheme(
             colorScheme = composeScheme,
@@ -522,7 +573,7 @@ fun SonivaMaterialTheme(content: @Composable () -> Unit) {
     }
 }
 
-/** Fast Zero-Churn Player Theme Provider (`Theme.kt:94-103` port). */
+/** Mobile-Faithful Smooth Player Theme Provider (`Theme.kt:94-103` + `PlayerThemePreviewView.kt` simplex morph). */
 @Composable
 fun SonivaPlayerTheme(content: @Composable () -> Unit) {
     val targetScheme = DesktopMaterialThemeState.currentPlayerScheme()
@@ -532,22 +583,51 @@ fun SonivaPlayerTheme(content: @Composable () -> Unit) {
             ctrlId = DesktopMaterialThemeState.playerCtrlTheme,
         )
     }
-    val composeScheme = remember(
+
+    var fromScheme by remember { mutableStateOf(targetScheme) }
+    var toScheme by remember { mutableStateOf(targetScheme) }
+    var fromWeights by remember { mutableStateOf(targetWeights) }
+    var toWeights by remember { mutableStateOf(targetWeights) }
+    val morphAnim = remember { Animatable(1f) }
+
+    val targetKey = remember(
         targetScheme.seed,
         targetScheme.dark,
         targetScheme.primary,
         targetScheme.surface,
-        targetScheme.surfaceContainer,
+        targetWeights,
     ) {
-        targetScheme.toComposeColorScheme()
+        arrayOf(targetScheme.seed, targetScheme.dark, targetScheme.primary, targetScheme.surface, targetWeights).contentHashCode()
     }
-    val typo = if (targetWeights.evArt > 0.5f || targetWeights.evCtrl > 0.5f) {
+
+    LaunchedEffect(targetKey) {
+        val curT = morphAnim.value.coerceIn(0f, 1f)
+        val curSch = if (curT >= 0.996f) toScheme else Scheme.lerp(fromScheme, toScheme, curT)
+        val curW = if (curT >= 0.996f) toWeights else PlayerThemeWeights.lerp(fromWeights, toWeights, curT)
+        if (curSch.surface == targetScheme.surface && curSch.primary == targetScheme.primary && curSch.dark == targetScheme.dark && curW == targetWeights) {
+            return@LaunchedEffect
+        }
+        fromScheme = curSch
+        toScheme = targetScheme
+        fromWeights = curW
+        toWeights = targetWeights
+        morphAnim.snapTo(0f)
+        morphAnim.animateTo(1f, spring(dampingRatio = 0.97f, stiffness = 195f))
+    }
+
+    val t = morphAnim.value.coerceIn(0f, 1f)
+    val activeScheme = if (t >= 0.996f) toScheme else Scheme.lerp(fromScheme, toScheme, t)
+    val activeWeights = if (t >= 0.996f) toWeights else PlayerThemeWeights.lerp(fromWeights, toWeights, t)
+    val composeScheme = remember(activeScheme.surface, activeScheme.primary, activeScheme.surfaceContainer, activeScheme.dark) {
+        activeScheme.toComposeColorScheme()
+    }
+    val typo = if (activeWeights.evArt > 0.5f || activeWeights.evCtrl > 0.5f) {
         SonivaFonts.everythingTypography
     } else {
         SonivaFonts.typography
     }
 
-    CompositionLocalProvider(LocalPlayerThemeWeights provides targetWeights) {
+    CompositionLocalProvider(LocalPlayerThemeWeights provides activeWeights) {
         MaterialTheme(
             colorScheme = composeScheme,
             typography = typo,
@@ -577,21 +657,21 @@ fun rememberEverythingDotBrush(dotColor: Color, stepDp: Dp = 20.dp, radiusDp: Dp
 }
 
 /**
- * Material 3 shape scale + steeper PC-calibrated spring/easing tokens:
- *  - Significantly steeper initial velocity & crisp near-critical damping than mobile so desktop mouse/keyboard
- *    interactions snap off the line immediately and settle cleanly with zero sluggish tail!
+ * Material 3 shape scale + macOS-inspired fluid critically-damped spring/easing tokens:
+ *  - High initial responsiveness paired with silky critically-damped settle (`0.96..1.00`, zero rubbery bounce!),
+ *    tuned for 100Hz-240Hz desktop displays.
  */
 object M3 {
     val XS = 4.dp; val S = 8.dp; val M = 12.dp; val L = 16.dp; val LI = 20.dp; val XL = 28.dp; val XXL = 48.dp
-    val SteepOutEasing = CubicBezierEasing(0.12f, 1.0f, 0.22f, 1.0f)
-    fun <T> spatialFast() = spring<T>(dampingRatio = 0.95f, stiffness = 620f)
-    fun <T> spatialDefault() = spring<T>(dampingRatio = 0.95f, stiffness = 410f)
-    fun <T> spatialSlow() = spring<T>(dampingRatio = 0.96f, stiffness = 240f)
-    fun <T> effectsFast() = spring<T>(dampingRatio = 1f, stiffness = 1350f)
-    fun <T> effectsDefault() = spring<T>(dampingRatio = 1f, stiffness = 640f)
-    fun <T> effectsSlow() = spring<T>(dampingRatio = 1f, stiffness = 320f)
-    fun <T> liquid() = spring<T>(dampingRatio = 0.92f, stiffness = 320f)
-    fun <T> liquidSoft() = spring<T>(dampingRatio = 0.94f, stiffness = 230f)
+    val SteepOutEasing = CubicBezierEasing(0.16f, 1.0f, 0.30f, 1.0f)
+    fun <T> spatialFast() = spring<T>(dampingRatio = 0.98f, stiffness = 540f)
+    fun <T> spatialDefault() = spring<T>(dampingRatio = 0.97f, stiffness = 340f)
+    fun <T> spatialSlow() = spring<T>(dampingRatio = 0.98f, stiffness = 220f)
+    fun <T> effectsFast() = spring<T>(dampingRatio = 1f, stiffness = 1150f)
+    fun <T> effectsDefault() = spring<T>(dampingRatio = 1f, stiffness = 540f)
+    fun <T> effectsSlow() = spring<T>(dampingRatio = 1f, stiffness = 280f)
+    fun <T> liquid() = spring<T>(dampingRatio = 0.96f, stiffness = 290f)
+    fun <T> liquidSoft() = spring<T>(dampingRatio = 0.98f, stiffness = 210f)
 }
 
 /** Zero-dependency SVG path bridge rendering :core [Ic] 24x24 icons crisply on GPU via Skia. */

@@ -67,12 +67,17 @@ import app.soniva.player.Player
 import app.soniva.player.PlayerListener
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.withFrameNanos
 import java.awt.Cursor
 import java.awt.Dimension
+import java.awt.Frame
 import java.awt.GraphicsEnvironment
 import java.awt.MouseInfo
 import java.awt.Rectangle
 import java.awt.Toolkit
+import java.awt.event.WindowStateListener
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 @Immutable
 private data class StageNavDestination(
@@ -124,16 +129,17 @@ fun launchSonivaDesktopApp() = application {
     var supernovaInputLocked by remember { mutableStateOf(false) }
     var supernovaHomeReassembleP by remember { mutableStateOf(1f) }
 
-    // Windows custom Maximize/Restore & animated Close state
+    // Windows custom Maximize/Restore & animated Close/Minimize state (100% in-process, zero WS_EX_LAYERED!)
     var customMaximized by remember { mutableStateOf(false) }
     var savedFloatingBounds by remember { mutableStateOf<Rectangle?>(null) }
     var closingInProgress by remember { mutableStateOf(false) }
-    val windowContentScale = remember { Animatable(0.965f) }
+    var minimizingInProgress by remember { mutableStateOf(false) }
+    val windowContentScale = remember { Animatable(0.975f) }
     val windowContentAlpha = remember { Animatable(0f) }
     val appScope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
-        launch { windowContentAlpha.animateTo(1f, tween(135)) }
+        launch { windowContentAlpha.animateTo(1f, tween(130)) }
         windowContentScale.animateTo(1f, M3.spatialFast())
     }
 
@@ -172,19 +178,12 @@ fun launchSonivaDesktopApp() = application {
         exitApplication()
     }
 
-    fun requestAnimatedClose(hwnd: Long) {
+    fun requestAnimatedClose() {
         if (closingInProgress) return
         closingInProgress = true
         appScope.launch {
             launch { windowContentAlpha.animateTo(0f, tween(115)) }
-            launch { windowContentScale.animateTo(0.95f, tween(120)) }
-            if (DesktopWinWmControl.isWindows && hwnd != 0L) {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    DesktopWinWmControl.animateCloseAndWait(hwnd)
-                }
-            } else {
-                delay(120L)
-            }
+            windowContentScale.animateTo(0.965f, tween(115))
             exitCleanly()
         }
     }
@@ -270,55 +269,111 @@ fun launchSonivaDesktopApp() = application {
     ) {
         window.minimumSize = Dimension(460, 560)
 
+        // In-process invisible AWT owner Frame on Soniva's OWN AWT-Windows Win32 thread:
+        // guarantees 100% tiling-WM immunity with ZERO cross-process AttachThreadInput/SendMessage deadlock on Minimize!
+        val wmOwnerTitle = remember { "__SonivaWmOwner_${ProcessHandle.current().pid()}" }
+        DisposableEffect(window) {
+            val ownerFrame: Frame? = if (DesktopWinWmControl.isWindows) {
+                try {
+                    Frame(wmOwnerTitle).apply {
+                        isUndecorated = true
+                        setType(java.awt.Window.Type.UTILITY)
+                        focusableWindowState = false
+                        setBounds(0, 0, 0, 0)
+                        addNotify()
+                    }
+                } catch (_: Throwable) { null }
+            } else null
+
+            // Smooth macOS-like spring reveal whenever the window is restored from the Windows taskbar!
+            val stateListener = WindowStateListener { ev ->
+                val wasMin = (ev.oldState and Frame.ICONIFIED) != 0
+                val nowMin = (ev.newState and Frame.ICONIFIED) != 0
+                if (wasMin && !nowMin) {
+                    minimizingInProgress = false
+                    appScope.launch {
+                        windowContentAlpha.snapTo(0.76f)
+                        windowContentScale.snapTo(0.965f)
+                        launch { windowContentAlpha.animateTo(1f, tween(140)) }
+                        windowContentScale.animateTo(1f, M3.spatialFast())
+                    }
+                }
+            }
+            window.addWindowStateListener(stateListener)
+
+            onDispose {
+                window.removeWindowStateListener(stateListener)
+                try { ownerFrame?.dispose() } catch (_: Throwable) { }
+            }
+        }
+
         val wmManaged = DesktopMaterialThemeState.wmManaged
         val isMaximized = customMaximized || windowState.placement == WindowPlacement.Maximized
         var firstWmApply by remember { mutableStateOf(true) }
 
+        fun animateWindowBoundsInProcess(target: Rectangle) {
+            val start = Rectangle(window.bounds)
+            if (start == target) return
+            appScope.launch {
+                val startNs = System.nanoTime()
+                val durNs = 145_000_000L
+                while (true) {
+                    var done = false
+                    withFrameNanos { nowNs ->
+                        val t = ((nowNs - startNs).toFloat() / durNs.toFloat()).coerceIn(0f, 1f)
+                        val inv = 1f - t
+                        val e = 1f - inv * inv * inv * inv
+                        val cx = (start.x + (target.x - start.x) * e).roundToInt()
+                        val cy = (start.y + (target.y - start.y) * e).roundToInt()
+                        val cw = (start.width + (target.width - start.width) * e).roundToInt().coerceAtLeast(460)
+                        val ch = (start.height + (target.height - start.height) * e).roundToInt().coerceAtLeast(560)
+                        window.setBounds(cx, cy, cw, ch)
+                        if (t >= 1f) done = true
+                    }
+                    if (done) break
+                }
+                window.bounds = target
+            }
+        }
+
+        fun requestAnimatedMinimize() {
+            if (minimizingInProgress || closingInProgress) return
+            minimizingInProgress = true
+            appScope.launch {
+                launch { windowContentAlpha.animateTo(0.72f, tween(85)) }
+                windowContentScale.animateTo(0.962f, tween(85))
+                window.extendedState = window.extendedState or Frame.ICONIFIED
+                windowState.isMinimized = true
+                // Reset transform while hidden so first restored frame is clean even if listener races
+                delay(40L)
+                windowContentAlpha.snapTo(1f)
+                windowContentScale.snapTo(1f)
+                minimizingInProgress = false
+            }
+        }
+
         fun toggleAnimatedMaximize() {
             if (DesktopWinWmControl.isWindows) {
-                val hwnd = window.windowHandle
                 if (!isMaximized) {
                     savedFloatingBounds = Rectangle(window.bounds)
                     val gc = window.graphicsConfiguration ?: GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration
                     val b = gc.bounds
                     val ins = Toolkit.getDefaultToolkit().getScreenInsets(gc)
-                    val tx = gc.defaultTransform
-                    val sx = tx.scaleX.takeIf { it > 0.5 } ?: 1.0
-                    val sy = tx.scaleY.takeIf { it > 0.5 } ?: 1.0
                     val awtTarget = Rectangle(
                         b.x + ins.left,
                         b.y + ins.top,
                         (b.width - ins.left - ins.right).coerceAtLeast(640),
                         (b.height - ins.top - ins.bottom).coerceAtLeast(520),
                     )
-                    val physX = (awtTarget.x * sx).toInt()
-                    val physY = (awtTarget.y * sy).toInt()
-                    val physW = (awtTarget.width * sx).toInt()
-                    val physH = (awtTarget.height * sy).toInt()
                     customMaximized = true
-                    DesktopWinWmControl.animateBoundsAsync(hwnd, physX, physY, physW, physH, maximized = true) {
-                        window.bounds = awtTarget
-                    }
+                    animateWindowBoundsInProcess(awtTarget)
                 } else {
                     val restore = savedFloatingBounds ?: Rectangle(160, 100, 1360, 840)
-                    val gc = window.graphicsConfiguration ?: GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration
-                    val tx = gc.defaultTransform
-                    val sx = tx.scaleX.takeIf { it > 0.5 } ?: 1.0
-                    val sy = tx.scaleY.takeIf { it > 0.5 } ?: 1.0
                     customMaximized = false
                     if (windowState.placement == WindowPlacement.Maximized) {
                         windowState.placement = WindowPlacement.Floating
                     }
-                    DesktopWinWmControl.animateBoundsAsync(
-                        hwnd = hwnd,
-                        x = (restore.x * sx).toInt(),
-                        y = (restore.y * sy).toInt(),
-                        width = (restore.width * sx).toInt(),
-                        height = (restore.height * sy).toInt(),
-                        maximized = false,
-                    ) {
-                        window.bounds = restore
-                    }
+                    animateWindowBoundsInProcess(restore)
                 }
             } else {
                 windowState.placement = if (isMaximized) WindowPlacement.Floating else WindowPlacement.Maximized
@@ -338,6 +393,7 @@ fun launchSonivaDesktopApp() = application {
                     logicalH = targetH,
                     maximized = isMaximized,
                     recenter = recenter,
+                    ownerTitle = wmOwnerTitle,
                 )
             }
         }
@@ -354,21 +410,9 @@ fun launchSonivaDesktopApp() = application {
         val modalOpen = DesktopModalDepthState.openCount > 0
         val modalDepthP by animateFloatAsState(
             targetValue = if (modalOpen) 1f else 0f,
-            animationSpec = spring(dampingRatio = 0.94f, stiffness = 220f),
+            animationSpec = spring(dampingRatio = 0.98f, stiffness = 260f),
             label = "modalDepthP",
         )
-
-        // Mobile Theme-Switch Center-Pivoted Pulse (`MainActivity.refreshAppTheme`: 0.986f -> 1.000f)
-        val themePulseScale = remember { Animatable(1f) }
-        var seenThemeToken by remember { mutableStateOf(DesktopMaterialThemeState.themeTransitionToken) }
-        LaunchedEffect(DesktopMaterialThemeState.themeTransitionToken) {
-            val tok = DesktopMaterialThemeState.themeTransitionToken
-            if (tok != seenThemeToken) {
-                seenThemeToken = tok
-                themePulseScale.snapTo(0.986f)
-                themePulseScale.animateTo(1f, M3.spatialDefault())
-            }
-        }
 
         SonivaMaterialTheme {
             val cs = MaterialTheme.colorScheme
@@ -405,12 +449,12 @@ fun launchSonivaDesktopApp() = application {
                     Box(modifier = Modifier.fillMaxSize().background(dotBrush))
                 }
 
-                // 1) Main Underlying Workspace with Mobile Directional Tab & Push/Pop Transitions (`MainActivity.kt:412-515`)
+                // 1) Main Underlying Workspace with macOS-Fluid Directional Tab & Push/Pop Transitions
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            val sc = (1f - 0.018f * modalDepthP) * themePulseScale.value
+                            val sc = 1f - 0.018f * modalDepthP
                             scaleX = sc
                             scaleY = sc
                             translationX = supernovaTremor.x
@@ -616,13 +660,9 @@ fun launchSonivaDesktopApp() = application {
                         ytmSynced = playerUi.ytmLoggedIn,
                         scSynced = playerUi.scLoggedIn,
                         discordConnected = DesktopDiscordIpc.isActive,
-                        onMinimize = {
-                            DesktopWinWmControl.animateMinimizeAsync(window.windowHandle) {
-                                windowState.isMinimized = true
-                            }
-                        },
+                        onMinimize = { requestAnimatedMinimize() },
                         onToggleMaximize = { toggleAnimatedMaximize() },
-                        onClose = { requestAnimatedClose(window.windowHandle) },
+                        onClose = { requestAnimatedClose() },
                         modifier = Modifier.align(Alignment.TopCenter),
                     )
                 }

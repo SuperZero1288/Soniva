@@ -95,6 +95,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.onPointerEvent
@@ -127,6 +128,7 @@ import app.soniva.ui.ColorMath
 import app.soniva.ui.Ic
 import app.soniva.ui.QrCode
 import app.soniva.ui.Scheme
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.jetbrains.skia.FilterTileMode
@@ -134,6 +136,7 @@ import org.jetbrains.skia.ImageFilter
 import org.jetbrains.skia.RRect
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -423,17 +426,18 @@ fun SonivaMobileNoticeChip(
 fun Modifier.sonivaFrostedSurface(
     fillColor: Color,
     cornerRadius: Dp,
-    blurRadius: Dp = 20.dp,
-    frostedAlpha: Float = 0.66f,
+    blurRadius: Dp = 18.dp,
+    frostedAlpha: Float = 0.72f,
 ): Modifier = composed {
     val blurOn = DesktopMaterialThemeState.blurEnabled
     if (!blurOn) {
         this.background(fillColor.copy(alpha = 1f))
     } else {
         val density = LocalDensity.current
-        val sigmaPx = with(density) { blurRadius.toPx().coerceAtLeast(1f) }
+        // Cap backdrop Gaussian sigma to <= 12px to keep 100-240 FPS GPU fragment budgets silky smooth!
+        val sigmaPx = with(density) { (blurRadius.toPx() * 0.55f).coerceIn(4f, 12f) }
         val filter = remember(sigmaPx) { ImageFilter.makeBlur(sigmaPx, sigmaPx, FilterTileMode.CLAMP) }
-        val tinted = fillColor.copy(alpha = (fillColor.alpha * frostedAlpha).coerceIn(0.48f, 0.86f))
+        val tinted = fillColor.copy(alpha = (fillColor.alpha * frostedAlpha).coerceIn(0.56f, 0.88f))
         this.drawWithContent {
             val w = size.width
             val h = size.height
@@ -465,10 +469,36 @@ fun Modifier.sonivaFrostedSurface(
 }
 
 /**
- * Reusable Mouse Click-Drag Scroll + Fling Inertia Modifier (`ホームタブの横スクロール` & `縦方向スクロール`):
- *  - Activates only after Compose drag touch-slop so normal item clicks/hovers are never stolen!
- *  - Feeds pointer velocity into `splineBasedDecay` on release for silky trackpad-like momentum scrolling with a mouse!
+ * Pure testable macOS-like critically-damped exponential smooth-scroll step integrator:
+ * converts discrete Windows mouse-wheel ticks into silky refresh-rate-independent 100-240 Hz glide!
  */
+object DesktopSmoothScrollMath {
+    const val DEFAULT_DAMPING_HZ = 15.5f
+    const val SETTLE_EPS_PX = 0.35f
+
+    /** Returns `(stepPx, nextRemainingPx)` for one display frame of duration [dtSec]. */
+    fun step(remainingPx: Float, dtSec: Float, dampingHz: Float = DEFAULT_DAMPING_HZ): Pair<Float, Float> {
+        if (abs(remainingPx) <= SETTLE_EPS_PX) return remainingPx to 0f
+        val dt = dtSec.coerceIn(0.0005f, 0.05f)
+        val frac = (1.0 - exp(-dampingHz.toDouble() * dt.toDouble())).toFloat().coerceIn(0.01f, 1f)
+        val delta = remainingPx * frac
+        val next = remainingPx - delta
+        return if (abs(next) <= SETTLE_EPS_PX) remainingPx to 0f else delta to next
+    }
+}
+
+private class SmoothWheelController {
+    var remainingPx = 0f
+    var job: Job? = null
+}
+
+/**
+ * Reusable Mouse Click-Drag Scroll + Fling Inertia + macOS-Smooth High-FPS Vertical Wheel Scroll:
+ *  - `Orientation.Vertical`: intercepts discrete mouse-wheel ticks (`PointerEventPass.Initial`) and drives a silky
+ *    `withFrameNanos` exponential integrator at full monitor Hz (100-240+ FPS) PLUS mouse-drag + inertia fling!
+ *  - `Orientation.Horizontal`: mouse click-drag + fling inertia ONLY — NEVER hijacks the mouse wheel!
+ */
+@OptIn(ExperimentalComposeUiApi::class)
 fun Modifier.mouseDragScroll(
     state: ScrollableState,
     orientation: Orientation = Orientation.Vertical,
@@ -476,43 +506,88 @@ fun Modifier.mouseDragScroll(
 ): Modifier = composed {
     if (!enabled) return@composed this
     val scope = rememberCoroutineScope()
-    val decay = splineBasedDecay<Float>(LocalDensity.current)
-    this.pointerInput(state, orientation) {
-        val tracker = VelocityTracker()
-        detectDragGestures(
-            onDragStart = { offset ->
-                tracker.resetTracking()
-                tracker.addPosition(System.currentTimeMillis(), offset)
-            },
-            onDrag = { change, dragAmount ->
-                change.consume()
-                tracker.addPosition(change.uptimeMillis, change.position)
-                val delta = if (orientation == Orientation.Horizontal) dragAmount.x else dragAmount.y
-                if (abs(delta) > 0.1f) {
-                    scope.launch {
-                        state.scrollBy(-delta)
-                    }
-                }
-            },
-            onDragEnd = {
-                val vel = tracker.calculateVelocity()
-                val v0 = -(if (orientation == Orientation.Horizontal) vel.x else vel.y)
-                if (abs(v0) > 140f) {
-                    scope.launch {
-                        var lastVal = 0f
+    val density = LocalDensity.current
+    val decay = splineBasedDecay<Float>(density)
+    val wheel = remember(state, orientation) { SmoothWheelController() }
+    val pxPerNotch = with(density) { 86.dp.toPx() }
+
+    val wheelMod = if (orientation == Orientation.Vertical) {
+        Modifier.onPointerEvent(PointerEventType.Scroll, PointerEventPass.Initial) { ev ->
+            val dy = ev.changes.firstOrNull()?.scrollDelta?.y ?: 0f
+            if (abs(dy) > 0.001f) {
+                ev.changes.forEach { it.consume() }
+                val impulse = dy * pxPerNotch
+                // Instant direction reversal feels crisp like macOS NSScrollView
+                if (wheel.remainingPx * impulse < 0f) wheel.remainingPx = 0f
+                wheel.remainingPx = (wheel.remainingPx + impulse).coerceIn(-pxPerNotch * 14f, pxPerNotch * 14f)
+                if (wheel.job?.isActive != true) {
+                    wheel.job = scope.launch {
+                        var lastNs = System.nanoTime()
                         state.scroll {
-                            AnimationState(0f, v0.coerceIn(-9000f, 9000f)).animateDecay(decay) {
-                                val step = value - lastVal
-                                lastVal = value
-                                val consumed = scrollBy(step)
-                                if (abs(step - consumed) > 0.5f) cancelAnimation()
+                            while (abs(wheel.remainingPx) > 0.01f) {
+                                var stepPx = 0f
+                                withFrameNanos { nowNs ->
+                                    val dt = ((nowNs - lastNs) / 1_000_000_000f).coerceIn(0.0005f, 0.05f)
+                                    lastNs = nowNs
+                                    val (d, next) = DesktopSmoothScrollMath.step(wheel.remainingPx, dt)
+                                    stepPx = d
+                                    wheel.remainingPx = next
+                                }
+                                if (abs(stepPx) > 0.001f) {
+                                    val consumed = scrollBy(stepPx)
+                                    if (abs(consumed) < 0.05f && abs(stepPx) > 1.0f) {
+                                        wheel.remainingPx = 0f
+                                        break
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            },
-        )
-    }
+            }
+        }
+    } else Modifier
+
+    this
+        .then(wheelMod)
+        .pointerInput(state, orientation) {
+            val tracker = VelocityTracker()
+            detectDragGestures(
+                onDragStart = { offset ->
+                    wheel.remainingPx = 0f
+                    wheel.job?.cancel()
+                    tracker.resetTracking()
+                    tracker.addPosition(System.currentTimeMillis(), offset)
+                },
+                onDrag = { change, dragAmount ->
+                    change.consume()
+                    tracker.addPosition(change.uptimeMillis, change.position)
+                    val delta = if (orientation == Orientation.Horizontal) dragAmount.x else dragAmount.y
+                    if (abs(delta) > 0.1f) {
+                        scope.launch {
+                            state.scrollBy(-delta)
+                        }
+                    }
+                },
+                onDragEnd = {
+                    val vel = tracker.calculateVelocity()
+                    val v0 = -(if (orientation == Orientation.Horizontal) vel.x else vel.y)
+                    if (abs(v0) > 120f) {
+                        scope.launch {
+                            var lastVal = 0f
+                            state.scroll {
+                                AnimationState(0f, v0.coerceIn(-9500f, 9500f)).animateDecay(decay) {
+                                    val step = value - lastVal
+                                    lastVal = value
+                                    val consumed = scrollBy(step)
+                                    if (abs(step - consumed) > 0.5f) cancelAnimation()
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        }
 }
 
 /** Shared helper computing theme-specific floating dock surface, border, and active pill colors. */
@@ -913,8 +988,6 @@ fun FloatingPlayBar(
     }
     val barShape = RoundedCornerShape(dockCorner)
 
-    val progress = if (hasSong && playerUi.durationMs > 0L) (playerUi.positionMs.toFloat() / playerUi.durationMs).coerceIn(0f, 1f) else 0f
-    val buffered = if (hasSong) playerUi.bufferedFraction.coerceIn(0f, 1f) else 0f
     val progActive = if (isEv) Color(Scheme.NOTHING_RED) else cs.primary
     val progBuf = progActive.copy(alpha = 0.32f)
     val progTrack = cs.onSurface.copy(alpha = if (dark) 0.15f else 0.11f)
@@ -976,6 +1049,10 @@ fun FloatingPlayBar(
                 } else Modifier,
             )
             .drawBehind {
+                // Draw-phase read of positionMs/bufferedFraction -> ZERO 25Hz FloatingPlayBar recompositions during playback!
+                val dur = playerUi.durationMs
+                val progress = if (hasSong && dur > 0L) (playerUi.positionMs.toFloat() / dur).coerceIn(0f, 1f) else 0f
+                val buffered = if (hasSong) playerUi.bufferedFraction.coerceIn(0f, 1f) else 0f
                 val inset = if (isGr) 16.dp.toPx() else 24.dp.toPx()
                 val y = size.height - 3.dp.toPx()
                 val x0 = inset

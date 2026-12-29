@@ -320,17 +320,14 @@ object DesktopWinWmStyleMath {
 }
 
 /**
- * Windows native HWND guardian & window-transition daemon bridge (`soniva-win-wm.exe --daemon`):
- *  - Holds a live hidden `STATIC` `WS_POPUP` owner HWND (`GWLP_HWNDPARENT`) when `wmManaged == false`
- *    so GlazeWM / komorebi / FancyZones skip Soniva 100%, while `WS_EX_APPWINDOW` preserves the Taskbar button.
- *  - Drives smooth native Win32 Minimize, Restore, Maximize/Unmaximize, and Close animations.
+ * Fast one-shot Windows native HWND configurator (`soniva-win-wm.exe`):
+ *  - Attaches an IN-PROCESS hidden AWT owner HWND (same Win32 message-pump thread as ComposeWindow!)
+ *    when `wmManaged == false` so GlazeWM / komorebi / FancyZones skip Soniva 100% with ZERO
+ *    cross-process `SendMessage` / `AttachThreadInput` deadlock on Minimize or Restore!
+ *  - Never spawns a polling daemon and never touches `WS_EX_LAYERED` on Skiko's Direct3D 12 swapchain.
  */
 object DesktopWinWmControl {
     @Volatile private var extracted: String? = null
-    private val procLock = Any()
-    private var daemonProc: Process? = null
-    private var daemonWriter: java.io.BufferedWriter? = null
-    private var daemonHwnd: Long = 0L
 
     val isWindows: Boolean
         get() = System.getProperty("os.name", "").lowercase().contains("win")
@@ -354,36 +351,6 @@ object DesktopWinWmControl {
         } catch (_: Throwable) { null }
     }
 
-    private fun ensureDaemonLocked(hwnd: Long, wmManaged: Boolean, logicalW: Int, logicalH: Int): java.io.BufferedWriter? {
-        val cur = daemonProc
-        if (cur != null && cur.isAlive && daemonHwnd == hwnd && daemonWriter != null) {
-            return daemonWriter
-        }
-        try { daemonProc?.destroyForcibly() } catch (_: Throwable) { }
-        daemonProc = null
-        daemonWriter = null
-        val exe = helperPath() ?: return null
-        val pid = ProcessHandle.current().pid()
-        return try {
-            val p = ProcessBuilder(
-                exe,
-                "--daemon",
-                pid.toString(),
-                hwnd.toString(),
-                if (wmManaged) "1" else "0",
-                logicalW.toString(),
-                logicalH.toString(),
-            ).start()
-            val w = p.outputStream.bufferedWriter(Charsets.UTF_8)
-            daemonProc = p
-            daemonWriter = w
-            daemonHwnd = hwnd
-            w
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
     fun applyAsync(
         hwnd: Long,
         wmManaged: Boolean,
@@ -391,87 +358,29 @@ object DesktopWinWmControl {
         logicalH: Int = 840,
         maximized: Boolean = false,
         recenter: Boolean = false,
+        ownerTitle: String = "",
     ) {
         if (!isWindows || hwnd == 0L) return
         SonivaRuntime.io.execute {
-            synchronized(procLock) {
-                val existed = daemonProc?.isAlive == true && daemonHwnd == hwnd
-                val w = ensureDaemonLocked(hwnd, wmManaged, logicalW, logicalH) ?: return@execute
-                if (existed || recenter || maximized) {
-                    try {
-                        w.write("MODE ${if (wmManaged) 1 else 0} ${if (maximized) 1 else 0} ${if (recenter) 1 else 0} $logicalW $logicalH\n")
-                        w.flush()
-                    } catch (_: Throwable) { }
+            val exe = helperPath() ?: return@execute
+            try {
+                val cmd = buildList {
+                    add(exe)
+                    add(hwnd.toString())
+                    add(if (wmManaged) "1" else "0")
+                    add(logicalW.toString())
+                    add(logicalH.toString())
+                    add(if (maximized) "1" else "0")
+                    add(if (recenter) "1" else "0")
+                    if (ownerTitle.isNotBlank()) add(ownerTitle)
                 }
-            }
-        }
-    }
-
-    fun animateMinimizeAsync(hwnd: Long, onFallback: () -> Unit) {
-        if (!isWindows || hwnd == 0L) {
-            onFallback()
-            return
-        }
-        SonivaRuntime.io.execute {
-            var sent = false
-            synchronized(procLock) {
-                val w = ensureDaemonLocked(hwnd, false, 1360, 840)
-                if (w != null) {
-                    try {
-                        w.write("MINIMIZE\n")
-                        w.flush()
-                        sent = true
-                    } catch (_: Throwable) { }
-                }
-            }
-            if (!sent) SonivaRuntime.ui(onFallback)
-        }
-    }
-
-    fun animateBoundsAsync(hwnd: Long, x: Int, y: Int, width: Int, height: Int, maximized: Boolean, onDoneUi: () -> Unit) {
-        if (!isWindows || hwnd == 0L) {
-            onDoneUi()
-            return
-        }
-        SonivaRuntime.io.execute {
-            synchronized(procLock) {
-                val w = ensureDaemonLocked(hwnd, false, 1360, 840)
-                if (w != null) {
-                    try {
-                        w.write("BOUNDS $x $y $width $height ${if (maximized) 1 else 0}\n")
-                        w.flush()
-                    } catch (_: Throwable) { }
-                }
-            }
-            Thread.sleep(150L)
-            SonivaRuntime.ui(onDoneUi)
-        }
-    }
-
-    fun animateCloseAndWait(hwnd: Long) {
-        if (!isWindows || hwnd == 0L) return
-        synchronized(procLock) {
-            val p = daemonProc
-            val w = daemonWriter
-            if (p != null && p.isAlive && w != null) {
-                try {
-                    w.write("CLOSE\n")
-                    w.flush()
-                    p.waitFor(180, TimeUnit.MILLISECONDS)
-                } catch (_: Throwable) { }
-            }
+                val p = ProcessBuilder(cmd).start()
+                p.waitFor(2, TimeUnit.SECONDS)
+            } catch (_: Throwable) { }
         }
     }
 
     fun shutdown() {
-        synchronized(procLock) {
-            try {
-                daemonWriter?.write("QUIT\n")
-                daemonWriter?.flush()
-            } catch (_: Throwable) { }
-            try { daemonProc?.destroyForcibly() } catch (_: Throwable) { }
-            daemonProc = null
-            daemonWriter = null
-        }
+        // One-shot helper exits immediately after applying HWND styles; nothing persistent to tear down.
     }
 }

@@ -52,6 +52,10 @@ fun main(args: Array<String>) {
         return
     }
 
+    // Unlock native high-refresh-rate (100/120/144/165/240 Hz) Skiko hardware presentation with zero artificial 60fps cap
+    if (System.getProperty("skiko.vsync.enabled") == null) System.setProperty("skiko.vsync.enabled", "true")
+    if (System.getProperty("skiko.vsync.logging.enabled") == null) System.setProperty("skiko.vsync.logging.enabled", "false")
+
     // Fast non-blocking startup: open Compose window immediately while TLS/stores warm up in background!
     DesktopBootstrap.init(
         headless = false,

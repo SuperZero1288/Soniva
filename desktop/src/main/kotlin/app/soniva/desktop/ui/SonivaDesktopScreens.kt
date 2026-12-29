@@ -362,7 +362,7 @@ fun DesktopHomeScreen(
             val wantLoc = Prefs.localMediaEnabled && (effSvc == -1 || effSvc == ServicePolicy.SVC_LOCAL)
             val ytm = if (wantYtm) try { YTM.home(null) } catch (_: Throwable) { null } else null
             val sc = if (wantSc) try { SoundCloud.homeShelves(compact = effSvc == -1) } catch (_: Throwable) { emptyList() } else emptyList()
-            val loc = if (wantLoc) try { DesktopLocalLibrary.scanAll().take(24) } catch (_: Throwable) { emptyList() } else emptyList()
+            val loc = if (wantLoc) try { DesktopLocalLibrary.scanAll().take(64) } catch (_: Throwable) { emptyList() } else emptyList()
             Triple(ytm, sc, loc)
         }) { r ->
             val (y, s, l) = r.getOrNull() ?: Triple(null, emptyList(), emptyList())
@@ -404,7 +404,8 @@ fun DesktopHomeScreen(
     }
 
     // Build and sync Home sections with HomeLayoutStore:
-    //  - Speed Dial holds up to 23 items + 1 trailing animated 5-pip DiceTile = 24 cells (exact mobile count!).
+    //  - PC Speed Dial holds up to 63 tracks/items + 1 trailing animated 5-pip DiceTile = 64 cells
+    //    so even 4-row mode fills the full PC width and extends smoothly off the right edge!
     val rawSections = remember(homePage, scShelves, localSongs, speedDialMask, rev) {
         val list = ArrayList<Triple<String, String, Shelf?>>()
         val ytmAll = homePage?.shelves.orEmpty()
@@ -412,10 +413,11 @@ fun DesktopHomeScreen(
         val nonSdYtm = ytmAll.filterNot { isNativeSpeedDialShelf(it) }
 
         val effectiveMask = speedDialMask.let { m -> if (m and 7 == 0) 7 else m }
-        val sdPool = ArrayList<Item>(32)
+        val sdPool = ArrayList<Item>(64)
         val seenKeys = HashSet<String>()
-        fun tryAdd(it: Item) {
-            if (sdPool.size >= 23) return
+        fun tryAdd(it: Item, songsOnly: Boolean = false) {
+            if (sdPool.size >= 63) return
+            if (songsOnly && it !is Song) return
             if (!matchesSpeedDialMask(it, effectiveMask)) return
             val key = when (it) {
                 is Song -> "s:${it.videoId}"
@@ -426,13 +428,18 @@ fun DesktopHomeScreen(
             }
             if (seenKeys.add(key)) sdPool.add(it)
         }
-        nativeSd.forEach { sh -> sh.items.forEach(::tryAdd) }
-        History.list().take(24).forEach(::tryAdd)
+        // Pass 1: Prioritize real playable Songs first (Quick Picks, History, Mixes, SoundCloud, Local)
+        nativeSd.forEach { sh -> sh.items.forEach { tryAdd(it, songsOnly = true) } }
+        History.list().take(60).forEach { tryAdd(it, songsOnly = true) }
         nonSdYtm.filter { it.title.contains("ミックス") || it.title.contains("Mix", ignoreCase = true) }
-            .forEach { sh -> sh.items.forEach(::tryAdd) }
-        nonSdYtm.forEach { sh -> sh.items.forEach(::tryAdd) }
-        scShelves.forEach { sh -> sh.items.forEach(::tryAdd) }
-        localSongs.forEach(::tryAdd)
+            .forEach { sh -> sh.items.forEach { tryAdd(it, songsOnly = true) } }
+        nonSdYtm.forEach { sh -> sh.items.forEach { tryAdd(it, songsOnly = true) } }
+        scShelves.forEach { sh -> sh.items.forEach { tryAdd(it, songsOnly = true) } }
+        localSongs.forEach { tryAdd(it, songsOnly = true) }
+        // Pass 2: Top up with albums / playlists from Home shelves if still under 63
+        nativeSd.forEach { sh -> sh.items.forEach { tryAdd(it, songsOnly = false) } }
+        nonSdYtm.forEach { sh -> sh.items.forEach { tryAdd(it, songsOnly = false) } }
+        scShelves.forEach { sh -> sh.items.forEach { tryAdd(it, songsOnly = false) } }
 
         if (sdPool.isNotEmpty()) {
             list.add(Triple(HomeLayoutStore.ID_SPEED_DIAL, "スピードダイヤル", Shelf("スピードダイヤル", sdPool)))
@@ -706,12 +713,7 @@ fun DesktopHomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 modifier = Modifier
                                     .mouseDragScroll(rowState, Orientation.Horizontal)
-                                    .lazyRowHorizontalFadeMask(rowState, edgeFade = 24.dp)
-                                    .onPointerEvent(PointerEventType.Scroll) { ev ->
-                                        val d = ev.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
-                                        val delta = if (abs(d.x) > abs(d.y)) d.x else d.y
-                                        if (abs(delta) > 0.01f) rowScope.launch { rowState.scrollBy(delta * 68f) }
-                                    },
+                                    .lazyRowHorizontalFadeMask(rowState, edgeFade = 24.dp),
                             ) {
                                 items(shelf.items.take(24)) { item ->
                                     DesktopMediaCard(item, shelfSongs, onBrowse)
@@ -743,9 +745,9 @@ private fun MobileSpeedDialSection(
     onToggleMaskBit: (Int) -> Unit,
     onBrowse: (BrowseRoute) -> Unit,
 ) {
-    val capped = remember(items) { items.take(23) }
+    val capped = remember(items) { items.take(63) }
     val poolSongs = remember(capped) { capped.filterIsInstance<Song>() }
-    // Sentinel null at the end represents the 24th trailing 5-pip DiceTile!
+    // Sentinel null at the end represents the trailing 5-pip DiceTile (up to 64 total cells)!
     val cells = remember(capped) { capped.map<Item, Item?> { it } + listOf(null) }
     val columns = remember(cells, rows) { cells.chunked(rows.coerceIn(1, 4)) }
     val tileSide = when (rows) {
@@ -785,12 +787,7 @@ private fun MobileSpeedDialSection(
         modifier = Modifier
             .fillMaxWidth()
             .mouseDragScroll(rowState, Orientation.Horizontal)
-            .lazyRowHorizontalFadeMask(rowState, edgeFade = 24.dp)
-            .onPointerEvent(PointerEventType.Scroll) { ev ->
-                val d = ev.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
-                val delta = if (abs(d.x) > abs(d.y)) d.x else d.y
-                if (abs(delta) > 0.01f) scope.launch { rowState.scrollBy(delta * 72f) }
-            },
+            .lazyRowHorizontalFadeMask(rowState, edgeFade = 24.dp),
     ) {
         items(columns) { col ->
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1008,19 +1005,6 @@ private fun PagedSongMixShelf(
                             scope.launch { pagerState.animateScrollToPage(pagerState.currentPage, animationSpec = M3.spatialDefault()) }
                         },
                     )
-                }
-                .onPointerEvent(PointerEventType.Scroll) { ev ->
-                    val d = ev.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
-                    if (abs(d.x) > 0.15f && abs(d.x) > abs(d.y)) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastWheelFlipMs > 240L) {
-                            lastWheelFlipMs = now
-                            val next = (pagerState.currentPage + if (d.x > 0f) 1 else -1).coerceIn(0, pages.lastIndex)
-                            if (next != pagerState.currentPage) {
-                                scope.launch { pagerState.animateScrollToPage(next, animationSpec = M3.spatialDefault()) }
-                            }
-                        }
-                    }
                 },
         ) { pageIdx ->
             val pageSongs = pages.getOrElse(pageIdx) { emptyList() }
