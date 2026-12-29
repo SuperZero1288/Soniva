@@ -12,6 +12,7 @@ import 'motion_kit.dart';
 import 'player.dart';
 import 'screens.dart';
 import 'settings.dart';
+import 'setup_popup.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -26,19 +27,41 @@ class SonivaRootApp extends StatefulWidget {
   State<SonivaRootApp> createState() => _SonivaRootAppState();
 }
 
-class _SonivaRootAppState extends State<SonivaRootApp> {
+class _SonivaRootAppState extends State<SonivaRootApp>
+    with SingleTickerProviderStateMixin {
   late final SonivaStore _store = widget.injectedStore ?? SonivaStore();
+  late final AnimationController _scaleCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: _store.uiScale,
+  );
+  late double _lastScaleTarget = _store.uiScale;
 
   @override
   void initState() {
     super.initState();
+    _store.addListener(_onScaleCheck);
     if (widget.injectedStore == null) {
       unawaited(_store.start());
     }
   }
 
+  void _onScaleCheck() {
+    final target = _store.uiScale;
+    if ((target - _lastScaleTarget).abs() > 0.001) {
+      _lastScaleTarget = target;
+      _scaleCtrl.animateWith(SpringSimulation(
+        SonivaMotion.spatialDefault,
+        _scaleCtrl.value.clamp(0.85, 1.40),
+        target,
+        _scaleCtrl.velocity.clamp(-4.0, 4.0),
+      ));
+    }
+  }
+
   @override
   void dispose() {
+    _store.removeListener(_onScaleCheck);
+    _scaleCtrl.dispose();
     if (widget.injectedStore == null) {
       _store.dispose();
     }
@@ -61,11 +84,15 @@ class _SonivaRootAppState extends State<SonivaRootApp> {
         ),
         builder: (context, child) {
           final mq = MediaQuery.of(context);
-          return MediaQuery(
-            data: mq.copyWith(
-              textScaler: TextScaler.linear(_store.uiScale),
+          return AnimatedBuilder(
+            animation: _scaleCtrl,
+            child: child,
+            builder: (_, c) => MediaQuery(
+              data: mq.copyWith(
+                textScaler: TextScaler.linear(_scaleCtrl.value.clamp(0.85, 1.40)),
+              ),
+              child: c!,
             ),
-            child: child!,
           );
         },
         home: SonivaShell(store: _store),
@@ -103,10 +130,8 @@ class _SonivaShellState extends State<SonivaShell>
   SonivaScheme _playerTo = const SonivaScheme();
   String _lastPrecachedArt = '';
 
-  // Volume floating odometer chip state
+  // Volume floating odometer chip state (strictly visible ONLY while cursor hovers over volume bar!)
   bool _volHover = false;
-  bool _volChipVisible = false;
-  Timer? _volHideTimer;
 
   // Notification chip vertical slide controller
   late final AnimationController _snackCtrl = AnimationController(
@@ -202,14 +227,6 @@ class _SonivaShellState extends State<SonivaShell>
     }
   }
 
-  void _showVolChip({Duration hold = const Duration(milliseconds: 1200)}) {
-    if (!_volChipVisible) setState(() => _volChipVisible = true);
-    _volHideTimer?.cancel();
-    _volHideTimer = Timer(hold, () {
-      if (mounted && !_volHover) setState(() => _volChipVisible = false);
-    });
-  }
-
   KeyEventResult _onKey(FocusNode node, KeyEvent ev) {
     if (ev is! KeyDownEvent) return KeyEventResult.ignored;
     final primaryFocus = FocusManager.instance.primaryFocus;
@@ -265,7 +282,6 @@ class _SonivaShellState extends State<SonivaShell>
       return KeyEventResult.handled;
     } else if (ev.logicalKey == LogicalKeyboardKey.keyM) {
       widget.store.toggleMute();
-      _showVolChip();
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -278,7 +294,6 @@ class _SonivaShellState extends State<SonivaShell>
     _expandCtrl.dispose();
     _schemeCtrl.dispose();
     _snackCtrl.dispose();
-    _volHideTimer?.cancel();
     super.dispose();
   }
 
@@ -327,7 +342,7 @@ class _SonivaShellState extends State<SonivaShell>
               body: Stack(
                 fit: StackFit.expand,
                 children: [
-                  // 1) Main Content with Symmetric Non-Overlapping Blur+Slide+Scale Switcher
+                  // 1) Main Content with Eased Symmetric Non-Overlapping Blur+Slide+Scale Switcher
                   //    + keepAlive cache for top-level tabs -> ZERO cold-build hitch returning to Home!
                   Padding(
                     padding: const EdgeInsets.only(top: 44),
@@ -336,7 +351,7 @@ class _SonivaShellState extends State<SonivaShell>
                       forward: inBrowse
                           ? store.browseDirection >= 0
                           : store.tabDirection >= 0,
-                      duration: const Duration(milliseconds: 560),
+                      duration: const Duration(milliseconds: 420),
                       keepAliveKeys: const {
                         DesktopTab.home,
                         DesktopTab.search,
@@ -355,15 +370,20 @@ class _SonivaShellState extends State<SonivaShell>
                     expandAnim: _expandCtrl,
                     onExpand: () => _setPlayerExpanded(true),
                     onCollapse: () => _setPlayerExpanded(false),
-                    showDock: store.launchOverlay == null,
-                    dockBuilder: (ctx, expandP, dockScheme, playBarShell) =>
+                    showDock: true,
+                    dockBuilder: (ctx, expandP, dockScheme, dm, playBarShell) =>
                         _buildBottomDock(
-                            store, dockScheme, expandP, playBarShell),
+                            store, dockScheme, expandP, dm, playBarShell),
                   ),
 
-                  // 4) Setup Wizard / Update Complete Full-Screen Overlay (w/ Rotating MorphBlob!)
+                  // 4) Blurred-Backdrop Popup Setup Wizard / Update Complete Overlay!
                   if (store.launchOverlay != null)
-                    _buildLaunchOverlay(store, store.launchOverlay!, cs),
+                    SonivaSetupPopup(
+                      store: store,
+                      kind: store.launchOverlay!,
+                      cs: cs,
+                      skippable: store.setupSkippable,
+                    ),
 
                   // 5) Update Available Modal
                   if (store.showUpdateDialog &&
@@ -503,13 +523,9 @@ class _SonivaShellState extends State<SonivaShell>
     );
   }
 
-  Widget _buildBottomDock(
-      SonivaStore store, SonivaScheme cs, double p, Widget playBarShell) {
+  Widget _buildBottomDock(SonivaStore store, SonivaScheme cs, double p,
+      DockMetrics dm, Widget playBarShell) {
     final blur = store.state.prefs.blur;
-    final dm = computeDockMetrics(
-      MediaQuery.sizeOf(context),
-      store.state.prefs.desktopShowTabLabels,
-    );
     final dockShadow = [
       BoxShadow(
         color: Colors.black.withValues(alpha: 0.26),
@@ -576,13 +592,11 @@ class _SonivaShellState extends State<SonivaShell>
       children: [
         AnimatedOpacity(
           duration: const Duration(milliseconds: 160),
-          opacity: _volChipVisible || _volHover ? 1.0 : 0.0,
+          opacity: _volHover ? 1.0 : 0.0,
           child: AnimatedSlide(
             duration: const Duration(milliseconds: 200),
             curve: SonivaMotion.sharpEnter,
-            offset: (_volChipVisible || _volHover)
-                ? Offset.zero
-                : const Offset(0, 0.25),
+            offset: _volHover ? Offset.zero : const Offset(0, 0.25),
             child: IgnorePointer(
               child: Padding(
                 padding: const EdgeInsets.only(bottom: 8),
@@ -624,6 +638,7 @@ class _SonivaShellState extends State<SonivaShell>
           ),
         ),
         MouseRegion(
+          key: const Key('dock_volume_hover_region'),
           onEnter: (_) => setState(() => _volHover = true),
           onExit: (_) => setState(() => _volHover = false),
           child: Listener(
@@ -631,7 +646,6 @@ class _SonivaShellState extends State<SonivaShell>
               if (ev is PointerScrollEvent && ev.scrollDelta.dy.abs() > 0.01) {
                 final delta = ev.scrollDelta.dy < 0 ? 0.05 : -0.05;
                 store.setVolume((effVol + delta).clamp(0.0, 1.0));
-                _showVolChip();
               }
             },
             child: FrostedGlass(
@@ -651,20 +665,14 @@ class _SonivaShellState extends State<SonivaShell>
                     size: 36,
                     iconSize: 20,
                     fg: isZero ? cs.error : cs.onSurfaceVariant,
-                    onTap: () {
-                      store.toggleMute();
-                      _showVolChip();
-                    },
+                    onTap: store.toggleMute,
                   ),
                   Expanded(
                     child: SonivaSmoothVolumeSlider(
                       value: effVol,
                       cs: cs,
                       muted: isZero,
-                      onChanged: (v) {
-                        store.setVolume(v);
-                        _showVolChip();
-                      },
+                      onChanged: store.setVolume,
                     ),
                   ),
                 ],
@@ -767,141 +775,6 @@ class _SonivaShellState extends State<SonivaShell>
               ],
             ),
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildLaunchOverlay(
-      SonivaStore store, LaunchOverlay kind, SonivaScheme cs) {
-    final ver = store.state.version;
-    final prefs = store.state.prefs;
-
-    final heroBlob = MorphBlob(
-      colorA: cs.primaryContainer,
-      colorB: cs.tertiaryContainer,
-      size: 270,
-      child: SonivaLogo(
-        size: 112,
-        framed: false,
-        scallopColor: cs.primary,
-        playColor: cs.onPrimary,
-      ),
-    );
-
-    final cta = SpringPress(
-      scaleTo: 0.94,
-      onTap: () {
-        store.launchOverlay = null;
-        store.setPref('setup_done', true);
-      },
-      child: Container(
-        width: 264,
-        height: 64,
-        decoration: BoxDecoration(
-          color: cs.primary,
-          borderRadius: BorderRadius.circular(32),
-          boxShadow: [
-            BoxShadow(
-              color: cs.primary.withValues(alpha: 0.35),
-              blurRadius: 20,
-              offset: const Offset(0, 8),
-            ),
-          ],
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.play_arrow_rounded, size: 25, color: cs.onPrimary),
-            const SizedBox(width: 8),
-            Text(
-              kind == LaunchOverlay.updateComplete ? '音楽を聴く' : 'はじめる',
-              style: TextStyle(
-                fontFamily: kFontSans,
-                fontSize: 17.5,
-                fontWeight: FontWeight.w600,
-                color: cs.onPrimary,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    return ColoredBox(
-      color: cs.surface,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(48, 56, 48, 32),
-        child: Row(
-          children: [
-            Expanded(flex: 46, child: Center(child: heroBlob)),
-            const SizedBox(width: 24),
-            Expanded(
-              flex: 54,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: cs.primaryContainer,
-                      borderRadius: BorderRadius.circular(99),
-                    ),
-                    child: Text(
-                      kind == LaunchOverlay.updateComplete
-                          ? 'FORM ${prefs.lastAppVersion.isEmpty ? '旧版' : prefs.lastAppVersion}  →  FORM $ver'
-                          : 'FORM $ver • Material 3 Expressive',
-                      style: TextStyle(
-                        fontFamily: kFontMono,
-                        fontSize: 13,
-                        color: cs.onPrimaryContainer,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  Text(
-                    kind == LaunchOverlay.updateComplete
-                        ? '更新完了'
-                        : 'Soniva へようこそ',
-                    style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 35,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    kind == LaunchOverlay.updateComplete
-                        ? 'さあ、音楽を楽しみましょう'
-                        : 'YouTube Music・SoundCloud・ローカル音源を滑らかな Material 3 Expressive UI と高音質 DSEE / EQ で楽しめます。',
-                    style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 15.5,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                  if (kind == LaunchOverlay.initialSetup) ...[
-                    const SizedBox(height: 18),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 380),
-                      child: M3ConnectedGroup(
-                        labels: const ['ライト', 'ダーク', '自動'],
-                        selected: switch (prefs.themeMode) { 1 => 0, 2 => 1, _ => 2 },
-                        cs: cs,
-                        onSelect: (i) => store.setPref(
-                            'theme_mode', switch (i) { 0 => 1, 1 => 2, _ => 0 }),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 22),
-                  cta,
-                ],
-              ),
-            ),
-          ],
         ),
       ),
     );

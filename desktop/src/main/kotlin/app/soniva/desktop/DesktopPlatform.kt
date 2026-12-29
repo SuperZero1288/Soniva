@@ -232,6 +232,15 @@ object DesktopBootstrap {
         store.putInt("stream_mode", 1)
     }
 
+    /** Restores persisted master volume across restarts (defaults to 1.0 when unset). */
+    fun restoreSavedVolume(store: PrefStore) {
+        if (store.contains(DesktopEngineServer.KEY_MASTER_VOLUME)) {
+            Player.setMasterVolume(
+                store.getFloat(DesktopEngineServer.KEY_MASTER_VOLUME, 1.0f).coerceIn(0f, 1f)
+            )
+        }
+    }
+
     @Synchronized
     fun init(
         filesDir: File = DesktopPaths.filesDir(),
@@ -250,6 +259,7 @@ object DesktopBootstrap {
         SonivaRuntime.init(DesktopPlatformBridge(filesDir, cacheDir, headless), store)
         DesktopTicker.install(headless)
         Player.installHost(DesktopPlayerHost(DesktopMasterMixer.shared, onMonochromeChanged))
+        restoreSavedVolume(store)
 
         val initServices = Runnable {
             try {

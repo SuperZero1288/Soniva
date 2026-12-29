@@ -658,6 +658,7 @@ class PrefsData {
   final bool desktopShowTabLabels;
   final bool desktopWmManaged;
   final int desktopUiScaleIdx;
+  final double desktopUiScale;
 
   const PrefsData({
     this.appTheme = 0,
@@ -666,7 +667,7 @@ class PrefsData {
     this.dynPlayer = true,
     this.blur = true,
     this.seekWaveform = false,
-    this.seekWaveformPos = 0,
+    this.seekWaveformPos = 2,
     this.spectrumEnabled = false,
     this.spectrumMotionBlur = true,
     this.spectrumHeight = 65,
@@ -704,7 +705,18 @@ class PrefsData {
     this.desktopShowTabLabels = true,
     this.desktopWmManaged = false,
     this.desktopUiScaleIdx = 1,
+    this.desktopUiScale = 1.15,
   });
+
+  static double _resolveUiScale(Map<String, dynamic> j) {
+    final raw = (j['desktop_ui_scale'] as num?)?.toDouble();
+    if (raw != null && raw.isFinite) return raw.clamp(0.85, 1.40);
+    return switch ((j['desktop_ui_scale_idx'] as num?)?.toInt() ?? 1) {
+      0 => 1.04,
+      2 => 1.26,
+      _ => 1.15,
+    };
+  }
 
   factory PrefsData.fromJson(Map<String, dynamic> j) => PrefsData(
         appTheme: (j['app_theme'] as num?)?.toInt() ?? 0,
@@ -713,7 +725,7 @@ class PrefsData {
         dynPlayer: j['dyn_player'] != false,
         blur: j['blur'] != false,
         seekWaveform: j['seek_waveform'] == true,
-        seekWaveformPos: (j['seek_waveform_pos'] as num?)?.toInt() ?? 0,
+        seekWaveformPos: (j['seek_waveform_pos'] as num?)?.toInt() ?? 2,
         spectrumEnabled: j['spectrum_enabled'] == true,
         spectrumMotionBlur: j['spectrum_motion_blur'] != false,
         spectrumHeight: (j['spectrum_height'] as num?)?.toInt() ?? 65,
@@ -751,6 +763,7 @@ class PrefsData {
         desktopShowTabLabels: j['desktop_show_tab_labels'] != false,
         desktopWmManaged: j['desktop_wm_managed'] == true,
         desktopUiScaleIdx: (j['desktop_ui_scale_idx'] as num?)?.toInt() ?? 1,
+        desktopUiScale: _resolveUiScale(j),
       );
 }
 

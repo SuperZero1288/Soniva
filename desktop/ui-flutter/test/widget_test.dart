@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:soniva_ui/engine.dart';
@@ -7,6 +8,7 @@ import 'package:soniva_ui/motion_kit.dart';
 import 'package:soniva_ui/player.dart';
 import 'package:soniva_ui/screens.dart';
 import 'package:soniva_ui/settings.dart';
+import 'package:soniva_ui/setup_popup.dart';
 
 void main() {
   test('PrefsData defaults desktopWmManaged to false (WM-exempt on Windows)', () {
@@ -425,6 +427,167 @@ void main() {
     // Must animate smoothly through intermediate height (NOT teleport 0 -> fullH on frame 1!)
     expect(midH, greaterThan(10.0));
     expect(midH, lessThan(fullH * 0.85));
+    store.dispose();
+  });
+
+  test('computeSonivaTransitionPose has strong non-linear ease and exact forward/back symmetry', () {
+    // Non-linear ease check: enter starts much faster than its final settle slope!
+    final enterStart = computeSonivaTransitionPose(0.55, true);
+    final enterEnd = computeSonivaTransitionPose(0.95, true);
+    final earlyGain = enterStart.opacity;
+    final lateGain = 1.0 - enterEnd.opacity;
+    expect(earlyGain, greaterThan(lateGain * 2.5));
+
+    // Exact mathematical reflection symmetry across forward & back at mirrored times
+    for (final delta in const [0.05, 0.15, 0.25, 0.35, 0.45]) {
+      final fExit = computeSonivaTransitionPose(0.5 - delta, true);
+      final bEnter = computeSonivaTransitionPose(0.5 + delta, false);
+      expect(fExit.showingOutgoing, isTrue);
+      expect(bEnter.showingOutgoing, isFalse);
+      expect(fExit.opacity, closeTo(bEnter.opacity, 0.005));
+      expect(fExit.blurSigma, closeTo(bEnter.blurSigma, 0.05));
+      expect(fExit.scale, closeTo(bEnter.scale, 0.005));
+      expect(fExit.tx, closeTo(bEnter.tx, 0.2));
+    }
+  });
+
+  test('homeCategoryBg UI order maps Accent(0->1), Gray(1->2), None(2->0)', () {
+    expect(homeCategoryBgToUiIndex(1), 0); // アクセント
+    expect(homeCategoryBgToUiIndex(2), 1); // グレー
+    expect(homeCategoryBgToUiIndex(0), 2); // なし
+    expect(uiIndexToHomeCategoryBg(0), 1);
+    expect(uiIndexToHomeCategoryBg(1), 2);
+    expect(uiIndexToHomeCategoryBg(2), 0);
+  });
+
+  test('splitFormVersionBadge splits FORM version & channel badge cleanly', () {
+    final full = splitFormVersionBadge('00.01.000-beta.1');
+    expect(full.base, 'FORM 00.01.000');
+    expect(full.chip, 'BETA 1');
+
+    final right = splitFormVersionBadge('00.01.000-beta.1', omitPrefix: true);
+    expect(right.base, '00.01.000');
+    expect(right.chip, 'BETA 1');
+  });
+
+  test('PrefsData resolves continuous desktopUiScale and falls back from legacy index', () {
+    expect(PrefsData.fromJson({'desktop_ui_scale': 1.32}).desktopUiScale, closeTo(1.32, 0.001));
+    expect(PrefsData.fromJson({'desktop_ui_scale': 2.5}).desktopUiScale, closeTo(1.40, 0.001));
+    expect(PrefsData.fromJson({'desktop_ui_scale_idx': 0}).desktopUiScale, closeTo(1.04, 0.001));
+    expect(PrefsData.fromJson({'desktop_ui_scale_idx': 2}).desktopUiScale, closeTo(1.26, 0.001));
+  });
+
+  test('PlayerStageLayout.lerp smoothly interpolates Landscape and Portrait', () {
+    const sz = Size(900, 900);
+    final land = computePlayerStageLayout(size: sz, drawerP: 0, showWaveform: false, forcePortrait: false);
+    final port = computePlayerStageLayout(size: sz, drawerP: 0, showWaveform: false, forcePortrait: true);
+    final mid = PlayerStageLayout.lerp(land, port, 0.5);
+    expect(mid.artRect.center.dx, closeTo((land.artRect.center.dx + port.artRect.center.dx) * 0.5, 0.5));
+    expect(mid.artRect.center.dy, closeTo((land.artRect.center.dy + port.artRect.center.dy) * 0.5, 0.5));
+  });
+
+  testWidgets('Accent swatches collapse when dynPlayer is true and expand when false',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = const EngineState(prefs: PrefsData(dynPlayer: true));
+    store.selectTab(DesktopTab.settings);
+    store.openSettingsPage(SettingsPage.appearance);
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+
+    final accentCollapsible = find.byKey(const Key('accent_color_collapsible'));
+    expect(accentCollapsible, findsOneWidget);
+    expect(tester.getSize(accentCollapsible).height, 0.0);
+
+    // Disable dynPlayer -> accent color swatches smoothly expand!
+    store.state = const EngineState(prefs: PrefsData(dynPlayer: false));
+    store.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(tester.getSize(accentCollapsible).height, greaterThan(60.0));
+    store.dispose();
+  });
+
+  testWidgets('Volume numeric chip appears ONLY while cursor hovers dock volume bar',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = const EngineState(volume: 0.65);
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pumpAndSettle();
+
+    AnimatedOpacity volOpacity() => tester.widget<AnimatedOpacity>(
+          find.ancestor(
+            of: find.byType(OdometerText),
+            matching: find.byType(AnimatedOpacity),
+          ).first,
+        );
+
+    // Resting (not hovered) -> hidden!
+    expect(volOpacity().opacity, 0.0);
+
+    // Even changing volume programmatically without hovering stays hidden!
+    await store.setVolume(0.45);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(volOpacity().opacity, 0.0);
+
+    // Hovering over volume bar reveals numeric chip!
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+    await gesture.moveTo(tester.getCenter(find.byKey(const Key('dock_volume_hover_region'))));
+    await tester.pumpAndSettle();
+    expect(volOpacity().opacity, 1.0);
+
+    // Moving cursor away hides it again!
+    await gesture.moveTo(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    expect(volOpacity().opacity, 0.0);
+    store.dispose();
+  });
+
+  testWidgets('Blurred popup Setup Wizard & Update Complete render installer-matched screens',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..setupPrevVersion = '00.01.000-beta.1'
+      ..launchOverlay = LaunchOverlay.initialSetup;
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+
+    expect(find.byKey(const Key('setup_popup_card')), findsOneWidget);
+    expect(find.text('Soniva へようこそ'), findsOneWidget);
+    expect(find.text('開始'), findsOneWidget);
+
+    // Advance into Step 1 (テーマカラー)
+    await tester.tap(find.text('開始'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(find.text('テーマカラー'), findsOneWidget);
+
+    // Verify Update Complete hero matches installer ("更新完了" + "さあ、音楽を楽しみましょう" + "音楽を聴く")
+    store.launchOverlay = LaunchOverlay.updateComplete;
+    store.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(find.text('更新完了'), findsOneWidget);
+    expect(find.text('さあ、音楽を楽しみましょう'), findsOneWidget);
+    expect(find.text('音楽を聴く'), findsOneWidget);
     store.dispose();
   });
 }

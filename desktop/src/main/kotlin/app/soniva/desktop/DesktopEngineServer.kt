@@ -75,9 +75,23 @@ class DesktopEngineServer(
 ) {
     companion object {
         const val ENGINE_VERSION = "00.01.000-beta.1"
+        const val KEY_MASTER_VOLUME = "desktop_master_volume"
+        const val KEY_UI_SCALE = "desktop_ui_scale"
         private const val KEY_TAB_LABELS = "desktop_show_tab_labels"
         private const val KEY_WM_MANAGED = "desktop_wm_managed"
         private const val KEY_UI_SCALE_IDX = "desktop_ui_scale_idx"
+
+        fun resolveDesktopUiScale(): Float {
+            val s = Prefs.prefStore
+            if (s.contains(KEY_UI_SCALE)) {
+                return s.getFloat(KEY_UI_SCALE, 1.15f).coerceIn(0.85f, 1.40f)
+            }
+            return when (s.getInt(KEY_UI_SCALE_IDX, 1)) {
+                0 -> 1.04f
+                2 -> 1.26f
+                else -> 1.15f
+            }
+        }
 
         fun generateToken(): String {
             val bytes = ByteArray(16)
@@ -478,7 +492,12 @@ class DesktopEngineServer(
             "next" -> Player.next()
             "prev" -> Player.previous()
             "seek" -> Player.seekTo(req.optLong("ms", 0L))
-            "volume" -> Player.setMasterVolume(req.optDouble("value", 1.0).toFloat().coerceIn(0f, 1f))
+            "volume" -> {
+                val vol = req.optDouble("value", 1.0).toFloat().coerceIn(0f, 1f)
+                Player.setMasterVolume(vol)
+                Prefs.prefStore.putFloat(KEY_MASTER_VOLUME, vol)
+                DesktopBootstrap.flushPrefs()
+            }
             "shuffle" -> Player.toggleShuffle()
             "repeat" -> Player.cycleRepeat()
             "queue_jump" -> Player.playAt(req.optInt("index", 0))
@@ -584,6 +603,7 @@ class DesktopEngineServer(
                         KEY_TAB_LABELS -> Prefs.prefStore.putBoolean(KEY_TAB_LABELS, p.optBoolean(k))
                         KEY_WM_MANAGED -> Prefs.prefStore.putBoolean(KEY_WM_MANAGED, p.optBoolean(k))
                         KEY_UI_SCALE_IDX -> Prefs.prefStore.putInt(KEY_UI_SCALE_IDX, p.optInt(k).coerceIn(0, 2))
+                        KEY_UI_SCALE -> Prefs.prefStore.putFloat(KEY_UI_SCALE, p.optDouble(k, 1.15).toFloat().coerceIn(0.85f, 1.40f))
                     }
                 }
                 if (audioChanged) {
@@ -979,6 +999,7 @@ class DesktopEngineServer(
                 put(KEY_TAB_LABELS, Prefs.prefStore.getBoolean(KEY_TAB_LABELS, true))
                 put(KEY_WM_MANAGED, Prefs.prefStore.getBoolean(KEY_WM_MANAGED, false))
                 put(KEY_UI_SCALE_IDX, Prefs.prefStore.getInt(KEY_UI_SCALE_IDX, 1))
+                put(KEY_UI_SCALE, resolveDesktopUiScale().toDouble())
             })
 
             put("eqBuiltins", JSONArray().apply {

@@ -563,52 +563,39 @@ class HomeScreen extends StatelessWidget {
                 const SizedBox(height: 22),
               ],
 
-              // Shelves (edge-to-edge backgrounds + Mix/Trending side-by-side paired bento with matched heights!)
+              // Shelves (edge-to-edge backgrounds + Mix/Trending side-by-side paired bento w/ smooth resize morph!)
               for (final row in rows) ...[
-                if (wide && row.isPaired)
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        flex: 62,
-                        child: _HomeShelfSection(
-                          store: store,
-                          shelfIdx: row.primaryIdx,
-                          shelf: row.primaryShelf,
-                          cs: cs,
-                          fixedBoxHeight: 404.0,
-                        ),
-                      ),
-                      const SizedBox(width: 18),
-                      Expanded(
-                        flex: 38,
-                        child: _HomeShelfSection(
-                          store: store,
-                          shelfIdx: row.secondaryIdx!,
-                          shelf: row.secondaryShelf!,
-                          cs: cs,
-                          fixedBoxHeight: 404.0,
-                        ),
-                      ),
-                    ],
+                if (row.isPaired)
+                  AnimatedSplitPair(
+                    maxWidth: box.maxWidth,
+                    sideBySide: wide,
+                    leftFraction: 0.62,
+                    gap: 18.0,
+                    sideHeight: 404.0,
+                    stackedTopHeight: 404.0,
+                    stackedBottomHeight: 332.0,
+                    first: _HomeShelfSection(
+                      store: store,
+                      shelfIdx: row.primaryIdx,
+                      shelf: row.primaryShelf,
+                      cs: cs,
+                      fixedBoxHeight: 404.0,
+                    ),
+                    second: _HomeShelfSection(
+                      store: store,
+                      shelfIdx: row.secondaryIdx!,
+                      shelf: row.secondaryShelf!,
+                      cs: cs,
+                      fixedBoxHeight: wide ? 404.0 : 332.0,
+                    ),
                   )
-                else ...[
+                else
                   _HomeShelfSection(
                     store: store,
                     shelfIdx: row.primaryIdx,
                     shelf: row.primaryShelf,
                     cs: cs,
                   ),
-                  if (row.isPaired) ...[
-                    const SizedBox(height: 22),
-                    _HomeShelfSection(
-                      store: store,
-                      shelfIdx: row.secondaryIdx!,
-                      shelf: row.secondaryShelf!,
-                      cs: cs,
-                    ),
-                  ],
-                ],
                 const SizedBox(height: 22),
               ],
             ],
@@ -1644,47 +1631,46 @@ class _SearchScreenState extends State<SearchScreen> {
             const SizedBox(height: 12),
             LayoutBuilder(builder: (_, box) {
               final cols = box.maxWidth >= 880 ? 3 : box.maxWidth >= 560 ? 2 : 1;
-              return Wrap(
+              return AnimatedResponsiveGrid(
+                maxWidth: box.maxWidth,
+                columns: cols,
+                itemHeight: 60,
                 spacing: 10,
                 runSpacing: 10,
                 children: [
                   for (final (label, query, hex) in kSearchMoods)
-                    SizedBox(
-                      width: (box.maxWidth - (cols - 1) * 10) / cols,
-                      height: 60,
-                      child: SpringPress(
-                        scaleTo: 0.96,
-                        onTap: () => store.submitSearch(query),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          decoration: BoxDecoration(
-                            color: cs.surfaceContainer,
-                            borderRadius: BorderRadius.circular(18),
-                          ),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 6,
-                                height: 34,
-                                decoration: BoxDecoration(
-                                  color: Color(hex),
-                                  borderRadius: BorderRadius.circular(4),
+                    SpringPress(
+                      scaleTo: 0.96,
+                      onTap: () => store.submitSearch(query),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainer,
+                          borderRadius: BorderRadius.circular(18),
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 6,
+                              height: 34,
+                              decoration: BoxDecoration(
+                                color: Color(hex),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Text(
+                                label,
+                                style: TextStyle(
+                                  fontFamily: kFontSans,
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.onSurface,
                                 ),
                               ),
-                              const SizedBox(width: 14),
-                              Expanded(
-                                child: Text(
-                                  label,
-                                  style: TextStyle(
-                                    fontFamily: kFontSans,
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w600,
-                                    color: cs.onSurface,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -1896,7 +1882,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           SonivaTransitionSwitcher(
             pageKey: active,
             forward: store.libraryDirection >= 0,
-            duration: const Duration(milliseconds: 520),
+            duration: const Duration(milliseconds: 380),
             slidePx: 46.0,
             maxBlur: 8.5,
             child: _buildTabBody(active, store, cs),

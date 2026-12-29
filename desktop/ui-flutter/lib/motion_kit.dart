@@ -92,8 +92,8 @@ class SonivaTransitionPose {
   });
 }
 
-const Curve _kTransExitCurve = Cubic(0.42, 0.0, 0.88, 0.52);
-const Curve _kTransEnterCurve = Cubic(0.12, 0.48, 0.58, 1.0);
+const Curve _kTransExitCurve = Cubic(0.62, 0.0, 0.94, 0.20);
+const Curve _kTransEnterCurve = Cubic(0.06, 0.80, 0.38, 1.0);
 
 SonivaTransitionPose computeSonivaTransitionPose(
   double t,
@@ -147,7 +147,7 @@ class SonivaTransitionSwitcher extends StatefulWidget {
     required this.pageKey,
     required this.forward,
     required this.child,
-    this.duration = const Duration(milliseconds: 560),
+    this.duration = const Duration(milliseconds: 420),
     this.slidePx = 52.0,
     this.maxBlur = 8.5,
     this.minScale = 0.94,
@@ -2096,7 +2096,8 @@ class _WavySeekPainter extends CustomPainter {
   void _paintWaveform(Canvas canvas, Size size, double left, double right,
       double p, double vis) {
     final w = math.max(16.0, right - left);
-    final cyFrac = switch (waveformPos) { 1 => 0.80, 2 => 0.20, _ => 0.59 };
+    // Exact :core Policies.kt WaveformPos: 0 = UPPER (上側のみ), 1 = LOWER (下側のみ), 2 = BOTH (両方)
+    final cyFrac = switch (waveformPos) { 0 => 0.80, 1 => 0.20, _ => 0.59 };
     final cy = 2.0 + (size.height - 4.0) * cyFrac;
     const gap = 2.1;
     const step = 5.0;
@@ -2125,17 +2126,17 @@ class _WavySeekPainter extends CustomPainter {
       final a = peaks![pi].clamp(0.06, 1.0);
       final col = f <= p ? cs.primary : f <= buffered ? bufCol : unplayed;
 
-      if (waveformPos != 2) {
+      if (waveformPos != 1) {
         final bh = math.max(2.0, a * upAvail);
         paint.color = col;
         canvas.drawRRect(
             RRect.fromRectAndRadius(Rect.fromLTWH(x, cy - gap - bh, bw, bh), r),
             paint);
       }
-      if (waveformPos != 1) {
-        final sc = waveformPos == 0 ? 0.56 : 1.0;
+      if (waveformPos != 0) {
+        final sc = waveformPos == 2 ? 0.56 : 1.0;
         final bh = math.max(2.0, a * dnAvail * sc);
-        paint.color = waveformPos == 0 ? col.withValues(alpha: col.a * 0.55) : col;
+        paint.color = waveformPos == 2 ? col.withValues(alpha: col.a * 0.55) : col;
         canvas.drawRRect(
             RRect.fromRectAndRadius(Rect.fromLTWH(x, cy + gap, bw, bh), r),
             paint);
@@ -2155,6 +2156,7 @@ class SonivaSmoothVolumeSlider extends StatefulWidget {
   final SonivaScheme cs;
   final bool muted;
   final ValueChanged<double> onChanged;
+  final ValueChanged<double>? onChangeEnd;
 
   const SonivaSmoothVolumeSlider({
     super.key,
@@ -2162,6 +2164,7 @@ class SonivaSmoothVolumeSlider extends StatefulWidget {
     required this.cs,
     this.muted = false,
     required this.onChanged,
+    this.onChangeEnd,
   });
 
   @override
@@ -2236,6 +2239,7 @@ class _SonivaSmoothVolumeSliderState extends State<SonivaSmoothVolumeSlider>
               _valCtrl.velocity.clamp(-8.0, 8.0),
             ));
             widget.onChanged(f);
+            widget.onChangeEnd?.call(f);
           },
           onHorizontalDragStart: (d) {
             final f = _fracFor(d.localPosition, box.maxWidth);
@@ -2255,10 +2259,12 @@ class _SonivaSmoothVolumeSliderState extends State<SonivaSmoothVolumeSlider>
           onHorizontalDragEnd: (_) {
             _dragging = false;
             _dragCtrl.reverse();
+            widget.onChangeEnd?.call(_target);
           },
           onHorizontalDragCancel: () {
             _dragging = false;
             _dragCtrl.reverse();
+            widget.onChangeEnd?.call(_target);
           },
           child: SizedBox(
             height: 36,
@@ -2636,10 +2642,12 @@ class _M3LoadingPainter extends CustomPainter {
       old.t != t || old.contained != contained || old.cs != cs;
 }
 
-/// Mobile Soniva's rotating 9-lobe M3 Expressive `MorphBlob` (`Widgets2.kt`).
+/// Mobile Soniva & Windows Installer's rotating scalloped M3 Expressive `MorphBlob`.
 class MorphBlob extends StatefulWidget {
   final Color colorA;
   final Color colorB;
+  final Color? rimColor;
+  final int lobes;
   final double size;
   final Widget? child;
 
@@ -2647,6 +2655,8 @@ class MorphBlob extends StatefulWidget {
     super.key,
     required this.colorA,
     required this.colorB,
+    this.rimColor,
+    this.lobes = 10,
     this.size = 220,
     this.child,
   });
@@ -2686,7 +2696,13 @@ class _MorphBlobState extends State<MorphBlob>
       width: widget.size,
       height: widget.size,
       child: CustomPaint(
-        painter: _MorphBlobPainter(_t, widget.colorA, widget.colorB),
+        painter: _MorphBlobPainter(
+          _t,
+          widget.colorA,
+          widget.colorB,
+          widget.rimColor,
+          widget.lobes,
+        ),
         child: Center(child: widget.child),
       ),
     );
@@ -2697,7 +2713,9 @@ class _MorphBlobPainter extends CustomPainter {
   final double t;
   final Color a;
   final Color b;
-  const _MorphBlobPainter(this.t, this.a, this.b);
+  final Color? rim;
+  final int lobes;
+  const _MorphBlobPainter(this.t, this.a, this.b, this.rim, this.lobes);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -2705,13 +2723,15 @@ class _MorphBlobPainter extends CustomPainter {
     final cy = size.height * 0.5;
     final base = math.min(size.width, size.height) * 0.43;
     final rot = t * 0.24;
-    final w2 = 0.085 * (0.85 + 0.15 * math.sin(t * 0.9));
+    final w2 = 0.082 * (0.85 + 0.15 * math.sin(t * 0.9));
     final path = Path();
     const steps = 96;
     for (int i = 0; i <= steps; i++) {
       final ang = i * 2 * math.pi / steps;
       final r = base *
-          (1 + w2 * math.cos(9 * ang + t * 0.5) + 0.025 * math.sin(3 * ang - t * 1.1));
+          (1 +
+              w2 * math.cos(lobes * ang + t * 0.5) +
+              0.025 * math.sin(3 * ang - t * 1.1));
       final x = cx + r * math.cos(ang + rot);
       final y = cy + r * math.sin(ang + rot);
       if (i == 0) {
@@ -2728,11 +2748,178 @@ class _MorphBlobPainter extends CustomPainter {
         colors: [a, b],
       ).createShader(Offset.zero & size);
     canvas.drawPath(path, paint);
+    if (rim != null) {
+      canvas.drawPath(
+        path,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2
+          ..color = rim!,
+      );
+    }
   }
 
   @override
   bool shouldRepaint(covariant _MorphBlobPainter old) =>
-      old.t != t || old.a != a || old.b != b;
+      old.t != t ||
+      old.a != a ||
+      old.b != b ||
+      old.rim != rim ||
+      old.lobes != lobes;
+}
+
+/// Smoothly animates responsive multi-column card grids on window resize:
+/// cards glide smoothly into their new `(col, row, width)` slots instead of snapping!
+class AnimatedResponsiveGrid extends StatelessWidget {
+  final double maxWidth;
+  final int columns;
+  final double itemHeight;
+  final double spacing;
+  final double runSpacing;
+  final List<Widget> children;
+
+  const AnimatedResponsiveGrid({
+    super.key,
+    required this.maxWidth,
+    required this.columns,
+    required this.itemHeight,
+    this.spacing = 10.0,
+    this.runSpacing = 10.0,
+    required this.children,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cols = math.max(1, columns);
+    final rows = children.isEmpty ? 0 : (children.length + cols - 1) ~/ cols;
+    final tileW =
+        math.max(40.0, (maxWidth - (cols - 1) * spacing) / cols);
+    final totalH = rows == 0
+        ? 0.0
+        : rows * itemHeight + (rows - 1) * runSpacing;
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 340),
+      curve: SonivaMotion.sharpEnter,
+      width: maxWidth,
+      height: totalH,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          for (int i = 0; i < children.length; i++)
+            AnimatedPositioned(
+              key: ValueKey('grid_slot_$i'),
+              duration: const Duration(milliseconds: 360),
+              curve: SonivaMotion.sharpEnter,
+              left: (i % cols) * (tileW + spacing),
+              top: (i ~/ cols) * (itemHeight + runSpacing),
+              width: tileW,
+              height: itemHeight,
+              child: children[i],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Continuous spring-animated layout pair transitioning smoothly between
+/// side-by-side (`sideBySide == true`) and stacked (`sideBySide == false`) on window resize!
+class AnimatedSplitPair extends StatefulWidget {
+  final double maxWidth;
+  final bool sideBySide;
+  final double leftFraction;
+  final double gap;
+  final double sideHeight;
+  final double stackedTopHeight;
+  final double stackedBottomHeight;
+  final Widget first;
+  final Widget second;
+
+  const AnimatedSplitPair({
+    super.key,
+    required this.maxWidth,
+    required this.sideBySide,
+    this.leftFraction = 0.62,
+    this.gap = 18.0,
+    required this.sideHeight,
+    required this.stackedTopHeight,
+    required this.stackedBottomHeight,
+    required this.first,
+    required this.second,
+  });
+
+  @override
+  State<AnimatedSplitPair> createState() => _AnimatedSplitPairState();
+}
+
+class _AnimatedSplitPairState extends State<AnimatedSplitPair>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.sideBySide ? 1.0 : 0.0,
+  );
+
+  @override
+  void didUpdateWidget(covariant AnimatedSplitPair oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.sideBySide != oldWidget.sideBySide) {
+      _ctrl.animateWith(SpringSimulation(
+        SonivaMotion.liquid,
+        _ctrl.value,
+        widget.sideBySide ? 1.0 : 0.0,
+        _ctrl.velocity,
+      ));
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (_, _) {
+        final t = _ctrl.value.clamp(0.0, 1.0);
+        final w = math.max(120.0, widget.maxWidth);
+        final gap = widget.gap;
+        final sideLeftW = (w - gap) * widget.leftFraction;
+        final sideRightW = math.max(40.0, w - gap - sideLeftW);
+
+        final r1Side = Rect.fromLTWH(0, 0, sideLeftW, widget.sideHeight);
+        final r2Side =
+            Rect.fromLTWH(sideLeftW + gap, 0, sideRightW, widget.sideHeight);
+
+        final r1Stack = Rect.fromLTWH(0, 0, w, widget.stackedTopHeight);
+        final r2Stack = Rect.fromLTWH(
+          0,
+          widget.stackedTopHeight + gap,
+          w,
+          widget.stackedBottomHeight,
+        );
+
+        final r1 = Rect.lerp(r1Stack, r1Side, t)!;
+        final r2 = Rect.lerp(r2Stack, r2Side, t)!;
+        final totalH = math.max(r1.bottom, r2.bottom);
+
+        return SizedBox(
+          width: w,
+          height: totalH,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fromRect(rect: r1, child: widget.first),
+              Positioned.fromRect(rect: r2, child: widget.second),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }
 
 /// Exact mobile Soniva scalloped brand icon (`SonivaLogoPaths` 108x108 cubic Bezier geometry).

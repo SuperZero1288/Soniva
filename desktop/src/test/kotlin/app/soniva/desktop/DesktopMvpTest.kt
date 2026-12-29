@@ -968,4 +968,36 @@ class DesktopMvpTest {
         }
         file.writeBytes(bb.array())
     }
+
+    @Test
+    fun masterVolumeAndContinuousUiScalePersistAcrossRestarts() {
+        val dir = Files.createTempDirectory("soniva-vol-scale-test").toFile()
+        try {
+            val prefFile = File(dir, "prefs.json")
+            val store1 = FilePrefStore(prefFile)
+            SonivaRuntime.init(DesktopPlatformBridge(dir, File(dir, "cache"), headless = true), store1)
+
+            // Persist custom volume (0.42) & continuous UI scale (1.28)
+            store1.putFloat(DesktopEngineServer.KEY_MASTER_VOLUME, 0.42f)
+            store1.putFloat(DesktopEngineServer.KEY_UI_SCALE, 1.28f)
+            store1.flushSync()
+
+            // Simulate fresh app restart reading persisted prefs.json
+            val store2 = FilePrefStore(prefFile)
+            SonivaRuntime.init(DesktopPlatformBridge(dir, File(dir, "cache"), headless = true), store2)
+            Player.setMasterVolume(1.0f)
+            DesktopBootstrap.restoreSavedVolume(store2)
+
+            assertEquals(0.42f, Player.masterVolume, 0.005f)
+            assertEquals(1.28f, DesktopEngineServer.resolveDesktopUiScale(), 0.005f)
+
+            // Verify legacy desktop_ui_scale_idx fallback when desktop_ui_scale is absent
+            store2.remove(DesktopEngineServer.KEY_UI_SCALE)
+            store2.putInt("desktop_ui_scale_idx", 2)
+            assertEquals(1.26f, DesktopEngineServer.resolveDesktopUiScale(), 0.005f)
+        } finally {
+            Player.setMasterVolume(1.0f)
+            dir.deleteRecursively()
+        }
+    }
 }

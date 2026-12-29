@@ -70,17 +70,51 @@ class DockMetrics {
     required this.setW,
     required this.playbarRect,
   });
+  static DockMetrics lerp(DockMetrics a, DockMetrics b, double t) {
+    final tc = t.clamp(0.0, 1.0);
+    if (tc <= 0.0005) return a;
+    if (tc >= 0.9995) return b;
+    return DockMetrics(
+      compact: tc >= 0.5 ? b.compact : a.compact,
+      ultra: tc >= 0.5 ? b.ultra : a.ultra,
+      showLabels: tc >= 0.5 ? b.showLabels : a.showLabels,
+      gap: lerpDouble(a.gap, b.gap, tc)!,
+      tabSlotW: lerpDouble(a.tabSlotW, b.tabSlotW, tc)!,
+      tabW: lerpDouble(a.tabW, b.tabW, tc)!,
+      barW: lerpDouble(a.barW, b.barW, tc)!,
+      volW: lerpDouble(a.volW, b.volW, tc)!,
+      setW: lerpDouble(a.setW, b.setW, tc)!,
+      playbarRect: Rect.lerp(a.playbarRect, b.playbarRect, tc)!,
+    );
+  }
 }
 
 DockMetrics computeDockMetrics(Size win, bool showLabelsPref) {
   final compact = win.width < 920;
   final ultra = win.width < 660;
   final showLabels = showLabelsPref && !compact;
-  final gap = ultra ? 6.0 : 8.0;
-  final tabSlotW = showLabels ? 114.0 : 66.0;
+  return _buildDockMetrics(
+    win: win,
+    showLabelsP: showLabels ? 1.0 : 0.0,
+    compactP: compact ? 1.0 : 0.0,
+    ultraP: ultra ? 1.0 : 0.0,
+  );
+}
+
+DockMetrics _buildDockMetrics({
+  required Size win,
+  required double showLabelsP,
+  required double compactP,
+  required double ultraP,
+}) {
+  final sp = showLabelsP.clamp(0.0, 1.0);
+  final cp = compactP.clamp(0.0, 1.0);
+  final up = ultraP.clamp(0.0, 1.0);
+  final gap = lerpDouble(8.0, 6.0, up)!;
+  final tabSlotW = lerpDouble(66.0, 114.0, sp)!;
   final tabW = tabSlotW * 3.0 + 16.0;
-  final barW = ultra ? 214.0 : compact ? 276.0 : 368.0;
-  final volW = ultra ? 128.0 : 164.0;
+  final barW = lerpDouble(lerpDouble(368.0, 276.0, cp)!, 214.0, up)!;
+  final volW = lerpDouble(164.0, 128.0, up)!;
   const setW = kDockHeight;
   final totalW = tabW + gap + barW + gap + volW + gap + setW;
   final startX = math.max(14.0, (win.width - totalW) * 0.5);
@@ -91,9 +125,9 @@ DockMetrics computeDockMetrics(Size win, bool showLabelsPref) {
     kDockHeight,
   );
   return DockMetrics(
-    compact: compact,
-    ultra: ultra,
-    showLabels: showLabels,
+    compact: cp >= 0.5,
+    ultra: up >= 0.5,
+    showLabels: sp >= 0.5,
     gap: gap,
     tabSlotW: tabSlotW,
     tabW: tabW,
@@ -165,15 +199,52 @@ class PlayerStageLayout {
     required this.errorRect,
     required this.subTabPanelRect,
   });
+
+  static PlayerStageLayout lerp(
+      PlayerStageLayout a, PlayerStageLayout b, double t) {
+    final tc = t.clamp(0.0, 1.0);
+    if (tc <= 0.0005) return a;
+    if (tc >= 0.9995) return b;
+    return PlayerStageLayout(
+      portrait: tc >= 0.5 ? b.portrait : a.portrait,
+      padH: lerpDouble(a.padH, b.padH, tc)!,
+      padTop: lerpDouble(a.padTop, b.padTop, tc)!,
+      padBot: lerpDouble(a.padBot, b.padBot, tc)!,
+      stageTop: lerpDouble(a.stageTop, b.stageTop, tc)!,
+      stageW: lerpDouble(a.stageW, b.stageW, tc)!,
+      stageH: lerpDouble(a.stageH, b.stageH, tc)!,
+      swipeZoneW: lerpDouble(a.swipeZoneW, b.swipeZoneW, tc)!,
+      chipsVis: lerpDouble(a.chipsVis, b.chipsVis, tc)!,
+      fullCtrlExtrasAlpha:
+          lerpDouble(a.fullCtrlExtrasAlpha, b.fullCtrlExtrasAlpha, tc)!,
+      actBtnSz: lerpDouble(a.actBtnSz, b.actBtnSz, tc)!,
+      skipBtnSz: lerpDouble(a.skipBtnSz, b.skipBtnSz, tc)!,
+      playBtnSz: lerpDouble(a.playBtnSz, b.playBtnSz, tc)!,
+      skipGap: lerpDouble(a.skipGap, b.skipGap, tc)!,
+      shufBtnSz: lerpDouble(a.shufBtnSz, b.shufBtnSz, tc)!,
+      artRect: Rect.lerp(a.artRect, b.artRect, tc)!,
+      titleRect: Rect.lerp(a.titleRect, b.titleRect, tc)!,
+      actionsRect: Rect.lerp(a.actionsRect, b.actionsRect, tc)!,
+      chipsRect: Rect.lerp(a.chipsRect, b.chipsRect, tc)!,
+      seekRect: Rect.lerp(a.seekRect, b.seekRect, tc)!,
+      timeRect: Rect.lerp(a.timeRect, b.timeRect, tc)!,
+      transportRect: Rect.lerp(a.transportRect, b.transportRect, tc)!,
+      shuffleRect: Rect.lerp(a.shuffleRect, b.shuffleRect, tc)!,
+      repeatRect: Rect.lerp(a.repeatRect, b.repeatRect, tc)!,
+      errorRect: Rect.lerp(a.errorRect, b.errorRect, tc)!,
+      subTabPanelRect: Rect.lerp(a.subTabPanelRect, b.subTabPanelRect, tc)!,
+    );
+  }
 }
 
 PlayerStageLayout computePlayerStageLayout({
   required Size size,
   required double drawerP,
   required bool showWaveform,
+  bool? forcePortrait,
 }) {
   final d = drawerP.clamp(0.0, 1.0);
-  final portrait = size.height > size.width;
+  final portrait = forcePortrait ?? (size.height > size.width);
   const padH = 32.0;
   const padTop = 46.0;
   const padBot = 92.0;
@@ -610,6 +681,7 @@ class MorphNowPlayingOverlay extends StatefulWidget {
     BuildContext context,
     double expandP,
     SonivaScheme dockScheme,
+    DockMetrics dm,
     Widget playBarShell,
   ) dockBuilder;
 
@@ -664,9 +736,24 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   // Smooth non-overlapping track-skip transition (PlayBar swipe & Prev/Next buttons!)
   late final AnimationController _trackCtrl = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 480),
+    duration: const Duration(milliseconds: 360),
     value: 1.0,
   );
+  // Smooth spring morph when window resize flips Now Playing between Landscape & Portrait!
+  late final AnimationController _portraitCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  bool? _lastPortraitTarget;
+
+  // Smooth spring morph when window resize crosses Bottom Dock compact/ultra/label breakpoints!
+  late final AnimationController _dockLblCtrl =
+      AnimationController.unbounded(vsync: this, value: 1.0);
+  late final AnimationController _dockCompactCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  late final AnimationController _dockUltraCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  bool? _lastDockLbl;
+  bool? _lastDockCompact;
+  bool? _lastDockUltra;
   String _lastSongId = '';
   Song? _displaySong;
   Song? _outgoingSong;
@@ -871,6 +958,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     _drawerCtrl.dispose();
     _pauseDimCtrl.dispose();
     _trackCtrl.dispose();
+    _portraitCtrl.dispose();
+    _dockLblCtrl.dispose();
+    _dockCompactCtrl.dispose();
+    _dockUltraCtrl.dispose();
     _popupCtrl.dispose();
     _seekHintTimer?.cancel();
     _lyricsScroll.dispose();
@@ -897,8 +988,17 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     );
 
     return AnimatedBuilder(
-      animation: Listenable.merge(
-          [widget.expandAnim, _drawerCtrl, _pauseDimCtrl, _trackCtrl, _popupCtrl]),
+      animation: Listenable.merge([
+        widget.expandAnim,
+        _drawerCtrl,
+        _pauseDimCtrl,
+        _trackCtrl,
+        _portraitCtrl,
+        _dockLblCtrl,
+        _dockCompactCtrl,
+        _dockUltraCtrl,
+        _popupCtrl,
+      ]),
       child: cachedBackdrop,
       builder: (context, backdropChild) {
         final p = widget.expandAnim.value.clamp(0.0, 1.0);
@@ -907,7 +1007,51 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         final dockScheme = SonivaScheme.lerp(cs, ps, p);
 
         final size = MediaQuery.sizeOf(context);
-        final dm = computeDockMetrics(size, prefs.desktopShowTabLabels);
+        final wantPortrait = size.height > size.width;
+        if (_lastPortraitTarget == null) {
+          _lastPortraitTarget = wantPortrait;
+          _portraitCtrl.value = wantPortrait ? 1.0 : 0.0;
+        } else if (_lastPortraitTarget != wantPortrait) {
+          _lastPortraitTarget = wantPortrait;
+          _portraitCtrl.animateWith(SpringSimulation(
+            SonivaMotion.liquid,
+            _portraitCtrl.value,
+            wantPortrait ? 1.0 : 0.0,
+            _portraitCtrl.velocity,
+          ));
+        }
+        final portP = _portraitCtrl.value.clamp(0.0, 1.0);
+
+        final wantCompact = size.width < 920;
+        final wantUltra = size.width < 660;
+        final wantLbl = prefs.desktopShowTabLabels && !wantCompact;
+        void syncDockSpring(
+            AnimationController ctrl, bool? prev, bool next, void Function(bool) setPrev) {
+          if (prev == null) {
+            setPrev(next);
+            ctrl.value = next ? 1.0 : 0.0;
+          } else if (prev != next) {
+            setPrev(next);
+            ctrl.animateWith(SpringSimulation(
+              SonivaMotion.liquid,
+              ctrl.value,
+              next ? 1.0 : 0.0,
+              ctrl.velocity,
+            ));
+          }
+        }
+
+        syncDockSpring(_dockLblCtrl, _lastDockLbl, wantLbl, (v) => _lastDockLbl = v);
+        syncDockSpring(
+            _dockCompactCtrl, _lastDockCompact, wantCompact, (v) => _lastDockCompact = v);
+        syncDockSpring(_dockUltraCtrl, _lastDockUltra, wantUltra, (v) => _lastDockUltra = v);
+
+        final dm = _buildDockMetrics(
+          win: size,
+          showLabelsP: _dockLblCtrl.value,
+          compactP: _dockCompactCtrl.value,
+          ultraP: _dockUltraCtrl.value,
+        );
         final origin = dm.playbarRect;
         final full = Offset.zero & size;
         final shellRect = Rect.lerp(origin, full, p)!;
@@ -917,11 +1061,36 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
         final showWf = prefs.seekWaveform &&
             (widget.store.state.waveform?.isNotEmpty ?? false);
-        final st = computePlayerStageLayout(
-          size: size,
-          drawerP: d,
-          showWaveform: showWf,
-        );
+        final PlayerStageLayout st;
+        if (portP <= 0.001) {
+          st = computePlayerStageLayout(
+            size: size,
+            drawerP: d,
+            showWaveform: showWf,
+            forcePortrait: false,
+          );
+        } else if (portP >= 0.999) {
+          st = computePlayerStageLayout(
+            size: size,
+            drawerP: d,
+            showWaveform: showWf,
+            forcePortrait: true,
+          );
+        } else {
+          final landSt = computePlayerStageLayout(
+            size: size,
+            drawerP: d,
+            showWaveform: showWf,
+            forcePortrait: false,
+          );
+          final portSt = computePlayerStageLayout(
+            size: size,
+            drawerP: d,
+            showWaveform: showWf,
+            forcePortrait: true,
+          );
+          st = PlayerStageLayout.lerp(landSt, portSt, portP);
+        }
 
         // Exact PlayBar resting coordinates at p = 0!
         final miniArtRect =
@@ -1217,7 +1386,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   padding:
                       const EdgeInsets.fromLTRB(14, 0, 14, kDockBottomPad),
                   child: widget.dockBuilder(
-                      context, p, dockScheme, playBarShell),
+                      context, p, dockScheme, dm, playBarShell),
                 ),
               ),
 
@@ -1954,7 +2123,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     return SonivaTransitionSwitcher(
       pageKey: sub,
       forward: _subDir >= 0,
-      duration: const Duration(milliseconds: 520),
+      duration: const Duration(milliseconds: 360),
       slidePx: 46.0,
       maxBlur: 8.5,
       child: switch (sub) {

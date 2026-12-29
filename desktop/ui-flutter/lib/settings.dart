@@ -31,8 +31,30 @@ const List<int> kEqCustomColors = [
   0xFFE91E63, 0xFFE53935, 0xFFFBC02D, 0xFF78909C,
 ];
 
-/// Ported directly from mobile `PlayerThemePreviewView.kt` (`PreviewFocus` & `PreviewCameraMath`).
-enum PreviewFocus { full, artwork, controls, speedDial, spectrum, tabBar }
+/// Home Category Background UI order: left = アクセント (1), middle = グレー (2), right = なし (0) (unit-tested).
+const List<int> kHomeCategoryBgOrder = [1, 2, 0];
+
+int homeCategoryBgToUiIndex(int prefVal) => switch (prefVal) {
+      1 => 0,
+      2 => 1,
+      _ => 2,
+    };
+
+int uiIndexToHomeCategoryBg(int uiIdx) =>
+    kHomeCategoryBgOrder[uiIdx.clamp(0, 2)];
+
+/// Ported directly from mobile `PlayerThemePreviewView.kt` (`PreviewFocus` & `PreviewCameraMath`)
+/// plus desktop-specific `palette` & `uiScale` focuses so EVERY Appearance setting focuses cleanly!
+enum PreviewFocus {
+  full,
+  palette,
+  uiScale,
+  artwork,
+  controls,
+  speedDial,
+  spectrum,
+  tabBar,
+}
 
 class PreviewCameraTransform {
   final double zoom;
@@ -52,8 +74,9 @@ PreviewCameraTransform computePreviewCamera(
   if (focus == PreviewFocus.full || avail.width <= 1 || avail.height <= 1) {
     return const PreviewCameraTransform(1.0, 0.0, 0.0);
   }
-  final isHome =
-      focus == PreviewFocus.speedDial || focus == PreviewFocus.tabBar;
+  final isHome = focus == PreviewFocus.speedDial ||
+      focus == PreviewFocus.tabBar ||
+      focus == PreviewFocus.uiScale;
   final target = isHome ? homeR : playerR;
   if (target.width <= 1 || target.height <= 1) {
     return const PreviewCameraTransform(1.0, 0.0, 0.0);
@@ -65,19 +88,23 @@ PreviewCameraTransform computePreviewCamera(
   final double wantZoom;
   if (landscape) {
     wantZoom = switch (focus) {
-      PreviewFocus.tabBar => (baseFit * 1.18).clamp(1.0, 2.25),
-      PreviewFocus.speedDial => (baseFit * 1.08).clamp(1.0, 2.05),
-      PreviewFocus.controls => (baseFit * 1.24).clamp(1.0, 2.30),
-      PreviewFocus.spectrum => (baseFit * 1.12).clamp(1.0, 2.10),
+      PreviewFocus.palette => (baseFit * 1.06).clamp(1.0, 1.95),
+      PreviewFocus.uiScale => (baseFit * 1.14).clamp(1.0, 2.10),
+      PreviewFocus.tabBar => (baseFit * 1.26).clamp(1.0, 2.35),
+      PreviewFocus.speedDial => (baseFit * 1.12).clamp(1.0, 2.10),
+      PreviewFocus.controls => (baseFit * 1.28).clamp(1.0, 2.35),
+      PreviewFocus.spectrum => (baseFit * 1.14).clamp(1.0, 2.12),
       PreviewFocus.artwork => (baseFit * 1.24).clamp(1.0, 2.30),
       PreviewFocus.full => 1.0,
     };
   } else {
     wantZoom = switch (focus) {
-      PreviewFocus.tabBar => math.min(1.62, fitW).clamp(1.0, 2.10),
-      PreviewFocus.speedDial => math.min(1.48, fitW).clamp(1.0, 2.00),
-      PreviewFocus.controls => math.min(1.52, fitW).clamp(1.0, 2.05),
-      PreviewFocus.spectrum => math.min(1.44, fitW).clamp(1.0, 2.00),
+      PreviewFocus.palette => math.min(1.42, fitW).clamp(1.0, 1.95),
+      PreviewFocus.uiScale => math.min(1.54, fitW).clamp(1.0, 2.05),
+      PreviewFocus.tabBar => math.min(1.68, fitW).clamp(1.0, 2.15),
+      PreviewFocus.speedDial => math.min(1.50, fitW).clamp(1.0, 2.05),
+      PreviewFocus.controls => math.min(1.58, fitW).clamp(1.0, 2.10),
+      PreviewFocus.spectrum => math.min(1.46, fitW).clamp(1.0, 2.00),
       PreviewFocus.artwork => math.min(1.50, fitW).clamp(1.0, 2.05),
       PreviewFocus.full => 1.0,
     };
@@ -88,15 +115,18 @@ PreviewCameraTransform computePreviewCamera(
           PreviewFocus.artwork => 0.27,
           PreviewFocus.controls => 0.72,
           PreviewFocus.spectrum => 0.56,
+          PreviewFocus.uiScale => 0.44,
           _ => 0.50,
         }
       : 0.50;
   final anchorFy = switch (focus) {
-    PreviewFocus.tabBar => 0.86,
-    PreviewFocus.speedDial => 0.44,
+    PreviewFocus.palette => 0.50,
+    PreviewFocus.uiScale => 0.34,
+    PreviewFocus.tabBar => 0.87,
+    PreviewFocus.speedDial => 0.48,
     PreviewFocus.artwork => landscape ? 0.50 : 0.34,
-    PreviewFocus.controls => landscape ? 0.56 : 0.72,
-    PreviewFocus.spectrum => 0.68,
+    PreviewFocus.controls => landscape ? 0.54 : 0.72,
+    PreviewFocus.spectrum => 0.66,
     PreviewFocus.full => 0.50,
   };
 
@@ -167,7 +197,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return SonivaTransitionSwitcher(
       pageKey: page ?? 'settings_hub',
       forward: store.settingsDirection >= 0,
-      duration: const Duration(milliseconds: 560),
+      duration: const Duration(milliseconds: 420),
       child: page == null
           ? _buildScrollWrapper(cs, _buildHub(store, cs))
           : page == SettingsPage.appearance
@@ -857,59 +887,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     final controls = _buildAppearanceControls(store, cs);
 
-    return LayoutBuilder(builder: (_, box) {
-      if (box.maxWidth >= 900) {
-        // Pinned full-height split layout: Preview stretches ALL the way down!
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(28, 12, 28, 92),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              header,
-              const SizedBox(height: 16),
-              Expanded(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(flex: 47, child: previewCard),
-                    const SizedBox(width: 18),
-                    Expanded(
-                      flex: 53,
-                      child: SmoothDesktopScroll(
-                        fadeSurface: cs.surface,
-                        fadeStart: 14,
-                        fadeEnd: 32,
-                        padding: const EdgeInsets.only(bottom: 24),
-                        child: controls,
-                      ),
-                    ),
-                  ],
-                ),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(28, 12, 28, 92),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          header,
+          const SizedBox(height: 16),
+          Expanded(
+            child: _AnimatedAppearanceSplit(
+              previewCard: previewCard,
+              controlsCard: SmoothDesktopScroll(
+                fadeSurface: cs.surface,
+                fadeStart: 14,
+                fadeEnd: 32,
+                padding: const EdgeInsets.only(bottom: 24),
+                child: controls,
               ),
-            ],
+            ),
           ),
-        );
-      }
-
-      // Narrow fallback: taller preview stacked above controls
-      return _buildScrollWrapper(
-        cs,
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            header,
-            const SizedBox(height: 16),
-            SizedBox(height: 440, child: previewCard),
-            const SizedBox(height: 16),
-            controls,
-          ],
-        ),
-      );
-    });
+        ],
+      ),
+    );
   }
 
   Widget _buildAppearanceControls(SonivaStore store, SonivaScheme cs) {
     final prefs = store.state.prefs;
+    final uiScale = store.uiScale;
+    final scaleNorm = ((uiScale - 0.85) / (1.40 - 0.85)).clamp(0.0, 1.0);
+    final scalePct = (uiScale * 100.0).round();
+
     return Column(
       children: [
         _sectionCard(
@@ -917,32 +924,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _sectionTitle('カラー＆ライト・ダーク', cs),
-              const SizedBox(height: 10),
-              M3ConnectedGroup(
-                labels: const ['ライト', 'ダーク', '自動'],
-                selected: switch (prefs.themeMode) { 1 => 0, 2 => 1, _ => 2 },
-                cs: cs,
-                onSelect: (i) {
-                  _setFocus(PreviewFocus.full);
-                  store.setPref(
-                      'theme_mode', switch (i) { 0 => 1, 1 => 2, _ => 0 });
-                },
-              ),
-              const SizedBox(height: 12),
-              _switchRow(
-                'ジャケットの色で自動配色',
-                '再生中のアートワークから Material パレットを動的生成',
-                prefs.dynPlayer,
-                cs,
-                (v) {
-                  _setFocus(PreviewFocus.full);
-                  store.setPref('dyn_player', v);
-                },
-              ),
+              _sectionTitle('カラーとテーマ', cs),
               const SizedBox(height: 10),
               Text(
-                'アクセントシード',
+                'テーマモード',
                 style: TextStyle(
                   fontFamily: kFontSans,
                   fontSize: 13.5,
@@ -950,71 +935,118 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   color: cs.onSurfaceVariant,
                 ),
               ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 9,
-                runSpacing: 9,
-                children: [
-                  for (final (_, argb) in kSeedPalette)
-                    Builder(builder: (_) {
-                      final sel = prefs.seed == argb;
-                      final swatch = Color(argb);
-                      return SpringPress(
-                        scaleTo: 0.86,
-                        onTap: () {
-                          _setFocus(PreviewFocus.full);
-                          store.setPref('seed', argb);
-                        },
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 340),
-                          curve: Curves.easeOutCubic,
-                          width: 38,
-                          height: 38,
-                          padding: EdgeInsets.all(sel ? 3 : 0),
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: sel
-                                  ? cs.onSurface
-                                  : Colors.transparent,
-                              width: sel ? 2.2 : 0.1,
-                            ),
-                            boxShadow: sel
-                                ? [
-                                    BoxShadow(
-                                      color: swatch.withValues(alpha: 0.45),
-                                      blurRadius: 12,
-                                      spreadRadius: 1,
+              const SizedBox(height: 6),
+              M3ConnectedGroup(
+                labels: const ['ライト', 'ダーク', '自動'],
+                selected: switch (prefs.themeMode) { 1 => 0, 2 => 1, _ => 2 },
+                cs: cs,
+                onSelect: (i) {
+                  _setFocus(PreviewFocus.palette);
+                  store.setPref(
+                      'theme_mode', switch (i) { 0 => 1, 1 => 2, _ => 0 });
+                },
+              ),
+              const SizedBox(height: 12),
+              _switchRow(
+                'アートワークの色を使う',
+                'ジャケットの色でアプリ全体を自動配色',
+                prefs.dynPlayer,
+                cs,
+                (v) {
+                  _setFocus(PreviewFocus.palette);
+                  store.setPref('dyn_player', v);
+                },
+              ),
+              // Hide accent color swatches automatically whenever artwork dynamic color is ON!
+              CollapsibleSection(
+                key: const Key('accent_color_collapsible'),
+                expanded: !prefs.dynPlayer,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'アクセントカラー',
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 9,
+                        runSpacing: 9,
+                        children: [
+                          for (final (_, argb) in kSeedPalette)
+                            Builder(builder: (_) {
+                              final sel = prefs.seed == argb;
+                              final swatch = Color(argb);
+                              return SpringPress(
+                                scaleTo: 0.86,
+                                onTap: () {
+                                  _setFocus(PreviewFocus.palette);
+                                  store.setPref('seed', argb);
+                                },
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 340),
+                                  curve: Curves.easeOutCubic,
+                                  width: 38,
+                                  height: 38,
+                                  padding: EdgeInsets.all(sel ? 3 : 0),
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: sel
+                                          ? cs.onSurface
+                                          : Colors.transparent,
+                                      width: sel ? 2.2 : 0.1,
                                     ),
-                                  ]
-                                : const [],
-                          ),
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: swatch,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Center(
-                              child: AnimatedScale(
-                                scale: sel ? 1.0 : 0.0,
-                                duration: const Duration(milliseconds: 260),
-                                curve: Curves.easeOutBack,
-                                child: AnimatedOpacity(
-                                  opacity: sel ? 1.0 : 0.0,
-                                  duration: const Duration(milliseconds: 180),
-                                  child: const Icon(
-                                    Icons.check_rounded,
-                                    size: 18,
-                                    color: Colors.white,
+                                    boxShadow: sel
+                                        ? [
+                                            BoxShadow(
+                                              color:
+                                                  swatch.withValues(alpha: 0.45),
+                                              blurRadius: 12,
+                                              spreadRadius: 1,
+                                            ),
+                                          ]
+                                        : const [],
+                                  ),
+                                  child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      color: swatch,
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: Center(
+                                      child: AnimatedScale(
+                                        scale: sel ? 1.0 : 0.0,
+                                        duration:
+                                            const Duration(milliseconds: 260),
+                                        curve: Curves.easeOutBack,
+                                        child: AnimatedOpacity(
+                                          opacity: sel ? 1.0 : 0.0,
+                                          duration:
+                                              const Duration(milliseconds: 180),
+                                          child: const Icon(
+                                            Icons.check_rounded,
+                                            size: 18,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      );
-                    }),
-                ],
+                              );
+                            }),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ],
           ),
@@ -1025,18 +1057,85 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _sectionTitle('デスクトップ表示・ウィンドウ', cs),
+              _sectionTitle('デスクトップ表示', cs),
               const SizedBox(height: 10),
-              M3ConnectedGroup(
-                labels: const ['標準', '大きめ', '特大'],
-                selected: prefs.desktopUiScaleIdx.clamp(0, 2),
-                cs: cs,
-                onSelect: (i) {
-                  _setFocus(PreviewFocus.full);
-                  store.setPref('desktop_ui_scale_idx', i);
-                },
+              Row(
+                children: [
+                  Text(
+                    'UI スケール',
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: cs.secondaryContainer,
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                    child: Text(
+                      '$scalePct%',
+                      style: TextStyle(
+                        fontFamily: kFontMono,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSecondaryContainer,
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  if ((uiScale - 1.15).abs() > 0.015)
+                    M3PillButton(
+                      label: '標準 (115%)',
+                      tonal: true,
+                      cs: cs,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 4),
+                      onTap: () {
+                        _setFocus(PreviewFocus.uiScale);
+                        store.setUiScale(1.15, commitNow: true);
+                      },
+                    ),
+                ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Text('85%',
+                      style: TextStyle(
+                          fontFamily: kFontMono,
+                          fontSize: 11,
+                          color: cs.onSurfaceVariant)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SonivaSmoothVolumeSlider(
+                      key: const Key('ui_scale_slider'),
+                      value: scaleNorm,
+                      cs: cs,
+                      onChanged: (norm) {
+                        _setFocus(PreviewFocus.uiScale);
+                        store.setUiScale(0.85 + norm * (1.40 - 0.85));
+                      },
+                      onChangeEnd: (norm) {
+                        store.setUiScale(0.85 + norm * (1.40 - 0.85),
+                            commitNow: true);
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text('140%',
+                      style: TextStyle(
+                          fontFamily: kFontMono,
+                          fontSize: 11,
+                          color: cs.onSurfaceVariant)),
+                ],
+              ),
+              const SizedBox(height: 8),
               _switchRow(
                 'タブのテキストを表示',
                 'オフにすると下部タブバーをアイコンのみのコンパクト表示にします',
@@ -1054,6 +1153,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 cs,
                 (v) => store.setPref('desktop_wm_managed', v),
               ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        _sectionCard(
+          cs,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _sectionTitle('エフェクト', cs),
+              const SizedBox(height: 6),
               _switchRow(
                 'マテリアルブラー',
                 'タブバーやチップに本物の GPU すりガラス透過ブラーを適用',
@@ -1073,7 +1183,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _sectionTitle('再生画面・ホーム', cs),
+              _sectionTitle('再生画面のテーマ', cs),
               const SizedBox(height: 8),
               _switchRow(
                 'シークバーに音量波形を表示',
@@ -1089,20 +1199,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 expanded: prefs.seekWaveform,
                 child: Padding(
                   padding: const EdgeInsets.only(top: 6, bottom: 8),
-                  child: M3ConnectedGroup(
-                    labels: const ['中央', '下寄せ', '上寄せ'],
-                    selected: prefs.seekWaveformPos.clamp(0, 2),
-                    cs: cs,
-                    onSelect: (i) {
-                      _setFocus(PreviewFocus.controls);
-                      store.setPref('seek_waveform_pos', i);
-                    },
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '波形の表示位置',
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      M3ConnectedGroup(
+                        labels: const ['上側のみ', '下側のみ', '両方'],
+                        selected: prefs.seekWaveformPos.clamp(0, 2),
+                        cs: cs,
+                        onSelect: (i) {
+                          _setFocus(PreviewFocus.controls);
+                          store.setPref('seek_waveform_pos', i);
+                        },
+                      ),
+                    ],
                   ),
                 ),
               ),
               _switchRow(
                 'オーディオスペクトラム',
-                '再生画面の背景に 144Hz リアルタイム周波数バーを表示',
+                '再生画面の背景に音の周波数に合わせて動くバーを表示',
                 prefs.spectrumEnabled,
                 cs,
                 (v) {
@@ -1110,7 +1235,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   store.setPref('spectrum_enabled', v);
                 },
               ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        _sectionCard(
+          cs,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _sectionTitle('ホーム画面', cs),
               const SizedBox(height: 10),
+              Text(
+                'カテゴリの背景',
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 6),
+              M3ConnectedGroup(
+                labels: const ['アクセント', 'グレー', 'なし'],
+                selected: homeCategoryBgToUiIndex(prefs.homeCategoryBg),
+                cs: cs,
+                onSelect: (i) {
+                  _setFocus(PreviewFocus.speedDial);
+                  store.setPref(
+                      'home_category_bg', uiIndexToHomeCategoryBg(i));
+                },
+              ),
+              const SizedBox(height: 14),
               Text(
                 'スピードダイヤル縦の列数',
                 style: TextStyle(
@@ -1128,26 +1284,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onSelect: (i) {
                   _setFocus(PreviewFocus.speedDial);
                   store.setPref('speed_dial_rows', i + 1);
-                },
-              ),
-              const SizedBox(height: 12),
-              Text(
-                'ホームカテゴリの背景',
-                style: TextStyle(
-                  fontFamily: kFontSans,
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 6),
-              M3ConnectedGroup(
-                labels: const ['なし', 'アクセント', 'グレー'],
-                selected: prefs.homeCategoryBg.clamp(0, 2),
-                cs: cs,
-                onSelect: (i) {
-                  _setFocus(PreviewFocus.speedDial);
-                  store.setPref('home_category_bg', i);
                 },
               ),
             ],
@@ -1223,29 +1359,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _sectionTitle('ソース＆サービス', cs),
+                  _sectionTitle('音楽サービス', cs),
                   const SizedBox(height: 10),
+                  Text('表示モード',
+                      style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 6),
                   M3ConnectedGroup(
-                    labels: const ['単一サービス', 'すべて混ぜる'],
-                    selected: prefs.serviceMode.clamp(0, 1),
+                    labels: const ['モード切替', 'すべて混ぜる', '絞る'],
+                    selected: prefs.serviceMode.clamp(0, 2),
                     cs: cs,
                     onSelect: (i) => store.setPref('service_mode', i),
                   ),
                   CollapsibleSection(
-                    expanded: prefs.serviceMode == 0,
+                    expanded: prefs.serviceMode == 2,
                     child: Padding(
                       padding: const EdgeInsets.only(top: 8),
-                      child: M3ConnectedGroup(
-                        labels: const ['YouTube Music', 'SoundCloud'],
-                        selected: prefs.singleService.clamp(0, 1),
-                        cs: cs,
-                        onSelect: (i) => store.setPref('single_service', i),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('使用するサービス',
+                              style: TextStyle(
+                                  fontFamily: kFontSans,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.onSurfaceVariant)),
+                          const SizedBox(height: 6),
+                          M3ConnectedGroup(
+                            labels: const ['YouTube Music', 'SoundCloud'],
+                            selected: prefs.singleService.clamp(0, 1),
+                            cs: cs,
+                            onSelect: (i) => store.setPref('single_service', i),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                   const SizedBox(height: 10),
                   _switchRow(
-                    '曲にソースバッジを表示',
+                    'サービスのチップを表示',
                     'YTM / SC / LOCAL チップをトラック行に表示',
                     prefs.showSourceChip,
                     cs,
@@ -1260,10 +1415,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _sectionTitle('ローカル音楽', cs),
+                  _sectionTitle('ローカルメディア', cs),
                   const SizedBox(height: 8),
                   _switchRow(
-                    'ローカル音楽を有効にする',
+                    'ローカルメディアを使用',
                     'オフにするとライブラリのローカルタブも非表示になります',
                     prefs.localMediaEnabled,
                     cs,
@@ -1368,10 +1523,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _sectionTitle('高音質オーディオ・DSP', cs),
+                  _sectionTitle('オーディオと再生', cs),
                   const SizedBox(height: 8),
                   _switchRow(
-                    'DSEE 高域補完',
+                    'DSEE 高音質補完',
                     '圧縮音源の失われた高音域をリアルタイム補完します',
                     prefs.dseeEnabled,
                     cs,
@@ -1381,30 +1536,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     expanded: prefs.dseeEnabled,
                     child: Padding(
                       padding: const EdgeInsets.only(top: 6, bottom: 8),
-                      child: M3ConnectedGroup(
-                        labels: const ['標準', 'Extreme', 'AI'],
-                        selected: prefs.dseeMode.clamp(0, 2),
-                        cs: cs,
-                        onSelect: (i) => store.setPref('dsee_mode', i),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('高音質補完モード',
+                              style: TextStyle(
+                                  fontFamily: kFontSans,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.onSurfaceVariant)),
+                          const SizedBox(height: 6),
+                          M3ConnectedGroup(
+                            labels: const ['ナチュラル', 'クリア', 'ダイナミック'],
+                            selected: prefs.dseeMode.clamp(0, 2),
+                            cs: cs,
+                            onSelect: (i) => store.setPref('dsee_mode', i),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                   _switchRow(
-                    '音量ノーマライズ',
+                    '音量の平均化',
                     '曲ごとの音量差を自動で抑えます',
                     prefs.normalizeAudio,
                     cs,
                     (v) => store.setPref('normalize_audio', v),
                   ),
                   _switchRow(
-                    'アウトロの無音をスキップ',
+                    'アウトロ後の空白をスキップ',
                     '曲末の長い無音区間を自動スキップ',
                     prefs.skipOutroSilence,
                     cs,
                     (v) => store.setPref('skip_outro_silence', v),
                   ),
                   const SizedBox(height: 8),
-                  Text('シーク移動ステップ',
+                  Text('ダブルタップのスキップ秒数',
                       style: TextStyle(
                           fontFamily: kFontSans,
                           fontSize: 13.5,
@@ -1420,7 +1587,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const SizedBox(height: 8),
                   _switchRow(
-                    'アプリ終了時に再生を停止',
+                    'タスクキルで再生を停止',
                     'ウィンドウを閉じた時にオーディオエンジンを即座に終了',
                     prefs.stopOnTaskKill,
                     cs,
@@ -1435,7 +1602,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _sectionTitle('歌詞表示', cs),
+                  _sectionTitle('歌詞', cs),
                   const SizedBox(height: 8),
                   _switchRow(
                     '歌詞を中央揃えにする',
@@ -1445,8 +1612,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     (v) => store.setPref('lyrics_center_align', v),
                   ),
                   const SizedBox(height: 8),
+                  Text('歌詞の文字サイズ',
+                      style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 6),
                   M3ConnectedGroup(
-                    labels: const ['小', '中', '大', '特大'],
+                    labels: const ['小', '標準', '大', '特大'],
                     selected: prefs.lyricsFontSize.clamp(0, 3),
                     cs: cs,
                     onSelect: (i) => store.setPref('lyrics_font_size', i),
@@ -1482,8 +1656,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Column(
                 children: [
                   _switchRow(
-                    '10バンド イコライザー',
-                    'ドラッグで周波数カーブをリアルタイム調整',
+                    'イコライザーを使用',
+                    'ドラッグで 10 バンド周波数カーブをリアルタイム調整',
                     prefs.eqEnabled,
                     cs,
                     (v) => store.setPref('eq_enabled', v),
@@ -1492,9 +1666,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Row(
                     children: [
                       M3PillButton(
-                        label: prefs.eqCurveMode
-                            ? 'フリーハンドカーブ: ON'
-                            : 'バンド個別ドラッグ',
+                        label: prefs.eqCurveMode ? '曲線描き' : '1本ずつ',
                         icon: Icons.show_chart_rounded,
                         tonal: prefs.eqCurveMode,
                         cs: cs,
@@ -1641,99 +1813,98 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 10),
             LayoutBuilder(builder: (_, box) {
               final cols = box.maxWidth >= 780 ? 3 : 2;
-              final cardW = (box.maxWidth - (cols - 1) * 10) / cols;
-              return Wrap(
+              return AnimatedResponsiveGrid(
+                maxWidth: box.maxWidth,
+                columns: cols,
+                itemHeight: 108,
                 spacing: 10,
                 runSpacing: 10,
                 children: [
                   for (final (isCustom, preset) in allPresets)
-                    SizedBox(
-                      width: cardW,
-                      child: Builder(builder: (_) {
-                        final active =
-                            prefs.eqEnabled && prefs.eqPreset == preset.id;
-                        final col = preset.color != 0
-                            ? argbColor(preset.color)
-                            : cs.primary;
-                        return SpringPress(
-                          scaleTo: 0.96,
-                          onTap: () {
-                            store.eqBands = List.generate(
-                                10,
-                                (i) => i < preset.bands.length
-                                    ? preset.bands[i]
-                                    : 0.0);
-                            store.postAction({
-                              'cmd': 'set_prefs',
-                              'prefs': {
-                                'eq_enabled': true,
-                                'eq_preset': preset.id,
-                                'eq_custom_bands': formatEqBandsCsv(store.eqBands),
-                              },
-                            });
-                          },
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 200),
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: active
-                                  ? cs.primaryContainer
-                                  : cs.surfaceContainer,
-                              borderRadius: BorderRadius.circular(22),
-                            ),
-                            child: Column(
-                              children: [
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        preset.name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontFamily: kFontSans,
-                                          fontSize: 14.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: active
-                                              ? cs.onPrimaryContainer
-                                              : cs.onSurface,
-                                        ),
+                    Builder(builder: (_) {
+                      final active =
+                          prefs.eqEnabled && prefs.eqPreset == preset.id;
+                      final col = preset.color != 0
+                          ? argbColor(preset.color)
+                          : cs.primary;
+                      return SpringPress(
+                        scaleTo: 0.96,
+                        onTap: () {
+                          store.eqBands = List.generate(
+                              10,
+                              (i) => i < preset.bands.length
+                                  ? preset.bands[i]
+                                  : 0.0);
+                          store.postAction({
+                            'cmd': 'set_prefs',
+                            'prefs': {
+                              'eq_enabled': true,
+                              'eq_preset': preset.id,
+                              'eq_custom_bands': formatEqBandsCsv(store.eqBands),
+                            },
+                          });
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 200),
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: active
+                                ? cs.primaryContainer
+                                : cs.surfaceContainer,
+                            borderRadius: BorderRadius.circular(22),
+                          ),
+                          child: Column(
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      preset.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: kFontSans,
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: active
+                                            ? cs.onPrimaryContainer
+                                            : cs.onSurface,
                                       ),
-                                    ),
-                                    if (isCustom)
-                                      M3IconBtn(
-                                        icon: Icons.delete_outline_rounded,
-                                        size: 28,
-                                        iconSize: 15,
-                                        fg: cs.error,
-                                        onTap: () => store.postAction(
-                                          {
-                                            'cmd': 'eq_delete_custom',
-                                            'id': preset.id,
-                                          },
-                                          snackOk: 'プリセットを削除しました',
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                                const SizedBox(height: 6),
-                                SizedBox(
-                                  height: 44,
-                                  width: double.infinity,
-                                  child: CustomPaint(
-                                    painter: _EqMiniCurvePainter(
-                                      bands: preset.bands,
-                                      color: col,
-                                      zero: cs.onSurface.withValues(alpha: 0.14),
                                     ),
                                   ),
+                                  if (isCustom)
+                                    M3IconBtn(
+                                      icon: Icons.delete_outline_rounded,
+                                      size: 28,
+                                      iconSize: 15,
+                                      fg: cs.error,
+                                      onTap: () => store.postAction(
+                                        {
+                                          'cmd': 'eq_delete_custom',
+                                          'id': preset.id,
+                                        },
+                                        snackOk: 'プリセットを削除しました',
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              SizedBox(
+                                height: 44,
+                                width: double.infinity,
+                                child: CustomPaint(
+                                  painter: _EqMiniCurvePainter(
+                                    bands: preset.bands,
+                                    color: col,
+                                    zero: cs.onSurface.withValues(alpha: 0.14),
+                                  ),
                                 ),
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
-                        );
-                      }),
-                    ),
+                        ),
+                      );
+                    }),
                 ],
               );
             }),
@@ -1751,10 +1922,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final prefs = store.state.prefs;
     final cur = store.state.current;
     final actHeader = switch (prefs.dcActMode) {
-      1 => cur?.t ?? 'Soniva',
-      2 => cur?.displayArtist ?? 'アーティスト名',
-      3 => prefs.dcActName.isNotEmpty ? prefs.dcActName : 'Soniva',
-      _ => 'Soniva',
+      1 => cur?.displayArtist ?? 'サカナクション',
+      2 => prefs.dcActName.isNotEmpty ? prefs.dcActName : 'Soniva',
+      _ => cur?.isSoundCloud == true ? 'Soniva・SC' : 'Soniva・YTM',
     };
 
     return Center(
@@ -1877,27 +2047,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const SizedBox(height: 10),
                   _switchRow(
-                    'Discord Rich Presence を有効にする',
+                    'Discord 連携を有効にする',
                     'ローカル Discord クライアントに再生中の曲を表示',
                     prefs.dcRpc,
                     cs,
                     (v) => store.setPref('dc_rpc', v),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 10),
+                  Text('アクティビティ名',
+                      style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 6),
                   M3ConnectedGroup(
-                    labels: const ['Soniva', '曲名', 'アーティスト', 'カスタム'],
-                    selected: prefs.dcActMode.clamp(0, 3),
+                    labels: const ['Soniva・YTM/SC', '作曲者・曲名', 'カスタム'],
+                    selected: prefs.dcActMode.clamp(0, 2),
                     cs: cs,
                     onSelect: (i) => store.setPref('dc_act_mode', i),
                   ),
                   CollapsibleSection(
-                    expanded: prefs.dcActMode == 3,
+                    expanded: prefs.dcActMode == 2,
                     child: Padding(
                       padding: const EdgeInsets.only(top: 10),
                       child: Row(
                         children: [
                           Expanded(
-                              child: _textBox(_dcNameCtrl, 'カスタム表示名…', cs)),
+                              child: _textBox(_dcNameCtrl, 'カスタムアクティビティ名…', cs)),
                           const SizedBox(width: 8),
                           M3PillButton(
                             label: '適用',
@@ -1910,16 +2087,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  _switchRow('ジャケット画像を表示', '', prefs.dcShowArt, cs,
+                  const SizedBox(height: 12),
+                  Text('表示項目のカスタマイズ',
+                      style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 4),
+                  _switchRow('ジャケット画像', '', prefs.dcShowArt, cs,
                       (v) => store.setPref('dc_show_art', v)),
-                  _switchRow('曲名を表示', '', prefs.dcShowTitle, cs,
+                  _switchRow('曲名', '', prefs.dcShowTitle, cs,
                       (v) => store.setPref('dc_show_title', v)),
-                  _switchRow('アーティスト名を表示', '', prefs.dcShowArtist, cs,
+                  _switchRow('アーティスト名', '', prefs.dcShowArtist, cs,
                       (v) => store.setPref('dc_show_artist', v)),
-                  _switchRow('アルバム名を表示', '', prefs.dcShowAlbum, cs,
+                  _switchRow('アルバム名', '', prefs.dcShowAlbum, cs,
                       (v) => store.setPref('dc_show_album', v)),
-                  _switchRow('再生時間の進捗を表示', '', prefs.dcShowTs, cs,
+                  _switchRow('再生バー・経過時間', '', prefs.dcShowTs, cs,
                       (v) => store.setPref('dc_show_ts', v)),
                 ],
               ),
@@ -2084,8 +2268,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _sectionCard(
               cs,
               _switchRow(
-                '起動時にアップデートを自動確認',
-                '新しいリリースがあればお知らせします',
+                '更新を自動確認',
+                '起動時に GitHub の新しいリリースを自動で確認',
                 prefs.autoUpdateCheck,
                 cs,
                 (v) => store.setPref('auto_update_check', v),
@@ -2126,10 +2310,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 14),
             SpringPress(
               scaleTo: 0.985,
-              onTap: () {
-                store.launchOverlay = LaunchOverlay.initialSetup;
-                store.showSnack('初期設定ウィザードを開きました');
-              },
+              onTap: () => store.openSetupWizard(skippable: true),
               child: Container(
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
@@ -2154,7 +2335,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '初期設定ウィザードを開く',
+                            '初期設定をやり直す',
                             style: TextStyle(
                               fontFamily: kFontSans,
                               fontSize: 15.5,
@@ -2163,7 +2344,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                           ),
                           Text(
-                            'テーマや初期設定をもう一度やり直します',
+                            '完了画面へのスキップも利用できます',
                             style: TextStyle(
                               fontFamily: kFontSans,
                               fontSize: 13,
@@ -2370,10 +2551,94 @@ class _SettingsScreenState extends State<SettingsScreen> {
 }
 
 // ============================================================================
-// Live Real-Time Animated Dual Preview Card (`PlayerThemePreviewView` Port!)
-// - Stretches full height
-// - Smooth spring animations for ALL setting changes (rows, waveform, spectrum, tabs, blur, colors)
-// - Mobile PreviewFocus zoom/pan camera + interactive tap + "全体表示" reset pill!
+// Smooth Spring-Animated Appearance Split (`>= 900px` Side-by-Side <-> Stacked!)
+// ============================================================================
+
+class _AnimatedAppearanceSplit extends StatefulWidget {
+  final Widget previewCard;
+  final Widget controlsCard;
+
+  const _AnimatedAppearanceSplit({
+    required this.previewCard,
+    required this.controlsCard,
+  });
+
+  @override
+  State<_AnimatedAppearanceSplit> createState() =>
+      _AnimatedAppearanceSplitState();
+}
+
+class _AnimatedAppearanceSplitState extends State<_AnimatedAppearanceSplit>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _splitCtrl =
+      AnimationController.unbounded(vsync: this, value: 1.0);
+  bool? _lastWide;
+
+  @override
+  void dispose() {
+    _splitCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (_, box) {
+      final wide = box.maxWidth >= 900.0;
+      if (_lastWide == null) {
+        _lastWide = wide;
+        _splitCtrl.value = wide ? 1.0 : 0.0;
+      } else if (_lastWide != wide) {
+        _lastWide = wide;
+        _splitCtrl.animateWith(SpringSimulation(
+          SonivaMotion.liquid,
+          _splitCtrl.value,
+          wide ? 1.0 : 0.0,
+          _splitCtrl.velocity,
+        ));
+      }
+
+      return AnimatedBuilder(
+        animation: _splitCtrl,
+        builder: (_, _) {
+          final t = _splitCtrl.value.clamp(0.0, 1.0);
+          final w = math.max(240.0, box.maxWidth);
+          final h = math.max(320.0, box.maxHeight);
+          const gap = 18.0;
+
+          final sideLeftW = (w - gap) * 0.47;
+          final sideRightW = math.max(120.0, w - gap - sideLeftW);
+          final sidePrev = Rect.fromLTWH(0, 0, sideLeftW, h);
+          final sideCtrl = Rect.fromLTWH(sideLeftW + gap, 0, sideRightW, h);
+
+          final stackPrevH = (h * 0.46).clamp(240.0, 390.0);
+          final stackCtrlH = math.max(140.0, h - stackPrevH - gap);
+          final stackPrev = Rect.fromLTWH(0, 0, w, stackPrevH);
+          final stackCtrl = Rect.fromLTWH(0, stackPrevH + gap, w, stackCtrlH);
+
+          final prevRect = Rect.lerp(stackPrev, sidePrev, t)!;
+          final ctrlRect = Rect.lerp(stackCtrl, sideCtrl, t)!;
+
+          return Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fromRect(rect: prevRect, child: widget.previewCard),
+              Positioned.fromRect(rect: ctrlRect, child: widget.controlsCard),
+            ],
+          );
+        },
+      );
+    });
+  }
+}
+
+// ============================================================================
+// Redesigned Authentic Desktop Soniva Live Dual Preview Card:
+// - Mini Desktop Home Window (Titlebar, Mood chips, Speed Dial 1..4 + Dice,
+//   Paired Mix + Trending cards reflecting homeCategoryBg, 4-Pill Desktop Dock)
+// - Mini Desktop Now Playing Window (Titlebar, Landscape/Portrait split,
+//   Artwork, Action circles, Output/YTM/BPM chips, WavySeek <-> WaveformPos 0/1/2,
+//   Live 32-bar Spectrum, Compact Collapse Dock)
+// - EVERY Appearance setting animates live & triggers focused camera framing!
 // ============================================================================
 
 class _LiveAppearancePreviewCard extends StatefulWidget {
@@ -2420,6 +2685,10 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       value: widget.store.state.prefs.desktopShowTabLabels ? 1.0 : 0.0);
   late final AnimationController _blurCtrl = AnimationController.unbounded(
       vsync: this, value: widget.store.state.prefs.blur ? 1.0 : 0.0);
+  late final AnimationController _uiScaleCtrl = AnimationController.unbounded(
+      vsync: this, value: widget.store.uiScale);
+  late final AnimationController _dynArtCtrl = AnimationController.unbounded(
+      vsync: this, value: widget.store.state.prefs.dynPlayer ? 1.0 : 0.0);
   late final AnimationController _catBgAccentCtrl =
       AnimationController.unbounded(
           vsync: this,
@@ -2482,10 +2751,12 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     _spring(_panXCtrl, cam.panX, SonivaMotion.liquid);
     _spring(_panYCtrl, cam.panY, SonivaMotion.liquid);
     final isHome = widget.focus == PreviewFocus.speedDial ||
-        widget.focus == PreviewFocus.tabBar;
+        widget.focus == PreviewFocus.tabBar ||
+        widget.focus == PreviewFocus.uiScale;
     final isPlayer = widget.focus == PreviewFocus.artwork ||
         widget.focus == PreviewFocus.controls ||
-        widget.focus == PreviewFocus.spectrum;
+        widget.focus == PreviewFocus.spectrum ||
+        widget.focus == PreviewFocus.palette;
     _spring(_homeFocusCtrl, isHome ? 1.0 : 0.0, SonivaMotion.spatialDefault);
     _spring(
         _playerFocusCtrl, isPlayer ? 1.0 : 0.0, SonivaMotion.spatialDefault);
@@ -2527,6 +2798,12 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     if (p.blur != op.blur) {
       _spring(_blurCtrl, p.blur ? 1.0 : 0.0, SonivaMotion.spatialDefault);
     }
+    if (p.dynPlayer != op.dynPlayer) {
+      _spring(_dynArtCtrl, p.dynPlayer ? 1.0 : 0.0, SonivaMotion.themeMorph);
+    }
+    if ((widget.store.uiScale - _uiScaleCtrl.value).abs() > 0.004) {
+      _spring(_uiScaleCtrl, widget.store.uiScale, SonivaMotion.spatialDefault);
+    }
     if (p.homeCategoryBg != op.homeCategoryBg) {
       _spring(_catBgAccentCtrl, p.homeCategoryBg == 1 ? 1.0 : 0.0,
           SonivaMotion.spatialDefault);
@@ -2545,6 +2822,8 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     _specOnCtrl.dispose();
     _tabLblCtrl.dispose();
     _blurCtrl.dispose();
+    _uiScaleCtrl.dispose();
+    _dynArtCtrl.dispose();
     _catBgAccentCtrl.dispose();
     _catBgGrayCtrl.dispose();
     _zoomCtrl.dispose();
@@ -2559,13 +2838,13 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     final w = size.width;
     final h = size.height;
     const gap = 14.0;
-    final pw = math.min((w - gap) * 0.48, h * 0.50);
-    final ph = math.min(pw / 0.52, h * 0.94);
+    final pw = math.min((w - gap) * 0.47, h * 0.50);
+    final ph = math.min(pw / 0.56, h * 0.92);
     final px0 = (w - (pw * 2 + gap)) * 0.5;
     final py0 = (h - ph) * 0.5;
 
-    final lh = math.min((h - gap) * 0.48, w / 1.68);
-    final lw = math.min(lh * 1.68, w * 0.96);
+    final lh = math.min((h - gap) * 0.47, w / 1.62);
+    final lw = math.min(lh * 1.62, w * 0.94);
     final lx0 = (w - lw) * 0.5;
     final ly0 = (h - (lh * 2 + gap)) * 0.5;
 
@@ -2583,12 +2862,54 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     return (hr, pr);
   }
 
+  /// Derives a live preview scheme so toggling "アートワークの色を使う" ALWAYS previews a distinct
+  /// dynamic artwork accent even when no song is currently playing!
+  SonivaScheme _previewEffectiveScheme(SonivaScheme base, double dynP) {
+    if (widget.store.state.current != null || dynP <= 0.005) return base;
+    // Sample artwork ("新宝島") signature cyan-teal dynamic palette
+    final artAccent =
+        base.dark ? const Color(0xFF7ADBF0) : const Color(0xFF00677D);
+    final artCont =
+        base.dark ? const Color(0xFF004E5F) : const Color(0xFFB5EBFA);
+    final artOnCont =
+        base.dark ? const Color(0xFFB5EBFA) : const Color(0xFF001F27);
+    final artTert =
+        base.dark ? const Color(0xFFFFB2BE) : const Color(0xFF9C3E57);
+    return SonivaScheme(
+      dark: base.dark,
+      primary: Color.lerp(base.primary, artAccent, dynP)!,
+      onPrimary: base.onPrimary,
+      primaryContainer: Color.lerp(base.primaryContainer, artCont, dynP)!,
+      onPrimaryContainer: Color.lerp(base.onPrimaryContainer, artOnCont, dynP)!,
+      secondary: base.secondary,
+      secondaryContainer: Color.lerp(base.secondaryContainer, artCont, dynP * 0.55)!,
+      onSecondaryContainer: base.onSecondaryContainer,
+      tertiary: Color.lerp(base.tertiary, artTert, dynP)!,
+      tertiaryContainer: base.tertiaryContainer,
+      onTertiaryContainer: base.onTertiaryContainer,
+      surface: base.surface,
+      surfaceLowest: base.surfaceLowest,
+      surfaceLow: base.surfaceLow,
+      surfaceContainer: base.surfaceContainer,
+      surfaceHigh: base.surfaceHigh,
+      surfaceHighest: base.surfaceHighest,
+      onSurface: base.onSurface,
+      onSurfaceVariant: base.onSurfaceVariant,
+      outline: base.outline,
+      outlineVariant: base.outlineVariant,
+      error: base.error,
+      onError: base.onError,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = widget.cs;
     final prefs = widget.store.state.prefs;
     final focused = widget.focus != PreviewFocus.full;
     final focusLabel = switch (widget.focus) {
+      PreviewFocus.palette => 'カラーとテーマ',
+      PreviewFocus.uiScale => 'UI スケール (${(widget.store.uiScale * 100).round()}%)',
       PreviewFocus.speedDial => 'ホーム・スピードダイヤル',
       PreviewFocus.tabBar => '下部ドック・ブラー',
       PreviewFocus.controls => 'シークバー・波形',
@@ -2609,16 +2930,34 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
         children: [
           Row(
             children: [
-              Text(
-                focusLabel,
-                style: TextStyle(
-                  fontFamily: kFontSans,
-                  fontSize: 15.5,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurface,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      focusLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    Text(
+                      prefs.dynPlayer
+                          ? 'アートワーク自動配色 • ${cs.dark ? 'ダーク' : 'ライト'}'
+                          : 'カスタムカラー • ${cs.dark ? 'ダーク' : 'ライト'}',
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 11.5,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const Spacer(),
               AnimatedOpacity(
                 duration: const Duration(milliseconds: 180),
                 opacity: focused ? 1.0 : 0.0,
@@ -2688,6 +3027,8 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                           _specOnCtrl,
                           _tabLblCtrl,
                           _blurCtrl,
+                          _uiScaleCtrl,
+                          _dynArtCtrl,
                           _catBgAccentCtrl,
                           _catBgGrayCtrl,
                           _zoomCtrl,
@@ -2697,35 +3038,41 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                           _playerFocusCtrl,
                           widget.store.tickNotifier,
                         ]),
-                        builder: (_, _) => CustomPaint(
-                          size: sz,
-                          painter: _DualPreviewPainter(
-                            cs: cs,
-                            ps: widget.ps,
-                            prefs: prefs,
-                            title: widget.store.state.current?.t ?? '新宝島',
-                            artist:
-                                widget.store.state.current?.displayArtist ??
-                                    'サカナクション',
-                            landP: _landCtrl.value.clamp(0.0, 1.0),
-                            rowsP: _rowsCtrl.value.clamp(1.0, 4.0),
-                            waveOnP: _waveOnCtrl.value.clamp(0.0, 1.0),
-                            wavePosP: _wavePosCtrl.value.clamp(0.0, 2.0),
-                            specOnP: _specOnCtrl.value.clamp(0.0, 1.0),
-                            tabLblP: _tabLblCtrl.value.clamp(0.0, 1.0),
-                            blurP: _blurCtrl.value.clamp(0.0, 1.0),
-                            catAccentP: _catBgAccentCtrl.value.clamp(0.0, 1.0),
-                            catGrayP: _catBgGrayCtrl.value.clamp(0.0, 1.0),
-                            zoom: _zoomCtrl.value.clamp(0.85, 2.6),
-                            panX: _panXCtrl.value,
-                            panY: _panYCtrl.value,
-                            homeDim: _playerFocusCtrl.value.clamp(0.0, 1.0),
-                            playerDim: _homeFocusCtrl.value.clamp(0.0, 1.0),
-                            timeSec: _animTime,
-                            spec: widget.store.tickNotifier.value.spec,
-                            sampleWave: _sampleWave,
-                          ),
-                        ),
+                        builder: (_, _) {
+                          final dynP = _dynArtCtrl.value.clamp(0.0, 1.0);
+                          final effCs = _previewEffectiveScheme(cs, dynP);
+                          final effPs = _previewEffectiveScheme(widget.ps, dynP);
+                          return CustomPaint(
+                            size: sz,
+                            painter: _DualPreviewPainter(
+                              cs: effCs,
+                              ps: effPs,
+                              prefs: prefs,
+                              title: widget.store.state.current?.t ?? '新宝島',
+                              artist:
+                                  widget.store.state.current?.displayArtist ??
+                                      'サカナクション',
+                              landP: _landCtrl.value.clamp(0.0, 1.0),
+                              rowsP: _rowsCtrl.value.clamp(1.0, 4.0),
+                              waveOnP: _waveOnCtrl.value.clamp(0.0, 1.0),
+                              wavePosP: _wavePosCtrl.value.clamp(0.0, 2.0),
+                              specOnP: _specOnCtrl.value.clamp(0.0, 1.0),
+                              tabLblP: _tabLblCtrl.value.clamp(0.0, 1.0),
+                              blurP: _blurCtrl.value.clamp(0.0, 1.0),
+                              uiScaleP: _uiScaleCtrl.value.clamp(0.85, 1.40),
+                              catAccentP: _catBgAccentCtrl.value.clamp(0.0, 1.0),
+                              catGrayP: _catBgGrayCtrl.value.clamp(0.0, 1.0),
+                              zoom: _zoomCtrl.value.clamp(0.85, 2.6),
+                              panX: _panXCtrl.value,
+                              panY: _panYCtrl.value,
+                              homeDim: _playerFocusCtrl.value.clamp(0.0, 1.0),
+                              playerDim: _homeFocusCtrl.value.clamp(0.0, 1.0),
+                              timeSec: _animTime,
+                              spec: widget.store.tickNotifier.value.spec,
+                              sampleWave: _sampleWave,
+                            ),
+                          );
+                        },
                       ),
                     ),
                   ),
@@ -2752,6 +3099,7 @@ class _DualPreviewPainter extends CustomPainter {
   final double specOnP;
   final double tabLblP;
   final double blurP;
+  final double uiScaleP;
   final double catAccentP;
   final double catGrayP;
   final double zoom;
@@ -2776,6 +3124,7 @@ class _DualPreviewPainter extends CustomPainter {
     required this.specOnP,
     required this.tabLblP,
     required this.blurP,
+    required this.uiScaleP,
     required this.catAccentP,
     required this.catGrayP,
     required this.zoom,
@@ -2797,143 +3146,416 @@ class _DualPreviewPainter extends CustomPainter {
     final (hr, pr) =
         _LiveAppearancePreviewCardState._computeDualRects(size, landP);
     final u = math.max(
-        0.52, (hr.width / 195.0) * (1.0 - landP) + (hr.height / 165.0) * landP);
+        0.52, (hr.width / 205.0) * (1.0 - landP) + (hr.height / 172.0) * landP);
 
-    // Apply smooth focus camera transform around center
     canvas.save();
     canvas.translate(w * 0.5 + panX, h * 0.5 + panY);
     canvas.scale(zoom, zoom);
     canvas.translate(-w * 0.5, -h * 0.5);
 
-    _paintHomePhone(canvas, hr, u);
-    _paintPlayerPhone(canvas, pr, u);
+    _paintDesktopHomeWindow(canvas, hr, u);
+    _paintDesktopPlayerWindow(canvas, pr, u);
 
     canvas.restore();
   }
 
-  void _paintHomePhone(Canvas canvas, Rect hr, double u) {
+  /// Mini frameless Desktop Soniva titlebar (`[● Soniva   − □ ×]`).
+  void _paintWindowChrome(Canvas canvas, Rect r, double u, Color fg, Color muted) {
+    final cy = r.top + 8.5 * u;
+    canvas.drawCircle(
+      Offset(r.left + 10 * u, cy),
+      3.1 * u,
+      Paint()..color = fg.withValues(alpha: 0.85),
+    );
+    _drawText(canvas, 'Soniva', Offset(r.left + 16 * u, cy - 3.6 * u),
+        5.8 * u, fg.withValues(alpha: 0.9),
+        bold: true);
+    final cp = Paint()
+      ..color = muted.withValues(alpha: 0.6)
+      ..strokeWidth = 0.8 * u
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(Offset(r.right - 26 * u, cy),
+        Offset(r.right - 22 * u, cy), cp);
+    canvas.drawRect(
+      Rect.fromCenter(
+          center: Offset(r.right - 16.5 * u, cy),
+          width: 3.6 * u,
+          height: 3.6 * u),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.8 * u
+        ..color = muted.withValues(alpha: 0.6),
+    );
+    canvas.drawLine(Offset(r.right - 11.2 * u, cy - 1.8 * u),
+        Offset(r.right - 7.6 * u, cy + 1.8 * u), cp);
+    canvas.drawLine(Offset(r.right - 7.6 * u, cy - 1.8 * u),
+        Offset(r.right - 11.2 * u, cy + 1.8 * u), cp);
+  }
+
+  /// Authentic 4-pill Floating Desktop Dock (`[TabBar] [PlayBar/Collapse] [Volume] [Settings]`).
+  void _paintDesktopDock(
+    Canvas canvas,
+    Rect frame,
+    double u,
+    SonivaScheme s, {
+    required bool playerMode,
+  }) {
+    final scaleF = uiScaleP / 1.15;
+    final dockH = (16.5 * u * lerpDouble(1.0, scaleF, 0.35)!).clamp(11.0, 26.0);
+    final dockY = frame.bottom - dockH - 6.0 * u;
+    final gap = 3.2 * u;
+    final tabW = (playerMode ? 48.0 : lerpDouble(34.0, 62.0, tabLblP)!) * u;
+    final playW = playerMode ? dockH : math.min(frame.width * 0.30, 74.0 * u);
+    final volW = 30.0 * u;
+    final setW = dockH;
+    final totalW = tabW + gap + playW + gap + volW + gap + setW;
+    final fit = totalW > frame.width - 14 * u
+        ? (frame.width - 14 * u) / totalW
+        : 1.0;
+
+    final tw = tabW * fit;
+    final pw = playW * fit;
+    final vw = volW * fit;
+    final sw = setW * fit;
+    final gp = gap * fit;
+    final sx = frame.center.dx - (tw + gp + pw + gp + vw + gp + sw) * 0.5;
+
+    final fillCol = s.dockFill().withValues(alpha: lerpDouble(0.97, 0.64, blurP)!);
+    final playFill = s
+        .dockFill(isPlaybar: true)
+        .withValues(alpha: lerpDouble(0.97, 0.66, blurP)!);
+
+    void drawGlassPill(Rect r, Color col) {
+      final rr = RRect.fromRectAndRadius(r, Radius.circular(r.height * 0.5));
+      if (blurP > 0.04) {
+        // Simulated soft frosted halo under the glass pill so Blur ON vs OFF is unmistakable!
+        canvas.drawRRect(
+          rr,
+          Paint()
+            ..color = s.surface.withValues(alpha: 0.32 * blurP)
+            ..maskFilter = MaskFilter.blur(BlurStyle.normal, 4.5 * u * blurP),
+        );
+      }
+      canvas.drawRRect(rr, Paint()..color = col);
+      if (blurP > 0.04) {
+        canvas.drawRRect(
+          rr,
+          Paint()
+            ..shader = LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Colors.white.withValues(alpha: 0.14 * blurP),
+                Colors.transparent,
+              ],
+            ).createShader(r),
+        );
+      }
+    }
+
+    // 1) Tab Bar Pill
+    final tabR = Rect.fromLTWH(sx, dockY, tw, dockH);
+    drawGlassPill(tabR, fillCol);
+    final slotW = (tw - 4 * u) / 3.0;
+    if (!playerMode) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(tabR.left + 2 * u, tabR.top + 2 * u, slotW, dockH - 4 * u),
+          Radius.circular((dockH - 4 * u) * 0.5),
+        ),
+        Paint()..color = s.secondaryContainer,
+      );
+    }
+    const tabNames = ['ホーム', '検索', '一覧'];
+    for (int i = 0; i < 3; i++) {
+      final cx = tabR.left + 2 * u + slotW * (i + 0.5);
+      final cy = tabR.center.dy;
+      final fg = (!playerMode && i == 0)
+          ? s.onSecondaryContainer
+          : s.onSurfaceVariant;
+      final showLbl = !playerMode && tabLblP > 0.18 && slotW > 13 * u;
+      final iconX = showLbl ? cx - slotW * 0.24 : cx;
+      canvas.drawCircle(Offset(iconX, cy), 2.1 * u, Paint()..color = fg);
+      if (showLbl) {
+        _drawText(
+          canvas,
+          tabNames[i],
+          Offset(iconX + 3.4 * u, cy - 2.6 * u),
+          4.1 * u * (uiScaleP / 1.15).clamp(0.85, 1.15),
+          fg.withValues(alpha: tabLblP),
+          bold: i == 0,
+        );
+      }
+    }
+
+    // 2) PlayBar Pill (or 1-Icon Collapse Circle in Now Playing!)
+    final playR = Rect.fromLTWH(tabR.right + gp, dockY, pw, dockH);
+    drawGlassPill(playR, playFill);
+    if (playerMode) {
+      canvas.drawCircle(playR.center, dockH * 0.34,
+          Paint()..color = s.secondaryContainer);
+      final p = Path()
+        ..moveTo(playR.center.dx - 2.5 * u, playR.center.dy - 1 * u)
+        ..lineTo(playR.center.dx, playR.center.dy + 1.6 * u)
+        ..lineTo(playR.center.dx + 2.5 * u, playR.center.dy - 1 * u);
+      canvas.drawPath(
+        p,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2 * u
+          ..strokeCap = StrokeCap.round
+          ..color = s.onSecondaryContainer,
+      );
+    } else {
+      final artD = dockH - 4.4 * u;
+      canvas.drawCircle(
+        Offset(playR.left + 2.2 * u + artD * 0.5, playR.center.dy),
+        artD * 0.5,
+        Paint()..color = s.primary,
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(playR.left + artD + 5 * u, playR.top + 4 * u,
+              math.max(6.0, pw - artD - 20 * u), 3.2 * u),
+          Radius.circular(1.6 * u),
+        ),
+        Paint()..color = s.onSurface.withValues(alpha: 0.78),
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(playR.left + artD + 5 * u, playR.top + 9 * u,
+              math.max(4.0, (pw - artD - 20 * u) * 0.6), 2.2 * u),
+          Radius.circular(1.1 * u),
+        ),
+        Paint()..color = s.onSurfaceVariant.withValues(alpha: 0.52),
+      );
+      canvas.drawCircle(
+        Offset(playR.right - 7 * u, playR.center.dy),
+        4.2 * u,
+        Paint()..color = s.primary,
+      );
+    }
+
+    // 3) Volume Pill
+    final volR = Rect.fromLTWH(playR.right + gp, dockY, vw, dockH);
+    drawGlassPill(volR, fillCol);
+    final vl = volR.left + 5 * u;
+    final vr = volR.right - 5 * u;
+    final vx = lerpDouble(vl, vr, 0.72)!;
+    canvas.drawLine(
+      Offset(vl, volR.center.dy),
+      Offset(vr, volR.center.dy),
+      Paint()
+        ..strokeWidth = 2.0 * u
+        ..strokeCap = StrokeCap.round
+        ..color = s.onSurface.withValues(alpha: 0.18),
+    );
+    canvas.drawLine(
+      Offset(vl, volR.center.dy),
+      Offset(vx, volR.center.dy),
+      Paint()
+        ..strokeWidth = 2.0 * u
+        ..strokeCap = StrokeCap.round
+        ..color = s.primary,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(
+            center: Offset(vx, volR.center.dy), width: 1.8 * u, height: 7 * u),
+        Radius.circular(1.0 * u),
+      ),
+      Paint()..color = s.primary,
+    );
+
+    // 4) Settings Circle
+    final setR = Rect.fromLTWH(volR.right + gp, dockY, sw, dockH);
+    drawGlassPill(setR, fillCol);
+    canvas.drawCircle(
+      setR.center,
+      2.6 * u,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.3 * u
+        ..color = s.onSurfaceVariant,
+    );
+  }
+
+  void _paintDesktopHomeWindow(Canvas canvas, Rect hr, double u) {
     canvas.save();
-    final frameR = RRect.fromRectAndRadius(hr, Radius.circular(15 * u));
+    final frameR = RRect.fromRectAndRadius(hr, Radius.circular(14 * u));
     canvas.clipRRect(frameR);
     canvas.drawRect(hr, Paint()..color = cs.surface);
 
-    // Header
-    _drawText(canvas, 'ホーム', Offset(hr.left + 12 * u, hr.top + 10 * u),
-        10.5 * u, cs.onSurface,
+    _paintWindowChrome(canvas, hr, u, cs.onSurface, cs.onSurfaceVariant);
+
+    final scaleF = uiScaleP / 1.15;
+    final padH = 10 * u;
+    final hdrY = hr.top + 17 * u;
+
+    // Greeting + Soniva Title (scaled live by UI Scale slider!)
+    _drawText(canvas, 'こんにちは', Offset(hr.left + padH, hdrY),
+        5.0 * u * scaleF, cs.onSurfaceVariant);
+    _drawText(canvas, 'Soniva', Offset(hr.left + padH, hdrY + 6.5 * u * scaleF),
+        10.5 * u * scaleF, cs.onSurface,
         bold: true);
 
-    // Speed Dial container box smoothly blending homeCategoryBg (none / accent / gray)!
+    // Mood chips row
+    final chipY = hdrY + 21 * u * scaleF;
+    const moods = ['リラックス', 'フォーカス', 'ワークアウト', 'エナジー'];
+    double cx = hr.left + padH;
+    for (int i = 0; i < moods.length; i++) {
+      final cw = (20 + moods[i].length * 3.8) * u * lerpDouble(1.0, scaleF, 0.4)!;
+      if (cx + cw > hr.right - padH) break;
+      final cr = Rect.fromLTWH(cx, chipY, cw, 9.5 * u);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(cr, Radius.circular(5 * u)),
+        Paint()..color = i == 0 ? cs.secondaryContainer : cs.surfaceHigh,
+      );
+      _drawText(
+        canvas,
+        moods[i],
+        Offset(cx + 4 * u, chipY + 2 * u),
+        4.4 * u * lerpDouble(1.0, scaleF, 0.4)!,
+        i == 0 ? cs.onSecondaryContainer : cs.onSurfaceVariant,
+      );
+      cx += cw + 3.5 * u;
+    }
+
+    // Category card color smoothly interpolated for homeCategoryBg (Accent / Gray / None)
     final accentCardBg = Color.lerp(
         cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.25 : 0.28)!;
-    final cardBg = Color.lerp(
+    final sdCardBg = Color.lerp(
       Color.lerp(cs.surfaceContainer, accentCardBg, catAccentP)!,
       cs.surfaceLow,
       catGrayP,
     )!;
-    final dockH = 18 * u;
-    final boxTop = hr.top + 26 * u;
-    final boxH = math.max(36.0, hr.height - dockH - 42 * u);
-    final sdBox = Rect.fromLTWH(
-        hr.left + 8 * u, boxTop, hr.width - 16 * u, boxH * 0.72);
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(sdBox, Radius.circular(10 * u)),
-      Paint()..color = cardBg,
-    );
 
-    // Smoothly animated Speed Dial grid (`rowsP` continuous 1..4!)
-    final rowsInt = rowsP.round().clamp(1, 4);
-    final sdPad = 6 * u;
-    final innerH = math.max(16.0, sdBox.height - sdPad * 2 - 11 * u);
-    final gap = 3.2 * u;
-    final tile =
-        ((innerH - (rowsP - 1.0) * gap) / rowsP).clamp(8.5 * u, 28 * u);
-    final cols = ((sdBox.width - sdPad) / (tile + gap)).ceil() + 1;
-    final pal = [
-      cs.primaryContainer,
-      cs.secondaryContainer,
-      cs.tertiaryContainer,
-      cs.surfaceHighest,
-    ];
-    _drawText(canvas, 'スピードダイヤル', Offset(sdBox.left + sdPad, sdBox.top + 3 * u),
-        6.5 * u, cs.onSurfaceVariant,
+    // Speed Dial Bento Card
+    final sdTop = chipY + 13 * u;
+    final availBelow = math.max(46.0, hr.bottom - sdTop - 8 * u);
+    final sdH = (availBelow * lerpDouble(0.50, 0.66, (rowsP - 1.0) / 3.0)!)
+        .clamp(34.0, availBelow * 0.72);
+    final sdBox = Rect.fromLTWH(hr.left + padH, sdTop, hr.width - padH * 2, sdH);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(sdBox, Radius.circular(9 * u)),
+      Paint()..color = sdCardBg,
+    );
+    _drawText(canvas, 'スピードダイヤル', Offset(sdBox.left + 6 * u, sdBox.top + 4 * u),
+        5.5 * u * lerpDouble(1.0, scaleF, 0.4)!, cs.onSurface,
         bold: true);
+
+    final rowsInt = rowsP.round().clamp(1, 4);
+    final gridTop = sdBox.top + 13 * u;
+    final gridH = math.max(12.0, sdBox.bottom - gridTop - 5 * u);
+    final gap = 2.8 * u;
+    final tile =
+        ((gridH - (rowsP - 1.0) * gap) / rowsP).clamp(7.0 * u, 26.0 * u);
+    final cols = ((sdBox.width - 12 * u) / (tile + gap)).floor().clamp(3, 9);
+    const tileColors = [
+      Color(0xFF2B7A8C), Color(0xFFB85D78), Color(0xFF5A6AC2),
+      Color(0xFFC98A3C), Color(0xFF3E8E6E), Color(0xFF8C52B5),
+    ];
     canvas.save();
-    canvas.clipRRect(RRect.fromRectAndRadius(sdBox, Radius.circular(10 * u)));
+    canvas.clipRRect(RRect.fromRectAndRadius(sdBox, Radius.circular(9 * u)));
     for (int r = 0; r < rowsInt; r++) {
       for (int c = 0; c < cols; c++) {
-        final tx = sdBox.left + sdPad + c * (tile + gap);
-        final ty = sdBox.top + 13 * u + r * (tile + gap);
-        if (tx >= sdBox.right + 4) continue;
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTWH(tx, ty, tile, tile),
-            Radius.circular(4.5 * u),
-          ),
-          Paint()..color = pal[(r * 5 + c) % pal.length],
-        );
+        final tx = sdBox.left + 6 * u + c * (tile + gap);
+        final ty = gridTop + r * (tile + gap);
+        final isDice = r == rowsInt - 1 && c == cols - 1;
+        final tr = Rect.fromLTWH(tx, ty, tile, tile);
+        if (isDice) {
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(tr, Radius.circular(3.5 * u)),
+            Paint()..color = cs.primaryContainer,
+          );
+          final pr = math.max(0.9, tile * 0.085);
+          final pipP = Paint()..color = cs.onPrimaryContainer;
+          for (final (fx, fy) in const [
+            (0.28, 0.28), (0.72, 0.28), (0.50, 0.50), (0.28, 0.72), (0.72, 0.72),
+          ]) {
+            canvas.drawCircle(Offset(tx + tile * fx, ty + tile * fy), pr, pipP);
+          }
+        } else {
+          final col = Color.lerp(
+              tileColors[(r * 5 + c) % tileColors.length], cs.primary, 0.22)!;
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(tr, Radius.circular(3.5 * u)),
+            Paint()..color = col,
+          );
+        }
       }
     }
     canvas.restore();
 
-    // Secondary shelf bar below Speed Dial (reflecting homeCategoryBg!)
-    final mixTop = sdBox.bottom + 5 * u;
-    final mixH = math.max(12.0, hr.bottom - dockH - 12 * u - mixTop);
-    if (mixH > 10) {
-      final mixBoxVis = (catAccentP + catGrayP).clamp(0.0, 1.0);
-      if (mixBoxVis > 0.01) {
-        final mixAccent = Color.lerp(
-            cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.22 : 0.25)!;
-        final mixCol = Color.lerp(
-          mixAccent,
-          cs.surfaceLow,
-          (catGrayP / math.max(0.01, mixBoxVis)).clamp(0.0, 1.0),
-        )!;
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTWH(hr.left + 8 * u, mixTop, hr.width - 16 * u, mixH),
-            Radius.circular(9 * u),
-          ),
-          Paint()..color = mixCol.withValues(alpha: mixCol.a * mixBoxVis),
-        );
-      }
+    // Paired Mix (62%) + Trending (38%) Bento Shelves BELOW Speed Dial
+    // (intentionally extending under the floating dock so Material Blur shows vivid glass!)
+    final mixTop = sdBox.bottom + 5.5 * u;
+    final mixH = math.max(24.0, hr.bottom - mixTop - 4 * u);
+    final mixBoxVis = (catAccentP + catGrayP).clamp(0.0, 1.0);
+    final mixBg = Color.lerp(
+      accentCardBg,
+      cs.surfaceLow,
+      (catGrayP / math.max(0.01, mixBoxVis)).clamp(0.0, 1.0),
+    )!;
+    final fullW = hr.width - padH * 2;
+    final leftW = fullW * 0.60;
+    final rightW = fullW - leftW - 5 * u;
+    final mixR = Rect.fromLTWH(hr.left + padH, mixTop, leftW, mixH);
+    final trendR = Rect.fromLTWH(mixR.right + 5 * u, mixTop, rightW, mixH);
+
+    if (mixBoxVis > 0.01) {
+      final p = Paint()..color = mixBg.withValues(alpha: mixBg.a * mixBoxVis);
+      canvas.drawRRect(
+          RRect.fromRectAndRadius(mixR, Radius.circular(9 * u)), p);
+      canvas.drawRRect(
+          RRect.fromRectAndRadius(trendR, Radius.circular(9 * u)), p);
+    }
+    _drawText(canvas, '曲のミックス', Offset(mixR.left + 6 * u, mixR.top + 4 * u),
+        5.2 * u, cs.onSurface,
+        bold: true);
+    for (int i = 0; i < 3; i++) {
+      final ry = mixR.top + 13 * u + i * 9.5 * u;
+      if (ry + 6 * u > hr.bottom) break;
       canvas.drawRRect(
         RRect.fromRectAndRadius(
-          Rect.fromLTWH(
-              hr.left + 14 * u, mixTop + 5 * u, (hr.width - 28 * u) * 0.48, 4 * u),
-          Radius.circular(2 * u),
-        ),
-        Paint()..color = cs.onSurfaceVariant.withValues(alpha: 0.35),
+            Rect.fromLTWH(mixR.left + 6 * u, ry, 7 * u, 7 * u),
+            Radius.circular(2.2 * u)),
+        Paint()..color = tileColors[(i + 2) % tileColors.length],
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromLTWH(mixR.left + 16 * u, ry + 1.5 * u, leftW * 0.52, 2.5 * u),
+            Radius.circular(1.2 * u)),
+        Paint()..color = cs.onSurface.withValues(alpha: 0.65),
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromLTWH(mixR.left + 16 * u, ry + 5 * u, leftW * 0.34, 1.8 * u),
+            Radius.circular(1 * u)),
+        Paint()..color = cs.onSurfaceVariant.withValues(alpha: 0.45),
+      );
+    }
+    _drawText(canvas, '急上昇', Offset(trendR.left + 6 * u, trendR.top + 4 * u),
+        5.2 * u, cs.onSurface,
+        bold: true);
+    final cardSz = math.min(rightW - 12 * u, 22 * u);
+    if (cardSz > 8) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromLTWH(trendR.left + 6 * u, trendR.top + 13 * u, cardSz, cardSz),
+            Radius.circular(4 * u)),
+        Paint()
+          ..shader = LinearGradient(
+            colors: [cs.primary, cs.tertiary],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ).createShader(Rect.fromLTWH(
+              trendR.left + 6 * u, trendR.top + 13 * u, cardSz, cardSz)),
       );
     }
 
-    // Bottom floating dock (animated width for tabLblP & sheen for blurP!)
-    final dockY = hr.bottom - dockH - 6 * u;
-    final dockW = (hr.width - 16 * u) * lerpDouble(0.76, 0.94, tabLblP)!;
-    final dockX = hr.center.dx - dockW * 0.5;
-    final dockRect = Rect.fromLTWH(dockX, dockY, dockW, dockH);
-    final dockColor = cs.dockFill().withValues(alpha: lerpDouble(0.96, 0.72, blurP)!);
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(dockRect, Radius.circular(dockH * 0.5)),
-      Paint()..color = dockColor,
-    );
-    if (blurP > 0.05) {
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(dockRect, Radius.circular(dockH * 0.5)),
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.9 * u
-          ..color = Colors.white.withValues(alpha: 0.18 * blurP),
-      );
-    }
-    final activePillW = dockW * lerpDouble(0.22, 0.32, tabLblP)!;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(
-            dockX + 3 * u, dockY + 3 * u, activePillW, dockH - 6 * u),
-        Radius.circular(dockH * 0.42),
-      ),
-      Paint()..color = cs.secondaryContainer,
-    );
+    // Authentic 4-Pill Desktop Floating Dock on top of Home content!
+    _paintDesktopDock(canvas, hr, u, cs, playerMode: false);
 
     if (homeDim > 0.01) {
       canvas.drawRect(
@@ -2944,82 +3566,145 @@ class _DualPreviewPainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.0
-        ..color = cs.outlineVariant.withValues(alpha: 0.35),
+        ..color = cs.outlineVariant.withValues(alpha: 0.38),
     );
     canvas.restore();
   }
 
-  void _paintPlayerPhone(Canvas canvas, Rect pr, double u) {
+  void _paintDesktopPlayerWindow(Canvas canvas, Rect pr, double u) {
     canvas.save();
-    final frameR = RRect.fromRectAndRadius(pr, Radius.circular(15 * u));
+    final frameR = RRect.fromRectAndRadius(pr, Radius.circular(14 * u));
     canvas.clipRRect(frameR);
+
+    // Rich atmospheric Now Playing backdrop
     canvas.drawRect(
       pr,
       Paint()
         ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
           colors: [
-            Color.lerp(ps.surface, ps.primaryContainer, 0.36)!,
-            Color.lerp(ps.surface, ps.primaryContainer, 0.16)!,
+            Color.lerp(ps.surface, ps.primaryContainer, ps.dark ? 0.44 : 0.36)!,
+            Color.lerp(ps.surface, ps.tertiaryContainer, ps.dark ? 0.24 : 0.18)!,
+            ps.surface,
           ],
         ).createShader(pr),
     );
 
-    // Live animated Audio Spectrum (`specOnP` smooth fade & rise!)
+    _paintWindowChrome(canvas, pr, u, ps.onSurface, ps.onSurfaceVariant);
+
+    // Live animated 32-bar Audio Spectrum rising cleanly behind stage!
     if (specOnP > 0.01) {
-      const n = 26;
+      const n = 32;
       final sw = pr.width / n;
       for (int i = 0; i < n; i++) {
         final v = spec.isNotEmpty
             ? spec[(i * spec.length ~/ n).clamp(0, spec.length - 1)]
-            : (0.28 +
-                    0.34 * math.sin(i * 0.45 + timeSec * 3.4).abs() +
-                    0.22 * math.cos(i * 0.85 - timeSec * 2.1).abs())
-                .clamp(0.08, 0.95);
-        final bh = math.max(2.0, v * pr.height * 0.40 * specOnP);
+            : (0.24 +
+                    0.38 * math.sin(i * 0.42 + timeSec * 3.5).abs() +
+                    0.24 * math.cos(i * 0.78 - timeSec * 2.2).abs())
+                .clamp(0.08, 0.96);
+        final bh = math.max(2.0, v * pr.height * 0.42 * specOnP);
         canvas.drawRRect(
           RRect.fromRectAndRadius(
-            Rect.fromLTWH(pr.left + i * sw + 0.8, pr.bottom - bh,
-                math.max(1.5, sw - 1.6), bh),
+            Rect.fromLTWH(pr.left + i * sw + 0.7, pr.bottom - 18 * u - bh,
+                math.max(1.4, sw - 1.4), bh),
             const Radius.circular(2),
           ),
-          Paint()..color = ps.primary.withValues(alpha: 0.44 * specOnP),
+          Paint()..color = ps.primary.withValues(alpha: 0.48 * specOnP),
         );
       }
     }
 
-    // Jacket morphing continuously Portrait <-> Landscape
+    // Jacket morphing smoothly Portrait <-> Landscape
+    final stageTop = pr.top + 16 * u;
+    final stageH = pr.height - 40 * u;
     final artS = math.min(
-      pr.width * (0.62 * (1 - landP) + 0.40 * landP),
-      pr.height * (0.44 * (1 - landP) + 0.72 * landP),
+      pr.width * (0.56 * (1 - landP) + 0.39 * landP),
+      stageH * (0.44 * (1 - landP) + 0.78 * landP),
     );
     final artX =
         pr.left + pr.width * (0.50 * (1 - landP) + 0.25 * landP) - artS * 0.5;
     final artY =
-        pr.top + pr.height * (0.31 * (1 - landP) + 0.50 * landP) - artS * 0.5;
+        stageTop + stageH * (0.26 * (1 - landP) + 0.48 * landP) - artS * 0.5;
     final artRect = Rect.fromLTWH(artX, artY, artS, artS);
+    // Subtle artwork drop shadow
     canvas.drawRRect(
-      RRect.fromRectAndRadius(artRect, Radius.circular(11 * u)),
+      RRect.fromRectAndRadius(artRect.shift(Offset(0, 3 * u)), Radius.circular(10 * u)),
+      Paint()
+        ..color = Colors.black.withValues(alpha: 0.30)
+        ..maskFilter = MaskFilter.blur(BlurStyle.normal, 7 * u),
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(artRect, Radius.circular(10 * u)),
       Paint()
         ..shader = LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [ps.primary, Color.lerp(ps.primary, ps.tertiary, 0.45)!],
+          colors: [ps.primary, Color.lerp(ps.primary, ps.tertiary, 0.52)!],
         ).createShader(artRect),
     );
+    // Subtle album cover motif inside jacket
+    canvas.drawCircle(
+      artRect.center,
+      artS * 0.26,
+      Paint()..color = Colors.white.withValues(alpha: 0.18),
+    );
+    canvas.drawCircle(
+      artRect.center,
+      artS * 0.10,
+      Paint()..color = ps.onPrimary.withValues(alpha: 0.75),
+    );
 
-    final ctrlL = pr.left + 12 * u + (pr.width * 0.50 - 12 * u) * landP;
-    final ctrlW = math.max(32.0, pr.right - 12 * u - ctrlL);
-    final ty = pr.top + pr.height * (0.58 * (1 - landP) + 0.25 * landP);
-    _drawText(canvas, title, Offset(ctrlL, ty), 9.5 * u, ps.onSurface,
+    // Controls block (Right half in Landscape, stacked under jacket in Portrait)
+    final ctrlL = pr.left + 14 * u + (pr.width * 0.49 - 14 * u) * landP;
+    final ctrlW = math.max(36.0, pr.right - 14 * u - ctrlL);
+    final ty = stageTop + stageH * (0.54 * (1 - landP) + 0.14 * landP);
+    final scaleF = (uiScaleP / 1.15).clamp(0.85, 1.22);
+
+    _drawText(canvas, title, Offset(ctrlL, ty), 9.2 * u * scaleF, ps.onSurface,
         bold: true);
-    _drawText(canvas, artist, Offset(ctrlL, ty + 12 * u), 7 * u,
-        ps.onSurfaceVariant);
+    _drawText(canvas, artist, Offset(ctrlL, ty + 11.5 * u * scaleF),
+        6.6 * u * scaleF, ps.onSurfaceVariant);
 
-    // Real-time animated Seekbar: smooth WavySeek <-> Separated Waveform morph!
-    final sy = ty + 29 * u;
-    const prog = 0.46;
+    // 3 Action circles (Like / Add / Share) on right of title
+    for (int i = 0; i < 3; i++) {
+      canvas.drawCircle(
+        Offset(ctrlL + ctrlW - (2 - i) * 9.5 * u - 4 * u, ty + 7 * u),
+        3.8 * u,
+        Paint()..color = ps.onSurface.withValues(alpha: 0.12),
+      );
+    }
+
+    // Output / Source / BPM chips row
+    final chipY = ty + 22 * u * scaleF;
+    double cx = ctrlL;
+    for (final (lbl, accent) in const [('スピーカー', false), ('YTM', false), ('128 BPM', true)]) {
+      final cw = (12 + lbl.length * 3.4) * u;
+      if (cx + cw > ctrlL + ctrlW) break;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromLTWH(cx, chipY, cw, 9 * u), Radius.circular(4.5 * u)),
+        Paint()
+          ..color = accent
+              ? ps.primaryContainer.withValues(alpha: 0.9)
+              : ps.onSurface.withValues(alpha: 0.10),
+      );
+      _drawText(
+        canvas,
+        lbl,
+        Offset(cx + 4 * u, chipY + 1.8 * u),
+        4.3 * u,
+        accent ? ps.onPrimaryContainer : ps.onSurfaceVariant,
+        bold: accent,
+      );
+      cx += cw + 3.5 * u;
+    }
+
+    // Real-time animated Seekbar: WavySeek <-> Separated Waveform (EXACT :core WaveformPos 0/1/2!)
+    // 0 = UPPER (上側のみ), 1 = LOWER (下側のみ), 2 = BOTH (両方)
+    final sy = chipY + 18 * u;
+    const prog = 0.48;
     final thumbX = ctrlL + ctrlW * prog;
     if (waveOnP < 0.99) {
       final alpha = 1.0 - waveOnP;
@@ -3027,7 +3712,7 @@ class _DualPreviewPainter extends CustomPainter {
         Offset(thumbX + 3.5 * u, sy),
         Offset(ctrlL + ctrlW, sy),
         Paint()
-          ..strokeWidth = 2.6 * u
+          ..strokeWidth = 2.4 * u
           ..strokeCap = StrokeCap.round
           ..color = ps.secondaryContainer.withValues(alpha: 0.85 * alpha),
       );
@@ -3049,71 +3734,88 @@ class _DualPreviewPainter extends CustomPainter {
         wavePath,
         Paint()
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.6 * u
+          ..strokeWidth = 2.4 * u
           ..strokeCap = StrokeCap.round
           ..color = ps.primary.withValues(alpha: alpha),
       );
     }
     if (waveOnP > 0.01) {
-      final barHMax = 11.0 * u * waveOnP;
-      final baseOffset = (wavePosP - 1.0) * -2.8 * u;
-      final baseY = sy + baseOffset;
+      // Smoothly interpolate UPPER(0) / LOWER(1) / BOTH(2) weights!
+      final wUpper = (1.0 - wavePosP).clamp(0.0, 1.0);
+      final wLower = (1.0 - (wavePosP - 1.0).abs()).clamp(0.0, 1.0);
+      final wBoth = (wavePosP - 1.0).clamp(0.0, 1.0);
+      final upScale = (wUpper + wBoth).clamp(0.0, 1.0);
+      final dnScale = (wLower + wBoth * 0.62).clamp(0.0, 1.0);
+      final baseShift = (wUpper * 4.2 - wLower * 4.2 + wBoth * 1.2) * u;
+      final baseY = sy + baseShift;
+      final barHMax = 11.5 * u * waveOnP;
       final count = sampleWave.length;
       final step = ctrlW / count;
       final bw = math.max(1.2, step * 0.58);
+
+      canvas.drawLine(
+        Offset(ctrlL, baseY),
+        Offset(ctrlL + ctrlW, baseY),
+        Paint()
+          ..strokeWidth = 1.0 * u
+          ..color = ps.onSurface.withValues(alpha: 0.16 * waveOnP),
+      );
       for (int i = 0; i < count; i++) {
         final f = (i + 0.5) / count;
         final x = ctrlL + f * ctrlW - bw * 0.5;
         final a = sampleWave[i];
         final col = (f <= prog ? ps.primary : ps.onSurface.withValues(alpha: 0.28))
             .withValues(alpha: waveOnP);
-        final upF = (1.0 - (wavePosP - 1.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        final dnF = (1.0 - (1.0 - wavePosP).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        if (upF > 0.02) {
-          final bh = math.max(1.5, a * barHMax * upF);
+        if (upScale > 0.02) {
+          final bh = math.max(1.4, a * barHMax * upScale);
           canvas.drawRRect(
             RRect.fromRectAndRadius(
-                Rect.fromLTWH(x, baseY - 1.2 * u - bh, bw, bh),
+                Rect.fromLTWH(x, baseY - 1.1 * u - bh, bw, bh),
                 Radius.circular(bw * 0.5)),
             Paint()..color = col,
           );
         }
-        if (dnF > 0.02) {
-          final bh = math.max(1.5, a * barHMax * 0.7 * dnF);
+        if (dnScale > 0.02) {
+          final bh = math.max(1.4, a * barHMax * dnScale);
           canvas.drawRRect(
             RRect.fromRectAndRadius(
-                Rect.fromLTWH(x, baseY + 1.2 * u, bw, bh),
+                Rect.fromLTWH(x, baseY + 1.1 * u, bw, bh),
                 Radius.circular(bw * 0.5)),
-            Paint()..color = col.withValues(alpha: col.a * 0.65),
+            Paint()
+              ..color = wBoth > 0.5 ? col.withValues(alpha: col.a * 0.6) : col,
           );
         }
       }
     }
-    // Vertical pill thumb
+    // Tall M3E vertical pill thumb
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromCenter(
             center: Offset(thumbX, sy),
-            width: 2.5 * u,
-            height: lerpDouble(13.0, 18.0, waveOnP)! * u),
-        Radius.circular(1.3 * u),
+            width: 2.3 * u,
+            height: lerpDouble(12.0, 17.5, waveOnP)! * u),
+        Radius.circular(1.2 * u),
       ),
       Paint()..color = ps.primary,
     );
 
-    // Transport Controls
-    final cy = sy + 22 * u;
-    final cx = ctrlL + ctrlW * 0.5;
+    // Transport Controls (Shuffle / Prev / Play / Next / Repeat)
+    final cy = sy + 20 * u;
+    final cxMid = ctrlL + ctrlW * 0.5;
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-          Rect.fromCenter(center: Offset(cx, cy), width: 22 * u, height: 22 * u),
-          Radius.circular(7.5 * u)),
+          Rect.fromCenter(
+              center: Offset(cxMid, cy), width: 22 * u, height: 22 * u),
+          Radius.circular(8 * u)),
       Paint()..color = ps.primary,
     );
-    canvas.drawCircle(
-        Offset(cx - 23 * u, cy), 4.5 * u, Paint()..color = ps.secondaryContainer);
-    canvas.drawCircle(
-        Offset(cx + 23 * u, cy), 4.5 * u, Paint()..color = ps.secondaryContainer);
+    canvas.drawCircle(Offset(cxMid - 21 * u, cy), 5 * u,
+        Paint()..color = ps.secondaryContainer);
+    canvas.drawCircle(Offset(cxMid + 21 * u, cy), 5 * u,
+        Paint()..color = ps.secondaryContainer);
+
+    // Compact Now Playing Floating Dock (w/ collapse circle!)
+    _paintDesktopDock(canvas, pr, u, ps, playerMode: true);
 
     if (playerDim > 0.01) {
       canvas.drawRect(
@@ -3124,7 +3826,7 @@ class _DualPreviewPainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.0
-        ..color = ps.outlineVariant.withValues(alpha: 0.35),
+        ..color = ps.outlineVariant.withValues(alpha: 0.38),
     );
     canvas.restore();
   }

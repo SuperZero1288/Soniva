@@ -148,11 +148,15 @@ class SonivaStore extends ChangeNotifier {
   final List<_NavSnapshot> _backStack = [];
   final List<_NavSnapshot> _forwardStack = [];
   LaunchOverlay? launchOverlay;
+  bool setupSkippable = false;
+  String setupPrevVersion = '';
   bool showUpdateDialog = false;
   bool _setupChecked = false;
   bool? _lastWmManaged;
   bool? _lastDark;
   String _lastTitle = '';
+  double? _optimisticUiScale;
+  Timer? _uiScaleDebounce;
 
   HomeData home = const HomeData();
   bool homeLoading = true;
@@ -196,11 +200,38 @@ class SonivaStore extends ChangeNotifier {
     return 'http://127.0.0.1:$port/api/art?url=$q&size=$size${seed ? '&seed=1' : ''}';
   }
 
-  double get uiScale => switch (state.prefs.desktopUiScaleIdx) {
-        0 => 1.04,
-        2 => 1.26,
-        _ => 1.15,
-      };
+  double get uiScale =>
+      (_optimisticUiScale ?? state.prefs.desktopUiScale).clamp(0.85, 1.40);
+
+  void setUiScale(double value, {bool commitNow = false}) {
+    final clamped = value.clamp(0.85, 1.40);
+    _optimisticUiScale = clamped;
+    notifyListeners();
+    _uiScaleDebounce?.cancel();
+    if (commitNow) {
+      unawaited(setPref('desktop_ui_scale', clamped));
+    } else {
+      _uiScaleDebounce = Timer(const Duration(milliseconds: 60), () {
+        unawaited(setPref('desktop_ui_scale', clamped));
+      });
+    }
+  }
+
+  void openSetupWizard({bool skippable = false}) {
+    setupSkippable = skippable;
+    setupPrevVersion = state.prefs.lastAppVersion;
+    launchOverlay = LaunchOverlay.initialSetup;
+    notifyListeners();
+  }
+
+  void dismissLaunchOverlay({bool markSetupDone = true}) {
+    launchOverlay = null;
+    setupSkippable = false;
+    notifyListeners();
+    if (markSetupDone) {
+      unawaited(setPref('setup_done', true));
+    }
+  }
 
   Future<void> start() async {
     _http = HttpClient()..idleTimeout = const Duration(seconds: 20);
@@ -430,13 +461,18 @@ class SonivaStore extends ChangeNotifier {
     final prevSongId = state.current?.v;
     state = EngineState.fromJson(j);
 
-    // Sync initial overlay & window attributes cleanly
+    // Sync initial overlay, restored master volume & window attributes cleanly
     if (!_setupChecked && state.version.isNotEmpty) {
       _setupChecked = true;
+      muted = state.volume <= 0.001;
+      if (state.volume > 0.01) preMuteVol = state.volume;
+      setupPrevVersion = state.prefs.lastAppVersion;
       if (!state.prefs.setupDone) {
+        setupSkippable = false;
         launchOverlay = LaunchOverlay.initialSetup;
       } else if (state.prefs.lastAppVersion.isNotEmpty &&
           state.prefs.lastAppVersion != state.version) {
+        setupSkippable = false;
         launchOverlay = LaunchOverlay.updateComplete;
       }
       _syncEqBands();
@@ -446,6 +482,11 @@ class SonivaStore extends ChangeNotifier {
     } else if (prevEqRaw != state.prefs.eqCustomBands ||
         prevEqId != state.prefs.eqPreset) {
       _syncEqBands();
+    }
+    if (_optimisticUiScale != null &&
+        _uiScaleDebounce?.isActive != true &&
+        (state.prefs.desktopUiScale - _optimisticUiScale!).abs() < 0.006) {
+      _optimisticUiScale = null;
     }
 
     if (state.update?.status == 'available' &&
@@ -907,6 +948,7 @@ class SonivaStore extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _snackTimer?.cancel();
+    _uiScaleDebounce?.cancel();
     tickNotifier.dispose();
     _http?.close(force: true);
     _sseHttp?.close(force: true);
