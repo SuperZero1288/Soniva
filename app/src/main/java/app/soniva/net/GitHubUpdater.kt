@@ -8,32 +8,51 @@ import android.content.Context
 import android.content.Intent
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.method.LinkMovementMethod
+import android.text.style.BackgroundColorSpan
+import android.text.style.ClickableSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.TextView
 import app.soniva.App
+import app.soniva.AppTheme
 import app.soniva.MainActivity
 import app.soniva.Prefs
 import app.soniva.ui.ColorMath
+import app.soniva.ui.Fonts
 import app.soniva.ui.Ic
 import app.soniva.ui.M3Dialog
 import app.soniva.ui.MATCH
 import app.soniva.ui.Shape
 import app.soniva.ui.Theme
 import app.soniva.ui.Type
+import app.soniva.ui.WRAP
 import app.soniva.ui.bgd
 import app.soniva.ui.dp
+import app.soniva.ui.dpf
 import app.soniva.ui.flp
+import app.soniva.ui.hbox
 import app.soniva.ui.lp
 import app.soniva.ui.shape
 import app.soniva.ui.text
 import app.soniva.ui.vbox
+import app.soniva.ui.versionChannelChip
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -487,6 +506,198 @@ object GitHubUpdater {
     internal fun updatesDir(ctx: Context): File = File(ctx.cacheDir, "updates").apply { mkdirs() }
 }
 
+/** Lightweight zero-dependency Markdown parser for GitHub Release notes (JVM unit-tested). */
+object ReleaseNotesMarkdown {
+    data class Span(
+        val text: String,
+        val bold: Boolean = false,
+        val italic: Boolean = false,
+        val code: Boolean = false,
+        val linkUrl: String? = null,
+    )
+
+    sealed class Block {
+        data class Heading(val level: Int, val spans: List<Span>) : Block()
+        data class Paragraph(val spans: List<Span>) : Block()
+        data class Bullet(val indent: Int, val spans: List<Span>) : Block()
+        data class Numbered(val number: String, val indent: Int, val spans: List<Span>) : Block()
+        data class CodeBlock(val code: String) : Block()
+        object Divider : Block()
+    }
+
+    data class ParsedNotes(
+        val blocks: List<Block>,
+        val truncated: Boolean,
+    )
+
+    private val detailsRegex = Regex("""(?is)<details\b[^>]*>.*?</details>""")
+    private val brRegex = Regex("""(?i)<br\s*/?>""")
+    private val htmlTagRegex = Regex("""</?[a-zA-Z][^>]*>""")
+    private val headingRegex = Regex("""^(#{1,3})\s+(.+?)\s*#*$""")
+    private val dividerRegex = Regex("""^\s*(?:-{3,}|\*{3,}|_{3,})\s*$""")
+    private val bulletRegex = Regex("""^(\s*)[-*•]\s+(.+)$""")
+    private val numberedRegex = Regex("""^(\s*)([0-9]{1,3})\.\s+(.+)$""")
+
+    fun parse(raw: String, maxBlocks: Int = 40): ParsedNotes {
+        if (raw.isBlank()) return ParsedNotes(emptyList(), false)
+        val cleaned = raw
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .replace(detailsRegex, "")
+            .replace(brRegex, "\n")
+            .replace(htmlTagRegex, "")
+            .trim()
+        if (cleaned.isEmpty()) return ParsedNotes(emptyList(), false)
+
+        val blocks = ArrayList<Block>()
+        var truncated = false
+        val paraLines = ArrayList<String>()
+        var inCodeFence = false
+        val codeLines = ArrayList<String>()
+
+        fun pushBlock(b: Block): Boolean {
+            if (blocks.size >= maxBlocks) {
+                truncated = true
+                return false
+            }
+            blocks.add(b)
+            return true
+        }
+
+        fun flushParagraph(): Boolean {
+            if (paraLines.isEmpty()) return true
+            val text = paraLines.joinToString("\n").trim()
+            paraLines.clear()
+            if (text.isEmpty()) return true
+            return pushBlock(Block.Paragraph(parseInline(text)))
+        }
+
+        for (line in cleaned.split('\n')) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("```")) {
+                if (!flushParagraph()) break
+                if (inCodeFence) {
+                    inCodeFence = false
+                    val code = codeLines.joinToString("\n").trim()
+                    codeLines.clear()
+                    if (code.isNotEmpty() && !pushBlock(Block.CodeBlock(code))) break
+                } else {
+                    inCodeFence = true
+                    codeLines.clear()
+                }
+                continue
+            }
+            if (inCodeFence) {
+                codeLines.add(line)
+                continue
+            }
+            if (trimmed.isEmpty()) {
+                if (!flushParagraph()) break
+                continue
+            }
+            if (dividerRegex.matches(trimmed)) {
+                if (!flushParagraph()) break
+                if (!pushBlock(Block.Divider)) break
+                continue
+            }
+            val hm = headingRegex.matchEntire(trimmed)
+            if (hm != null) {
+                if (!flushParagraph()) break
+                if (!pushBlock(Block.Heading(hm.groupValues[1].length, parseInline(hm.groupValues[2].trim())))) break
+                continue
+            }
+            val bm = bulletRegex.matchEntire(line)
+            if (bm != null) {
+                if (!flushParagraph()) break
+                val indent = if (bm.groupValues[1].length >= 2) 1 else 0
+                if (!pushBlock(Block.Bullet(indent, parseInline(bm.groupValues[2].trim())))) break
+                continue
+            }
+            val nm = numberedRegex.matchEntire(line)
+            if (nm != null) {
+                if (!flushParagraph()) break
+                val indent = if (nm.groupValues[1].length >= 2) 1 else 0
+                if (!pushBlock(Block.Numbered(nm.groupValues[2], indent, parseInline(nm.groupValues[3].trim())))) break
+                continue
+            }
+            paraLines.add(trimmed)
+        }
+        if (!truncated) {
+            if (inCodeFence && codeLines.isNotEmpty()) {
+                val code = codeLines.joinToString("\n").trim()
+                if (code.isNotEmpty()) pushBlock(Block.CodeBlock(code))
+            } else {
+                flushParagraph()
+            }
+        }
+        return ParsedNotes(blocks, truncated)
+    }
+
+    fun parseInline(text: String, bold: Boolean = false, italic: Boolean = false): List<Span> {
+        val out = ArrayList<Span>()
+        val plain = StringBuilder()
+        fun flushPlain() {
+            if (plain.isNotEmpty()) {
+                out.add(Span(plain.toString(), bold = bold, italic = italic))
+                plain.setLength(0)
+            }
+        }
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            val ch = text[i]
+            if (ch == '`') {
+                val end = text.indexOf('`', i + 1)
+                if (end > i + 1) {
+                    flushPlain()
+                    out.add(Span(text.substring(i + 1, end), bold = bold, italic = italic, code = true))
+                    i = end + 1
+                    continue
+                }
+            }
+            if (ch == '[') {
+                val closeBracket = text.indexOf(']', i + 1)
+                if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
+                    val closeParen = text.indexOf(')', closeBracket + 2)
+                    if (closeParen > closeBracket + 2) {
+                        val label = text.substring(i + 1, closeBracket)
+                        val url = text.substring(closeBracket + 2, closeParen).trim()
+                        if (url.startsWith("https://") || url.startsWith("http://")) {
+                            flushPlain()
+                            out.add(Span(label, bold = bold, italic = italic, linkUrl = url))
+                            i = closeParen + 1
+                            continue
+                        }
+                    }
+                }
+            }
+            if (!bold && i + 1 < n && ((ch == '*' && text[i + 1] == '*') || (ch == '_' && text[i + 1] == '_'))) {
+                val marker = text.substring(i, i + 2)
+                val end = text.indexOf(marker, i + 2)
+                if (end > i + 2) {
+                    flushPlain()
+                    out.addAll(parseInline(text.substring(i + 2, end), bold = true, italic = italic))
+                    i = end + 2
+                    continue
+                }
+            }
+            if (!italic && ch == '*' && (i + 1 < n && text[i + 1] != '*' && text[i + 1] != ' ')) {
+                val end = text.indexOf('*', i + 1)
+                if (end > i + 1 && text[end - 1] != ' ') {
+                    flushPlain()
+                    out.addAll(parseInline(text.substring(i + 1, end), bold = bold, italic = true))
+                    i = end + 1
+                    continue
+                }
+            }
+            plain.append(ch)
+            i++
+        }
+        flushPlain()
+        return out
+    }
+}
+
 @TargetApi(26)
 private object Api26InstallPerm {
     fun canInstall(act: Activity): Boolean = act.packageManager.canRequestPackageInstalls()
@@ -546,6 +757,156 @@ object UpdateUi {
         }
     }
 
+    private fun buildSpannable(
+        act: MainActivity,
+        spans: List<ReleaseNotesMarkdown.Span>,
+        sch: app.soniva.ui.Scheme,
+    ): Pair<SpannableStringBuilder, Boolean> {
+        val sb = SpannableStringBuilder()
+        var hasLinks = false
+        val codeBg = ColorMath.withAlpha(sch.onSurfaceVariant, if (sch.dark) 0.22f else 0.14f)
+        val linkCol = if (AppTheme.isEverything()) sch.onSurface else sch.primary
+        for (sp in spans) {
+            val start = sb.length
+            sb.append(if (sp.code) " ${sp.text} " else sp.text)
+            val end = sb.length
+            val style = when {
+                sp.bold && sp.italic -> Typeface.BOLD_ITALIC
+                sp.bold -> Typeface.BOLD
+                sp.italic -> Typeface.ITALIC
+                else -> Typeface.NORMAL
+            }
+            if (style != Typeface.NORMAL) {
+                sb.setSpan(StyleSpan(style), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (sp.bold && sp.linkUrl == null) {
+                sb.setSpan(ForegroundColorSpan(sch.onSurface), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (sp.code) {
+                sb.setSpan(TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(RelativeSizeSpan(0.92f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(BackgroundColorSpan(codeBg), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(ForegroundColorSpan(sch.onSurface), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            val url = sp.linkUrl
+            if (url != null) {
+                hasLinks = true
+                sb.setSpan(
+                    object : ClickableSpan() {
+                        override fun onClick(widget: View) { openUrlExternal(act, url) }
+                        override fun updateDrawState(ds: TextPaint) {
+                            ds.color = linkCol
+                            ds.isUnderlineText = true
+                        }
+                    },
+                    start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+        return sb to hasLinks
+    }
+
+    private fun buildMarkdownView(
+        act: MainActivity,
+        notes: String,
+        htmlUrl: String,
+        sch: app.soniva.ui.Scheme,
+    ): View? {
+        val parsed = ReleaseNotesMarkdown.parse(notes, maxBlocks = 40)
+        if (parsed.blocks.isEmpty()) return null
+        val isEv = AppTheme.isEverything()
+        val headingCol = if (isEv) sch.onSurface else sch.primary
+        val notesBg = ColorMath.withAlpha(sch.surfaceContainerLowest, if (sch.dark) 0.50f else 0.72f)
+
+        fun styledText(spans: List<ReleaseNotesMarkdown.Span>, type: Type, color: Int, boldBase: Boolean = false): TextView {
+            val (spanned, hasLinks) = buildSpannable(act, spans, sch)
+            return act.text(spanned, type, color) {
+                setLineSpacing(dpf(3f), 1f)
+                if (boldBase) {
+                    typeface = Fonts.weight(700)
+                    if (App.sdk < 21) paint.isFakeBoldText = true
+                }
+                if (hasLinks) {
+                    movementMethod = LinkMovementMethod.getInstance()
+                    highlightColor = Color.TRANSPARENT
+                }
+            }
+        }
+
+        return act.vbox {
+            bgd = shape(notesBg, Shape.L)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            parsed.blocks.forEachIndexed { idx, block ->
+                val topGap = if (idx == 0) 0 else when (block) {
+                    is ReleaseNotesMarkdown.Block.Heading -> dp(12)
+                    is ReleaseNotesMarkdown.Block.Divider -> dp(8)
+                    is ReleaseNotesMarkdown.Block.Paragraph -> dp(8)
+                    is ReleaseNotesMarkdown.Block.CodeBlock -> dp(8)
+                    is ReleaseNotesMarkdown.Block.Bullet, is ReleaseNotesMarkdown.Block.Numbered -> dp(5)
+                }
+                when (block) {
+                    is ReleaseNotesMarkdown.Block.Heading -> {
+                        val tp = if (block.level <= 2) Type.TitleSmall else Type.LabelLarge
+                        addView(styledText(block.spans, tp, headingCol, boldBase = true), lp(MATCH, WRAP, t = topGap))
+                    }
+                    is ReleaseNotesMarkdown.Block.Paragraph -> {
+                        addView(styledText(block.spans, Type.BodySmall, sch.onSurfaceVariant), lp(MATCH, WRAP, t = topGap))
+                    }
+                    is ReleaseNotesMarkdown.Block.Bullet -> {
+                        val marker = if (block.indent > 0) "◦" else "•"
+                        val indentPx = dp(block.indent * 14)
+                        val row = act.hbox(Gravity.TOP) {
+                            addView(
+                                act.text(marker, Type.BodySmall, headingCol) {
+                                    typeface = Fonts.weight(700)
+                                    setLineSpacing(dpf(3f), 1f)
+                                },
+                                lp(WRAP, WRAP, r = dp(7)),
+                            )
+                            addView(styledText(block.spans, Type.BodySmall, sch.onSurfaceVariant), lp(0, WRAP, 1f))
+                        }
+                        addView(row, lp(MATCH, WRAP, l = indentPx, t = topGap))
+                    }
+                    is ReleaseNotesMarkdown.Block.Numbered -> {
+                        val indentPx = dp(block.indent * 14)
+                        val row = act.hbox(Gravity.TOP) {
+                            addView(
+                                act.text("${block.number}.", Type.BodySmall, headingCol) {
+                                    typeface = Fonts.weight(700)
+                                    setLineSpacing(dpf(3f), 1f)
+                                },
+                                lp(WRAP, WRAP, r = dp(6)),
+                            )
+                            addView(styledText(block.spans, Type.BodySmall, sch.onSurfaceVariant), lp(0, WRAP, 1f))
+                        }
+                        addView(row, lp(MATCH, WRAP, l = indentPx, t = topGap))
+                    }
+                    is ReleaseNotesMarkdown.Block.CodeBlock -> {
+                        val box = act.text(block.code, Type.BodySmall, sch.onSurface) {
+                            typeface = Typeface.MONOSPACE
+                            setPadding(dp(10), dp(8), dp(10), dp(8))
+                            bgd = shape(ColorMath.withAlpha(sch.onSurfaceVariant, if (sch.dark) 0.16f else 0.10f), Shape.M)
+                        }
+                        addView(box, lp(MATCH, WRAP, t = topGap))
+                    }
+                    ReleaseNotesMarkdown.Block.Divider -> {
+                        addView(
+                            View(act).apply { setBackgroundColor(ColorMath.withAlpha(sch.outlineVariant, 0.35f)) },
+                            lp(MATCH, 1, t = topGap, b = dp(4)),
+                        )
+                    }
+                }
+            }
+            if (parsed.truncated) {
+                val more = act.text("続きは GitHub で見る", Type.LabelMedium, headingCol) {
+                    typeface = Fonts.weight(600)
+                    setOnClickListener { openUrlExternal(act, htmlUrl) }
+                }
+                addView(more, lp(WRAP, WRAP, t = dp(10)))
+            }
+        }
+    }
+
     fun showAvailableDialog(
         act: MainActivity,
         avail: GitHubUpdater.UpdateResult.Available,
@@ -554,19 +915,39 @@ object UpdateUi {
     ) {
         if (!isAlive(act) || updateDialogOpen) return
         updateDialogOpen = true
-        val nextDisp = GitHubUpdater.formatDisplay(avail.version)
-        val sizeNote = if (avail.apkSizeBytes > 0L) {
-            String.format(Locale.US, "（APK: %.1f MB）", avail.apkSizeBytes / (1024.0 * 1024.0))
+        val sch = Theme.scheme
+        val nextBadge = GitHubUpdater.splitDisplay(avail.version, compact = false)
+        val sizeText = if (avail.apkSizeBytes > 0L) {
+            String.format(Locale.US, "APK %.1f MB", avail.apkSizeBytes / (1024.0 * 1024.0))
         } else ""
-        val notesPreview = avail.notes.take(500).let { if (avail.notes.length > 500) "$it…" else it }
-        val bodyMsg = buildString {
-            append("新しいバージョン $nextDisp が公開されています$sizeNote\n現在: $installedDisplay")
-            if (notesPreview.isNotEmpty()) append("\n\n").append(notesPreview)
+        val metaLine = buildString {
+            append("現在: $installedDisplay")
+            if (sizeText.isNotEmpty()) append("  •  ").append(sizeText)
         }
+
+        val headerBox = act.vbox(Gravity.CENTER_HORIZONTAL) {
+            val verPill = act.hbox(Gravity.CENTER_VERTICAL) {
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+                bgd = shape(ColorMath.withAlpha(sch.primaryContainer, 0.90f), Shape.FULL)
+                addView(act.text(nextBadge.base, Type.LabelLarge, sch.onPrimaryContainer, 1) {
+                    typeface = Fonts.weight(700)
+                    if (App.sdk < 21) paint.isFakeBoldText = true
+                })
+                nextBadge.chip?.let { chip ->
+                    addView(versionChannelChip(act, chip, nextBadge.channel, compact = true, onContainer = true), lp(WRAP, WRAP, l = dp(6)))
+                }
+            }
+            addView(verPill, lp(WRAP, WRAP, b = dp(6)))
+            addView(act.text(metaLine, Type.BodySmall, sch.onSurfaceVariant, 1) { gravity = Gravity.CENTER }, lp(MATCH, WRAP))
+            buildMarkdownView(act, avail.notes, avail.htmlUrl, sch)?.let { md ->
+                addView(md, lp(MATCH, WRAP, t = dp(14)))
+            }
+        }
+
         val dlg = M3Dialog(act)
             .icon(Ic.REFRESH)
-            .title("アップデートがあります")
-            .message(bodyMsg)
+            .title("アップデートがあります", centered = true, bold = true)
+            .view(headerBox)
             .onDismiss { updateDialogOpen = false }
 
         if (allowSkip) {

@@ -237,7 +237,8 @@ class IconBtn(ctx: Context, var icon: String, var style: IconStyle = IconStyle.S
             val rad = (min(width, height) - sw) * 0.5f - dpf(1f)
             if (rad > 2f) canvas.drawCircle(width * 0.5f, height * 0.5f, rad, stroke)
         }
-        val isz = dp(iconDp)
+        val fit = (min(width, height).toFloat() / dpf(sizeDp.toFloat()).coerceAtLeast(1f)).coerceIn(0.4f, 1f)
+        val isz = (dp(iconDp) * fit).roundToInt().coerceAtLeast(dp(10))
         val l = (width - isz) / 2; val t = (height - isz) / 2
         drawable.setBounds(l, t, l + isz, t + isz)
         drawable.draw(canvas)
@@ -1050,7 +1051,7 @@ class WavySeek(ctx: Context) : View(ctx) {
                 fill.color = ColorMath.withAlpha(activeColor, matA)
                 if (waveVis < 0.7f) canvas.drawCircle(pad + w, cy, dpf(2f) * matA * (1f - waveVis), fill)
                 val tw = thumbW.value
-                val baseTh = dpf(14f)
+                val baseTh = min(dpf(14f), (height * 0.5f - dpf(2f)).coerceAtLeast(dpf(6f)))
                 val topY = if (waveVis > 0.05f) lerp(cy - baseTh, dpf(3f), waveVis) else cy - baseTh
                 val botY = if (waveVis > 0.05f) lerp(cy + baseTh, height - dpf(3f), waveVis) else cy + baseTh
                 val halfH = ((botY - topY) * 0.5f) * matA
@@ -1175,6 +1176,7 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
     var selected = 0
         private set
     private var sideBySide = false
+    private var coverCompact = false
     private var floatingTarget = app.soniva.TabBarStyle.isFloating()
     var onFloatProgress: ((Float) -> Unit)? = null
     val floatProgress: Float get() = floatP
@@ -1224,7 +1226,7 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
                 override fun onDraw(canvas: Canvas) {
                     val d = ivHolder.drawable
                     val foc = focusVals[i]
-                    val baseDp = if (sideBySide) 22f else lerp(23f, 24f, Theme.appThemeP * floatP)
+                    val baseDp = if (coverCompact) 21f else if (sideBySide) 22f else lerp(23f, 24f, Theme.appThemeP * floatP)
                     val targetDp = baseDp * (1f + 0.05f * foc)
                     val s = dpf(targetDp).roundToInt()
                     d.setBounds((width - s) / 2, (height - s) / 2, (width + s) / 2, (height + s) / 2)
@@ -1253,8 +1255,9 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
 
     /** Switches between Default (buttons over gradient) and Floating dock mode with zero layout jump. */
     fun setFloating(floating: Boolean, animate: Boolean = true) {
-        floatingTarget = floating
-        val tgt = if (floating) 1f else 0f
+        val effFloat = coverCompact || floating
+        floatingTarget = effFloat
+        val tgt = if (effFloat) 1f else 0f
         if (animate) {
             floatSpring.animateTo(tgt, Motion.spatialDefault)
         } else {
@@ -1263,6 +1266,19 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
             updateDynamicColorsOnly()
             updateIconVerticalCenter()
             onFloatProgress?.invoke(floatP)
+            invalidate()
+        }
+    }
+
+    /** Forces compact 3-icon Floating capsule on flip cover displays while keeping user's full-size Prefs.tabBarStyle intact. */
+    fun setCoverCompact(compact: Boolean, animate: Boolean = false) {
+        val changed = coverCompact != compact
+        coverCompact = compact
+        setFloating(app.soniva.TabBarStyle.isFloating(), animate = animate && !compact)
+        if (changed) {
+            forceSnap = true
+            applyCellOrientation()
+            requestLayout()
             invalidate()
         }
     }
@@ -1306,44 +1322,62 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
     }
 
     private fun floatingGeometry(barW: Int = width, barH: Int = height): FloatingGeometry =
-        computeFloatingGeometry(
-            barWidth = barW.toFloat(),
-            barHeight = (if (barH > 0) barH else dp(54)).toFloat(),
-            itemCount = items.size,
-            dockMxPx = dpf(16f),
-            dockMyPx = dpf(2f),
-            maxPillHPx = dpf(38f),
-            minVertGapTotalPx = dpf(10f),
-            minPillHPx = dpf(28f),
-            minInsetPx = dpf(4f),
-        )
+        if (coverCompact) {
+            computeFloatingGeometry(
+                barWidth = barW.toFloat(),
+                barHeight = (if (barH > 0) barH else dp(52)).toFloat(),
+                itemCount = items.size,
+                dockMxPx = 0f,
+                dockMyPx = 0f,
+                maxPillHPx = dpf(42f),
+                minVertGapTotalPx = dpf(10f),
+                minPillHPx = dpf(28f),
+                minInsetPx = dpf(5f),
+            )
+        } else {
+            computeFloatingGeometry(
+                barWidth = barW.toFloat(),
+                barHeight = (if (barH > 0) barH else dp(54)).toFloat(),
+                itemCount = items.size,
+                dockMxPx = dpf(16f),
+                dockMyPx = dpf(2f),
+                maxPillHPx = dpf(38f),
+                minVertGapTotalPx = dpf(10f),
+                minPillHPx = dpf(28f),
+                minInsetPx = dpf(4f),
+            )
+        }
 
     private fun applyCellOrientation() {
         // Keep padding, cell height, and label visibility constant across Default <-> Floating so
         // toggling Tab Design animates 100% via GPU transforms & floatP with zero layout jumps.
-        val outerPad = dp(6)
+        val outerPad = if (coverCompact) 0 else dp(6)
         if (paddingLeft != outerPad || paddingRight != outerPad) {
             setPadding(outerPad, 0, outerPad, 0)
             forceSnap = true
         }
+        val targetMinH = dp(if (coverCompact) 52 else 58)
+        val targetIvW = dp(if (coverCompact) 44 else 72)
+        val targetIvTop = if (coverCompact) 0 else dp(6)
+        val targetTvVis = if (coverCompact) View.GONE else View.VISIBLE
         cells.forEachIndexed { _, cell ->
             val iv = icons.firstOrNull { it.view.parent === cell }?.view
             val tv = labels.firstOrNull { it.parent === cell }
             cell.orientation = VERTICAL
             cell.gravity = Gravity.CENTER
-            cell.minimumHeight = dp(58)
+            cell.minimumHeight = targetMinH
             cell.setPadding(0, 0, 0, 0)
             if (iv != null) {
                 val curLp = iv.layoutParams as? LayoutParams
-                if (curLp == null || curLp.width != dp(72) || curLp.height != dp(36) || curLp.topMargin != dp(6) || curLp.bottomMargin != 0) {
-                    iv.layoutParams = LayoutParams(dp(72), dp(36)).apply {
-                        topMargin = dp(6)
+                if (curLp == null || curLp.width != targetIvW || curLp.height != dp(36) || curLp.topMargin != targetIvTop || curLp.bottomMargin != 0) {
+                    iv.layoutParams = LayoutParams(targetIvW, dp(36)).apply {
+                        topMargin = targetIvTop
                         bottomMargin = 0
                     }
                 }
             }
             if (tv != null) {
-                if (tv.visibility != View.VISIBLE) tv.visibility = View.VISIBLE
+                if (tv.visibility != targetTvVis) tv.visibility = targetTvVis
                 val curLp = tv.layoutParams as? LayoutParams
                 if (curLp == null || curLp.topMargin != dp(3) || curLp.bottomMargin != dp(6)) {
                     tv.layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1396,7 +1430,7 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
     }
 
     fun refresh(@Suppress("UNUSED_PARAMETER") animateTheme: Boolean = false) {
-        val wantFloat = app.soniva.TabBarStyle.isFloating()
+        val wantFloat = coverCompact || app.soniva.TabBarStyle.isFloating()
         if (wantFloat != floatingTarget && !floatSpring.isRunning) {
             floatingTarget = wantFloat
             floatP = if (wantFloat) 1f else 0f
@@ -1453,6 +1487,29 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
         if (user) onSelect(i)
     }
 
+    /** Selects the tab cell horizontally closest to [localX] (in this NavBar's coordinate space). */
+    fun selectNearestAt(localX: Float) {
+        if (cells.isEmpty()) return
+        var best = 0
+        var bestDist = Float.MAX_VALUE
+        cells.forEachIndexed { idx, cell ->
+            val cx = if (cell.width > 0) (cell.left + cell.width * 0.5f) else (width * (idx + 0.5f) / cells.size.coerceAtLeast(1))
+            val d = abs(localX - cx)
+            if (d < bestDist) { bestDist = d; best = idx }
+        }
+        select(best, true)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) return true
+        if (ev.actionMasked == MotionEvent.ACTION_UP) {
+            selectNearestAt(ev.x)
+            return true
+        }
+        return super.onTouchEvent(ev)
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w != oldw || h != oldh) forceSnap = true
@@ -1487,8 +1544,8 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
         val fp = floatP
 
         if (width > dp(40) && height > dp(24)) {
-            val my = dpf(2f)
-            val dockMx = dpf(16f)
+            val my = if (coverCompact) 0f else dpf(2f)
+            val dockMx = if (coverCompact) 0f else dpf(16f)
 
             // 1) Unified Floating Stadium Capsule Dock across ALL themes (colors adapt per theme!)
             if (fp > 0.01f) {
@@ -1611,8 +1668,8 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
         val cleanP = (solP + grP).coerceIn(0f, 1f)
         val fp = floatP
         val isFloat = fp > 0.5f
-        val my = dpf(2f)
-        val dockMx = if (isFloat) dpf(16f) else 0f
+        val my = if (coverCompact) 0f else dpf(2f)
+        val dockMx = if (coverCompact) 0f else if (isFloat) dpf(16f) else 0f
         val dockRect = RectF(ox + dockMx, oy + my, ox + width - dockMx, oy + height - my)
         val dockRad = if (isFloat) ((height - my * 2f) * 0.5f).coerceAtLeast(dpf(18f)) else 0f
 
@@ -1711,6 +1768,78 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
             val slotWidth = ((dockRight - dockLeft - inset * 2f) / n).coerceAtLeast(1f)
             return FloatingGeometry(dockLeft, dockTop, dockRight, dockBottom, pillTop, pillBottom, inset, slotWidth)
         }
+    }
+}
+
+/**
+ * Pure-Kotlin Cover-Display unified bottom dock layout:
+ * compact 3-icon Floating Tab capsule on the right + Mini Player filling all remaining left space at identical height.
+ */
+object CoverBottomDockMath {
+    data class Metrics(
+        val dockH: Int,
+        val dockTop: Int,
+        val dockBottom: Int,
+        val padB: Int,
+        val miniL: Int,
+        val miniR: Int,
+        val tabL: Int,
+        val tabR: Int,
+        val tabW: Int,
+        val gap: Int,
+        val inset: Int,
+    )
+
+    fun compute(
+        screenW: Int,
+        screenH: Int,
+        insetLeft: Int,
+        insetRight: Int,
+        insetBottom: Int,
+        density: Float,
+        itemCount: Int = 3,
+        hasPlayer: Boolean = true,
+    ): Metrics {
+        val d = density.coerceAtLeast(0.5f)
+        fun px(dpVal: Float): Int = (dpVal * d + 0.5f).toInt()
+        val sidePad = px(10f)
+        val safeL = insetLeft + sidePad
+        val safeR = (screenW - insetRight - sidePad).coerceAtLeast(safeL + px(200f))
+        val safeW = (safeR - safeL).coerceAtLeast(px(200f))
+        val dockH = px(52f)
+        val padB = insetBottom + px(4f)
+        val dockBottom = (screenH - padB).coerceAtLeast(dockH + px(8f))
+        val dockTop = dockBottom - dockH
+        val inset = px(5f)
+        val n = itemCount.coerceAtLeast(1)
+        val slotW = px(44f)
+        val natTabW = n * slotW + inset * 2
+        val gap = px(8f)
+        val tabW = natTabW.coerceAtMost((safeW * 0.48f).toInt().coerceAtLeast(px(108f)))
+        val tabR: Int
+        val tabL: Int
+        if (hasPlayer) {
+            tabR = safeR
+            tabL = (tabR - tabW).coerceAtLeast(safeL + px(110f) + gap)
+        } else {
+            tabL = safeL + (safeW - tabW) / 2
+            tabR = tabL + tabW
+        }
+        val miniL = safeL
+        val miniR = (tabL - gap).coerceAtLeast(miniL + px(100f))
+        return Metrics(
+            dockH = dockH,
+            dockTop = dockTop,
+            dockBottom = dockBottom,
+            padB = padB,
+            miniL = miniL,
+            miniR = miniR,
+            tabL = tabL,
+            tabR = tabR,
+            tabW = tabR - tabL,
+            gap = gap,
+            inset = inset,
+        )
     }
 }
 

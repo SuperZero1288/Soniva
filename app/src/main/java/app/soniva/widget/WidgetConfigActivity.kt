@@ -81,7 +81,7 @@ class WidgetConfigActivity : Activity() {
         val s = Theme.scheme
         val sol = AppTheme.isSolid()
         val ev = AppTheme.isEverything()
-        val land = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val land = HigLayout.isWideLandscape(resources.configuration, resources.displayMetrics)
         val mDp = if (sol) HigLayout.traitsOf(this).marginDp else 16
         val cardRad = Shape.XL * Theme.materialAppP + 16f * Theme.appThemeP + 14f * Theme.graphiteAppP + 12f * Theme.everythingAppP
 

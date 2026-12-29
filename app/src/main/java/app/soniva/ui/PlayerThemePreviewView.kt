@@ -226,6 +226,55 @@ object PreviewCameraMath {
             panY = lerp(p.panY, l.panY, lf),
         )
     }
+
+    /**
+     * Vertical stack for Cover-Display Appearance preview:
+     * TOP = Cover-Display Now Playing, BOTTOM = Cover-Display Home.
+     */
+    fun coverVerticalStack(
+        availW: Float,
+        availH: Float,
+        aspect: Float = 374f / 360f,
+        gapFrac: Float = 0.085f,
+    ): PairLayout {
+        val aw = availW.coerceAtLeast(1f)
+        val ah = availH.coerceAtLeast(1f)
+        val a = aspect.coerceAtLeast(0.4f)
+        val gf = gapFrac.coerceIn(0.03f, 0.25f)
+        val ph = min(aw / a, ah / (2f + gf))
+        val pw = ph * a
+        val gap = ph * gf
+        val totalH = ph * 2f + gap
+        val left = (aw - pw) * 0.5f
+        val top = (ah - totalH) * 0.5f
+        return PairLayout(
+            homeL = left,
+            homeT = top + ph + gap,
+            playerL = left,
+            playerT = top,
+            phoneW = pw,
+            phoneH = ph,
+            gap = gap,
+        )
+    }
+
+    /** Focus camera target for the vertical Cover-Display stack (Player TOP, Home BOTTOM). */
+    fun targetCoverVertical(
+        focus: PreviewFocus,
+        stack: PairLayout,
+        availW: Float,
+        availH: Float,
+    ): Transform {
+        if (focus == PreviewFocus.FULL || stack.phoneW <= 1f || stack.phoneH <= 1f || availW <= 1f || availH <= 1f) {
+            return Transform(1f, 0f, 0f)
+        }
+        val isHome = focus == PreviewFocus.SPEED_DIAL || focus == PreviewFocus.TAB_BAR
+        val relY = if (isHome) (stack.phoneH + stack.gap) * 0.5f else -(stack.phoneH + stack.gap) * 0.5f
+        val maxZoomW = ((availW * 0.96f) / stack.phoneW).coerceAtLeast(1f)
+        val maxZoomH = ((availH * 0.86f) / stack.phoneH).coerceAtLeast(1f)
+        val z = min(1.38f, min(maxZoomW, maxZoomH)).coerceAtLeast(1f)
+        return Transform(z, 0f, -relY * z)
+    }
 }
 
 /** Pure-Kotlin persistent-tile Speed Dial geometry & smooth morph interpolator for Home preview (JVM unit-tested). */
@@ -382,6 +431,8 @@ class PlayerThemePreviewView(ctx: Context) : View(ctx) {
 
     // Seamless Portrait (0f) <-> Landscape (1f) morph state
     var isPreviewLandscape: Boolean = false
+        private set
+    var isCoverPreviewMode: Boolean = false
         private set
     private var landP = 0f
     private val landSpring = Spring(0f, Motion.liquid) { v ->
@@ -604,7 +655,17 @@ class PlayerThemePreviewView(ctx: Context) : View(ctx) {
     }
 
     fun toggleLandscape(animate: Boolean = true) {
+        if (isCoverPreviewMode) return
         setPreviewLandscape(!isPreviewLandscape, animate)
+    }
+
+    /** Switches to Cover-Display right-column vertical stack: Cover Now Playing (top) + Cover Home (bottom). */
+    fun setCoverPreviewMode(enabled: Boolean) {
+        if (isCoverPreviewMode == enabled) return
+        isCoverPreviewMode = enabled
+        homeBlurDirty = true
+        playerBlurDirty = true
+        invalidate()
     }
 
     /** Smoothly morphs Portrait <-> Landscape WITHOUT discarding current Artwork/Controls camera focus! */
@@ -934,6 +995,10 @@ class PlayerThemePreviewView(ctx: Context) : View(ctx) {
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
         val appS = Theme.scheme
+        if (isCoverPreviewMode) {
+            drawCoverVerticalPreview(canvas, appS)
+            return
+        }
         val lp = landP
 
         val padH = dpf(18f); val padV = dpf(6f)
@@ -1173,6 +1238,498 @@ class PlayerThemePreviewView(ctx: Context) : View(ctx) {
                 canvas.drawBitmap(blurred, null, blurDstRect, bmpPaint)
                 bmpPaint.alpha = 255
             }
+        }
+    }
+
+    /** Draws Cover-Display vertical stack inside the slim left Settings pane: TOP = Cover Now Playing, BOTTOM = Cover Home. */
+    private fun drawCoverVerticalPreview(canvas: Canvas, appS: Scheme) {
+        val padH = dpf(2f); val padV = dpf(4f)
+        val availW = (width - padH * 2f).coerceAtLeast(dpf(60f))
+        val availH = (height - padV * 2f).coerceAtLeast(dpf(120f))
+        val stack = PreviewCameraMath.coverVerticalStack(availW, availH, aspect = 374f / 360f, gapFrac = 0.045f)
+        frameRect.set(padH + stack.playerL, padV + stack.playerT, padH + stack.playerL + stack.phoneW, padV + stack.playerT + stack.phoneH)
+        homeFrameRect.set(padH + stack.homeL, padV + stack.homeT, padH + stack.homeL + stack.phoneW, padV + stack.homeT + stack.phoneH)
+        val u = (stack.phoneW / 187f).coerceAtLeast(0.25f)
+        val bezelRad = 12f * u
+
+        val tArt = PreviewCameraMath.targetCoverVertical(PreviewFocus.ARTWORK, stack, availW, availH)
+        val tCtrl = PreviewCameraMath.targetCoverVertical(PreviewFocus.CONTROLS, stack, availW, availH)
+        val tSd = PreviewCameraMath.targetCoverVertical(PreviewFocus.SPEED_DIAL, stack, availW, availH)
+        val tSpec = PreviewCameraMath.targetCoverVertical(PreviewFocus.SPECTRUM, stack, availW, availH)
+        val tTab = PreviewCameraMath.targetCoverVertical(PreviewFocus.TAB_BAR, stack, availW, availH)
+        val curZoom = 1f + (tArt.zoom - 1f) * artFocusW + (tCtrl.zoom - 1f) * ctrlFocusW + (tSd.zoom - 1f) * sdFocusW + (tSpec.zoom - 1f) * specFocusW + (tTab.zoom - 1f) * tabFocusW
+        val curPanX = tArt.panX * artFocusW + tCtrl.panX * ctrlFocusW + tSd.panX * sdFocusW + tSpec.panX * specFocusW + tTab.panX * tabFocusW
+        val curPanY = tArt.panY * artFocusW + tCtrl.panY * ctrlFocusW + tSd.panY * sdFocusW + tSpec.panY * specFocusW + tTab.panY * tabFocusW
+
+        val camSave = canvas.save()
+        if (abs(curZoom - 1f) > 0.002f || abs(curPanX) > 0.3f || abs(curPanY) > 0.3f) {
+            canvas.translate(curPanX, curPanY)
+            canvas.scale(curZoom, curZoom, width * 0.5f, height * 0.5f)
+        }
+        val homeBlurAmt = maxOf(artFocusW, ctrlFocusW, specFocusW).coerceIn(0f, 1f)
+        val playerBlurAmt = maxOf(sdFocusW, tabFocusW).coerceIn(0f, 1f)
+
+        if (playerBlurAmt > homeBlurAmt) {
+            drawPhoneWithBokeh(canvas, isHome = false, frameRect, u, bezelRad, appS, playerBlurAmt) { c, r, su, _ ->
+                drawCoverPlayerPhoneBody(c, r, su)
+            }
+            drawPhoneWithBokeh(canvas, isHome = true, homeFrameRect, u, bezelRad, appS, homeBlurAmt) { c, r, su, recordGrid ->
+                drawCoverHomePhoneBody(c, r, su, appS, recordGrid)
+            }
+        } else {
+            drawPhoneWithBokeh(canvas, isHome = true, homeFrameRect, u, bezelRad, appS, homeBlurAmt) { c, r, su, recordGrid ->
+                drawCoverHomePhoneBody(c, r, su, appS, recordGrid)
+            }
+            drawPhoneWithBokeh(canvas, isHome = false, frameRect, u, bezelRad, appS, playerBlurAmt) { c, r, su, _ ->
+                drawCoverPlayerPhoneBody(c, r, su)
+            }
+        }
+        canvas.restoreToCount(camSave)
+
+        // No portrait/landscape rotation button in Cover Preview; show [ 全体表示 ] pill only when zoomed onto one frame
+        rotateBtnRect.setEmpty()
+        val focusVis = maxOf(artFocusW, ctrlFocusW, sdFocusW, specFocusW, tabFocusW).coerceIn(0f, 1f)
+        if (focusVis > 0.02f) {
+            val btnH = dpf(28f)
+            val btnR = btnH * 0.5f
+            val fullLabel = "全体表示"
+            textPaint.typeface = Fonts.weight(600)
+            textPaint.textSize = dpf(10.5f)
+            textPaint.textAlign = Paint.Align.CENTER
+            val fullW = (textPaint.measureText(fullLabel) + dpf(20f)).coerceAtLeast(dpf(60f))
+            val fR = width - dpf(8f)
+            val fB = (height - dpf(8f)).coerceAtLeast(btnH + dpf(4f))
+            fullBtnRect.set(fR - fullW, fB - btnH, fR, fB)
+            canvas.save()
+            val sc = lerp(0.88f, 1f, focusVis) * fullBtnPress
+            canvas.scale(sc, sc, fullBtnRect.centerX(), fullBtnRect.centerY())
+            paint.color = ColorMath.withAlpha(appS.surfaceContainerHighest, 0.94f * focusVis)
+            canvas.drawRoundRect(fullBtnRect, btnR, btnR, paint)
+            textPaint.color = ColorMath.withAlpha(appS.onSurface, focusVis)
+            val rfm = textPaint.fontMetrics
+            canvas.drawText(fullLabel, fullBtnRect.centerX(), fullBtnRect.centerY() - (rfm.ascent + rfm.descent) * 0.5f, textPaint)
+            canvas.restore()
+        } else {
+            fullBtnRect.setEmpty()
+        }
+    }
+
+    /** TOP cover preview: full-bleed Cover-Display Now Playing with active Control Theme, waveform, spectrum, and single-row bottom bar. */
+    private fun drawCoverPlayerPhoneBody(canvas: Canvas, rect: RectF, u: Float) {
+        val s = if (curDarkSch.dark) curDarkSch else Theme.buildActivePlayerScheme(context, forceDark = true)
+        val pL = rect.left; val pT = rect.top; val pR = rect.right; val pB = rect.bottom
+        val w = rect.width(); val h = rect.height()
+        val solidCtrl = solidCtrlP.coerceIn(0f, 1f)
+        val leanCtrl = leanCtrlP.coerceIn(0f, 1f)
+        val evCtrl = evCtrlP.coerceIn(0f, 1f)
+        val matCtrl = (1f - solidCtrl - leanCtrl - evCtrl).coerceIn(0f, 1f)
+
+        // 1) Full-bleed edge-to-edge cover artwork across ALL artwork themes
+        paint.shader = null
+        paint.style = Paint.Style.FILL
+        paint.color = s.surface
+        canvas.drawRect(rect, paint)
+        val cb = coverBmp
+        if (cb != null && !cb.isRecycled) drawCenterCrop(canvas, cb, rect, 255, biasY = 0.45f)
+        else drawSampleCover(canvas, rect, s, diffused = false, alphaFrac = 1f)
+
+        // 2) Authentic cover legibility scrim
+        paint.shader = LinearGradient(
+            pL, pT, pL, pB,
+            intArrayOf(
+                ColorMath.withAlpha(Color.BLACK, 0.26f),
+                ColorMath.withAlpha(Color.BLACK, 0.10f),
+                ColorMath.withAlpha(Color.BLACK, 0.56f),
+                ColorMath.withAlpha(Color.BLACK, 0.80f),
+            ),
+            floatArrayOf(0f, 0.28f, 0.62f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawRect(rect, paint)
+        paint.shader = null
+
+        // Optional Wide Backdrop Audio Spectrum
+        val specVis = specOnP.coerceIn(0f, 1f)
+        if (specVis > 0.01f) {
+            val desiredBars = app.soniva.SpectrumParams.effectiveBarCount(w, 187f * u, Prefs.spectrumDensity)
+            specTargetCount = desiredBars
+            AudioSpectrumRenderer.drawUpwardBars(
+                canvas = canvas,
+                bands = specSmoothed,
+                barCount = specActiveCount.coerceAtMost(desiredBars),
+                left = pL,
+                top = pT + h * 0.52f,
+                right = pR,
+                bottom = pB,
+                scheme = s,
+                artTheme = Prefs.playerArtTheme,
+                ctrlTheme = Prefs.playerCtrlTheme,
+                alphaScale = specVis,
+                unitPx = u * 0.55f,
+                paint = paint,
+                tmpRect = tmpRect2,
+                gapPct = Prefs.spectrumGap,
+                heightPct = Prefs.spectrumHeight,
+                opacityPct = Prefs.spectrumOpacity,
+                motionBlur = Prefs.spectrumMotionBlur,
+                trail1 = specTrail1,
+                trail2 = specTrail2,
+                trail3 = specTrail3,
+            )
+        }
+
+        val pad = 7f * u
+        val safeL = pL + pad
+        val safeR = pR - pad
+        val safeW = (safeR - safeL).coerceAtLeast(20f)
+
+        // 3) Slim top bar (comfortably below rounded top corners)
+        val topY = pT + 14f * u
+        drawSmallIcon(canvas, Ic.DOWN, safeL + 6f * u, topY, 10f * u, Color.WHITE)
+        drawSmallIcon(canvas, Ic.EQUALIZER, safeR - 18f * u, topY, 9f * u, Color.WHITE)
+        drawSmallIcon(canvas, Ic.MORE, safeR - 5f * u, topY, 9.5f * u, Color.WHITE)
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.typeface = Fonts.weight(600)
+        textPaint.textSize = (5.2f * u).coerceAtLeast(3.5f)
+        textPaint.color = ColorMath.withAlpha(Color.WHITE, 0.80f)
+        canvas.drawText("再生中", rect.centerX(), topY + 2f * u, textPaint)
+
+        // 4) Bottom-packed controls (exact CoverCompact single-row bottom bar + full-size 54:10:74:10:54 ratios)
+        val botY = pB - 18f * u // leaves space for Z Flip5 cutout area
+        val playSz = 27.5f * u
+        val skipSz = playSz * (54f / 74f)
+        val btnGap = playSz * (10f / 74f)
+        val ctrlCY = botY - playSz * 0.5f
+
+        // Left: [Prev | Play/Pause | Next]
+        val prevCX = safeL + skipSz * 0.5f
+        val playCX = safeL + skipSz + btnGap + playSz * 0.5f
+        val nextCX = safeL + skipSz + btnGap + playSz + btnGap + skipSz * 0.5f
+        val skipFillW = (matCtrl + evCtrl).coerceIn(0f, 1f)
+        if (skipFillW > 0.01f) {
+            val evSkipCol = 0xFFEDEDED.toInt()
+            val sc = ColorMath.blend(s.secondaryContainer, evSkipCol, (evCtrl / skipFillW).coerceIn(0f, 1f))
+            paint.color = ColorMath.withAlpha(sc, skipFillW)
+            canvas.drawCircle(prevCX, ctrlCY, skipSz * 0.5f, paint)
+            canvas.drawCircle(nextCX, ctrlCY, skipSz * 0.5f, paint)
+        }
+        if (leanCtrl > 0.01f) {
+            strokePaint.strokeWidth = (0.9f * u).coerceAtLeast(0.75f)
+            strokePaint.color = ColorMath.withAlpha(Color.WHITE, 0.85f * leanCtrl)
+            canvas.drawCircle(prevCX, ctrlCY, skipSz * 0.5f - strokePaint.strokeWidth * 0.5f, strokePaint)
+            canvas.drawCircle(nextCX, ctrlCY, skipSz * 0.5f - strokePaint.strokeWidth * 0.5f, strokePaint)
+        }
+        val skipIcCol = ColorMath.blend(ColorMath.blend(s.onSecondaryContainer, Color.WHITE, (solidCtrl + leanCtrl).coerceIn(0f, 1f)), 0xFF0A0A0A.toInt(), evCtrl)
+        val skipIcSz = skipSz * (26f / 54f)
+        drawSmallIcon(canvas, Ic.PREV, prevCX, ctrlCY, skipIcSz, skipIcCol)
+        drawSmallIcon(canvas, Ic.NEXT, nextCX, ctrlCY, skipIcSz, skipIcCol)
+
+        val playFillW = (matCtrl + evCtrl).coerceIn(0f, 1f)
+        if (playFillW > 0.01f) {
+            paint.color = ColorMath.withAlpha(ColorMath.blend(s.primary, Scheme.NOTHING_RED, (evCtrl / playFillW).coerceIn(0f, 1f)), playFillW)
+            canvas.drawCircle(playCX, ctrlCY, playSz * 0.5f, paint)
+        }
+        if (leanCtrl > 0.01f) {
+            strokePaint.strokeWidth = (0.95f * u).coerceAtLeast(0.8f)
+            strokePaint.color = ColorMath.withAlpha(Color.WHITE, 0.88f * leanCtrl)
+            canvas.drawCircle(playCX, ctrlCY, playSz * 0.5f - strokePaint.strokeWidth * 0.5f, strokePaint)
+        }
+        val playIcCol = ColorMath.blend(ColorMath.blend(s.onPrimary, Color.WHITE, (solidCtrl + leanCtrl).coerceIn(0f, 1f)), Color.WHITE, evCtrl)
+        drawSmallIcon(canvas, Ic.PAUSE, playCX, ctrlCY, playSz * (36f / 74f), playIcCol)
+
+        // Right: 3 borderless icon-only tab chips (Queue / Lyrics / Related)
+        val tabH = 18f * u
+        val tabChipW = 22f * u
+        val tabGap = 3f * u
+        val tabBaseCol = if (!Prefs.blur && matCtrl > 0.5f) {
+            ColorMath.blend(s.surfaceContainerHigh, s.primaryContainer, 0.24f) or (0xFF shl 24)
+        } else {
+            ColorMath.blend(ColorMath.withAlpha(Color.WHITE, 0.14f), ColorMath.withAlpha(0xFF141416.toInt(), 0.96f), evCtrl)
+        }
+        val tabIcons = arrayOf(Ic.QUEUE, Ic.LYRICS, Ic.EXPLORE)
+        var tx = safeR - (tabChipW * 3f + tabGap * 2f)
+        for (ic in tabIcons) {
+            tmpRect.set(tx, ctrlCY - tabH * 0.5f, tx + tabChipW, ctrlCY + tabH * 0.5f)
+            paint.color = tabBaseCol
+            canvas.drawRoundRect(tmpRect, tabH * 0.5f, tabH * 0.5f, paint)
+            drawSmallIcon(canvas, ic, tmpRect.centerX(), tmpRect.centerY(), 10.5f * u, Color.WHITE)
+            tx += tabChipW + tabGap
+        }
+
+        // Timestamps & Seekbar cleanly lifted above bottom row
+        val timeBot = botY - playSz - 5f * u
+        val timeTop = timeBot - 7f * u
+        textPaint.typeface = if (evCtrl > 0.5f) Fonts.geistMono(context) else Fonts.weight(500)
+        textPaint.textSize = (5.0f * u).coerceAtLeast(3.5f)
+        textPaint.color = ColorMath.withAlpha(Color.WHITE, 0.72f)
+        textPaint.textAlign = Paint.Align.LEFT
+        canvas.drawText("1:42", safeL + 2f * u, timeBot, textPaint)
+        textPaint.textAlign = Paint.Align.RIGHT
+        canvas.drawText("3:28", safeR - 2f * u, timeBot, textPaint)
+
+        val seekH = (if (waveOnP > 0.5f) 14f else 12f) * u
+        val seekBot = timeTop - 2.5f * u
+        val seekTop = seekBot - seekH
+        val seekCY = lerp((seekTop + seekBot) * 0.5f, seekTop + seekH * waveCySpring.value.coerceIn(0.2f, 0.8f), waveOnP)
+        val prog = 0.44f
+        val thumbX = safeL + safeW * prog
+        val activeCol = ColorMath.blend(ColorMath.blend(s.primary, Color.WHITE, (solidCtrl + leanCtrl).coerceIn(0f, 1f)), Scheme.NOTHING_RED, evCtrl)
+        val inactCol = ColorMath.withAlpha(Color.WHITE, 0.24f)
+        if (waveOnP > 0.02f) {
+            SeekWaveformRenderer.draw(
+                canvas = canvas, paint = paint, rect = tmpRect,
+                left = safeL, right = safeR, top = seekTop + u, bottom = seekBot - u, cy = seekCY,
+                progress = prog, buffered = 0.72f, peaks = sampleWavePeaks,
+                upWeight = waveUpSpring.value, downWeight = waveDownSpring.value, bothWeight = waveBothSpring.value,
+                vis = waveOnP, matW = matCtrl, solidW = solidCtrl, leanW = leanCtrl,
+                activeColor = activeCol, inactiveColor = inactCol, unitPx = u * 0.48f, dragFrac = 0f, evW = evCtrl,
+            )
+        }
+        strokePaint.strokeCap = if (leanCtrl > 0.5f) Paint.Cap.BUTT else Paint.Cap.ROUND
+        strokePaint.strokeWidth = (lerp(2.2f, 1.2f, waveOnP) * matCtrl + 2.4f * solidCtrl + 0.8f * leanCtrl + 1.4f * evCtrl) * u
+        strokePaint.color = inactCol
+        canvas.drawLine(thumbX + 2f * u * matCtrl, seekCY, safeR, seekCY, strokePaint)
+        strokePaint.color = activeCol
+        canvas.drawLine(safeL, seekCY, thumbX - 2f * u * matCtrl, seekCY, strokePaint)
+        if (matCtrl > 0.05f) {
+            paint.color = ColorMath.withAlpha(activeCol, matCtrl)
+            val th = min(5.5f * u, seekH * 0.44f)
+            tmpRect.set(thumbX - 1.1f * u, seekCY - th, thumbX + 1.1f * u, seekCY + th)
+            canvas.drawRoundRect(tmpRect, 1.1f * u, 1.1f * u, paint)
+        }
+        if (evCtrl > 0.05f) {
+            paint.color = ColorMath.withAlpha(Scheme.NOTHING_RED, evCtrl)
+            canvas.drawCircle(thumbX, seekCY, 2.6f * u, paint)
+        }
+
+        // 3 borderless info chips (exact same design as normal player!)
+        val chipH = 11.5f * u
+        val chipBot = seekTop - 4f * u
+        val chipTop = chipBot - chipH
+        val chipBg = when {
+            evCtrl > 0.5f -> 0xFF0E0E0E.toInt()
+            !Prefs.blur && matCtrl > 0.5f -> ColorMath.blend(s.surfaceContainerHigh, s.primaryContainer, 0.24f) or (0xFF shl 24)
+            else -> ColorMath.withAlpha(Color.WHITE, 0.13f)
+        }
+        paint.color = chipBg
+        tmpRect.set(safeL, chipTop, safeL + 44f * u, chipBot)
+        canvas.drawRoundRect(tmpRect, chipH * 0.5f, chipH * 0.5f, paint)
+        tmpRect.set(safeL + 47f * u, chipTop, safeL + 74f * u, chipBot)
+        canvas.drawRoundRect(tmpRect, chipH * 0.5f, chipH * 0.5f, paint)
+        tmpRect.set(safeR - 38f * u, chipTop, safeR, chipBot)
+        canvas.drawRoundRect(tmpRect, chipH * 0.5f, chipH * 0.5f, paint)
+        textPaint.typeface = Fonts.weight(600)
+        textPaint.textSize = (4.8f * u).coerceAtLeast(3.2f)
+        textPaint.color = ColorMath.withAlpha(Color.WHITE, 0.88f)
+        textPaint.textAlign = Paint.Align.CENTER
+        val cfm = textPaint.fontMetrics
+        val chipTextY = (chipTop + chipBot) * 0.5f - (cfm.ascent + cfm.descent) * 0.5f
+        canvas.drawText("スピーカー", safeL + 22f * u, chipTextY, textPaint)
+        canvas.drawText("YTM", safeL + 60.5f * u, chipTextY, textPaint)
+        canvas.drawText("128 BPM", safeR - 19f * u, chipTextY, textPaint)
+
+        // Left-aligned Title/Artist + 3 right-aligned action icons on SAME row
+        val titleBot = chipTop - 5f * u
+        val actCY = titleBot - 9f * u
+        val actStep = 13.5f * u
+        drawSmallIcon(canvas, Ic.SHARE, safeR - 6f * u, actCY, 9.5f * u, ColorMath.withAlpha(Color.WHITE, 0.85f))
+        drawSmallIcon(canvas, Ic.PLAYLIST_ADD, safeR - 6f * u - actStep, actCY, 9.5f * u, ColorMath.withAlpha(Color.WHITE, 0.85f))
+        drawSmallIcon(canvas, Ic.FAV_O, safeR - 6f * u - actStep * 2f, actCY, 9.5f * u, ColorMath.withAlpha(Color.WHITE, 0.85f))
+
+        val titleMaxW = (safeW - actStep * 3f - 4f * u).coerceAtLeast(24f)
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.typeface = Fonts.weight(700)
+        textPaint.textSize = (9.0f * u).coerceAtLeast(4.5f)
+        textPaint.color = Color.WHITE
+        val ellTitle = TextUtils.ellipsize(trackTitle, textPaint, titleMaxW, TextUtils.TruncateAt.END).toString()
+        canvas.drawText(ellTitle, safeL, titleBot - 9.5f * u, textPaint)
+        textPaint.typeface = Fonts.weight(500)
+        textPaint.textSize = (6.2f * u).coerceAtLeast(3.5f)
+        textPaint.color = ColorMath.withAlpha(Color.WHITE, 0.80f)
+        val ellArt = TextUtils.ellipsize(trackArtist, textPaint, titleMaxW, TextUtils.TruncateAt.END).toString()
+        canvas.drawText(ellArt, safeL, titleBot - 1f * u, textPaint)
+    }
+
+    /** BOTTOM cover preview: Cover-Display Home with active AppTheme, Speed Dial grid, and single-row [Mini Player | 3-icon Floating Tab]. */
+    private fun drawCoverHomePhoneBody(canvas: Canvas, rect: RectF, u: Float, appS: Scheme, recordGrid: Boolean) {
+        val hL = rect.left; val hT = rect.top; val hR = rect.right; val hB = rect.bottom
+        val hW = rect.width(); val hH = rect.height()
+        val solP = Theme.appThemeP.coerceIn(0f, 1f)
+        val grP = Theme.graphiteAppP.coerceIn(0f, 1f)
+        val evP = Theme.everythingAppP.coerceIn(0f, 1f)
+        val matP = Theme.materialAppP.coerceIn(0f, 1f)
+
+        // 1) Home surface (+ Nothing dot field in Everything)
+        paint.shader = null
+        paint.style = Paint.Style.FILL
+        paint.color = appS.surface
+        canvas.drawRect(rect, paint)
+        if (evP > 0.02f) {
+            paint.color = ColorMath.withAlpha(if (appS.dark) Color.WHITE else Color.BLACK, (if (appS.dark) 0.13f else 0.11f) * evP)
+            val step = (min(hW, hH) / 14f).coerceAtLeast(7f)
+            val dr = (0.50f * u).coerceAtLeast(0.45f)
+            var gy = hT + step * 0.5f
+            while (gy < hB) {
+                var gx = hL + step * 0.5f
+                while (gx < hR) { canvas.drawCircle(gx, gy, dr, paint); gx += step }
+                gy += step
+            }
+        }
+
+        val pad = 7f * u
+        val headingTf = when {
+            evP > 0.5f -> Fonts.geistMono(context)
+            grP > 0.5f -> Fonts.geist(context, semiBold = true)
+            else -> Fonts.weight(700)
+        }
+        val bodyTf = when {
+            evP > 0.5f -> Fonts.geistMono(context)
+            grP > 0.5f -> Fonts.geist(context, semiBold = false)
+            else -> Fonts.weight(500)
+        }
+
+        // 2) Compact Header
+        val hdrY = hT + 14f * u
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.typeface = headingTf
+        textPaint.textSize = (10.5f * u).coerceAtLeast(5f)
+        textPaint.color = appS.onSurface
+        canvas.drawText("Soniva", hL + pad, hdrY + 5f * u, textPaint)
+        val avR = 6f * u
+        paint.color = ColorMath.blend(appS.primaryContainer, appS.surfaceContainerHigh, evP)
+        canvas.drawCircle(hR - pad - 15f * u, hdrY + 1.5f * u, avR, paint)
+        drawSmallIcon(canvas, Ic.ACCOUNT, hR - pad - 15f * u, hdrY + 1.5f * u, avR * 1.4f, ColorMath.blend(appS.onPrimaryContainer, appS.onSurface, evP))
+        drawSmallIcon(canvas, Ic.SETTINGS, hR - pad - 4f * u, hdrY + 1.5f * u, 8.5f * u, appS.onSurfaceVariant)
+
+        // 3) Unified Cover Bottom Dock: Left = Mini Player, Right = 3-icon Floating Tab (EXACT same height & Y!)
+        val dockH = 26f * u
+        val dockBot = hB - 10f * u
+        val dockTop = dockBot - dockH
+        val dockSafeL = hL + 5f * u
+        val dockSafeR = hR - 5f * u
+        val tabW = (dockSafeR - dockSafeL) * 0.405f
+        val dockGap = 4f * u
+        val tabL = dockSafeR - tabW
+        val miniR = tabL - dockGap
+
+        // 4) Speed Dial preview grid above the dock
+        val sdLabelY = hdrY + 18f * u
+        val homeCardFill = HomeCategoryBg.cardFillColor(Prefs.homeCategoryBg, appS, isEverything = evP > 0.5f, isGraphite = grP > 0.5f)
+        val gridTopLocal = (sdLabelY + 5f * u) - hT
+        val maxGridH = ((dockTop - hT) - 7f * u - gridTopLocal).coerceAtLeast(24f * u)
+        val targetGrid = HomePreviewGridMath.compute(
+            phoneW = hW, u = u, lp = 0f, pad = pad,
+            gridTop = gridTopLocal, maxGridH = maxGridH,
+            rows = Prefs.speedDialRows.coerceIn(1, 3), paged = Prefs.speedDialPaged, square = Prefs.speedDialSquarePage,
+        )
+        val drawTiles = if (recordGrid && sdFromTiles.isNotEmpty() && sdMorphP < 0.999f) {
+            HomePreviewGridMath.interpolate(sdFromTiles, targetGrid.tiles, sdMorphP)
+        } else targetGrid.tiles
+        if (recordGrid) {
+            lastHomeGridTiles = targetGrid.tiles
+            lastHomeGridBot = targetGrid.gridBottom
+        }
+        if (homeCardFill != 0) {
+            paint.color = homeCardFill
+            tmpRect.set(hL + pad * 0.5f, sdLabelY - 7f * u, hR - pad * 0.5f, (hT + targetGrid.gridBottom + 4f * u).coerceAtMost(dockTop - 3f * u))
+            canvas.drawRoundRect(tmpRect, 8f * u, 8f * u, paint)
+        }
+        textPaint.typeface = headingTf
+        textPaint.textSize = (6.8f * u).coerceAtLeast(4f)
+        textPaint.color = appS.onSurface
+        textPaint.textAlign = Paint.Align.LEFT
+        canvas.drawText("スピードダイヤル", hL + pad, sdLabelY, textPaint)
+
+        val tileRad = (6.5f * matP + 5f * solP + 5f * grP + 4f * evP) * u
+        for (slot in drawTiles) {
+            val tl = hL + slot.left
+            val tt = hT + slot.top
+            if (tt + slot.size > dockTop - 2f * u) continue
+            tmpRect.set(tl, tt, tl + slot.size, tt + slot.size)
+            val a = slot.alpha.coerceIn(0f, 1f)
+            if (slot.id == HomePreviewGridMath.DICE_ID) {
+                drawMiniDiceTile(canvas, tmpRect, tileRad, appS, grP, evP, a)
+            } else {
+                val save = canvas.save()
+                sqClipPath.reset()
+                sqClipPath.addRoundRect(tmpRect, tileRad, tileRad, Path.Direction.CW)
+                try { canvas.clipPath(sqClipPath) } catch (_: Throwable) { }
+                val cb = coverBmp
+                if (slot.id == 0 && cb != null && !cb.isRecycled) {
+                    drawCenterCrop(canvas, cb, tmpRect, (a * 255f).roundToInt().coerceIn(0, 255))
+                } else {
+                    paint.color = ColorMath.withAlpha(ColorMath.blend(appS.surfaceContainerHigh, appS.primaryContainer, ((slot.id % 3) * 0.14f + 0.10f) * (1f - evP)), a)
+                    canvas.drawRect(tmpRect, paint)
+                    drawSmallIcon(canvas, Ic.NOTE, tmpRect.centerX(), tmpRect.centerY(), slot.size * 0.36f, ColorMath.withAlpha(appS.onSurfaceVariant, 0.72f * a))
+                }
+                canvas.restoreToCount(save)
+            }
+        }
+
+        // 5) Draw Unified Bottom Dock on TOP: Left = Mini Player pill, Right = Compact 3-icon Floating Tab
+        val dockRad = dockH * 0.5f
+        val matDockFill = ColorMath.blend(appS.surfaceContainerHigh, appS.surfaceContainer, 0.28f)
+        val solDockFill = ColorMath.blend(appS.surfaceContainerLow, appS.surfaceContainerHigh, if (appS.dark) 0.45f else 0.55f)
+        val grDockFill = if (appS.dark) 0xFF151515.toInt() else 0xFFF0F0F0.toInt()
+        val evDockFill = if (appS.dark) 0xFF141417.toInt() else 0xFFF0F0F4.toInt()
+        val dockFill = ColorMath.blend(ColorMath.blend(ColorMath.blend(matDockFill, solDockFill, solP), grDockFill, grP), evDockFill, evP)
+
+        // Left: Mini Player stadium capsule
+        tmpRect.set(dockSafeL, dockTop, miniR, dockBot)
+        paint.color = ColorMath.withAlpha(dockFill, 0.94f)
+        canvas.drawRoundRect(tmpRect, dockRad, dockRad, paint)
+        val artSz = 18f * u
+        val artL = dockSafeL + 4f * u
+        val artT = (dockTop + dockBot - artSz) * 0.5f
+        tmpRect2.set(artL, artT, artL + artSz, artT + artSz)
+        val artSv = canvas.save()
+        sqClipPath.reset()
+        sqClipPath.addRoundRect(tmpRect2, artSz * 0.5f, artSz * 0.5f, Path.Direction.CW)
+        try { canvas.clipPath(sqClipPath) } catch (_: Throwable) { }
+        val cb = coverBmp
+        if (cb != null && !cb.isRecycled) drawCenterCrop(canvas, cb, tmpRect2, 255)
+        else drawSampleCover(canvas, tmpRect2, appS, diffused = false, alphaFrac = 1f)
+        canvas.restoreToCount(artSv)
+
+        val playCX = miniR - 11f * u
+        val playCY = (dockTop + dockBot) * 0.5f
+        drawSmallIcon(canvas, Ic.PLAY, playCX, playCY, 11f * u, appS.onSurface)
+
+        val mTextL = artL + artSz + 3.5f * u
+        val mTextMaxW = (playCX - 7f * u - mTextL).coerceAtLeast(10f)
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.typeface = headingTf
+        textPaint.textSize = (5.4f * u).coerceAtLeast(3.2f)
+        textPaint.color = appS.onSurface
+        val mTitle = TextUtils.ellipsize(trackTitle, textPaint, mTextMaxW, TextUtils.TruncateAt.END).toString()
+        canvas.drawText(mTitle, mTextL, playCY - 1f * u, textPaint)
+        textPaint.typeface = bodyTf
+        textPaint.textSize = (4.2f * u).coerceAtLeast(2.8f)
+        textPaint.color = appS.onSurfaceVariant
+        val mArt = TextUtils.ellipsize(trackArtist, textPaint, mTextMaxW, TextUtils.TruncateAt.END).toString()
+        canvas.drawText(mArt, mTextL, playCY + 5.5f * u, textPaint)
+
+        // Right: Compact 3-icon Floating Tab capsule (EXACT same height & Y!)
+        tmpRect.set(tabL, dockTop, dockSafeR, dockBot)
+        paint.color = ColorMath.withAlpha(dockFill, 0.94f)
+        canvas.drawRoundRect(tmpRect, dockRad, dockRad, paint)
+        val inset = 2.6f * u
+        val slotW = ((tabW - inset * 2f) / 3f).coerceAtLeast(8f)
+        val pillH = dockH - inset * 2f
+        val activeSlotRect = tmpRect2
+        activeSlotRect.set(tabL + inset, dockTop + inset, tabL + inset + slotW, dockTop + inset + pillH)
+        val matPill = appS.secondaryContainer
+        val solPill = if (appS.dark) ColorMath.blend(0xFF34343A.toInt(), appS.primary, 0.28f) else ColorMath.blend(0xFFE6E6EC.toInt(), appS.primary, 0.20f)
+        val grPill = if (appS.dark) ColorMath.blend(0xFF252525.toInt(), appS.primary, 0.22f) else ColorMath.blend(0xFFE6E6E6.toInt(), appS.primary, 0.14f)
+        val evPill = appS.inverseSurface
+        paint.color = ColorMath.blend(ColorMath.blend(ColorMath.blend(matPill, solPill, solP), grPill, grP), evPill, evP)
+        canvas.drawRoundRect(activeSlotRect, pillH * 0.5f, pillH * 0.5f, paint)
+
+        val navIcons = arrayOf(Ic.HOME, Ic.SEARCH, Ic.LIBRARY_O)
+        val selIcCol = ColorMath.blend(ColorMath.blend(appS.onSecondaryContainer, appS.primary, (solP + grP).coerceIn(0f, 1f)), appS.inverseOnSurface, evP)
+        for (i in 0..2) {
+            val icX = tabL + inset + (i + 0.5f) * slotW
+            drawSmallIcon(canvas, navIcons[i], icX, playCY, 10.5f * u, if (i == 0) selIcCol else appS.onSurfaceVariant)
         }
     }
 

@@ -183,6 +183,52 @@ object JacketSwipeMath {
         if (isMaterial) -dir * viewWidth * 0.65f else -dir * viewWidth
 }
 
+/** Pure-Kotlin Cover-Display full-bleed swipe-to-skip physics & visual cue math (unit-tested on JVM). */
+object CoverSwipeMath {
+    const val COMMIT_DIST_FRAC = 0.22f
+    const val COMMIT_VEL_PX = 1150f
+    const val MIN_SCALE = 0.90f
+    const val MAX_CORNER_DP = 24f
+
+    data class Pose(
+        val tx: Float,
+        val pull: Float,
+        val scale: Float,
+        val alpha: Float,
+        val cornerDp: Float,
+        val cueProgress: Float,
+        val committed: Boolean,
+    )
+
+    fun cornerDpForPull(pull: Float): Float =
+        (pull.coerceIn(0f, 1f) * 1.45f).coerceIn(0f, 1f) * MAX_CORNER_DP
+
+    fun dragPose(dx: Float, viewWidth: Float): Pose {
+        val w = viewWidth.coerceAtLeast(1f)
+        val absDx = abs(dx)
+        val raw = absDx / (w * COMMIT_DIST_FRAC)
+        val pull = (absDx / (w * 0.55f)).coerceIn(0f, 1f)
+        return Pose(
+            tx = dx * 0.46f,
+            pull = pull,
+            scale = 1f + (MIN_SCALE - 1f) * pull,
+            alpha = 1f - 0.54f * pull,
+            cornerDp = cornerDpForPull(pull),
+            cueProgress = raw.coerceIn(0f, 1f),
+            committed = raw >= 1f,
+        )
+    }
+
+    fun shouldCommit(dx: Float, vx: Float, viewWidth: Float): Boolean {
+        val w = viewWidth.coerceAtLeast(1f)
+        return abs(dx) >= w * COMMIT_DIST_FRAC || (abs(vx) >= COMMIT_VEL_PX && abs(dx) >= w * 0.08f && dx * vx > 0f)
+    }
+
+    fun flingOutTx(dir: Int, viewWidth: Float): Float = dir * viewWidth.coerceAtLeast(1f) * 0.62f
+
+    fun incomingStartTx(dir: Int, viewWidth: Float): Float = -dir * viewWidth.coerceAtLeast(1f) * 0.34f
+}
+
 /** Pure-Kotlin edge zone and target-position calculator for jacket double-tap seek (unit-tested on JVM). */
 object ArtSeekEdge {
     const val EDGE_FRACTION = 0.35f
@@ -1139,6 +1185,17 @@ object LandscapeControlsLayoutMath {
             sg4 = (sg4 * fit).toInt()
             stackH = lTitleH + sg1 + lChipH + sg2 + lSeekH + sg3 + lTimeH + sg4 + lPlay
         }
+        // Horizontal transport button guard so Shuffle/Prev/Play/Next/Repeat can never collide on narrower landscape viewports
+        val minBtnGap1 = px(4f)
+        val ctrlSum1 = lPlay + 2 * lSkip + 2 * lSide
+        val maxCtrlW1 = (rightW - 4 * minBtnGap1).coerceAtLeast(px(110f))
+        if (ctrlSum1 > maxCtrlW1 && ctrlSum1 > 0) {
+            val hFit1 = maxCtrlW1.toFloat() / ctrlSum1.toFloat()
+            lPlay = (lPlay * hFit1).toInt().coerceAtLeast(1)
+            lSkip = (lSkip * hFit1).toInt().coerceAtLeast(1)
+            lSide = (lSide * hFit1).toInt().coerceAtLeast(1)
+            stackH = lTitleH + sg1 + lChipH + sg2 + lSeekH + sg3 + lTimeH + sg4 + lPlay
+        }
         val lTitleTop = contentTop + ((availRightH - stackH) / 2).coerceAtLeast(0)
         val lChipTop = lTitleTop + lTitleH + sg1
         val lSeekTop = lChipTop + lChipH + sg2
@@ -1188,6 +1245,16 @@ object LandscapeControlsLayoutMath {
             loTitleH = (loTitleH * fit).toInt().coerceAtLeast(1)
             loG1 = (loG1 * fit).toInt()
             loG2 = (loG2 * fit).toInt()
+            loStack = loTitleH + loG1 + loSeekH + loTimeH + loG2 + loPlay
+        }
+        val minBtnGap2 = px(3f)
+        val ctrlSum2 = loPlay + 2 * loSkip + 2 * loSide
+        val maxCtrlW2 = (loColW - 4 * minBtnGap2).coerceAtLeast(px(90f))
+        if (ctrlSum2 > maxCtrlW2 && ctrlSum2 > 0) {
+            val hFit2 = maxCtrlW2.toFloat() / ctrlSum2.toFloat()
+            loPlay = (loPlay * hFit2).toInt().coerceAtLeast(1)
+            loSkip = (loSkip * hFit2).toInt().coerceAtLeast(1)
+            loSide = (loSide * hFit2).toInt().coerceAtLeast(1)
             loStack = loTitleH + loG1 + loSeekH + loTimeH + loG2 + loPlay
         }
         val loTitleTop = maxOf(halfY, botBound - loStack)
@@ -1253,6 +1320,272 @@ object LandscapeControlsLayoutMath {
     }
 }
 
+/**
+ * Pure-Kotlin Cover-Display / Compact-Square Now Playing layout solver (unit-tested on JVM).
+ * Full-bleed One UI-style album artwork across ALL artwork themes, with spacious single-row bottom controls:
+ *  - Slim top bar + generous upper artwork showcase
+ *  - Controls anchored cleanly at the bottom above Z Flip5's 33dp (66px) camera cutout:
+ *      Left-aligned Title/Artist + 3 right-aligned action buttons (like / playlist / share) on the same row
+ *      -> Full-width 3 info chips -> Seekbar & timestamps
+ *      -> Single combined bottom row: [Prev | Play/Pause | Next] flush-left + [Queue | Lyrics | Related] flush-right
+ *  - Maximizes vertical viewport for Lyrics / Queue / Related when a bottom tab is open (~170dp+ on Z Flip5 360dp!)
+ */
+object CoverCompactControlsLayoutMath {
+    data class Metrics(
+        val safeL: Int,
+        val safeR: Int,
+        val topY: Int,
+        val topBarH: Int,
+        val botY: Int,
+        val artL: Int,
+        val artT: Int,
+        val artSide: Int,
+        val titleL: Int,
+        val titleR: Int,
+        val titleTop: Int,
+        val titleBlockH: Int,
+        val titleRowH: Int,
+        val artistTop: Int,
+        val artistBot: Int,
+        val actTop: Int,
+        val actBtnSize: Int,
+        val likeL: Int,
+        val plL: Int,
+        val shareL: Int,
+        val chipTop: Int,
+        val chipH: Int,
+        val seekTop: Int,
+        val seekH: Int,
+        val timeTop: Int,
+        val timeH: Int,
+        val ctrlTop: Int,
+        val prevL: Int,
+        val playL: Int,
+        val nextL: Int,
+        val playSize: Int,
+        val skipSize: Int,
+        val sideBtnSize: Int,
+        val btnGap: Int,
+        val tabL: Int,
+        val tabR: Int,
+        val tabTop: Int,
+        val tabH: Int,
+        val tabChipW: Int,
+        val tabChipGap: Int,
+        val openHeaderTop: Int,
+        val openArtSize: Int,
+        val stageTop: Int,
+        val stageBot: Int,
+        val fontScale: Float,
+    )
+
+    fun compute(
+        screenW: Int,
+        screenH: Int,
+        insetLeft: Int,
+        insetTop: Int,
+        insetRight: Int,
+        insetBottom: Int,
+        density: Float,
+        ctrlScale: Float,
+        waveformEnabled: Boolean,
+        canLike: Boolean,
+        canPl: Boolean,
+    ): Metrics {
+        val d = density.coerceAtLeast(0.5f)
+        fun px(dpVal: Float): Int = (dpVal * d + 0.5f).toInt()
+        fun csPx(baseDp: Int): Int = ((baseDp * ctrlScale).toInt() * d + 0.5f).toInt()
+
+        val sidePad = px(14f)
+        val safeL = insetLeft + sidePad
+        val safeR = (screenW - insetRight - sidePad).coerceAtLeast(safeL + px(200f))
+        val safeW = (safeR - safeL).coerceAtLeast(px(200f))
+
+        val topY = insetTop + px(14f)
+        val topBarH = px(34f)
+        val contentTop = topY + topBarH + px(4f)
+        val botY = (screenH - insetBottom - px(6f)).coerceAtLeast(contentTop + px(130f))
+        val availH = (botY - contentTop).coerceAtLeast(px(130f))
+
+        // Airier vertical stack with full-size 74:54:10 play/skip/gap proportions scaled to fit strictly inside current left footprint
+        val natTitleBlockH = px(40f)
+        val natGTitleChip = px(7f)
+        val natChipH = px(24f)
+        val natGChipSeek = px(6f)
+        val natSeekH = px(if (waveformEnabled) 30f else 26f)
+        val natGSeekTime = px(4f)
+        val natTimeH = px(18f)
+        val natGTimeCtrl = px(9f)
+        // Full-size Portrait transport ratios: play=74, skip=54 (0.730x), gap=10 (0.135x) -> sum=202
+        val baseRatioScale = (0.74f * ctrlScale).coerceIn(0.62f, 0.76f)
+        val natPlay = px(74f * baseRatioScale)
+        val natSkip = px(54f * baseRatioScale)
+        val natSide = (csPx(42) * 0.68f).roundToInt().coerceIn(px(26f), px(32f))
+        val natAct = (csPx(40) * 0.76f).roundToInt().coerceIn(px(28f), px(34f))
+        val natTabH = px(36f).coerceAtMost(natPlay)
+        val natStack = natTitleBlockH + natGTitleChip + natChipH + natGChipSeek +
+            natSeekH + natGSeekTime + natTimeH + natGTimeCtrl + natPlay
+
+        var titleBlockH = natTitleBlockH
+        var gTitleChip = natGTitleChip
+        var chipH = natChipH
+        var gChipSeek = natGChipSeek
+        var seekH = natSeekH
+        var gSeekTime = natGSeekTime
+        var timeH = natTimeH
+        var gTimeCtrl = natGTimeCtrl
+        var playSz = natPlay
+        var skipSz = natSkip
+        val sideSz = natSide
+        var actSz = natAct
+        var tabH = natTabH
+
+        if (availH < natStack) {
+            val vScale = (availH.toFloat() / natStack.toFloat()).coerceIn(0.45f, 1f)
+            fun sc(v: Int, minDp: Float): Int = (v * vScale).toInt().coerceAtLeast(px(minDp))
+            titleBlockH = sc(natTitleBlockH, 28f)
+            gTitleChip = (natGTitleChip * vScale).toInt().coerceAtLeast(px(2f))
+            chipH = sc(natChipH, 18f)
+            gChipSeek = (natGChipSeek * vScale).toInt().coerceAtLeast(px(2f))
+            seekH = sc(natSeekH, 20f)
+            gSeekTime = (natGSeekTime * vScale).toInt().coerceAtLeast(px(2f))
+            timeH = sc(natTimeH, 14f)
+            gTimeCtrl = (natGTimeCtrl * vScale).toInt().coerceAtLeast(px(4f))
+            playSz = sc(natPlay, 38f)
+            skipSz = (playSz * (54f / 74f)).roundToInt().coerceAtLeast(px(28f))
+            actSz = sc(natAct, 22f)
+            tabH = sc(natTabH, 26f).coerceAtMost(playSz)
+            val sum = titleBlockH + gTitleChip + chipH + gChipSeek + seekH + gSeekTime + timeH + gTimeCtrl + playSz
+            if (sum > availH && sum > 0) {
+                val fit = availH.toFloat() / sum.toFloat()
+                titleBlockH = (titleBlockH * fit).toInt().coerceAtLeast(1)
+                gTitleChip = (gTitleChip * fit).toInt()
+                chipH = (chipH * fit).toInt().coerceAtLeast(1)
+                gChipSeek = (gChipSeek * fit).toInt()
+                seekH = (seekH * fit).toInt().coerceAtLeast(1)
+                gSeekTime = (gSeekTime * fit).toInt()
+                timeH = (timeH * fit).toInt().coerceAtLeast(1)
+                gTimeCtrl = (gTimeCtrl * fit).toInt()
+                playSz = (playSz * fit).toInt().coerceAtLeast(1)
+                skipSz = (playSz * (54f / 74f)).roundToInt().coerceAtLeast(1)
+                actSz = (actSz * fit).toInt().coerceAtLeast(1)
+                tabH = tabH.coerceAtMost(playSz)
+            }
+        }
+
+        // Combined single bottom row: Left = exact full-size 54:10:74:10:54 ratio capped strictly within <=156dp; Right = 3 Tabs
+        var btnGap = (playSz * (10f / 74f)).roundToInt().coerceAtLeast(px(4f))
+        var tabChipW = px(44f)
+        var tabChipGap = px(6f)
+        val minMidGap = px(14f)
+        val maxLeftSlot = minOf(px(156f), (safeW - minMidGap - (3 * tabChipW + 2 * tabChipGap)).coerceAtLeast(px(96f)))
+        val rawLeftW = playSz + 2 * skipSz + 2 * btnGap
+        if (rawLeftW > maxLeftSlot && rawLeftW > 0) {
+            val lFit = maxLeftSlot.toFloat() / rawLeftW.toFloat()
+            playSz = (playSz * lFit).roundToInt().coerceAtLeast(px(32f))
+            skipSz = (playSz * (54f / 74f)).roundToInt().coerceAtLeast(px(23f))
+            btnGap = (playSz * (10f / 74f)).roundToInt().coerceAtLeast(px(4f))
+            tabH = tabH.coerceAtMost(playSz)
+        }
+        val leftW = playSz + 2 * skipSz + 2 * btnGap
+        val rightW = 3 * tabChipW + 2 * tabChipGap
+        val maxRowW = (safeW - minMidGap).coerceAtLeast(px(140f))
+        if (leftW + rightW > maxRowW && leftW + rightW > 0) {
+            val hFit = maxRowW.toFloat() / (leftW + rightW).toFloat()
+            playSz = (playSz * hFit).roundToInt().coerceAtLeast(px(28f))
+            skipSz = (playSz * (54f / 74f)).roundToInt().coerceAtLeast(px(20f))
+            btnGap = (playSz * (10f / 74f)).roundToInt().coerceAtLeast(px(3f))
+            tabChipW = (tabChipW * hFit).toInt().coerceAtLeast(px(28f))
+            tabChipGap = (tabChipGap * hFit).toInt().coerceAtLeast(px(3f))
+            tabH = tabH.coerceAtMost(playSz)
+        }
+        val prevL = safeL
+        val playL = prevL + skipSz + btnGap
+        val nextL = playL + playSz + btnGap
+        val tabW = 3 * tabChipW + 2 * tabChipGap
+        val tabR = safeR
+        val tabL = (tabR - tabW).coerceAtLeast(nextL + skipSz + px(4f))
+
+        // Pack the bottom row cleanly to botY and lift seekbar + upper items cleanly above timestamps
+        val ctrlTop = botY - playSz
+        val tabTop = ctrlTop + (playSz - tabH) / 2
+        val timeTop = ctrlTop - gTimeCtrl - timeH
+        val seekTop = timeTop - gSeekTime - seekH
+        val chipTop = seekTop - gChipSeek - chipH
+        val titleTop = maxOf(contentTop, chipTop - gTitleChip - titleBlockH)
+
+        // Left-aligned Title/Artist + 3 right-aligned action buttons (Like / Playlist / Share) on the SAME row
+        val actStep = (actSz - px(2f)).coerceAtLeast(px(22f))
+        val shareL = safeR - actSz
+        val plL = if (canPl) shareL - actStep else shareL
+        val likeL = if (canLike) plL - actStep else plL
+        val actTop = titleTop + (titleBlockH - actSz) / 2
+        val titleL = safeL
+        val titleR = (likeL - px(4f)).coerceAtLeast(titleL + px(80f))
+
+        val tRatio = (titleBlockH.toFloat() / natTitleBlockH.coerceAtLeast(1)).coerceIn(0.75f, 1f)
+        val titleRowH = (px(22f) * tRatio).roundToInt().coerceAtLeast(px(16f))
+        val artistTop = titleTop + (px(21f) * tRatio).roundToInt().coerceAtLeast(px(15f))
+        val artistBot = (titleTop + titleBlockH).coerceAtLeast(artistTop + px(12f))
+
+        // Compact open-tab header comfortably below rounded cover-display top edge while maximizing Lyrics / Queue / Related height
+        val openHeaderTop = insetTop + px(12f)
+        val openArtSz = px(34f)
+        val stageTop = openHeaderTop + openArtSz + px(6f)
+        val stageBot = (seekTop - px(6f)).coerceAtLeast(stageTop + px(64f))
+        val fontScale = tRatio.coerceIn(0.80f, 1.0f)
+
+        val fullSide = maxOf(screenW, screenH).coerceAtLeast(px(120f))
+        return Metrics(
+            safeL = safeL,
+            safeR = safeR,
+            topY = topY,
+            topBarH = topBarH,
+            botY = botY,
+            artL = (screenW - fullSide) / 2,
+            artT = (screenH - fullSide) / 2,
+            artSide = fullSide,
+            titleL = titleL,
+            titleR = titleR,
+            titleTop = titleTop,
+            titleBlockH = titleBlockH,
+            titleRowH = titleRowH,
+            artistTop = artistTop,
+            artistBot = artistBot,
+            actTop = actTop,
+            actBtnSize = actSz,
+            likeL = likeL,
+            plL = plL,
+            shareL = shareL,
+            chipTop = chipTop,
+            chipH = chipH,
+            seekTop = seekTop,
+            seekH = seekH,
+            timeTop = timeTop,
+            timeH = timeH,
+            ctrlTop = ctrlTop,
+            prevL = prevL,
+            playL = playL,
+            nextL = nextL,
+            playSize = playSz,
+            skipSize = skipSz,
+            sideBtnSize = sideSz,
+            btnGap = btnGap,
+            tabL = tabL,
+            tabR = tabR,
+            tabTop = tabTop,
+            tabH = tabH,
+            tabChipW = tabChipW,
+            tabChipGap = tabChipGap,
+            openHeaderTop = openHeaderTop,
+            openArtSize = openArtSz,
+            stageTop = stageTop,
+            stageBot = stageBot,
+            fontScale = fontScale,
+        )
+    }
+}
+
 /** Pure-Kotlin mini-player title X-position resolver keeping title snugly next to the mini jacket in both Portrait and Landscape (unit-tested on JVM). */
 object MiniPlayerTitleMath {
     const val ART_LEFT_PAD_DP = 8f
@@ -1293,6 +1626,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
     private val bg = ImageView(main).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
     private val bg2 = ImageView(main).apply { scaleType = ImageView.ScaleType.CENTER_CROP; alpha = 0f }
     private val fullBleedArt = FullBleedArtView()
+    private val coverFullArt = CoverFullArtView().apply { visibility = View.GONE }
+    private val coverSwipeCue = CoverSwipeCueView().apply { visibility = View.GONE }
     private val scrim = ScrimView()
 
     // Responsive sizing (anchored on shortest screen width so portrait/landscape startup behaves identically)
@@ -1409,8 +1744,12 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
     // Orientation morph state (0 = portrait, 1 = landscape)
     private var isLand = false
+    private var isCoverCompact = false
     private var landP = 0f
     private val landSpring = Spring(0f, Motion.liquid) { v -> landP = v.coerceIn(0f, 1f); applyMorphLayout() }
+    private val useCompactLyrics: Boolean get() = isLand || isCoverCompact
+    private val activeLyricsCenterAlign: Boolean get() = Prefs.lyricsCenterAlignFor(isCoverCompact)
+    private val activeLyricsFontSize: Int get() = Prefs.lyricsFontSizeFor(isCoverCompact)
 
     // Modular Now Playing theme state (0 = Material, 1 = Solid, 2 = Lean, 3 = Everything) + AppTheme non-Material mini-bar morph (Solid & Graphite share clean mini-bar; full controls/artwork remain isolated!)
     private var solidAppP = (Theme.appThemeP + Theme.graphiteAppP).coerceIn(0f, 1f)
@@ -1500,6 +1839,19 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
     private val artSwipeRotSpring = Spring(0f, Motion.liquid) { v -> artSwipeRot = v; applyMorphLayout() }
     private val artSwipeAlphaSpring = Spring(1f, Motion.effectsDefault) { v -> artSwipeAlpha = v; applyMorphLayout() }
     private val artSwipeScaleSpring = Spring(1f, Motion.spatialFast) { v -> artSwipeScale = v; applyMorphLayout() }
+    // Cover-display full-bleed swipe-to-skip motion & edge cue springs
+    private var coverSwipeTx = 0f
+    private var coverSwipePull = 0f
+    private var coverSwipeAlpha = 1f
+    private var coverSwipeDir = 0
+    private var coverSwipeCommitted = false
+    private var coverSwipeCueVisP = 0f
+    private var coverSwipeCueCommitP = 0f
+    private val coverSwipeTxSpring = Spring(0f, Motion.liquid) { v -> coverSwipeTx = v; applyMorphLayout() }
+    private val coverSwipePullSpring = Spring(0f, Motion.liquid) { v -> coverSwipePull = v.coerceIn(0f, 1f); applyMorphLayout() }
+    private val coverSwipeAlphaSpring = Spring(1f, Motion.effectsDefault) { v -> coverSwipeAlpha = v.coerceIn(0f, 1f); applyMorphLayout() }
+    private val coverSwipeCueVisSpring = Spring(0f, Motion.effectsFast) { v -> coverSwipeCueVisP = v.coerceIn(0f, 1f); applyMorphLayout() }
+    private val coverSwipeCueCommitSpring = Spring(0f, Motion.spatialFast) { v -> coverSwipeCueCommitP = v.coerceIn(0f, 1f); applyMorphLayout() }
     private val solidSkipBlurSpring = Spring(0f, Motion.effectsSlow) { v -> solidSkipBlurP = v.coerceIn(0f, 1f); applyMorphLayout() }
 
     // Dual-jacket crossfade visual transition (0 = single jacket, 1 = dual left/right stage)
@@ -1739,6 +2091,19 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                 if (field == v) return
                 field = v; tp.color = v; invalidate()
             }
+        var centerWhenFits: Boolean = false
+            set(v) {
+                if (field == v) return
+                field = v; invalidate()
+            }
+        var textShadow: Boolean = false
+            set(v) {
+                if (field == v) return
+                field = v
+                if (v) tp.setShadowLayer(dpf(3f), 0f, dpf(1f), 0x99000000.toInt())
+                else tp.clearShadowLayer()
+                invalidate()
+            }
         var marqueeActive: Boolean = false
             set(v) {
                 if (field == v) return
@@ -1848,7 +2213,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             val fm = tp.fontMetrics
             val baseline = (height - (fm.descent + fm.ascent)) / 2f
             if (!canScroll) {
-                canvas.drawText(text, 0f, baseline, tp)
+                val drawX = if (centerWhenFits) ((width - textW) * 0.5f).coerceAtLeast(0f) else 0f
+                canvas.drawText(text, drawX, baseline, tp)
                 return
             }
             val w = width.toFloat(); val h = height.toFloat()
@@ -2234,6 +2600,10 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         private var evFrac = 0f
         private var landFrac = 0f
         private var landDrawerFrac = 0f
+        private var coverMode = false
+        private var coverDrawerFrac = 0f
+        private var lastCoverMode = false
+        private var lastCoverBucket = -1
         private var dimFrac = 0f
         private var curFrostDark: Bitmap? = null
         private var curFrostLight: Bitmap? = null
@@ -2321,6 +2691,16 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             }
         }
 
+        fun setCoverMode(active: Boolean, drawerF: Float) {
+            val cd = drawerF.coerceIn(0f, 1f)
+            if (coverMode != active || abs(cd - coverDrawerFrac) > 0.008f) {
+                coverMode = active
+                coverDrawerFrac = cd
+                grad = null
+                invalidate()
+            }
+        }
+
         fun setDim(f: Float) {
             val c = f.coerceIn(0f, 1f)
             if (abs(c - dimFrac) > 0.002f) { dimFrac = c; invalidate() }
@@ -2329,10 +2709,41 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         override fun onDraw(canvas: Canvas) {
             if (height <= 0 || width <= 0) return
             val w = width.toFloat(); val h = height.toFloat()
+            if (coverMode) {
+                val coverBucket = (coverDrawerFrac * 40f).roundToInt()
+                if (grad == null || lastW != width || lastH != height || !lastCoverMode || lastCoverBucket != coverBucket) {
+                    lastW = width; lastH = height; lastCoverMode = true; lastCoverBucket = coverBucket
+                    val df = coverDrawerFrac
+                    // Keep the upper full-bleed cover vivid while deepening smoothly over the bottom-packed controls (and full screen when Lyrics/Queue/Related opens)
+                    val aTop = lerp(0.26f, 0.78f, df)
+                    val aUpper = lerp(0.10f, 0.78f, df)
+                    val aMid = lerp(0.56f, 0.82f, df)
+                    val aBot = lerp(0.78f, 0.88f, df)
+                    grad = LinearGradient(
+                        0f, 0f, 0f, h,
+                        intArrayOf(
+                            ColorMath.withAlpha(Color.BLACK, aTop),
+                            ColorMath.withAlpha(Color.BLACK, aUpper),
+                            ColorMath.withAlpha(Color.BLACK, aMid),
+                            ColorMath.withAlpha(Color.BLACK, aBot),
+                        ),
+                        floatArrayOf(0f, 0.24f, 0.50f, 1f),
+                        Shader.TileMode.CLAMP,
+                    )
+                    p.shader = grad
+                    topVigGrad = null
+                }
+                canvas.drawRect(0f, 0f, w, h, p)
+                if (dimFrac > 0.002f) {
+                    dimPaint.color = ColorMath.withAlpha(Color.BLACK, dimFrac * 0.22f)
+                    canvas.drawRect(0f, 0f, w, h, dimPaint)
+                }
+                return
+            }
             val solidBucket = (solidFrac * 60f).roundToInt()
             val isL = landFrac >= 0.5f
-            if (grad == null || lastW != width || lastH != height || lastSolidBucket != solidBucket || lastLandFlag != isL) {
-                lastW = width; lastH = height; lastSolidBucket = solidBucket; lastLandFlag = isL
+            if (grad == null || lastW != width || lastH != height || lastCoverMode || lastSolidBucket != solidBucket || lastLandFlag != isL) {
+                lastW = width; lastH = height; lastCoverMode = false; lastSolidBucket = solidBucket; lastLandFlag = isL
                 val sf = solidFrac
                 if (sf <= 0.005f) {
                     grad = LinearGradient(0f, 0f, 0f, h, intArrayOf(cTop, cMid, cBot), floatArrayOf(0f, 0.52f, 1f), Shader.TileMode.CLAMP)
@@ -2442,6 +2853,173 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
      * matte #0E0E0E plinth covering the sparse background dot grid + 1dp precision bezel + 4 industrial corner brackets
      * + top-right live Signal Red LED (#D71921) + bottom 5-dot Glyph telemetry bar.
      */
+    private fun resolveCoverSwipeLabel(dir: Int): String {
+        val q = Player.queue
+        val idx = Player.index
+        return if (dir < 0) {
+            q.getOrNull(idx + 1)?.title?.takeIf { it.isNotBlank() } ?: "次の曲"
+        } else {
+            if (Player.position > 3000L || idx <= 0) "最初から再生"
+            else q.getOrNull(idx - 1)?.title?.takeIf { it.isNotBlank() } ?: "前の曲"
+        }
+    }
+
+    private fun resetCoverSwipe(animate: Boolean) {
+        coverSwipeCommitted = false
+        if (animate) {
+            coverSwipeTxSpring.snapTo(coverSwipeTx); coverSwipeTxSpring.animateTo(0f, Motion.liquid)
+            coverSwipePullSpring.snapTo(coverSwipePull); coverSwipePullSpring.animateTo(0f, Motion.liquid)
+            coverSwipeAlphaSpring.snapTo(coverSwipeAlpha); coverSwipeAlphaSpring.animateTo(1f, Motion.effectsDefault)
+            coverSwipeCueVisSpring.snapTo(coverSwipeCueVisP); coverSwipeCueVisSpring.animateTo(0f, Motion.effectsFast) {
+                coverSwipeDir = 0
+            }
+            coverSwipeCueCommitSpring.snapTo(coverSwipeCueCommitP); coverSwipeCueCommitSpring.animateTo(0f, Motion.spatialFast)
+        } else {
+            coverSwipeTx = 0f; coverSwipePull = 0f; coverSwipeAlpha = 1f; coverSwipeDir = 0
+            coverSwipeCueVisP = 0f; coverSwipeCueCommitP = 0f
+            coverSwipeTxSpring.snapTo(0f); coverSwipePullSpring.snapTo(0f); coverSwipeAlphaSpring.snapTo(1f)
+            coverSwipeCueVisSpring.snapTo(0f); coverSwipeCueCommitSpring.snapTo(0f)
+        }
+    }
+
+    /** Full-bleed CENTER_CROP cover artwork view that rounds cleanly into a floating card during cover swipe. */
+    private inner class CoverFullArtView : View(main) {
+        private var bitmap: Bitmap? = null
+        private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val mtx = Matrix()
+        private val clipPath = Path()
+        private val clipRect = RectF()
+        var cornerRadius = 0f
+            set(v) {
+                val c = v.coerceAtLeast(0f)
+                if (abs(field - c) > 0.25f) { field = c; invalidate() }
+            }
+
+        fun setImageBitmap(b: Bitmap?) {
+            if (bitmap === b) return
+            bitmap = b
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val b = bitmap ?: return
+            if (b.isRecycled || b.width <= 0 || b.height <= 0 || width <= 0 || height <= 0) return
+            val w = width.toFloat(); val h = height.toFloat()
+            val s = maxOf(w / b.width.toFloat(), h / b.height.toFloat())
+            mtx.reset()
+            mtx.setScale(s, s)
+            mtx.postTranslate((w - b.width * s) * 0.5f, (h - b.height * s) * 0.5f)
+            if (cornerRadius > 0.5f) {
+                clipRect.set(0f, 0f, w, h)
+                clipPath.reset()
+                clipPath.addRoundRect(clipRect, cornerRadius, cornerRadius, Path.Direction.CW)
+                val sv = canvas.save()
+                canvas.clipPath(clipPath)
+                canvas.drawBitmap(b, mtx, bmpPaint)
+                canvas.restoreToCount(sv)
+            } else {
+                canvas.drawBitmap(b, mtx, bmpPaint)
+            }
+        }
+    }
+
+    /** Borderless edge-gliding pill shown during Cover-Display horizontal track swipe (icon + live adjacent song title). */
+    private inner class CoverSwipeCueView : View(main) {
+        private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = dpf(12.5f)
+            typeface = Fonts.weight(600, solid = false)
+            color = Color.WHITE
+        }
+        private val rect = RectF()
+        private var dir = 0
+        private var vis = 0f
+        private var commit = 0f
+        private var centerY = 0f
+        private var pillBg = 0xB8141418.toInt()
+        private var fgCol = Color.WHITE
+        private var label = ""
+        private var ellipsized = ""
+        private var lastMaxTextW = -1f
+        private var iconDraw = IconDrawable(Ic.NEXT, Color.WHITE, dp(18))
+        private var iconDir = 0
+        private var iconFg = Color.WHITE
+
+        fun setLabel(text: String) {
+            if (label != text) {
+                label = text
+                lastMaxTextW = -1f
+                invalidate()
+            }
+        }
+
+        fun update(dir: Int, vis: Float, commit: Float, centerY: Float, scheme: Scheme, evFrac: Float) {
+            val baseBg = ColorMath.withAlpha(0xFF141418.toInt(), 0.74f)
+            val activeBg = if (evFrac > 0.5f) Scheme.NOTHING_RED else scheme.primaryContainer
+            val activeFg = if (evFrac > 0.5f) Color.WHITE else scheme.onPrimaryContainer
+            val nextBg = ColorMath.blend(baseBg, activeBg, commit)
+            val nextFg = ColorMath.blend(Color.WHITE, activeFg, commit)
+            this.dir = dir
+            this.vis = vis.coerceIn(0f, 1f)
+            this.commit = commit.coerceIn(0f, 1f)
+            this.centerY = centerY
+            this.pillBg = nextBg
+            this.fgCol = nextFg
+            if (iconDir != dir || iconFg != nextFg) {
+                iconDir = dir; iconFg = nextFg
+                iconDraw = IconDrawable(if (dir < 0) Ic.NEXT else Ic.PREV, nextFg, dp(18))
+            }
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            if (vis <= 0.01f || dir == 0 || width <= 0 || height <= 0) return
+            val pillH = dpf(38f)
+            val padH = dpf(12f)
+            val icSz = dpf(18f)
+            val gap = dpf(6f)
+            val maxPillW = minOf(width * 0.64f, dpf(224f))
+            val maxTextW = (maxPillW - padH * 2f - icSz - gap).coerceAtLeast(dpf(40f))
+            if (abs(maxTextW - lastMaxTextW) > 1f) {
+                lastMaxTextW = maxTextW
+                ellipsized = android.text.TextUtils.ellipsize(label, android.text.TextPaint(textPaint), maxTextW, android.text.TextUtils.TruncateAt.END).toString()
+            }
+            val textW = textPaint.measureText(ellipsized)
+            val pillW = (padH * 2f + icSz + gap + textW).coerceAtMost(maxPillW)
+            val ease = 1f - (1f - vis) * (1f - vis)
+            val margin = dpf(14f)
+            val left = if (dir < 0) {
+                lerp(width + dpf(8f), width - margin - pillW, ease)
+            } else {
+                lerp(-pillW - dpf(8f), margin, ease)
+            }
+            val top = (centerY - pillH * 0.5f).coerceIn(dpf(48f), (height - pillH - dpf(100f)).coerceAtLeast(dpf(48f)))
+            val cx = left + pillW * 0.5f
+            val cy = top + pillH * 0.5f
+            val sc = lerp(0.88f, 1f, ease) * (1f + 0.06f * commit)
+            val alphaMul = (vis * 1.25f).coerceIn(0f, 1f)
+
+            canvas.save()
+            canvas.scale(sc, sc, cx, cy)
+            rect.set(left, top, left + pillW, top + pillH)
+            pillPaint.color = ColorMath.withAlpha(pillBg, (Color.alpha(pillBg) / 255f) * alphaMul)
+            canvas.drawRoundRect(rect, pillH * 0.5f, pillH * 0.5f, pillPaint)
+
+            val icL = if (dir < 0) (left + pillW - padH - icSz) else (left + padH)
+            val icT = cy - icSz * 0.5f
+            iconDraw.alpha = (255f * alphaMul).roundToInt().coerceIn(0, 255)
+            iconDraw.setBounds(icL.roundToInt(), icT.roundToInt(), (icL + icSz).roundToInt(), (icT + icSz).roundToInt())
+            iconDraw.draw(canvas)
+
+            textPaint.color = ColorMath.withAlpha(fgCol, alphaMul)
+            val fm = textPaint.fontMetrics
+            val textY = cy - (fm.ascent + fm.descent) * 0.5f
+            val textX = if (dir < 0) (left + padH) else (icL + icSz + gap)
+            canvas.drawText(ellipsized, textX, textY, textPaint)
+            canvas.restore()
+        }
+    }
+
     private inner class NothingArtHaloView : View(main) {
         var strength = 0f
             set(v) { val c = v.coerceIn(0f, 1f); if (abs(field - c) > 0.004f) { field = c; visibility = if (c > 0.01f) VISIBLE else GONE; invalidate() } }
@@ -2663,11 +3241,12 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         }
         addView(shellGlass, flp(MATCH, MATCH))
 
-        // 2) Full-player blurred artwork backdrop + full-bleed Solid artwork + scrim (clipped to morphing shell)
+        // 2) Full-player blurred artwork backdrop + full-bleed Solid artwork + cover-display crisp artwork + scrim (clipped to morphing shell)
         backdropClip = RoundedClipFrame(main).apply {
             addView(bg, flp(MATCH, MATCH))
             addView(bg2, flp(MATCH, MATCH))
             addView(fullBleedArt, flp(MATCH, MATCH))
+            addView(coverFullArt, flp(MATCH, MATCH))
             addView(scrim, flp(MATCH, MATCH))
             alpha = 0f
         }
@@ -2704,6 +3283,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         addView(xfOutArt, flp(dp(42), dp(42)))
         addView(art, flp(dp(42), dp(42)))
         addView(artSeekOverlay, flp(dp(42), dp(42)))
+        addView(coverSwipeCue, flp(MATCH, MATCH))
         addView(loader, flp(dp(40), dp(40)))
         addView(xfOutTitle, flp(WRAP, WRAP))
         addView(xfOutArtist, flp(WRAP, WRAP))
@@ -2781,9 +3361,9 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         timeRow = main.hbox {
             tPos.gravity = Gravity.START or Gravity.CENTER_VERTICAL
             tDur.gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            addView(tPos, lp(dp(56), dp(18)))
+            addView(tPos, lp(dp(56), MATCH))
             addView(View(main), lp(0, 1, 1f))
-            addView(tDur, lp(dp(56), dp(18)))
+            addView(tDur, lp(dp(56), MATCH))
         }
         addView(timeRow, flp(MATCH, dp(18)))
 
@@ -3128,8 +3708,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
     private fun canLikeCurrent(): Boolean {
         val cur = Player.current ?: return false
-        if (LocalMusic.isLocal(cur.videoId)) return false
-        return if (SoundCloud.isTrack(cur.videoId)) Prefs.scLoggedIn else Prefs.loggedIn
+        return !LocalMusic.isLocal(cur.videoId)
     }
 
     private fun canPlaylistCurrent(): Boolean = Player.current != null
@@ -3157,104 +3736,195 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val w = right - left
         val h = bottom - top
         if (w <= 0 || h <= 0) return
-        if (changed) {
+        val actualLand = Prefs.landscapeEnabled && app.soniva.ui.HigLayout.isWideLandscape(w, h, Theme.density)
+        val coverNow = !actualLand && app.soniva.ui.HigLayout.isCoverCompact(w, h, Theme.density)
+        val coverChanged = isCoverCompact != coverNow
+        isCoverCompact = coverNow
+        if (changed || coverChanged) {
             titleNeedLayout = true; artistNeedLayout = true
-            val actualLand = Prefs.landscapeEnabled && w > h
+            if (coverChanged) {
+                if (coverNow) currentArtBitmap?.takeIf { !it.isRecycled }?.let { coverFullArt.setImageBitmap(it) }
+                lastLyricsCenterAlign = activeLyricsCenterAlign
+                lastLyricsFontSize = activeLyricsFontSize
+                if (Player.current == null) {
+                    if (coverNow) post { onPlayerState() } else visibility = View.GONE
+                }
+                post { recolor(animate = false) }
+            }
             if (!landSpring.isRunning && actualLand != (landP > 0.5f)) {
                 isLand = actualLand
                 landP = if (actualLand) 1f else 0f
                 landSpring.snapTo(landP)
             }
+            if (coverChanged && drawerP > 0.05f && sheetTab == 1) {
+                renderedLyricsKey = null
+                loadLyrics(animateRows = false)
+            }
         }
 
         val sidePad = dp(sidePadDp)
         val topY = Insets.top + dp(6)
-        val pMetrics = PortraitControlsLayoutMath.compute(
-            screenH = h,
-            insetBottom = Insets.bottom,
-            density = Theme.density,
-            ctrlScale = ctrlScale,
-            compact = compact,
-            waveformEnabled = Prefs.seekWaveform,
-        )
-        portraitFontScale = pMetrics.fontScale
-        val basePlaySz = dp(cs(74))
-        val baseSkipSz = dp(cs(54))
-        val baseSideBtnSz = dp(cs(42))
-        val baseActSz = dp(cs(40))
-        val playW = pMetrics.playSize; val playH = pMetrics.playSize
-        val skipW = pMetrics.skipSize; val skipH = pMetrics.skipSize
-        val sideBtnSz = pMetrics.sideBtnSize
-        val actSz = pMetrics.actBtnSize
-        val gap = dp(cs(10))
-
-        // ==================== 1) PORTRAIT ANCHOR RECTS (STRICTLY WITHIN BOTTOM HALF >= h/2) ====================
-        val pTopBarH = dp(48)
-        pTopBarRect.set(sidePad.toFloat(), topY.toFloat(), (w - sidePad).toFloat(), (topY + pTopBarH).toFloat())
-
-        val pCtrlTop = pMetrics.ctrlTop
-        val pTimeH = pMetrics.timeH
-        val pTimeTop = pMetrics.timeTop
-        val pSeekH = pMetrics.seekH
-        val pSeekTop = pMetrics.seekTop
-        val pChipH = pMetrics.chipH
-        val pChipTop = pMetrics.chipTop
-        val pTitleBlockH = pMetrics.titleBlockH
-        val pTitleTop = pMetrics.titleTop
-
-        val pArtTopBound = topY + pTopBarH + dp(6)
-        val pArtBotBound = pTitleTop - pMetrics.artGapAboveTitle
-        val pAvailArtH = (pArtBotBound - pArtTopBound).coerceAtLeast(dp(110))
-        val pAvailArtW = (w - 2 * sidePad).coerceAtLeast(dp(110))
-        val pArtSide = min(pAvailArtW, pAvailArtH)
-        val pArtL = (w - pArtSide) / 2
-        val pArtT = pArtTopBound + (pAvailArtH - pArtSide) / 2
-        pArtRect.set(pArtL.toFloat(), pArtT.toFloat(), (pArtL + pArtSide).toFloat(), (pArtT + pArtSide).toFloat())
-        // Wide Backdrop Audio Spectrum rises upward across the lower half behind controls
-        pSpecRect.set(0f, h * 0.48f, w.toFloat(), h.toFloat())
-
         val canLike = canLikeCurrent()
         val canPl = canPlaylistCurrent()
-        val pActStep = (actSz - dp(2)).coerceAtLeast(dp(26))
-        val pShareL = w - sidePad - actSz
-        val pPlL = if (canPl) pShareL - pActStep else pShareL
-        val pLikeL = if (canLike) pPlL - pActStep else pPlL
-        val pActT = pTitleTop + (pTitleBlockH - actSz) / 2
-        pShareRect.set(pShareL.toFloat(), pActT.toFloat(), (pShareL + actSz).toFloat(), (pActT + actSz).toFloat())
-        pPlRect.set(pPlL.toFloat(), pActT.toFloat(), (pPlL + actSz).toFloat(), (pActT + actSz).toFloat())
-        pLikeRect.set(pLikeL.toFloat(), pActT.toFloat(), (pLikeL + actSz).toFloat(), (pActT + actSz).toFloat())
 
-        val pTitleR = (pLikeL - dp(4)).coerceAtLeast(sidePad + dp(60))
-        pTitleRect.set(sidePad.toFloat(), pTitleTop.toFloat(), pTitleR.toFloat(), (pTitleTop + pMetrics.titleRowH).toFloat())
-        pArtistRect.set(sidePad.toFloat(), (pTitleTop + pMetrics.artistTopOffset).toFloat(), pTitleR.toFloat(), (pTitleTop + pMetrics.artistBottomOffset).toFloat())
+        val playW: Int; val playH: Int
+        val skipW: Int; val skipH: Int
+        val sideBtnSz: Int
+        val actSz: Int
+        val pArtSide: Int
+        val pShareL: Int; val pPlL: Int; val pLikeL: Int; val pActT: Int
+        val pPL: Int; val pPT: Int; val pPrL: Int; val pPrT: Int; val pNxL: Int; val pNxT: Int
+        val pCy: Int
+        val pShuffleL: Int; val pRepeatL: Int
+        val pTargetTabChipH: Int
+        var pTabChipW = dp(44)
+        var pTabChipGap = dp(6)
 
-        pChipRect.set(sidePad.toFloat(), pChipTop.toFloat(), (w - sidePad).toFloat(), (pChipTop + pChipH).toFloat())
+        if (coverNow) {
+            // ==================== 1A) COVER / COMPACT-SQUARE ANCHOR RECTS (e.g. Galaxy Z Flip5 374x360dp) ====================
+            val cm = CoverCompactControlsLayoutMath.compute(
+                screenW = w,
+                screenH = h,
+                insetLeft = Insets.left,
+                insetTop = Insets.top,
+                insetRight = Insets.right,
+                insetBottom = Insets.bottom,
+                density = Theme.density,
+                ctrlScale = ctrlScale,
+                waveformEnabled = Prefs.seekWaveform,
+                canLike = canLike,
+                canPl = canPl,
+            )
+            portraitFontScale = cm.fontScale
+            playW = cm.playSize; playH = cm.playSize
+            skipW = cm.skipSize; skipH = cm.skipSize
+            sideBtnSz = cm.sideBtnSize
+            actSz = cm.actBtnSize
+            pArtSide = cm.artSide
 
-        pSeekRect.set(sidePad.toFloat(), pSeekTop.toFloat(), (w - sidePad).toFloat(), (pSeekTop + pSeekH).toFloat())
-        pTimeRect.set((sidePad + dp(8)).toFloat(), pTimeTop.toFloat(), (w - sidePad - dp(8)).toFloat(), (pTimeTop + pTimeH).toFloat())
+            pTopBarRect.set(cm.safeL.toFloat(), cm.topY.toFloat(), cm.safeR.toFloat(), (cm.topY + cm.topBarH).toFloat())
+            pArtRect.set(cm.artL.toFloat(), cm.artT.toFloat(), (cm.artL + cm.artSide).toFloat(), (cm.artT + cm.artSide).toFloat())
+            pSpecRect.set(0f, h * 0.54f, w.toFloat(), h.toFloat())
 
-        val pCx = w / 2; val pCy = pCtrlTop + playH / 2
-        val pPL = pCx - playW / 2; val pPT = pCy - playH / 2
-        pPlayRect.set(pPL.toFloat(), pPT.toFloat(), (pPL + playW).toFloat(), (pPT + playH).toFloat())
-        val pPrL = pPL - gap - skipW; val pPrT = pCy - skipH / 2
-        pPrevRect.set(pPrL.toFloat(), pPrT.toFloat(), (pPrL + skipW).toFloat(), (pPrT + skipH).toFloat())
-        val pNxL = pPL + playW + gap; val pNxT = pCy - skipH / 2
-        pNextRect.set(pNxL.toFloat(), pNxT.toFloat(), (pNxL + skipW).toFloat(), (pNxT + skipH).toFloat())
-        pShuffleRect.set(sidePad.toFloat(), (pCy - sideBtnSz / 2).toFloat(), (sidePad + sideBtnSz).toFloat(), (pCy + sideBtnSz / 2).toFloat())
-        pRepeatRect.set((w - sidePad - sideBtnSz).toFloat(), (pCy - sideBtnSz / 2).toFloat(), (w - sidePad).toFloat(), (pCy + sideBtnSz / 2).toFloat())
+            pShareL = cm.shareL; pPlL = cm.plL; pLikeL = cm.likeL; pActT = cm.actTop
+            pShareRect.set(pShareL.toFloat(), pActT.toFloat(), (pShareL + actSz).toFloat(), (pActT + actSz).toFloat())
+            pPlRect.set(pPlL.toFloat(), pActT.toFloat(), (pPlL + actSz).toFloat(), (pActT + actSz).toFloat())
+            pLikeRect.set(pLikeL.toFloat(), pActT.toFloat(), (pLikeL + actSz).toFloat(), (pActT + actSz).toFloat())
 
-        val pOpenHeaderTop = Insets.top + dp(16)
-        val pOpenArtSz = dp(50)
-        val pStageTop = pOpenHeaderTop + pOpenArtSz + dp(8)
-        val pStageBot = (pSeekTop - dp(6)).coerceAtLeast(pStageTop + dp(120))
-        pInlineRect.set(0f, pStageTop.toFloat(), w.toFloat(), pStageBot.toFloat())
-        val pTargetTabChipH = (pMetrics.tabSpaceH - dp(8)).coerceIn(dp(34), dp(38))
-        val pTabBot = h - Insets.bottom - dp(10)
-        pTabStripRect.set(dp(12).toFloat(), (pTabBot - pTargetTabChipH).toFloat(), (w - dp(12)).toFloat(), pTabBot.toFloat())
-        topCollapseZone.setPadding(sidePad, dp(6), sidePad - dp(4), 0)
-        val tcH = pStageTop - Insets.top
-        topCollapseZone.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(tcH.coerceAtLeast(dp(48)), MeasureSpec.EXACTLY))
-        topCollapseZone.layout(0, Insets.top, w, Insets.top + tcH.coerceAtLeast(dp(48)))
+            pTitleRect.set(cm.titleL.toFloat(), cm.titleTop.toFloat(), cm.titleR.toFloat(), (cm.titleTop + cm.titleRowH).toFloat())
+            pArtistRect.set(cm.titleL.toFloat(), cm.artistTop.toFloat(), cm.titleR.toFloat(), cm.artistBot.toFloat())
+
+            pChipRect.set(cm.safeL.toFloat(), cm.chipTop.toFloat(), cm.safeR.toFloat(), (cm.chipTop + cm.chipH).toFloat())
+            pSeekRect.set(cm.safeL.toFloat(), cm.seekTop.toFloat(), cm.safeR.toFloat(), (cm.seekTop + cm.seekH).toFloat())
+            pTimeRect.set((cm.safeL + dp(6)).toFloat(), cm.timeTop.toFloat(), (cm.safeR - dp(6)).toFloat(), (cm.timeTop + cm.timeH).toFloat())
+
+            // Single combined bottom row: [Prev | Play/Pause | Next] flush-left, [Queue | Lyrics | Related] flush-right
+            pCy = cm.ctrlTop + playH / 2
+            pPL = cm.playL; pPT = pCy - playH / 2
+            pPlayRect.set(pPL.toFloat(), pPT.toFloat(), (pPL + playW).toFloat(), (pPT + playH).toFloat())
+            pPrL = cm.prevL; pPrT = pCy - skipH / 2
+            pPrevRect.set(pPrL.toFloat(), pPrT.toFloat(), (pPrL + skipW).toFloat(), (pPrT + skipH).toFloat())
+            pNxL = cm.nextL; pNxT = pCy - skipH / 2
+            pNextRect.set(pNxL.toFloat(), pNxT.toFloat(), (pNxL + skipW).toFloat(), (pNxT + skipH).toFloat())
+            pShuffleL = cm.safeL
+            pRepeatL = cm.safeR - sideBtnSz
+            pShuffleRect.set(pShuffleL.toFloat(), (pCy - sideBtnSz / 2).toFloat(), (pShuffleL + sideBtnSz).toFloat(), (pCy + sideBtnSz / 2).toFloat())
+            pRepeatRect.set(pRepeatL.toFloat(), (pCy - sideBtnSz / 2).toFloat(), (pRepeatL + sideBtnSz).toFloat(), (pCy + sideBtnSz / 2).toFloat())
+
+            pInlineRect.set(0f, cm.stageTop.toFloat(), w.toFloat(), cm.stageBot.toFloat())
+            pTargetTabChipH = cm.tabH
+            pTabChipW = cm.tabChipW
+            pTabChipGap = cm.tabChipGap
+            pTabStripRect.set(cm.tabL.toFloat(), cm.tabTop.toFloat(), cm.tabR.toFloat(), (cm.tabTop + cm.tabH).toFloat())
+            topCollapseZone.setPadding(cm.safeL, dp(10), cm.safeL - dp(4), 0)
+            val tcH = (cm.stageTop - Insets.top).coerceAtLeast(dp(50))
+            topCollapseZone.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(tcH, MeasureSpec.EXACTLY))
+            topCollapseZone.layout(0, Insets.top, w, Insets.top + tcH)
+        } else {
+            val pMetrics = PortraitControlsLayoutMath.compute(
+                screenH = h,
+                insetBottom = Insets.bottom,
+                density = Theme.density,
+                ctrlScale = ctrlScale,
+                compact = compact,
+                waveformEnabled = Prefs.seekWaveform,
+            )
+            portraitFontScale = pMetrics.fontScale
+            playW = pMetrics.playSize; playH = pMetrics.playSize
+            skipW = pMetrics.skipSize; skipH = pMetrics.skipSize
+            sideBtnSz = pMetrics.sideBtnSize
+            actSz = pMetrics.actBtnSize
+            val gap = dp(cs(10))
+
+            // ==================== 1B) PORTRAIT ANCHOR RECTS (STRICTLY WITHIN BOTTOM HALF >= h/2) ====================
+            val pTopBarH = dp(48)
+            pTopBarRect.set(sidePad.toFloat(), topY.toFloat(), (w - sidePad).toFloat(), (topY + pTopBarH).toFloat())
+
+            val pCtrlTop = pMetrics.ctrlTop
+            val pTimeH = pMetrics.timeH
+            val pTimeTop = pMetrics.timeTop
+            val pSeekH = pMetrics.seekH
+            val pSeekTop = pMetrics.seekTop
+            val pChipH = pMetrics.chipH
+            val pChipTop = pMetrics.chipTop
+            val pTitleBlockH = pMetrics.titleBlockH
+            val pTitleTop = pMetrics.titleTop
+
+            val pArtTopBound = topY + pTopBarH + dp(6)
+            val pArtBotBound = pTitleTop - pMetrics.artGapAboveTitle
+            val pAvailArtH = (pArtBotBound - pArtTopBound).coerceAtLeast(dp(110))
+            val pAvailArtW = (w - 2 * sidePad).coerceAtLeast(dp(110))
+            pArtSide = min(pAvailArtW, pAvailArtH)
+            val pArtL = (w - pArtSide) / 2
+            val pArtT = pArtTopBound + (pAvailArtH - pArtSide) / 2
+            pArtRect.set(pArtL.toFloat(), pArtT.toFloat(), (pArtL + pArtSide).toFloat(), (pArtT + pArtSide).toFloat())
+            // Wide Backdrop Audio Spectrum rises upward across the lower half behind controls
+            pSpecRect.set(0f, h * 0.48f, w.toFloat(), h.toFloat())
+
+            val pActStep = (actSz - dp(2)).coerceAtLeast(dp(26))
+            pShareL = w - sidePad - actSz
+            pPlL = if (canPl) pShareL - pActStep else pShareL
+            pLikeL = if (canLike) pPlL - pActStep else pPlL
+            pActT = pTitleTop + (pTitleBlockH - actSz) / 2
+            pShareRect.set(pShareL.toFloat(), pActT.toFloat(), (pShareL + actSz).toFloat(), (pActT + actSz).toFloat())
+            pPlRect.set(pPlL.toFloat(), pActT.toFloat(), (pPlL + actSz).toFloat(), (pActT + actSz).toFloat())
+            pLikeRect.set(pLikeL.toFloat(), pActT.toFloat(), (pLikeL + actSz).toFloat(), (pActT + actSz).toFloat())
+
+            val pTitleR = (pLikeL - dp(4)).coerceAtLeast(sidePad + dp(60))
+            pTitleRect.set(sidePad.toFloat(), pTitleTop.toFloat(), pTitleR.toFloat(), (pTitleTop + pMetrics.titleRowH).toFloat())
+            pArtistRect.set(sidePad.toFloat(), (pTitleTop + pMetrics.artistTopOffset).toFloat(), pTitleR.toFloat(), (pTitleTop + pMetrics.artistBottomOffset).toFloat())
+
+            pChipRect.set(sidePad.toFloat(), pChipTop.toFloat(), (w - sidePad).toFloat(), (pChipTop + pChipH).toFloat())
+
+            pSeekRect.set(sidePad.toFloat(), pSeekTop.toFloat(), (w - sidePad).toFloat(), (pSeekTop + pSeekH).toFloat())
+            pTimeRect.set((sidePad + dp(8)).toFloat(), pTimeTop.toFloat(), (w - sidePad - dp(8)).toFloat(), (pTimeTop + pTimeH).toFloat())
+
+            val pCx = w / 2
+            pCy = pCtrlTop + playH / 2
+            pPL = pCx - playW / 2; pPT = pCy - playH / 2
+            pPlayRect.set(pPL.toFloat(), pPT.toFloat(), (pPL + playW).toFloat(), (pPT + playH).toFloat())
+            pPrL = pPL - gap - skipW; pPrT = pCy - skipH / 2
+            pPrevRect.set(pPrL.toFloat(), pPrT.toFloat(), (pPrL + skipW).toFloat(), (pPrT + skipH).toFloat())
+            pNxL = pPL + playW + gap; pNxT = pCy - skipH / 2
+            pNextRect.set(pNxL.toFloat(), pNxT.toFloat(), (pNxL + skipW).toFloat(), (pNxT + skipH).toFloat())
+            pShuffleL = sidePad
+            pRepeatL = w - sidePad - sideBtnSz
+            pShuffleRect.set(pShuffleL.toFloat(), (pCy - sideBtnSz / 2).toFloat(), (pShuffleL + sideBtnSz).toFloat(), (pCy + sideBtnSz / 2).toFloat())
+            pRepeatRect.set(pRepeatL.toFloat(), (pCy - sideBtnSz / 2).toFloat(), (pRepeatL + sideBtnSz).toFloat(), (pCy + sideBtnSz / 2).toFloat())
+
+            val pOpenHeaderTop = Insets.top + dp(16)
+            val pOpenArtSz = dp(50)
+            val pStageTop = pOpenHeaderTop + pOpenArtSz + dp(8)
+            val pStageBot = (pSeekTop - dp(6)).coerceAtLeast(pStageTop + dp(120))
+            pInlineRect.set(0f, pStageTop.toFloat(), w.toFloat(), pStageBot.toFloat())
+            pTargetTabChipH = (pMetrics.tabSpaceH - dp(8)).coerceIn(dp(34), dp(38))
+            val pTabBot = h - Insets.bottom - dp(10)
+            pTabStripRect.set(dp(12).toFloat(), (pTabBot - pTargetTabChipH).toFloat(), (w - dp(12)).toFloat(), pTabBot.toFloat())
+            topCollapseZone.setPadding(sidePad, dp(6), sidePad - dp(4), 0)
+            val tcH = pStageTop - Insets.top
+            topCollapseZone.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(tcH.coerceAtLeast(dp(48)), MeasureSpec.EXACTLY))
+            topCollapseZone.layout(0, Insets.top, w, Insets.top + tcH.coerceAtLeast(dp(48)))
+        }
 
         // ==================== 2) LANDSCAPE 2-COLUMN ANCHOR RECTS (RIGHT-HALF & QUADRANT BOUNDED) ====================
         val lMetrics = LandscapeControlsLayoutMath.compute(
@@ -3281,7 +3951,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val lBotBound = lMetrics.botBound
         val lContentTop = lMetrics.contentTop
 
-        tabStrip.setChipHeightPx(if (w > h && Prefs.landscapeEnabled) lMetrics.tabChipH else pTargetTabChipH)
+        tabStrip.setIconOnlyMode(coverNow, pTabChipW, pTabChipGap)
+        tabStrip.setChipHeightPx(if (actualLand) lMetrics.tabChipH else pTargetTabChipH)
 
         // State 1 (Closed): Left half = large 1:1 album art centered cleanly inside [leftL .. leftR] (<= w / 2)
         val lArtTopBound = lContentTop
@@ -3428,32 +4099,38 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         nextBtn.measure(MeasureSpec.makeMeasureSpec(skipW, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(skipH, MeasureSpec.EXACTLY))
         nextBtn.layout(pNxL, pNxT, pNxL + skipW, pNxT + skipH)
         shuffleBtn.measure(MeasureSpec.makeMeasureSpec(sideBtnSz, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(sideBtnSz, MeasureSpec.EXACTLY))
-        shuffleBtn.layout(sidePad, pCy - sideBtnSz / 2, sidePad + sideBtnSz, pCy + sideBtnSz / 2)
+        shuffleBtn.layout(pShuffleL, pCy - sideBtnSz / 2, pShuffleL + sideBtnSz, pCy + sideBtnSz / 2)
         repeatBtn.measure(MeasureSpec.makeMeasureSpec(sideBtnSz, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(sideBtnSz, MeasureSpec.EXACTLY))
-        repeatBtn.layout(w - sidePad - sideBtnSz, pCy - sideBtnSz / 2, w - sidePad, pCy + sideBtnSz / 2)
+        repeatBtn.layout(pRepeatL, pCy - sideBtnSz / 2, pRepeatL + sideBtnSz, pCy + sideBtnSz / 2)
 
         // ==================== 4) MINI PILL ANCHOR RECT (SIZE-CLASS & LIQUID GLASS ALIGNED) ====================
-        val navH = main.navBarHeight()
-        val solP = (Theme.appThemeP + Theme.graphiteAppP).coerceIn(0f, 1f)
-        val floatingTabs = app.soniva.TabBarStyle.isFloating()
-        val dockPadDp = 16f
-        val mPadH = dp(if (floatingTabs) dockPadDp else lerp(12f, 16f, solP))
-        val mSafeL = Insets.left + mPadH
-        val mSafeR = w - Insets.right - mPadH
-        val mSafeW = (mSafeR - mSafeL).coerceAtLeast(dp(220))
-        val isCurLand = w > h
-        val solRegularW = floatingTabs && solP > 0.5f && app.soniva.ui.HigLayout.traitsOf(main, this, isCurLand).isRegularWidth
-        val miniW = when {
-            solRegularW -> minOf(mSafeW, dp(428)) // 460dp nav outer - 2*16dp = 428dp exact 1:1 edge alignment!
-            isCurLand -> minOf(mSafeW, dp(520))
-            else -> mSafeW
+        if (coverNow) {
+            // Cover display: Mini Player occupies all remaining left space at the EXACT height & Y of the right compact 3-icon Floating Tab
+            val dock = app.soniva.ui.CoverBottomDockMath.compute(w, h, Insets.left, Insets.right, Insets.bottom, Theme.density, hasPlayer = true)
+            miniShell.set(dock.miniL.toFloat(), dock.dockTop.toFloat(), dock.miniR.toFloat(), dock.dockBottom.toFloat())
+        } else {
+            val navH = main.navBarHeight()
+            val solP = (Theme.appThemeP + Theme.graphiteAppP).coerceIn(0f, 1f)
+            val floatingTabs = app.soniva.TabBarStyle.isFloating()
+            val dockPadDp = 16f
+            val mPadH = dp(if (floatingTabs) dockPadDp else lerp(12f, 16f, solP))
+            val mSafeL = Insets.left + mPadH
+            val mSafeR = w - Insets.right - mPadH
+            val mSafeW = (mSafeR - mSafeL).coerceAtLeast(dp(220))
+            val isCurLand = actualLand
+            val solRegularW = floatingTabs && solP > 0.5f && app.soniva.ui.HigLayout.traitsOf(main, this, isCurLand).isRegularWidth
+            val miniW = when {
+                solRegularW -> minOf(mSafeW, dp(428)) // 460dp nav outer - 2*16dp = 428dp exact 1:1 edge alignment!
+                isCurLand -> minOf(mSafeW, dp(520))
+                else -> mSafeW
+            }
+            val centerMini = solRegularW || isCurLand
+            val miniL = if (centerMini) ((w - miniW) / 2).coerceIn(mSafeL, (mSafeR - miniW).coerceAtLeast(mSafeL)) else mSafeL
+            val miniH = dp(if (isCurLand) 52f else lerp(60f, 56f, solP))
+            val miniGapBot = dp(lerp(4f, 6f, solP))
+            val miniB = (h - navH - miniGapBot).coerceAtLeast(miniH + dp(12))
+            miniShell.set(miniL.toFloat(), (miniB - miniH).toFloat(), (miniL + miniW).toFloat(), miniB.toFloat())
         }
-        val centerMini = solRegularW || isCurLand
-        val miniL = if (centerMini) ((w - miniW) / 2).coerceIn(mSafeL, (mSafeR - miniW).coerceAtLeast(mSafeL)) else mSafeL
-        val miniH = dp(if (isCurLand) 56f else lerp(60f, 56f, solP))
-        val miniGapBot = dp(lerp(4f, 6f, solP))
-        val miniB = (h - navH - miniGapBot).coerceAtLeast(miniH + dp(12))
-        miniShell.set(miniL.toFloat(), (miniB - miniH).toFloat(), (miniL + miniW).toFloat(), miniB.toFloat())
         layoutIfChanged(chipPopup, 0, 0, w, h, forceIfRequested = true)
 
         applyMorphLayout()
@@ -3490,7 +4167,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val sR = lerp(miniShell.right, w.toFloat(), p) + tx
         val sB = lerp(miniShell.bottom, h.toFloat(), p)
         curShell.set(sL, sT, sR, sB)
-        val miniRad = lerp(miniShell.height() / 2f, dpf(18f), solidAppP)
+        val miniRad = if (isCoverCompact) miniShell.height() / 2f else lerp(miniShell.height() / 2f, dpf(18f), solidAppP)
         val sRad = lerp(miniRad, 0f, p)
 
         shellGlass.radius = sRad
@@ -3523,18 +4200,32 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val midClearA = (1f - portDrawerP * 1.85f).coerceIn(0f, 1f)
         val midClearTy = -dpf(14f) * portDrawerP
 
-        val pOpenHeaderTopF = Insets.top + dpf(16f)
-        val pOpenArtSzF = dpf(50f)
-        val pOpenArtCX = dp(sidePadDp) + pOpenArtSzF * 0.5f
+        val openPadH = if (isCoverCompact) dp(14) else dp(sidePadDp)
+        val pOpenHeaderTopF = Insets.top + dpf(if (isCoverCompact) 12f else 16f)
+        val pOpenArtSzF = dpf(if (isCoverCompact) 34f else 50f)
+        val pOpenArtCX = openPadH + pOpenArtSzF * 0.5f
         val pOpenArtCY = pOpenHeaderTopF + pOpenArtSzF * 0.5f
-        val pOpenTitleL = dp(sidePadDp) + pOpenArtSzF + dpf(12f)
-        val pOpenTitleR = (w - dp(sidePadDp) - dpf(40f) - dpf(42f) * lyricsSettingsBtnP).coerceAtLeast(pOpenTitleL + dpf(80f))
-        val pOpenTitleT = pOpenHeaderTopF + dpf(3f)
-        val pOpenArtistT = pOpenHeaderTopF + dpf(27f)
+        val pOpenTitleL = openPadH + pOpenArtSzF + dpf(if (isCoverCompact) 8f else 12f)
+        val pOpenTitleR = (w - openPadH - dpf(40f) - dpf(42f) * lyricsSettingsBtnP).coerceAtLeast(pOpenTitleL + dpf(80f))
+        val pOpenTitleT = pOpenHeaderTopF + dpf(if (isCoverCompact) 1f else 3f)
+        val pOpenArtistT = pOpenHeaderTopF + dpf(if (isCoverCompact) 17f else 27f)
 
-        val portArtCX = lerp(pArtRect.centerX(), pOpenArtCX, portDrawerP)
-        val portArtCY = lerp(pArtRect.centerY(), pOpenArtCY, portDrawerP)
-        val portArtSide = lerp(pArtRect.width(), pOpenArtSzF, portDrawerP)
+        val portArtCX = if (isCoverCompact && p > 0.5f) {
+            // Smoothly glide the compact header jacket into top-left without flashing a huge foreground square over the full-bleed cover
+            pOpenArtCX
+        } else {
+            lerp(pArtRect.centerX(), pOpenArtCX, portDrawerP)
+        }
+        val portArtCY = if (isCoverCompact && p > 0.5f) {
+            lerp(pOpenArtCY + dpf(16f), pOpenArtCY, portDrawerP)
+        } else {
+            lerp(pArtRect.centerY(), pOpenArtCY, portDrawerP)
+        }
+        val portArtSide = if (isCoverCompact && p > 0.5f) {
+            lerp(pOpenArtSzF * 0.84f, pOpenArtSzF, portDrawerP)
+        } else {
+            lerp(pArtRect.width(), pOpenArtSzF, portDrawerP)
+        }
         val portTitleL = lerp(pTitleRect.left, pOpenTitleL, portDrawerP)
         val portTitleR = lerp(pTitleRect.right, pOpenTitleR, portDrawerP)
         val portTitleT = lerp(pTitleRect.top, pOpenTitleT, portDrawerP)
@@ -3580,7 +4271,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         // 2) Artwork + Dual-Jacket Crossfade Stage
         val liftP = 1f - (1f - p) * (1f - p)
         val scaleP = p * p * (3f - 2f * p)
-        val mArtSz = dpf(if (miniShell.height() < dp(58)) 40f else 42f)
+        val mArtSz = dpf(if (isCoverCompact) 36f else if (miniShell.height() < dp(58)) 40f else 42f)
         val mArtPadL = dpf(MiniPlayerTitleMath.ART_LEFT_PAD_DP)
         val mArtCX = miniShell.left + mArtPadL + mArtSz / 2f + tx
         val mArtCY = miniShell.centerY() - dp(1)
@@ -3620,9 +4311,10 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         // Solid Artwork shares the EXACT Material center (targetFullCX, targetFullCY).
         // Linear p for BOTH scale and vertical travel keeps ArtView 100% INSIDE the shrinking shell at every frame (never pokes above mini bar!).
         // On pause in Solid mode, full-bleed cover stays >= 1.0x (1.03x playing -> 1.00x paused) so left/right/top screen edges NEVER detach!
-        val solidWeight = solidArtP * (1f - xfVis) * (1f - portDrawerP)
-        val leanWeight = leanArtP * (1f - xfVis) * (1f - portDrawerP)
-        val evArtWeight = evArtP * (1f - xfVis)
+        val solidBackdropWeight = if (isCoverCompact) 0f else solidArtP * (1f - xfVis) * (1f - portDrawerP)
+        val solidWeight = solidBackdropWeight
+        val leanWeight = if (isCoverCompact) 0f else leanArtP * (1f - xfVis) * (1f - portDrawerP)
+        val evArtWeight = if (isCoverCompact) 0f else evArtP * (1f - xfVis)
         val matWeight = (1f - solidWeight - leanWeight - evArtWeight).coerceIn(0f, 1f)
         val solidPortSide = w.toFloat().coerceAtLeast(dpf(120f))
         val solidLandSide = min(h.toFloat(), w * 0.52f).coerceAtLeast(dpf(120f))
@@ -3646,13 +4338,53 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
         val inArtFocusA = if (inXfMode && xfActive) (xfVis * lerp(0.76f, 1f, xfProg)) else 1f
         val morph = SolidBleed.expandMorph(p)
-        val solidArtVis = solidWeight * morph.bleedAlpha * artDrawerA
+        val solidArtVis = solidBackdropWeight * morph.bleedAlpha * artDrawerA
         val solidPauseBreath = 1f + 0.03f * (1f - pauseDimP) * ((p - 0.85f) / 0.15f).coerceIn(0f, 1f)
         val ambScale = lerp(1.04f, 1f, morph.bleedAlpha) * solidPauseBreath * (1f + 0.02f * solidSkipBlurP)
         val shpScale = ((artW * finalArtSc) / solidFullSide.coerceAtLeast(1f)) * solidPauseBreath * (1f + 0.02f * solidSkipBlurP)
         val effPauseDim = SolidBleed.pauseDimForExpand(pauseDimP, p)
         scrim.setDim(effPauseDim)
-        scrim.setArtTheme(solidWeight * morph.bleedAlpha, evArtWeight * p, lpF, drawerP * lpF)
+        scrim.setCoverMode(isCoverCompact, portDrawerP)
+        scrim.setArtTheme(solidBackdropWeight * morph.bleedAlpha, evArtWeight * p, lpF, drawerP * lpF)
+        if (isCoverCompact) {
+            // Smoothly dissolve the full-bleed cover photo into the clean dark lyrics backdrop as the drawer opens,
+            // and morph smoothly into a rounded floating cover card during horizontal swipe-to-skip!
+            val dOutRaw = (portDrawerP / 0.44f).coerceIn(0f, 1f)
+            val dOutSmooth = dOutRaw * dOutRaw * (3f - 2f * dOutRaw)
+            val coverVis = ((p - 0.10f) / 0.72f).coerceIn(0f, 1f) * (1f - dOutSmooth)
+            val swPull = (coverSwipePull * swipeWeight).coerceIn(0f, 1f)
+            val effCoverAlpha = coverVis * lerp(1f, coverSwipeAlpha, swipeWeight)
+            if (effCoverAlpha > 0.005f) {
+                if (coverFullArt.visibility != View.VISIBLE) coverFullArt.visibility = View.VISIBLE
+                coverFullArt.alpha = effCoverAlpha
+                val cBreath = 1f + 0.03f * (1f - pauseDimP) * ((p - 0.85f) / 0.15f).coerceIn(0f, 1f)
+                val cScale = lerp(cBreath, 0.92f, dOutSmooth) * lerp(1f, CoverSwipeMath.MIN_SCALE, swPull)
+                coverFullArt.scaleX = cScale
+                coverFullArt.scaleY = cScale
+                coverFullArt.translationX = coverSwipeTx * swipeWeight
+                coverFullArt.cornerRadius = dpf(CoverSwipeMath.cornerDpForPull(swPull))
+            } else if (coverFullArt.visibility != View.GONE) {
+                coverFullArt.visibility = View.GONE
+            }
+            val cueVis = coverSwipeCueVisP * swipeWeight
+            if (cueVis > 0.01f && coverSwipeDir != 0) {
+                if (coverSwipeCue.visibility != View.VISIBLE) coverSwipeCue.visibility = View.VISIBLE
+                layoutIfChanged(coverSwipeCue, 0, 0, w, h)
+                coverSwipeCue.update(
+                    dir = coverSwipeDir,
+                    vis = cueVis,
+                    commit = coverSwipeCueCommitP,
+                    centerY = (pTopBarRect.bottom + pTitleRect.top) * 0.5f,
+                    scheme = liveSch,
+                    evFrac = evCtrlP,
+                )
+            } else if (coverSwipeCue.visibility != View.GONE) {
+                coverSwipeCue.visibility = View.GONE
+            }
+        } else {
+            if (coverFullArt.visibility != View.GONE) coverFullArt.visibility = View.GONE
+            if (coverSwipeCue.visibility != View.GONE) coverSwipeCue.visibility = View.GONE
+        }
         val anchorCX = if (isLand) ltArtCX else pArtRect.centerX()
         val anchorCY = if (isLand) ltArtCY else pArtRect.centerY()
         fullBleedArt.update(
@@ -3668,6 +4400,12 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         )
         // ArtView progressively feathers ALL 4 edges (top/bottom AND left/right) during p=0.14..0.68 -> zero hard edges mid-flight!
         val artHideForSolid = solidWeight * morph.artHide
+        val artHideForCover = if (isCoverCompact) {
+            val expHide = ((p - 0.20f) / 0.42f).coerceIn(0f, 1f)
+            val drInRaw = ((portDrawerP - 0.20f) / 0.62f).coerceIn(0f, 1f)
+            val drInSmooth = drInRaw * drInRaw * (3f - 2f * drInRaw)
+            expHide * (1f - drInSmooth) * (1f - xfVis)
+        } else 0f
         val isArtLand = lpF >= 0.5f
         art.edgeFeatherLandscape = isArtLand
         art.edgeFeatherV = solidWeight * (if (isArtLand) morph.artEdgeFeatherSecondary else morph.artEdgeFeatherPrimary)
@@ -3675,11 +4413,11 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         art.edgeFeatherSpanV = if (isArtLand) morph.artSecondarySpan else 0.16f
         art.edgeFeatherSpanH = if (isArtLand) 0.16f else morph.artSecondarySpan
         art.dimAlpha = solidWeight * effPauseDim * 0.30f
-        art.alpha = lerp(1f, artSwipeAlpha, swipeWeight * matWeight) * artDrawerA * inArtFocusA * (1f - artHideForSolid)
+        art.alpha = lerp(1f, artSwipeAlpha, swipeWeight * matWeight) * artDrawerA * inArtFocusA * (1f - maxOf(artHideForSolid, artHideForCover))
         val circleRadDp = (artW / 2f) / Theme.density
         val solidMiniArtRadDp = (9f * (artW / mArtSz.coerceAtLeast(1f))).coerceAtMost(circleRadDp)
         val miniArtRadDp = lerp(circleRadDp, solidMiniArtRadDp, solidAppP)
-        val matRadDp = lerp(miniArtRadDp, lerp(Shape.XL, Shape.L, xfVis), p)
+        val matRadDp = lerp(miniArtRadDp, lerp(if (isCoverCompact) Shape.M else Shape.XL, Shape.L, xfVis), p)
         val solidRadDp = if (p >= 0.65f) {
             lerp(Shape.XL, 0f, ((p - 0.65f) / 0.35f).coerceIn(0f, 1f))
         } else {
@@ -3726,8 +4464,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             xfOutArt.visibility = View.GONE
         }
 
-        // Sync edge double-tap seek feedback overlay (full-screen soft radial in Solid mode -> ZERO cut edges in Landscape or Portrait!)
-        if (solidArtP > 0.5f && xfVis < 0.05f && p > 0.85f) {
+        // Sync edge double-tap seek feedback overlay (full-screen soft radial in Solid & Cover modes -> ZERO cut edges!)
+        if ((isCoverCompact || solidArtP > 0.5f) && xfVis < 0.05f && p > 0.85f) {
             val isL = lpF >= 0.5f
             layoutIfChanged(artSeekOverlay, 0, 0, w, h)
             artSeekOverlay.scaleX = 1f; artSeekOverlay.scaleY = 1f
@@ -3782,16 +4520,25 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         loader.translationX = targetFullCX - loader.width / 2f
         loader.translationY = targetFullCY - loader.height / 2f + artDrawerTy
 
-        // 3) Transport buttons (ALL 3 reused: prev, play, next!)
+        // 3) Transport buttons (on narrow Cover mini pill, show Play/Pause only while collapsed and blossom Prev/Next on expand)
         val mSkipH = dpf(if (compact) 28f else 32f)
-        val mPlayH = dpf(if (compact) 34f else 38f)
+        val mPlayH = dpf(if (compact || isCoverCompact) 34f else 38f)
         val mSkipW = pPrevRect.width() * (mSkipH / pPrevRect.height())
         val mPlayW = pPlayRect.width() * (mPlayH / pPlayRect.height())
         val mBtnGap = dpf(2f)
-        val mNextCX = miniShell.right - dp(9) - mSkipW / 2f + tx
-        val mPlayCX = mNextCX - mSkipW / 2f - mBtnGap - mPlayW / 2f
-        val mPrevCX = mPlayCX - mPlayW / 2f - mBtnGap - mSkipW / 2f
-        val mCtrlCY = miniShell.centerY() - dp(1)
+        val mNextCX: Float
+        val mPlayCX: Float
+        val mPrevCX: Float
+        if (isCoverCompact) {
+            mPlayCX = miniShell.right - dp(9) - mPlayW / 2f + tx
+            mPrevCX = mPlayCX - mPlayW * 0.45f
+            mNextCX = mPlayCX + mPlayW * 0.35f
+        } else {
+            mNextCX = miniShell.right - dp(9) - mSkipW / 2f + tx
+            mPlayCX = mNextCX - mSkipW / 2f - mBtnGap - mPlayW / 2f
+            mPrevCX = mPlayCX - mPlayW / 2f - mBtnGap - mSkipW / 2f
+        }
+        val mCtrlCY = miniShell.centerY() - dp(if (isCoverCompact) 0 else 1)
         val ctrlArcY = kotlin.math.sin(p * Math.PI).toFloat() * dpf(20f) * (1f - lpF * 0.45f)
         val curCtrlCY = lerp(mCtrlCY, fPlayCY, p) + ctrlArcY + dContentTy
 
@@ -3802,16 +4549,17 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         playBtn.alpha = dContentA
 
         val skipSolidBoost = lerp(1f, 1.14f, solidCtrlP * p)
+        val miniSkipVis = if (isCoverCompact) ((p - 0.14f) / 0.34f).coerceIn(0f, 1f) else 1f
         val skipSc = lerp(mSkipH / pPrevRect.height(), fCtrlSc, p) * pressSc * dContentSc * skipSolidBoost
         prevBtn.springs.baseScale = skipSc
         prevBtn.translationX = lerp(mPrevCX, fPrevCX, p) - pPrevRect.centerX()
         prevBtn.translationY = curCtrlCY - pPrevRect.centerY()
-        prevBtn.alpha = dContentA
+        prevBtn.alpha = dContentA * miniSkipVis
 
         nextBtn.springs.baseScale = skipSc
         nextBtn.translationX = lerp(mNextCX, fNextCX, p) - pNextRect.centerX()
         nextBtn.translationY = curCtrlCY - pNextRect.centerY()
-        nextBtn.alpha = dContentA
+        nextBtn.alpha = dContentA * miniSkipVis
 
         // Blend prev/play/next container, outline ring & icon colours smoothly from mini pill (p=0) -> full player (p=1)
         val appSch = Theme.scheme
@@ -3851,8 +4599,12 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             titleGapPx = dpf(MiniPlayerTitleMath.TITLE_GAP_FROM_ART_DP),
             swipeTx = tx,
         )
-        val mTitleR = (mPrevCX - mSkipW / 2f - dp(4)).coerceAtLeast(mTitleL + dp(40))
-        val mTitleT = miniShell.centerY() - dp(18)
+        val mTitleR = if (isCoverCompact) {
+            (mPlayCX - mPlayW / 2f - dp(4)).coerceAtLeast(mTitleL + dp(40))
+        } else {
+            (mPrevCX - mSkipW / 2f - dp(4)).coerceAtLeast(mTitleL + dp(40))
+        }
+        val mTitleT = miniShell.centerY() - dp(if (isCoverCompact) 16 else 18)
         val mArtistT = miniShell.centerY() + dp(1)
 
         val inUnderRightP = if (inXfMode) ((1f - xfHandoffP) * xfVis).coerceIn(0f, 1f) else 0f
@@ -3874,13 +4626,15 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val curTT = lerp(mTitleT, fTitleT, p) + dContentTy
         val curAT = lerp(mArtistT, fArtistT, p) + dContentTy
 
-        val portFullTitleSp = lerp(24f * portraitFontScale, 17.5f, portDrawerP)
-        val portFullArtistSp = lerp(16f * portraitFontScale, 13.5f, portDrawerP)
+        val basePortTitleSp = if (isCoverCompact) 18.5f else 24f
+        val basePortArtistSp = if (isCoverCompact) 12.5f else 16f
+        val portFullTitleSp = lerp(basePortTitleSp * portraitFontScale, if (isCoverCompact) 14.5f else 17.5f, portDrawerP)
+        val portFullArtistSp = lerp(basePortArtistSp * portraitFontScale, if (isCoverCompact) 11f else 13.5f, portDrawerP)
         val baseFullTitleSp = lerp(portFullTitleSp, lerp(20f, 14f, drawerP), lpF)
         val baseFullArtistSp = lerp(portFullArtistSp, lerp(13.5f, 11f, drawerP), lpF)
         val targetTSp = (lerp(13.5f, baseFullTitleSp, p) * 2f).roundToInt() / 2f
         val targetASp = (lerp(11.5f, baseFullArtistSp, p) * 2f).roundToInt() / 2f
-        val targetTimeSp = if (lpF > 0.5f && drawerP > 0.5f) 10f else 11.5f
+        val targetTimeSp = if ((lpF > 0.5f && drawerP > 0.5f) || isCoverCompact) 10f else 11.5f
         if (targetTimeSp != lastTimeSp) {
             lastTimeSp = targetTimeSp
             tPos.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetTimeSp)
@@ -3902,9 +4656,20 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val wantMarquee = (p <= 0.02f || (p >= 0.98f && inUnderRightP < 0.02f)) && !landSpring.isRunning && !drawerSpring.isRunning
         title.marqueeActive = wantMarquee
         title.dragEnabled = p >= 0.90f && inUnderRightP < 0.02f
-        val tCol = ColorMath.blend(appSch.onSurface, sch.onSurface, p)
+        title.centerWhenFits = false
+        title.textShadow = isCoverCompact && p > 0.45f
+        if (artist.gravity != Gravity.START) {
+            artist.gravity = Gravity.START
+            artistNeedLayout = true
+        }
+        if (isCoverCompact && p > 0.45f) {
+            artist.setShadowLayer(dpf(2.5f), 0f, dpf(1f), 0x88000000.toInt())
+        } else {
+            artist.setShadowLayer(0f, 0f, 0f, 0)
+        }
+        val tCol = ColorMath.blend(appSch.onSurface, if (isCoverCompact) Color.WHITE else sch.onSurface, p)
         title.textColor = tCol
-        val aCol = ColorMath.blend(appSch.onSurfaceVariant, sch.onSurfaceVariant, p)
+        val aCol = ColorMath.blend(appSch.onSurfaceVariant, if (isCoverCompact) 0xE6FFFFFF.toInt() else sch.onSurfaceVariant, p)
         if (artist.currentTextColor != aCol) artist.setTextColor(aCol)
 
         val tL = curTL.roundToInt(); val tT = curTT.roundToInt()
@@ -3938,15 +4703,21 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             artist.translationX = lerp(0f, rightLabelL - curTL, inUnderRightP) + enterSlideX
             artist.translationY = lerp(0f, (dualArtistTop + dContentTy) - curAT, inUnderRightP)
         } else {
-            if (title.scaleX != 1f || title.translationX != 0f || title.translationY != 0f) {
-                title.scaleX = 1f; title.scaleY = 1f; title.translationX = 0f; title.translationY = 0f
+            val coverTitleTx = if (isCoverCompact) coverSwipeTx * 0.42f * swipeWeight else 0f
+            val coverTitleFade = if (isCoverCompact) lerp(1f, 0.42f, (coverSwipePull * swipeWeight).coerceIn(0f, 1f)) else 1f
+            if (title.scaleX != 1f || title.translationX != coverTitleTx || title.translationY != 0f) {
+                title.scaleX = 1f; title.scaleY = 1f; title.translationX = coverTitleTx; title.translationY = 0f
             }
-            if (artist.scaleX != 1f || artist.translationX != 0f || artist.translationY != 0f) {
-                artist.scaleX = 1f; artist.scaleY = 1f; artist.translationX = 0f; artist.translationY = 0f
+            if (artist.scaleX != 1f || artist.translationX != coverTitleTx || artist.translationY != 0f) {
+                artist.scaleX = 1f; artist.scaleY = 1f; artist.translationX = coverTitleTx; artist.translationY = 0f
             }
+            title.alpha = dContentA * inTitleEnterA * coverTitleFade
+            artist.alpha = dContentA * inTitleEnterA * coverTitleFade
         }
-        title.alpha = dContentA * inTitleEnterA
-        artist.alpha = dContentA * inTitleEnterA
+        if (inUnderRightP > 0.002f) {
+            title.alpha = dContentA * inTitleEnterA
+            artist.alpha = dContentA * inTitleEnterA
+        }
 
         // Outgoing previous song title & artist: laid out ONCE at home rect and migrated via 60fps GPU transform -> under LEFT jacket
         if (xfVis > 0.01f) {
@@ -4005,8 +4776,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         }
 
         // 5) Seekbar (simple slim horizontal bar inside mini pill bottom -> full interactive wavy seekbar!)
-        val mSeekL = miniShell.left + dp(24) + tx
-        val mSeekR = miniShell.right - dp(24) + tx
+        val mSeekL = miniShell.left + dp(if (isCoverCompact) 18 else 24) + tx
+        val mSeekR = miniShell.right - dp(if (isCoverCompact) 18 else 24) + tx
         val mSeekH = dp(6)
         val mSeekCY = miniShell.bottom - dp(3)
         val curSL = lerp(mSeekL, fSeekL, p)
@@ -4191,8 +4962,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         } else 0f
         xfOutBpmChip.visibility = if (outBpmA > 0.02f) View.VISIBLE else View.GONE
         xfOutBpmChip.alpha = outBpmA
-        shuffleBtn.visibility = extraVis; shuffleBtn.alpha = extraA
-        repeatBtn.visibility = extraVis; repeatBtn.alpha = extraA
+        shuffleBtn.visibility = if (isCoverCompact) View.GONE else extraVis; shuffleBtn.alpha = if (isCoverCompact) 0f else extraA
+        repeatBtn.visibility = if (isCoverCompact) View.GONE else extraVis; repeatBtn.alpha = if (isCoverCompact) 0f else extraA
         tabStrip.visibility = if (p > 0.45f) View.VISIBLE else View.GONE
         tabStrip.alpha = if (p > 0.45f) ((p - 0.45f) / 0.55f).coerceIn(0f, 1f) else 0f
         if (p <= 0.45f) {
@@ -4267,7 +5038,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
     // --------------------------------------------------------------- unified touch dispatch (passthrough outside mini pill!)
 
-    private var touchMode = 0 // 0=none, 1=miniTapOrDrag, 2=fullArtSwipe, 3=fullDismissDrag
+    private var touchMode = 0 // 0=none, 1=miniTapOrDrag, 2=fullArtSwipe, 3=fullDismissDrag, 4=coverMiniPlayExpanded, 5=coverTabExpanded
     private var downX = 0f
     private var downY = 0f
     private var dragAxis = 0 // 1=vert, 2=horiz
@@ -4306,13 +5077,32 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         if (v.visibility != View.VISIBLE || v.alpha < 0.1f) return false
         val cx = (v.left + v.right) / 2f + v.translationX
         val cy = (v.top + v.bottom) / 2f + v.translationY
-        val hw = (v.width * v.scaleX) / 2f + dp(4)
-        val hh = (v.height * v.scaleY) / 2f + dp(4)
+        val pad = dp(if (isCoverCompact && (v === prevBtn || v === playBtn || v === nextBtn || v === tabStrip)) 8 else 4)
+        val hw = (v.width * v.scaleX) / 2f + pad
+        val hh = (v.height * v.scaleY) / 2f + pad
         return x >= cx - hw && x <= cx + hw && y >= cy - hh && y <= cy + hh
     }
 
+    /** Generous expanded touch zone around the Cover Mini Player Play/Pause button (larger than its 34dp visual circle). */
+    private fun hitMiniPlayExpanded(x: Float, y: Float, extraDp: Int = 0): Boolean {
+        if (!isCoverCompact || expandP >= 0.08f) return false
+        val ex = dp(extraDp)
+        return x in (miniShell.right - dp(58) - ex)..(miniShell.right + dp(4) + ex) &&
+            y in (miniShell.top - dp(10) - ex)..(miniShell.bottom + dp(10) + ex)
+    }
+
+    /** Generous expanded touch zone around the Cover Full Player bottom-right 3 tab chips. */
+    private fun hitCoverTabStripExpanded(x: Float, y: Float): Boolean {
+        if (!isCoverCompact || expandP <= 0.85f || tabStrip.visibility != View.VISIBLE) return false
+        return x in (tabStrip.left - dp(8)).toFloat()..width.toFloat() &&
+            y in (tabStrip.top - dp(12)).toFloat()..height.toFloat()
+    }
+
     private fun hitArtArea(x: Float, y: Float): Boolean {
-        if (solidArtP > 0.5f && xfStageP < 0.1f && expandP > 0.85f) {
+        if (isCoverCompact && xfStageP < 0.1f && expandP > 0.85f && drawerP < 0.1f) {
+            return y in pTopBarRect.bottom..pSeekRect.top
+        }
+        if (solidArtP > 0.5f && !isCoverCompact && xfStageP < 0.1f && expandP > 0.85f) {
             return if (landP >= 0.5f) {
                 val rightBound = width * 0.54f
                 val botBound = if (drawerP > 0.5f) loTitleRect.top else height.toFloat()
@@ -4326,9 +5116,15 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (visibility != View.VISIBLE) return false
-        // When collapsed, pass through all touches outside the mini pill to screens/NavBar underneath
+        // When collapsed, pass through all touches outside the mini pill (with vertical & play-zone buffer on Cover) to screens/NavBar underneath
         if (expandP < 0.08f && ev.actionMasked == MotionEvent.ACTION_DOWN) {
-            if (!curShell.contains(ev.x, ev.y)) return false
+            val inMini = if (isCoverCompact) {
+                ev.x in (curShell.left - dp(4))..(curShell.right + dp(4)) &&
+                    ev.y in (curShell.top - dp(10))..(curShell.bottom + dp(10))
+            } else {
+                curShell.contains(ev.x, ev.y)
+            }
+            if (!inMini) return false
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -4339,8 +5135,12 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                 if (chipPopup.isOpen) return false
                 downX = ev.rawX; downY = ev.rawY; dragAxis = 0; touchMode = 0
                 if (expandP < 0.08f) {
-                    // Let prev/play/next handle direct taps inside mini pill
-                    if (hitChild(prevBtn, ev.x, ev.y) || hitChild(playBtn, ev.x, ev.y) || hitChild(nextBtn, ev.x, ev.y)) {
+                    if (isCoverCompact && hitMiniPlayExpanded(ev.x, ev.y)) {
+                        touchMode = 4
+                        return true
+                    }
+                    // Let visible transport button(s) handle direct taps inside mini pill
+                    if (hitChild(playBtn, ev.x, ev.y) || (!isCoverCompact && (hitChild(prevBtn, ev.x, ev.y) || hitChild(nextBtn, ev.x, ev.y)))) {
                         return false
                     }
                     touchMode = 1
@@ -4351,6 +5151,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                         ev.x >= inlineStage.left && ev.x <= inlineStage.right &&
                         ev.y >= inlineStage.top && ev.y <= inlineStage.bottom
                     if (inInlineStage || hitChild(tabStrip, ev.x, ev.y) || hitChild(topCollapseZone, ev.x, ev.y)) return false
+                    if (hitCoverTabStripExpanded(ev.x, ev.y)) { touchMode = 5; return true }
                     if (hitChild(seek, ev.x, ev.y) || hitChild(playBtn, ev.x, ev.y) || hitChild(prevBtn, ev.x, ev.y) ||
                         hitChild(nextBtn, ev.x, ev.y) || hitChild(shuffleBtn, ev.x, ev.y) || hitChild(repeatBtn, ev.x, ev.y) ||
                         hitChild(like, ev.x, ev.y) || hitChild(playlistBtn, ev.x, ev.y) || hitChild(shareBtn, ev.x, ev.y) ||
@@ -4367,6 +5168,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                     hitChild(deviceChip, ev.x, ev.y) || hitChild(sourceChip, ev.x, ev.y) || hitChild(bpmChip, ev.x, ev.y) ||
                     hitChild(artist, ev.x, ev.y) || (title.canScroll && hitChild(title, ev.x, ev.y)) || hitChild(topBarRow, ev.x, ev.y)
                 ) return false
+                if (hitCoverTabStripExpanded(ev.x, ev.y)) { touchMode = 5; return true }
                 touchMode = if (hitArtArea(ev.x, ev.y)) 2 else 3
                 return true
             }
@@ -4382,11 +5184,16 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             MotionEvent.ACTION_DOWN -> {
                 vt = VelocityTracker.obtain(); vt?.addMovement(e)
                 if (touchMode == 1) miniPressSpring.animateTo(0.97f, Motion.effectsFast)
+                if (touchMode == 4) playBtn.springs.scale.animateTo(playBtn.springs.baseScale * 0.88f, Motion.spatialFast)
                 if (touchMode == 2) {
-                    val isMatSwipe = (1f - solidArtP - leanArtP - evArtP) > 0.5f
-                    if (solidArtP > 0.5f && xfStageP < 0.1f) {
+                    if (isCoverCompact && xfStageP < 0.1f) {
+                        coverSwipeTxSpring.cancel(); coverSwipePullSpring.cancel(); coverSwipeAlphaSpring.cancel()
+                        coverSwipeCueVisSpring.cancel(); coverSwipeCueCommitSpring.cancel()
+                        coverSwipeCommitted = false
+                    } else if (solidArtP > 0.5f && xfStageP < 0.1f) {
                         solidSkipBlurSpring.cancel()
                     } else {
+                        val isMatSwipe = (1f - solidArtP - leanArtP - evArtP) > 0.5f
                         artSwipeTxSpring.cancel(); artSwipeRotSpring.cancel(); artSwipeAlphaSpring.cancel()
                         if (isMatSwipe) artSwipeScaleSpring.animateTo(JacketSwipeMath.downScale(true), Motion.spatialFast)
                         else { artSwipeScaleSpring.snapTo(1f); artSwipeRotSpring.snapTo(0f); artSwipeAlphaSpring.snapTo(1f) }
@@ -4397,7 +5204,15 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                 vt?.addMovement(e)
                 val dx = e.rawX - downX; val dy = e.rawY - downY
                 when (touchMode) {
+                    4 -> {
+                        if (abs(dx) > dp(12) || abs(dy) > dp(12)) {
+                            playBtn.springs.scale.animateTo(playBtn.springs.baseScale, Motion.spatialFast)
+                            touchMode = 1
+                            miniPressSpring.animateTo(0.97f, Motion.effectsFast)
+                        }
+                    }
                     1 -> {
+                        if (Player.current == null) return true
                         if (dragAxis == 0) {
                             if (abs(dy) > dp(10) && abs(dy) > abs(dx)) dragAxis = 1
                             else if (abs(dx) > dp(10)) dragAxis = 2
@@ -4419,7 +5234,24 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                             }
                         }
                         if (dragAxis == 2) {
-                            if (solidArtP > 0.5f && xfStageP < 0.1f) {
+                            if (isCoverCompact && xfStageP < 0.1f) {
+                                val pose = CoverSwipeMath.dragPose(dx, width.toFloat())
+                                coverSwipeTx = pose.tx
+                                coverSwipePull = pose.pull
+                                coverSwipeAlpha = pose.alpha
+                                coverSwipeCueVisP = pose.cueProgress
+                                val dir = if (dx < 0f) -1 else 1
+                                if (dir != coverSwipeDir) {
+                                    coverSwipeDir = dir
+                                    coverSwipeCue.setLabel(resolveCoverSwipeLabel(dir))
+                                }
+                                if (pose.committed != coverSwipeCommitted) {
+                                    coverSwipeCommitted = pose.committed
+                                    if (pose.committed) fireHaptic(strong = false)
+                                    coverSwipeCueCommitSpring.animateTo(if (pose.committed) 1f else 0f, Motion.spatialFast)
+                                }
+                                applyMorphLayout()
+                            } else if (solidArtP > 0.5f && xfStageP < 0.1f) {
                                 // Solid jacket: no sideways swipe — smoothly dissolve into vivid soft-focus blur while dragging!
                                 solidSkipBlurP = (abs(dx) / (width * 0.36f)).coerceIn(0f, 0.78f)
                                 applyMorphLayout()
@@ -4432,10 +5264,12 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                         } else if (dragAxis == 1) {
                             artSwipeScaleSpring.animateTo(1f, Motion.spatialFast)
                             if (solidSkipBlurP > 0.01f) solidSkipBlurSpring.animateTo(0f, Motion.effectsFast)
+                            if (isCoverCompact && (coverSwipePull > 0.01f || coverSwipeCueVisP > 0.01f)) resetCoverSwipe(animate = true)
                             main.onPlayerDragProgress((1f - dy / h).coerceIn(0f, 1f))
                         } else if (dragAxis == 3) {
                             artSwipeScaleSpring.animateTo(1f, Motion.spatialFast)
                             if (solidSkipBlurP > 0.01f) solidSkipBlurSpring.animateTo(0f, Motion.effectsFast)
+                            if (isCoverCompact && (coverSwipePull > 0.01f || coverSwipeCueVisP > 0.01f)) resetCoverSwipe(animate = true)
                             applyDrawer((-dy / (h * 0.34f)).coerceIn(0f, 1f))
                         }
                     }
@@ -4451,14 +5285,27 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                 vt?.recycle(); vt = null
                 val dx = e.rawX - downX
                 when (touchMode) {
+                    4 -> {
+                        playBtn.springs.scale.animateTo(playBtn.springs.baseScale, Motion.spatialFast)
+                        if (e.actionMasked == MotionEvent.ACTION_UP && hitMiniPlayExpanded(e.x, e.y, extraDp = 8)) {
+                            playBtn.performClick()
+                        }
+                    }
+                    5 -> {
+                        if (e.actionMasked == MotionEvent.ACTION_UP && hitCoverTabStripExpanded(e.x, e.y)) {
+                            tabStrip.pickNearestAt(e.x - tabStrip.left)
+                        }
+                    }
                     1 -> {
                         miniPressSpring.animateTo(1f, Motion.liquid)
-                        when (dragAxis) {
-                            0 -> if (e.actionMasked == MotionEvent.ACTION_UP) main.expandPlayer()
-                            1 -> main.onPlayerDragEnd(vy, fromMini = true)
-                            2 -> {
-                                if (abs(dx) > dp(80) || abs(vx) > 1400) { if (dx < 0) Player.next() else Player.previous() }
-                                shellTxSpring.snapTo(shellTx); shellTxSpring.animateTo(0f, Motion.liquid)
+                        if (Player.current != null) {
+                            when (dragAxis) {
+                                0 -> if (e.actionMasked == MotionEvent.ACTION_UP) main.expandPlayer()
+                                1 -> main.onPlayerDragEnd(vy, fromMini = true)
+                                2 -> {
+                                    if (abs(dx) > dp(80) || abs(vx) > 1400) { if (dx < 0) Player.next() else Player.previous() }
+                                    shellTxSpring.snapTo(shellTx); shellTxSpring.animateTo(0f, Motion.liquid)
+                                }
                             }
                         }
                     }
@@ -4477,6 +5324,36 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                             artSwipeScaleSpring.animateTo(1f, Motion.liquid)
                             if (solidSkipBlurP > 0.01f) solidSkipBlurSpring.animateTo(0f, Motion.effectsDefault)
                             main.onPlayerDragEnd(vy, fromMini = false)
+                        } else if (dragAxis == 2 && isCoverCompact && xfStageP < 0.1f) {
+                            if (e.actionMasked == MotionEvent.ACTION_UP && CoverSwipeMath.shouldCommit(dx, vx, width.toFloat())) {
+                                val dir = if (dx < 0f) -1 else 1
+                                if (!coverSwipeCommitted) {
+                                    coverSwipeCommitted = true
+                                    fireHaptic(strong = false)
+                                    coverSwipeCueCommitSpring.snapTo(1f)
+                                }
+                                coverSwipeTxSpring.snapTo(coverSwipeTx)
+                                coverSwipePullSpring.snapTo(coverSwipePull)
+                                coverSwipeAlphaSpring.snapTo(coverSwipeAlpha)
+                                coverSwipeCueVisSpring.snapTo(coverSwipeCueVisP)
+                                coverSwipeCueVisSpring.animateTo(0f, Motion.effectsFast)
+                                coverSwipePullSpring.animateTo(1f, Motion.spatialFast)
+                                coverSwipeAlphaSpring.animateTo(0f, Motion.effectsFast)
+                                coverSwipeTxSpring.animateTo(CoverSwipeMath.flingOutTx(dir, width.toFloat()), Motion.spatialFast) {
+                                    if (dir < 0) Player.next() else Player.previous()
+                                    coverSwipeDir = 0
+                                    coverSwipeCommitted = false
+                                    coverSwipeCueCommitSpring.snapTo(0f)
+                                    coverSwipeTxSpring.snapTo(CoverSwipeMath.incomingStartTx(dir, width.toFloat()))
+                                    coverSwipePullSpring.snapTo(0.85f)
+                                    coverSwipeAlphaSpring.snapTo(0.08f)
+                                    coverSwipeTxSpring.animateTo(0f, Motion.liquid)
+                                    coverSwipePullSpring.animateTo(0f, Motion.liquid)
+                                    coverSwipeAlphaSpring.animateTo(1f, Motion.effectsDefault)
+                                }
+                            } else {
+                                resetCoverSwipe(animate = true)
+                            }
                         } else if (dragAxis == 2 && solidArtP > 0.5f && xfStageP < 0.1f) {
                             // Solid jacket seamless blur-dissolve track skip (no sideways swipe!)
                             if (abs(dx) > width / 5 || abs(vx) > 1200) {
@@ -4512,8 +5389,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                             }
                         } else {
                             if (e.actionMasked == MotionEvent.ACTION_UP && dragAxis == 0 && expandP > 0.85f) {
-                                val relX = if (solidArtP > 0.5f && xfStageP < 0.1f) {
-                                    val spanW = (if (landP >= 0.5f) width * 0.54f else width.toFloat()).coerceAtLeast(1f)
+                                val relX = if (isCoverCompact || (solidArtP > 0.5f && xfStageP < 0.1f)) {
+                                    val spanW = (if (!isCoverCompact && landP >= 0.5f) width * 0.54f else width.toFloat()).coerceAtLeast(1f)
                                     (e.x / spanW).coerceIn(0f, 1f)
                                 } else {
                                     val acx = (art.left + art.right) / 2f + art.translationX
@@ -4625,7 +5502,6 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         private val iconViews = ArrayList<View>()
         private val textViews = ArrayList<TextView>()
         private val chipPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dpf(1f) }
         private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val rect = RectF()
         private var selected = 0
@@ -4647,14 +5523,25 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         private val indLeft = Spring(0f, Motion.spatialDefault) { invalidate() }
         private val indRight = Spring(0f, Motion.spatialDefault) { invalidate() }
         private var compactStrip = false
+        private var iconOnlyMode = false
+        private var iconChipW = dp(44)
+        private var iconChipGap = dp(6)
         private val lyricsWeight = Spring(0f, Motion.spatialDefault) { w ->
             val c = chips[1]
             val lpc = c.layoutParams as LayoutParams
             val clamped = w.coerceIn(0f, 1f)
-            val m = if (compactStrip) dp(2) else dp(4)
-            lpc.weight = clamped
-            lpc.leftMargin = (m * clamped).toInt()
-            lpc.rightMargin = (m * clamped).toInt()
+            if (iconOnlyMode) {
+                lpc.width = (iconChipW * clamped).roundToInt()
+                lpc.weight = 0f
+                lpc.leftMargin = 0
+                lpc.rightMargin = (iconChipGap * clamped).roundToInt()
+            } else {
+                val m = if (compactStrip) dp(2) else dp(4)
+                lpc.width = 0
+                lpc.weight = clamped
+                lpc.leftMargin = (m * clamped).toInt()
+                lpc.rightMargin = (m * clamped).toInt()
+            }
             c.alpha = clamped
             c.visibility = if (clamped < 0.02f) View.GONE else View.VISIBLE
             c.layoutParams = lpc
@@ -4683,10 +5570,59 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             refreshColors()
         }
 
+        fun setIconOnlyMode(iconOnly: Boolean, chipW: Int = dp(44), chipGap: Int = dp(6)) {
+            val targetW = chipW.coerceAtLeast(dp(28))
+            val targetGap = chipGap.coerceAtLeast(dp(2))
+            if (iconOnlyMode == iconOnly && (!iconOnly || (iconChipW == targetW && iconChipGap == targetGap))) return
+            iconOnlyMode = iconOnly
+            iconChipW = targetW
+            iconChipGap = targetGap
+            gravity = if (iconOnly) (Gravity.END or Gravity.CENTER_VERTICAL) else Gravity.CENTER
+            val icPx = dp(if (iconOnly) 21 else if (compactStrip) 16 else 18)
+            val gapPx = if (iconOnly) 0 else dp(if (compactStrip) 4 else 6)
+            val sideMargin = dp(if (compactStrip) 2 else 4)
+            val padH = if (iconOnly) 0 else dp(if (compactStrip) 4 else 6)
+            val w1 = lyricsWeight.value.coerceIn(0f, 1f)
+            for (i in 0..2) {
+                textViews[i].visibility = if (iconOnly) View.GONE else View.VISIBLE
+                chips[i].setPadding(padH, 0, padH, 0)
+                val ivLp = iconViews[i].layoutParams as LayoutParams
+                ivLp.width = icPx
+                ivLp.height = icPx
+                ivLp.rightMargin = gapPx
+                iconViews[i].layoutParams = ivLp
+                val clp = chips[i].layoutParams as LayoutParams
+                if (iconOnly) {
+                    clp.weight = 0f
+                    clp.leftMargin = 0
+                    when (i) {
+                        0 -> { clp.width = iconChipW; clp.rightMargin = iconChipGap }
+                        1 -> { clp.width = (iconChipW * w1).roundToInt(); clp.rightMargin = (iconChipGap * w1).roundToInt() }
+                        else -> { clp.width = iconChipW; clp.rightMargin = 0 }
+                    }
+                } else {
+                    clp.width = 0
+                    if (i == 1) {
+                        clp.weight = w1
+                        clp.leftMargin = (sideMargin * w1).toInt()
+                        clp.rightMargin = (sideMargin * w1).toInt()
+                    } else {
+                        clp.weight = 1f
+                        clp.leftMargin = sideMargin
+                        clp.rightMargin = sideMargin
+                    }
+                }
+                chips[i].layoutParams = clp
+            }
+            refreshColors()
+            requestLayout()
+            post { snapIndicatorToSelected() }
+        }
+
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val availW = MeasureSpec.getSize(widthMeasureSpec)
             val wantCompact = availW in 1 until dp(305)
-            if (wantCompact != compactStrip) {
+            if (!iconOnlyMode && wantCompact != compactStrip) {
                 compactStrip = wantCompact
                 val icPx = dp(if (wantCompact) 16 else 18)
                 val gapPx = dp(if (wantCompact) 4 else 6)
@@ -4709,7 +5645,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         }
 
         fun setChipHeightPx(targetPx: Int) {
-            val hPx = targetPx.coerceIn(dp(32), dp(38))
+            val hPx = targetPx.coerceIn(dp(26), dp(38))
             var changed = false
             for (c in chips) {
                 val clp = c.layoutParams as LayoutParams
@@ -4719,7 +5655,10 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                     changed = true
                 }
             }
-            if (changed) requestLayout()
+            if (changed) {
+                refreshColors()
+                requestLayout()
+            }
         }
 
         val isLyricsShown: Boolean get() = lyricsShown
@@ -4757,6 +5696,30 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             if (c.width > 0 && c.visibility == View.VISIBLE) { indLeft.snapTo(c.left.toFloat()); indRight.snapTo(c.right.toFloat()) }
         }
 
+        /** Picks the visible tab chip horizontally closest to [localX] (handles taps in gaps & expanded cover hit area). */
+        fun pickNearestAt(localX: Float) {
+            var best = -1
+            var bestDist = Float.MAX_VALUE
+            for (i in 0..2) {
+                val c = chips[i]
+                if (c.visibility != View.VISIBLE || c.width <= 4) continue
+                val cx = c.left + c.width * 0.5f
+                val d = abs(localX - cx)
+                if (d < bestDist) { bestDist = d; best = i }
+            }
+            if (best >= 0) onPick(best)
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) return true
+            if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                pickNearestAt(ev.x)
+                return true
+            }
+            return super.onTouchEvent(ev)
+        }
+
         fun refreshColors() {
             val s = liveSch
             val isEv = evFrac > 0.5f
@@ -4769,8 +5732,9 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                     active -> s.onPrimaryContainer
                     else -> baseFg
                 }
-                val icPx = dp(if (compactStrip) 16 else 18)
-                val sp = if (compactStrip) (if (isEv) 11f else 11.5f) else Type.LabelLarge.size
+                val slimChip = chips[0].layoutParams.height in 1..dp(30)
+                val icPx = dp(if (iconOnlyMode) 21 else if (compactStrip || slimChip) 15 else 18)
+                val sp = if (compactStrip || slimChip) (if (isEv) 10.5f else 11f) else Type.LabelLarge.size
                 iconViews[i].bgd = IconDrawable(icons[i], col, icPx)
                 textViews[i].setTextColor(col)
                 textViews[i].setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
@@ -4797,7 +5761,9 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                     canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, chipPaint)
                 }
             } else {
-                val basePillA = (if (openProg > 0.5f) 0.10f else 0.14f) * matW
+                // Keep exact same borderless chip look as normal display, extending it to Solid when cover icon-only tabs are shown
+                val pillW = if (iconOnlyMode) (matW + solidFrac).coerceIn(0f, 1f) else matW
+                val basePillA = (if (openProg > 0.5f) 0.10f else 0.14f) * pillW
                 if (basePillA > 0.004f) {
                     chipPaint.color = ColorMath.withAlpha(fgNeutral, basePillA)
                     for (c in chips) {
@@ -4810,7 +5776,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             if (evFrac > 0.01f) {
                 val evPillBg = if (s.dark) 0xFF141416.toInt() else 0xFFFFFFFF.toInt()
                 chipPaint.color = ColorMath.withAlpha(evPillBg, 0.96f * evFrac)
-                val inset = dpf(0.6f)
+                val inset = if (iconOnlyMode) 0f else dpf(0.6f)
                 for (c in chips) {
                     if (c.visibility != View.VISIBLE || c.width <= 4) continue
                     rect.set(c.left + inset, c.top + inset, c.right - inset, c.bottom - inset)
@@ -4884,7 +5850,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         private var icon = IconDrawable(Ic.PLAY, iconColor, solidIconPx)
         init {
             isClickable = true
-            setOnClickListener { Player.toggle() }
+            setOnClickListener { if (Player.current != null) Player.toggle() }
             Press.attach(this, 0.92f) { d -> press.animateTo(if (d) 1f else 0f) }
             rebuildIcon()
         }
@@ -4920,7 +5886,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             }
             val matPlainW = (1f - solidFrac - leanFrac - evFrac).coerceIn(0f, 1f)
             val baseTargetPx = matIconPx * matPlainW + solidIconPx * solidFrac + leanIconPx * leanFrac + (matIconPx * 1.04f) * evFrac
-            val targetPx = lerp(baseTargetPx, solidIconPx.toFloat(), miniPlain)
+            val sizeFit = (min(width, height).toFloat() / dpf(cs(74).toFloat()).coerceAtLeast(1f)).coerceIn(0.45f, 1f)
+            val targetPx = lerp(baseTargetPx, solidIconPx.toFloat(), miniPlain) * sizeFit
             val sc = targetPx / solidIconPx.toFloat()
             canvas.save()
             canvas.scale(sc, sc, width * 0.5f, height * 0.5f)
@@ -5043,7 +6010,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
     // --------------------------------------------------------------- theming & player state
 
     fun recolor(animate: Boolean = false) {
-        val target = Theme.buildActivePlayerScheme(main)
+        val target = Theme.buildActivePlayerScheme(main, forceDark = isCoverCompact)
         val changed = target.dark != toSch.dark || target.seed != toSch.seed || target.primary != toSch.primary || target.surface != toSch.surface
         val appS = Theme.scheme
         val solP = (Theme.appThemeP + Theme.graphiteAppP).coerceIn(0f, 1f)
@@ -5110,7 +6077,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         topFxBtn.tint = s.onSurface
         topMoreBtn.tint = s.onSurface
         tPos.setTextColor(s.onSurfaceVariant); tDur.setTextColor(s.onSurfaceVariant)
-        tPos.textSize = 12f; tDur.textSize = 12f
+        val tsp = if (lastTimeSp > 0f) lastTimeSp else 11.5f
+        tPos.setTextSize(TypedValue.COMPLEX_UNIT_SP, tsp); tDur.setTextSize(TypedValue.COMPLEX_UNIT_SP, tsp)
         playBtn.iconColor = s.onPrimary
         playlistBtn.tint = s.onSurfaceVariant
         shareBtn.tint = s.onSurfaceVariant
@@ -5252,9 +6220,28 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
     override fun onPlayerState() {
         val song = Player.current
         if (song == null) {
-            if (visibility == View.VISIBLE) {
+            val keepCoverIdle = isCoverCompact || (main.isCoverCompact && !main.isLandscape)
+            if (keepCoverIdle) {
+                if (!main.isFullScreenOverlay && visibility != View.VISIBLE) {
+                    visibility = View.VISIBLE
+                    alpha = 1f; springs.alpha.snapTo(1f); springs.ty.snapTo(0f)
+                }
+                lastSongId = null
+                if (artFor != null) {
+                    artFor = null
+                    currentArtBitmap = null
+                    coverFullArt.setImageBitmap(null)
+                    art.loadImmediate(null, playerArtPx())
+                }
+                if (title.text != "再生停止中") { title.text = "再生停止中"; titleNeedLayout = true }
+                if (artist.text != "曲を選択") { artist.text = "曲を選択"; artistNeedLayout = true }
+                playBtn.playing = false
+                seek.playing = false
+                seek.progress = 0f
+                applyMorphLayout()
+            } else if (visibility == View.VISIBLE) {
                 springs.ty.animateTo(dpf(80f), Motion.spatialFast)
-                springs.alpha.animateTo(0f, Motion.effectsDefault) { if (Player.current == null) visibility = View.GONE }
+                springs.alpha.animateTo(0f, Motion.effectsDefault) { if (Player.current == null && !isCoverCompact) visibility = View.GONE }
             }
             return
         }
@@ -5326,12 +6313,14 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                         val isUpgrade = deliveredInitial
                         deliveredInitial = true
                         currentArtBitmap = b
+                        coverFullArt.setImageBitmap(b)
                         if (PlayerTheme.isSolidArt() || solidArtP > 0.01f) fullBleedArt.setBitmap(b, isUpgrade = isUpgrade)
                         if (!isUpgrade) {
                             main.applyArtworkSeed(thumb, b)
                             setBackdrop(b)
                         }
                     } else if (thumb.isNullOrEmpty()) {
+                        coverFullArt.setImageBitmap(null)
                         fullBleedArt.clearBitmap()
                         main.clearArtworkSeed()
                     }
@@ -5353,7 +6342,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         if (drawerP > 0.05f || drawerSpring.target > 0.5f) {
             if (sheetTab == 0) refreshQueue()
             else if (sheetTab == 1) {
-                val key = "${song.videoId}:${Player.lyricsResolved}:${Player.currentLyrics?.source}:${Player.currentLyrics?.subeanaStyle}:${Prefs.lyricsCenterAlign}:${Prefs.lyricsFontSize}:${System.identityHashCode(Player.currentLyrics)}"
+                val key = "${song.videoId}:${Player.lyricsResolved}:${Player.currentLyrics?.source}:${Player.currentLyrics?.subeanaStyle}:${activeLyricsCenterAlign}:${activeLyricsFontSize}:${useCompactLyrics}:${System.identityHashCode(Player.currentLyrics)}"
                 if (key != renderedLyricsKey) loadLyrics()
             }
         }
@@ -6613,10 +7602,10 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
     fun refreshLyricsLayout(animate: Boolean = true) {
         val oldScale = LyricsStyleMath.fontScale(lastLyricsFontSize)
-        val newScale = LyricsStyleMath.fontScale(Prefs.lyricsFontSize)
+        val newScale = LyricsStyleMath.fontScale(activeLyricsFontSize)
         val oldCenter = lastLyricsCenterAlign
-        val newCenter = Prefs.lyricsCenterAlign
-        lastLyricsFontSize = Prefs.lyricsFontSize
+        val newCenter = activeLyricsCenterAlign
+        lastLyricsFontSize = activeLyricsFontSize
         lastLyricsCenterAlign = newCenter
         renderedLyricsKey = null
         if (drawerP > 0.05f && sheetTab == 1) {
@@ -6664,6 +7653,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val hasCurLrc = cur != null && app.soniva.net.LocalLyricsStore.has(cur.videoId)
         var sheetDlg: app.soniva.ui.M3Dialog? = null
 
+        val editCover = isCoverCompact
         val body = main.vbox {
             val styleCard = main.vbox {
                 bgd = shape(s.surfaceContainer, if (ev) 12f else Shape.L)
@@ -6672,12 +7662,19 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                     addView(View(main).apply { bgd = IconDrawable(Ic.LYRICS, s.primary) }, lp(dp(20), dp(20), r = dp(10)))
                     addView(main.vbox {
                         addView(main.text("歌詞を中央揃えにする", Type.TitleSmall, s.onSurface))
-                        addView(main.text("歌詞テキストを中央寄せで表示します", Type.BodySmall, s.onSurfaceVariant, 1))
+                        addView(
+                            main.text(
+                                if (editCover) "サブディスプレイ専用の配置設定（通常画面と独立）" else "歌詞テキストを中央寄せで表示します",
+                                Type.BodySmall,
+                                s.onSurfaceVariant,
+                                1,
+                            ),
+                        )
                     }, lp(0, WRAP, 1f, r = dp(8)))
                     val sw = app.soniva.ui.M3Switch(main).apply {
-                        setInitial(Prefs.lyricsCenterAlign)
+                        setInitial(Prefs.lyricsCenterAlignFor(editCover))
                         onChange = { on ->
-                            Prefs.lyricsCenterAlign = on
+                            Prefs.setLyricsCenterAlignFor(editCover, on)
                             refreshLyricsLayout(animate = true)
                         }
                     }
@@ -6685,14 +7682,14 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                     setOnClickListener { sw.performClick() }
                 }
                 addView(alignRow, lp(MATCH, WRAP, b = dp(12)))
-                addView(main.text("文字の大きさ", Type.LabelLarge, s.onSurfaceVariant), lp(b = dp(8)))
+                addView(main.text(if (editCover) "文字の大きさ（サブディスプレイ）" else "文字の大きさ", Type.LabelLarge, s.onSurfaceVariant), lp(b = dp(8)))
                 addView(
                     app.soniva.ui.ConnectedGroup(
                         main,
                         listOf("小" to null, "標準" to null, "大" to null, "特大" to null),
-                        Prefs.lyricsFontSize,
+                        Prefs.lyricsFontSizeFor(editCover),
                     ) { idx ->
-                        Prefs.lyricsFontSize = idx
+                        Prefs.setLyricsFontSizeFor(editCover, idx)
                         refreshLyricsLayout(animate = true)
                     },
                     lp(MATCH, WRAP),
@@ -6755,10 +7752,10 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
     private fun buildLyricsSourceHeader(res: LyricsResult): View {
         val pillBg = ColorMath.withAlpha(if (sch.dark) Color.WHITE else sch.primary, if (sch.dark) 0.14f else 0.12f)
         val pillFg = ColorMath.withAlpha(sch.onSurface, 0.88f)
-        val centered = Prefs.lyricsCenterAlign
-        val padH = dp(LyricsStyleMath.horizontalPaddingDp(isLand))
+        val centered = activeLyricsCenterAlign
+        val padH = dp(LyricsStyleMath.horizontalPaddingDp(useCompactLyrics))
         return main.hbox(if (centered) Gravity.CENTER else Gravity.CENTER_VERTICAL) {
-            setPadding(padH, dp(if (isLand) 8 else 14), padH, dp(6))
+            setPadding(padH, dp(if (useCompactLyrics) 8 else 14), padH, dp(6))
             addView(main.hbox(Gravity.CENTER_VERTICAL) {
                 bgd = shape(pillBg, Shape.FULL)
                 setPadding(dp(11), dp(5), dp(12), dp(5))
@@ -6771,11 +7768,11 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
     }
 
     private fun buildLyricsFooter(res: LyricsResult): View {
-        val centered = Prefs.lyricsCenterAlign
+        val centered = activeLyricsCenterAlign
         val textGrav = if (centered) Gravity.CENTER_HORIZONTAL else Gravity.START
-        val padH = dp(LyricsStyleMath.horizontalPaddingDp(isLand))
+        val padH = dp(LyricsStyleMath.horizontalPaddingDp(useCompactLyrics))
         return main.vbox(if (centered) Gravity.CENTER_HORIZONTAL else Gravity.START) {
-            setPadding(padH, dp(if (isLand) 14 else 22), padH, dp(12))
+            setPadding(padH, dp(if (useCompactLyrics) 14 else 22), padH, dp(12))
             addView(View(main).apply {
                 setBackgroundColor(ColorMath.withAlpha(sch.onSurfaceVariant, 0.24f))
             }, lp(MATCH, dp(1), b = dp(12)))
@@ -6808,7 +7805,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             sheetBody.addView(emp)
             return
         }
-        renderedLyricsKey = "${song.videoId}:${Player.lyricsResolved}:${Player.currentLyrics?.source}:${Player.currentLyrics?.subeanaStyle}:${Prefs.lyricsCenterAlign}:${Prefs.lyricsFontSize}:${isLand}:${System.identityHashCode(Player.currentLyrics)}"
+        renderedLyricsKey = "${song.videoId}:${Player.lyricsResolved}:${Player.currentLyrics?.source}:${Player.currentLyrics?.subeanaStyle}:${activeLyricsCenterAlign}:${activeLyricsFontSize}:${useCompactLyrics}:${System.identityHashCode(Player.currentLyrics)}"
         if (!Player.lyricsResolved) {
             lyricsWasLoading = true
             sheetBody.addView(Rows.loading(main))
@@ -6857,9 +7854,9 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                 }
             })
         } else {
-            val centered = Prefs.lyricsCenterAlign
-            val padH = dp(LyricsStyleMath.horizontalPaddingDp(isLand))
-            val lineSp = LyricsStyleMath.plainSp(compact, Prefs.lyricsFontSize, landscape = isLand)
+            val centered = activeLyricsCenterAlign
+            val padH = dp(LyricsStyleMath.horizontalPaddingDp(useCompactLyrics))
+            val lineSp = LyricsStyleMath.plainSp(compact, activeLyricsFontSize, landscape = useCompactLyrics)
             val lineViews = ArrayList<View>()
             val plainBox = main.vbox {
                 setPadding(0, 0, 0, 0)
@@ -6993,7 +7990,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         fun syncTopCenterPadding(): Boolean {
             val vh = sheetScroll.height
             if (vh <= 0) return false
-            val desiredTop = LyricsStyleMath.topCenterPaddingPx(vh, Theme.density, isLand)
+            val desiredTop = LyricsStyleMath.topCenterPaddingPx(vh, Theme.density, useCompactLyrics)
             if (desiredTop != lastTopPadPx) {
                 lastTopPadPx = desiredTop
                 setPadding(0, desiredTop, 0, 0) // strictly 0 bottom padding -> scroll stops flush at the footer!
@@ -7003,12 +8000,12 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         }
 
         override fun onViewportResized() {
-            val landChanged = lastAppliedLand != isLand
-            lastAppliedLand = isLand
-            if (landChanged) {
-                val padH = dp(LyricsStyleMath.horizontalPaddingDp(isLand))
-                headerView.setPadding(padH, dp(if (isLand) 8 else 14), padH, dp(6))
-                footerView.setPadding(padH, dp(if (isLand) 14 else 22), padH, dp(12))
+            val compactChanged = lastAppliedLand != useCompactLyrics
+            lastAppliedLand = useCompactLyrics
+            if (compactChanged) {
+                val padH = dp(LyricsStyleMath.horizontalPaddingDp(useCompactLyrics))
+                headerView.setPadding(padH, dp(if (useCompactLyrics) 8 else 14), padH, dp(6))
+                footerView.setPadding(padH, dp(if (useCompactLyrics) 14 else 22), padH, dp(12))
                 rows.forEach { it.applyResponsiveTypography() }
             }
             syncTopCenterPadding()
@@ -7185,16 +8182,16 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             }
 
             fun applyResponsiveTypography() {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, LyricsStyleMath.activeSp(compact, Prefs.lyricsFontSize, landscape = isLand))
-                setLineSpacing(dpf(if (isLand) 3f else 5f), 1f)
-                val padH = dp(LyricsStyleMath.horizontalPaddingDp(isLand))
-                val padV = dp(if (isLand) 8 else 10)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, LyricsStyleMath.activeSp(compact, activeLyricsFontSize, landscape = useCompactLyrics))
+                setLineSpacing(dpf(if (useCompactLyrics) 3f else 5f), 1f)
+                val padH = dp(LyricsStyleMath.horizontalPaddingDp(useCompactLyrics))
+                val padV = dp(if (useCompactLyrics) 8 else 10)
                 setPadding(padH, padV, padH, padV)
-                pivotX = if (Prefs.lyricsCenterAlign) width * 0.5f else padH.toFloat()
+                pivotX = if (activeLyricsCenterAlign) width * 0.5f else padH.toFloat()
             }
 
             fun applyAlignment() {
-                val centered = Prefs.lyricsCenterAlign
+                val centered = activeLyricsCenterAlign
                 gravity = if (centered) Gravity.CENTER_HORIZONTAL else Gravity.START
                 pivotX = if (centered) width * 0.5f else paddingLeft.toFloat()
                 pivotY = height * 0.5f
@@ -7203,7 +8200,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
             override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
                 super.onSizeChanged(w, h, oldw, oldh)
-                pivotX = if (Prefs.lyricsCenterAlign) w * 0.5f else paddingLeft.toFloat()
+                pivotX = if (activeLyricsCenterAlign) w * 0.5f else paddingLeft.toFloat()
                 pivotY = h * 0.5f
             }
 

@@ -1056,7 +1056,7 @@ class SupernovaStageOverlay private constructor(
     fun updatePointer(x: Float, y: Float) {
         if (motion.returning || closing || motion.exploding) return
         if (motion.born) {
-            if (width > 0 && animated) motion.steer(x / width)
+            if (width > 0 && height > 0 && animated) motion.steer(x / width, y / height)
             return
         }
         targetX = x.coerceIn(0f, max(width.toFloat(), startRect.right))
@@ -1390,9 +1390,20 @@ class SupernovaStageOverlay private constructor(
                 canvas.scale(scale, scale, w * 0.5f, h * 0.5f)
             }
             if (animated) {
-                art.draw(canvas, w, h, age, motion.tilt, motion.compression, motion.travel, motion.novaAge)
+                art.draw(
+                    canvas,
+                    w,
+                    h,
+                    age,
+                    motion.tilt,
+                    motion.compression,
+                    motion.travel,
+                    motion.novaAge,
+                    tiltY = motion.tiltY,
+                    animated = true,
+                )
             } else {
-                art.draw(canvas, w, h, age, 0f)
+                art.draw(canvas, w, h, age, 0f, animated = false)
             }
             canvas.restoreToCount(saved)
             if (progress > 0f) homeReturn?.draw(canvas, w, h, progress)

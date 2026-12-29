@@ -93,8 +93,8 @@ object Theme {
         else -> Scheme(effectiveSeed(), dark)
     }
 
-    fun buildActivePlayerScheme(ctx: Context): Scheme =
-        buildPlayerScheme(dark = !isEverythingPlayerLight(ctx))
+    fun buildActivePlayerScheme(ctx: Context, forceDark: Boolean = false): Scheme =
+        buildPlayerScheme(dark = forceDark || !isEverythingPlayerLight(ctx))
 
     fun init(ctx: Context) {
         density = ctx.resources.displayMetrics.density
@@ -521,6 +521,10 @@ object HigLayout {
 
     const val REGULAR_WIDTH_DP = 600
     const val REGULAR_HEIGHT_DP = 480
+    /** Minimum width (dp) required for 2-column landscape layouts; keeps flip-phone cover displays (e.g. Z Flip5 374x360dp) single-column. */
+    const val MIN_LANDSCAPE_WIDTH_DP = 500
+    /** Maximum height (dp) for compact-square / flip cover display layouts when not in wide landscape. */
+    const val COVER_MAX_HEIGHT_DP = 500
     const val COMPACT_MARGIN_DP = 16
     const val REGULAR_MARGIN_DP = 20
     const val READABLE_MAX_WIDTH_DP = 672
@@ -559,10 +563,38 @@ object HigLayout {
         return Traits(hCls, vCls, wDp, hDp, fontScale.coerceAtLeast(0.75f))
     }
 
+    fun isWideLandscape(widthPx: Int, heightPx: Int, density: Float): Boolean {
+        if (widthPx <= heightPx || widthPx <= 0 || heightPx <= 0) return false
+        val safeD = density.coerceAtLeast(0.5f)
+        return (widthPx / safeD) >= MIN_LANDSCAPE_WIDTH_DP
+    }
+
+    fun isWideLandscape(cfg: Configuration, dm: android.util.DisplayMetrics): Boolean {
+        val safeD = dm.density.coerceAtLeast(0.5f)
+        val wDp = if (cfg.screenWidthDp > 0) cfg.screenWidthDp.toFloat() else (dm.widthPixels / safeD)
+        val hDp = if (cfg.screenHeightDp > 0) cfg.screenHeightDp.toFloat() else (dm.heightPixels / safeD)
+        return (cfg.orientation == Configuration.ORIENTATION_LANDSCAPE || wDp > hDp) && wDp >= MIN_LANDSCAPE_WIDTH_DP
+    }
+
+    fun isCoverCompact(widthPx: Int, heightPx: Int, density: Float): Boolean {
+        if (widthPx <= 0 || heightPx <= 0) return false
+        if (isWideLandscape(widthPx, heightPx, density)) return false
+        val safeD = density.coerceAtLeast(0.5f)
+        return (heightPx / safeD) < COVER_MAX_HEIGHT_DP
+    }
+
+    fun isCoverCompact(cfg: Configuration, dm: android.util.DisplayMetrics): Boolean {
+        if (isWideLandscape(cfg, dm)) return false
+        val safeD = dm.density.coerceAtLeast(0.5f)
+        val hDp = if (cfg.screenHeightDp > 0) cfg.screenHeightDp.toFloat() else (dm.heightPixels / safeD)
+        return hDp > 0f && hDp < COVER_MAX_HEIGHT_DP
+    }
+
     /**
      * Returns viewport (widthPx, heightPx) guaranteed to match [isLandscapeConfig].
      * During Activity.onConfigurationChanged, rootView still holds pre-rotation dimensions until the next layout pass;
      * rejecting stale opposite-axis view bounds prevents Landscape size-classes from corrupting Portrait rebuilds.
+     * Near-square displays (e.g. Z Flip5 cover 748x720) are never axis-swapped.
      */
     fun coherentViewportPx(
         viewWidthPx: Int,
@@ -571,20 +603,26 @@ object HigLayout {
         dmHeightPx: Int,
         isLandscapeConfig: Boolean,
     ): Pair<Int, Int> {
-        if (viewWidthPx > 0 && viewHeightPx > 0 && viewWidthPx != viewHeightPx) {
-            if ((viewWidthPx > viewHeightPx) == isLandscapeConfig) {
+        if (viewWidthPx > 0 && viewHeightPx > 0) {
+            val vMax = maxOf(viewWidthPx, viewHeightPx)
+            val vMin = minOf(viewWidthPx, viewHeightPx)
+            val nearSquare = vMax < (vMin * 1.25f)
+            if (nearSquare || (viewWidthPx != viewHeightPx && (viewWidthPx > viewHeightPx) == isLandscapeConfig)) {
                 return viewWidthPx to viewHeightPx
             }
         }
         val dw = dmWidthPx.coerceAtLeast(1)
         val dh = dmHeightPx.coerceAtLeast(1)
-        return if (dw != dh && (dw > dh) != isLandscapeConfig) (dh to dw) else (dw to dh)
+        val dMax = maxOf(dw, dh)
+        val dMin = minOf(dw, dh)
+        val dmNearSquare = dMax < (dMin * 1.25f)
+        return if (!dmNearSquare && dw != dh && (dw > dh) != isLandscapeConfig) (dh to dw) else (dw to dh)
     }
 
     fun traitsOf(ctx: Context, rootView: View? = null, landOverride: Boolean? = null): Traits {
         val dm = ctx.resources.displayMetrics
         val cfg = ctx.resources.configuration
-        val isLandCfg = landOverride ?: (cfg.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        val isLandCfg = landOverride ?: isWideLandscape(cfg, dm)
         val (rawW, rawH) = coherentViewportPx(
             viewWidthPx = rootView?.width ?: 0,
             viewHeightPx = rootView?.height ?: 0,

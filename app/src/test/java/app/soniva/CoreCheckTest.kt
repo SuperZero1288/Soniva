@@ -3427,4 +3427,112 @@ class CoreCheckTest {
         )
         assertTrue(wtUrl.contains("st=120.000") && wtUrl.contains("et=150.000") && wtUrl.contains("final=1"))
     }
+
+    @Test
+    fun flipCoverDisplayDetectionAndCompactNowPlayingLayout() {
+        val hl = app.soniva.ui.HigLayout
+        // 1) Flip-phone cover displays are NEVER wide-landscape and ARE cover-compact
+        assertEquals(false, hl.isWideLandscape(748, 720, 2.0f)) // Galaxy Z Flip5 Cover (374x360dp)
+        assertEquals(true, hl.isCoverCompact(748, 720, 2.0f))
+        assertEquals(false, hl.isWideLandscape(1066, 1056, 3.0f)) // Motorola Razr Cover (355x352dp)
+        assertEquals(true, hl.isCoverCompact(1066, 1056, 3.0f))
+        assertEquals(748 to 720, hl.coherentViewportPx(748, 720, 748, 720, isLandscapeConfig = false))
+
+        // Main displays & true landscape phones stay unchanged
+        assertEquals(false, hl.isWideLandscape(1080, 2640, 3.0f))
+        assertEquals(false, hl.isCoverCompact(1080, 2640, 3.0f))
+        assertEquals(true, hl.isWideLandscape(2640, 1080, 3.0f))
+        assertEquals(false, hl.isCoverCompact(2640, 1080, 3.0f))
+
+        // 2) Cover-Display Now Playing layout: single bottom row, full-size 54:10:74:10:54 ratio inside <=156dp, non-overlapping timestamps
+        for (insetBot in listOf(0, 44, 66, 96)) {
+            for (wave in listOf(false, true)) {
+                val cm = app.soniva.screens.CoverCompactControlsLayoutMath.compute(
+                    screenW = 748, screenH = 720, insetLeft = 0, insetTop = 8, insetRight = 0, insetBottom = insetBot,
+                    density = 2.0f, ctrlScale = 1.0f, waveformEnabled = wave, canLike = true, canPl = true,
+                )
+                assertTrue("cover artwork fills full display edge-to-edge", cm.artSide >= 748)
+                assertTrue("top bar clears rounded top edge", cm.topY >= 8 + 24)
+                assertTrue("open header clears rounded top edge", cm.openHeaderTop >= 8 + 20)
+                assertEquals("title is left-aligned to safeL", cm.safeL, cm.titleL)
+                assertEquals("share button aligns flush to safeR", cm.safeR - cm.actBtnSize, cm.shareL)
+                assertTrue("timestamps clear seekbar bottom by >= 4dp (8px)", cm.timeTop >= cm.seekTop + cm.seekH + 8)
+                assertTrue("timestamps have full height >= 17dp (34px)", cm.timeH >= 34)
+                assertTrue("combined bottom row clears timestamps by >= 8dp (16px)", cm.ctrlTop >= cm.timeTop + cm.timeH + 16)
+                assertEquals("controls pack flush to botY", cm.botY, cm.ctrlTop + cm.playSize)
+                val skipRatio = cm.skipSize.toFloat() / cm.playSize.toFloat()
+                val gapRatio = cm.btnGap.toFloat() / cm.playSize.toFloat()
+                assertTrue("skip/play matches full-size 54/74", kotlin.math.abs(skipRatio - 54f / 74f) < 0.03f)
+                assertTrue("gap/play matches full-size 10/74", kotlin.math.abs(gapRatio - 10f / 74f) < 0.03f)
+                val nextR = cm.nextL + cm.skipSize
+                assertTrue("transport stays strictly within <= 156dp (312px) slot", nextR - cm.prevL <= 312)
+                assertTrue("next clears right-aligned tabs", nextR + 28 <= cm.tabL)
+                assertTrue("stage fits between header & seek", cm.stageTop >= cm.openHeaderTop + cm.openArtSize && cm.stageBot <= cm.seekTop)
+                if (insetBot <= 66) assertTrue("stage has >= 135dp height on Z Flip5", cm.stageBot - cm.stageTop >= 270)
+            }
+        }
+
+        // 2a) Cover-display full-bleed swipe-to-skip physics & cue thresholds
+        val csRest = app.soniva.screens.CoverSwipeMath.dragPose(0f, 748f)
+        assertEquals(0f, csRest.tx, 0.001f); assertEquals(0f, csRest.cornerDp, 0.001f); assertEquals(false, csRest.committed)
+        val csMid = app.soniva.screens.CoverSwipeMath.dragPose(-100f, 748f)
+        assertTrue(csMid.tx < 0f && csMid.cornerDp > 0f && !csMid.committed)
+        assertEquals(true, app.soniva.screens.CoverSwipeMath.dragPose(-200f, 748f).committed)
+        assertEquals(true, app.soniva.screens.CoverSwipeMath.shouldCommit(-80f, -1500f, 748f))
+        assertEquals(false, app.soniva.screens.CoverSwipeMath.shouldCommit(-80f, 1500f, 748f))
+
+        // 2b) Cover-display lyrics preferences default to centered (normal default left)
+        assertEquals(false, Prefs.lyricsCenterAlignFor(cover = false))
+        assertEquals(true, Prefs.lyricsCenterAlignFor(cover = true))
+
+        // 2c) Cover-display unified bottom dock: left Mini Player + right compact 3-icon Floating Tab share identical height & Y
+        val dockPlay = app.soniva.ui.CoverBottomDockMath.compute(748, 720, 0, 0, 66, 2.0f, itemCount = 3, hasPlayer = true)
+        assertEquals(dockPlay.dockBottom - dockPlay.dockTop, dockPlay.dockH)
+        assertTrue(dockPlay.dockBottom <= 720 - 66 && dockPlay.tabW <= 340)
+        assertTrue(dockPlay.miniR + dockPlay.gap == dockPlay.tabL && dockPlay.miniR - dockPlay.miniL >= 380)
+
+        // 2d) Cover-display Appearance vertical preview stack: Player TOP, Home BOTTOM
+        val vStack = app.soniva.ui.PreviewCameraMath.coverVerticalStack(availW = 240f, availH = 480f, gapFrac = 0.045f)
+        assertEquals(vStack.playerL, vStack.homeL, 0.01f)
+        assertTrue(vStack.playerT + vStack.phoneH < vStack.homeT)
+        val fp = app.soniva.ui.PreviewCameraMath.targetCoverVertical(app.soniva.ui.PreviewFocus.CONTROLS, vStack, 240f, 480f)
+        val fh = app.soniva.ui.PreviewCameraMath.targetCoverVertical(app.soniva.ui.PreviewFocus.SPEED_DIAL, vStack, 240f, 480f)
+        assertTrue(fp.panY > 0f && fp.zoom >= 1f && fh.panY < 0f && fh.zoom >= 1f)
+        val vStackWide = app.soniva.ui.PreviewCameraMath.coverVerticalStack(availW = 300f, availH = 440f, gapFrac = 0.045f)
+        val fpWide = app.soniva.ui.PreviewCameraMath.targetCoverVertical(app.soniva.ui.PreviewFocus.CONTROLS, vStackWide, 300f, 440f)
+        assertTrue(fpWide.panY > 0f && fpWide.zoom > 1f)
+
+        // 3) Defensive horizontal transport guard in LandscapeControlsLayoutMath
+        val narrowLand = app.soniva.screens.LandscapeControlsLayoutMath.compute(1000, 720, 0, 36, 0, 0, 2.0f, 1.15f, true)
+        assertTrue(narrowLand.playSize + 2 * narrowLand.skipSize + 2 * narrowLand.sideBtnSize + 16 <= narrowLand.rightW)
+    }
+
+    @Test
+    fun supernova3DSpaceProjectionAndReleaseNotesMarkdown() {
+        val m = app.soniva.ui.SupernovaMotion()
+        repeat(420) { m.advance(1f / 60f) }
+        assertTrue(m.born)
+        m.steer(horizontalFraction = 0.9f, verticalFraction = 0.15f)
+        repeat(60) { m.advance(1f / 60f) }
+        assertTrue(m.tilt > 0.25f && m.tiltY < -0.20f)
+        m.pressCore()
+        repeat(40) { m.advance(1f / 60f) }
+        assertTrue(kotlin.math.abs(m.tiltY) < 0.12f)
+
+        val pose = app.soniva.ui.SupernovaSpace3D.pose(tiltX = 0.4f, tiltY = -0.3f, age = 1.5f, animated = false)
+        assertTrue(pose.yawDeg > 5f && pose.pitchDeg > 4f)
+        val farOut = FloatArray(5); val midOut = FloatArray(5); val nearOut = FloatArray(5)
+        assertTrue(app.soniva.ui.SupernovaSpace3D.project(0f, 0f, 440f, pose, farOut))
+        assertTrue(app.soniva.ui.SupernovaSpace3D.project(0f, 0f, 0f, pose, midOut))
+        assertTrue(app.soniva.ui.SupernovaSpace3D.project(0f, 0f, -120f, pose, nearOut))
+        assertTrue(nearOut[3] > midOut[3] && midOut[3] > farOut[3])
+        assertTrue(farOut[0] > 0f && nearOut[0] < 0f)
+
+        val md = app.soniva.net.ReleaseNotesMarkdown.parse("## 新機能\n- **サブディスプレイ対応** と `FORM 00.03.000-beta.1`\n<details><summary>SHA</summary>abc</details>")
+        assertEquals(2, md.blocks.size)
+        assertTrue(md.blocks[0] is app.soniva.net.ReleaseNotesMarkdown.Block.Heading)
+        val b = md.blocks[1] as app.soniva.net.ReleaseNotesMarkdown.Block.Bullet
+        assertTrue(b.spans.any { it.bold && it.text == "サブディスプレイ対応" })
+        assertTrue(b.spans.any { it.code && it.text == "FORM 00.03.000-beta.1" })
+    }
 }

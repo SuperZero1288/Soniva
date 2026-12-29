@@ -110,7 +110,7 @@ class SetupActivity : Activity() {
     private var launcherStatusUpdater: (() -> Unit)? = null
     private val themeListener: () -> Unit = { applyLiveSetupTheme() }
     private val isLand: Boolean
-        get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        get() = app.soniva.ui.HigLayout.isWideLandscape(resources.configuration, resources.displayMetrics)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

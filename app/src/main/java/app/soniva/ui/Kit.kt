@@ -563,7 +563,15 @@ class M3Dialog(private val ctx: Context) {
     fun icon(path: String) = apply {
         card.addView(View(ctx).apply { bgd = IconDrawable(path, Theme.scheme.secondary) }, lp(dp(24), dp(24), gravity = Gravity.CENTER_HORIZONTAL, b = dp(14)))
     }
-    fun title(t: String) = apply { card.addView(ctx.text(t, Type.HeadlineSmall, Theme.scheme.onSurface), lp(b = dp(12))) }
+    fun title(t: String, centered: Boolean = false, bold: Boolean = false) = apply {
+        card.addView(ctx.text(t, Type.HeadlineSmall, Theme.scheme.onSurface) {
+            if (centered) gravity = Gravity.CENTER_HORIZONTAL
+            if (bold) {
+                typeface = Fonts.weight(700)
+                if (App.sdk < 21) paint.isFakeBoldText = true
+            }
+        }, lp(MATCH, WRAP, b = dp(12)))
+    }
     fun message(t: CharSequence) = apply { card.addView(ctx.text(t, Type.BodyMedium, Theme.scheme.onSurfaceVariant)) }
     fun view(v: View) = apply { content = v; card.addView(v, lp(t = dp(6))) }
     fun button(label: String, primary: Boolean = false, action: (M3Dialog) -> Unit) = apply {
@@ -607,7 +615,7 @@ class M3Dialog(private val ctx: Context) {
             setOnClickListener { dismiss() }
         }
         val insetHost = FrameLayout(ctx).apply {
-            addView(scroll, flp(maxW, WRAP, (if (sheetMode) Gravity.BOTTOM else Gravity.CENTER) or Gravity.CENTER_HORIZONTAL, hMargin, dp(16), hMargin, bMargin))
+            addView(scroll, flp(maxW, WRAP, (if (sheetMode) Gravity.BOTTOM else Gravity.CENTER) or Gravity.CENTER_HORIZONTAL, hMargin, maxOf(dp(16), Insets.top + dp(12)), hMargin, bMargin))
         }
         val root = FrameLayout(ctx).apply {
             addView(scrim, flp(MATCH, MATCH))

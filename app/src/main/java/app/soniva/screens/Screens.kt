@@ -103,8 +103,9 @@ abstract class Screen(val main: MainActivity) {
     var view: View? = null
         private set
     internal var lastOrientationLand: Boolean? = null
+    internal var lastCoverCompact: Boolean? = null
     val ctx: Context get() = main
-    fun ensureView(): View = view ?: build().also { view = it; lastOrientationLand = main.isLandscape }
+    fun ensureView(): View = view ?: build().also { view = it; lastOrientationLand = main.isLandscape; lastCoverCompact = main.isCoverCompact }
     protected abstract fun build(): View
     open fun onShown() {}
     open fun onDestroy() {}

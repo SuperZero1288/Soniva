@@ -110,13 +110,19 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
     private val expand = Spring(0f, Motion.liquid) { applyExpand(it) }
 
     val isLandscape: Boolean
-        get() = Prefs.landscapeEnabled && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        get() = Prefs.landscapeEnabled && app.soniva.ui.HigLayout.isWideLandscape(resources.configuration, resources.displayMetrics)
+
+    val isCoverCompact: Boolean
+        get() = app.soniva.ui.HigLayout.isCoverCompact(resources.configuration, resources.displayMetrics)
 
     val bottomPad: Int get() {
+        if (isCoverCompact && !isLandscape) return dp(52 + 12) + Insets.bottom
         val navDp = if (isLandscape) 66 else 78
-        return dp((if (isLandscape) 56 + 6 else 60 + 6) + navDp) + Insets.bottom
+        val miniDp = if (isLandscape) 54 + 4 else 60 + 6
+        return dp(miniDp + navDp) + Insets.bottom
     }
     fun navBarHeight(): Int {
+        if (isCoverCompact && !isLandscape) return dp(52 + 4) + Insets.bottom
         val fallbackDp = if (isLandscape) 66 else 78
         return navGlass.height.takeIf { it > 0 } ?: (dp(fallbackDp) + Insets.bottom)
     }
@@ -246,7 +252,8 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         val grP = Theme.graphiteAppP.coerceIn(0f, 1f)
         val evP = Theme.everythingAppP.coerceIn(0f, 1f)
         val cleanP = (solP + grP).coerceIn(0f, 1f)
-        val fp = (floatProgressOverride ?: if (::nav.isInitialized) nav.floatProgress else if (TabBarStyle.isFloating()) 1f else 0f).coerceIn(0f, 1f)
+        val forceCoverFloat = isCoverCompact && !isLandscape
+        val fp = if (forceCoverFloat) 1f else (floatProgressOverride ?: if (::nav.isInitialized) nav.floatProgress else if (TabBarStyle.isFloating()) 1f else 0f).coerceIn(0f, 1f)
         // Fade out the full-width gradient bar & blur before fp crosses 0.45 so the Floating capsule swaps to clean uniform blur with zero seam
         val barVis = (1f - fp / 0.45f).coerceIn(0f, 1f)
         navGlass.fadeEdge = 2
@@ -329,6 +336,27 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         // Full-width bottom navigation bar: Material fading gradient or Solid (Apple Music) frosted translucent bar with top hairline
         navGlass = GlassLayout(this).apply {
             source = content; radius = 0f; rim = false
+            clipChildren = false; clipToPadding = false
+            // Expand Cover-Display 3-icon Floating Tab touch area beyond its visual pill (above, below into cutout pad, and right edge)
+            var downHitNav = false
+            setOnTouchListener { _, ev ->
+                if (!isCoverCompact || isLandscape || !::nav.isInitialized || expand.value > 0.08f) return@setOnTouchListener false
+                val inExpanded = ev.x >= nav.left - dp(4) && ev.y >= nav.top - dp(10)
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        downHitNav = inExpanded
+                        inExpanded
+                    }
+                    android.view.MotionEvent.ACTION_UP -> {
+                        val hit = downHitNav && ev.x >= nav.left - dp(8) && ev.y >= nav.top - dp(16)
+                        downHitNav = false
+                        if (hit) nav.selectNearestAt(ev.x - nav.left)
+                        hit
+                    }
+                    android.view.MotionEvent.ACTION_CANCEL -> { downHitNav = false; false }
+                    else -> downHitNav
+                }
+            }
         }
         applyNavGlassStyle()
         nav = NavBar(this, listOf(
@@ -358,7 +386,7 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         player = PlayerView(this, this) { collapsePlayer() }
         player.setLandscape(isLandscape, animate = false)
         root.addView(player, flp(MATCH, MATCH))
-        if (Player.current == null) player.visibility = View.GONE
+        if (Player.current == null && !(isCoverCompact && !isLandscape)) player.visibility = View.GONE
 
         setContentView(root)
         applyOrientationPolicy()
@@ -377,29 +405,56 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
     private fun updateNavBarLayout(landOverride: Boolean = isLandscape) {
         if (!::navGlass.isInitialized || !::nav.isInitialized) return
         val land = landOverride
-        val (w, _) = viewportSize(land)
-        val availW = (w - Insets.left - Insets.right).coerceAtLeast(dp(240))
-        val traits = app.soniva.ui.HigLayout.traitsOf(this, root, land)
-        // Keep identical bar width and vertical padding across Default <-> Floating so toggling Tab Design never jumps!
-        val useRegularBar = land || traits.isRegularWidth
-        nav.setSideBySide(false)
-        val targetNavW = if (useRegularBar) minOf(availW, dp(460)) else MATCH
+        val (w, h) = viewportSize(land)
+        val coverCompact = !land && app.soniva.ui.HigLayout.isCoverCompact(w, h, Theme.density)
+        nav.setCoverCompact(coverCompact, animate = false)
         val nlp = nav.layoutParams as FrameLayout.LayoutParams
         var needNavRelayout = false
-        if (nlp.width != targetNavW || nlp.gravity != (Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)) {
-            nlp.width = targetNavW
-            nlp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            nav.layoutParams = nlp
-            needNavRelayout = true
-        }
-        val symH = if (land) maxOf(Insets.left, Insets.right) else 0
-        val padL = if (land) symH else Insets.left
-        val padT = dp(if (land) 6f else 12f)
-        val padR = if (land) symH else Insets.right
-        val padB = Insets.bottom + dp(if (land) 4 else 6)
-        if (navGlass.paddingLeft != padL || navGlass.paddingTop != padT || navGlass.paddingRight != padR || navGlass.paddingBottom != padB) {
-            navGlass.setPadding(padL, padT, padR, padB)
-            needNavRelayout = true
+        if (coverCompact) {
+            // Cover display ALWAYS shows the left Mini Player (even when idle), keeping the right 3-icon Floating Tab anchored right
+            val dock = app.soniva.ui.CoverBottomDockMath.compute(w, h, Insets.left, Insets.right, Insets.bottom, Theme.density, hasPlayer = true)
+            val targetGravity = Gravity.BOTTOM or Gravity.START
+            if (nlp.width != dock.tabW || nlp.height != dock.dockH || nlp.gravity != targetGravity || nlp.leftMargin != dock.tabL) {
+                nlp.width = dock.tabW
+                nlp.height = dock.dockH
+                nlp.gravity = targetGravity
+                nlp.leftMargin = dock.tabL
+                nav.layoutParams = nlp
+                needNavRelayout = true
+            }
+            val padT = dp(10) // extra 10dp top touch buffer above the 3-icon floating pill while keeping visual Y anchored at dockBottom
+            val padB = dock.padB
+            if (navGlass.paddingLeft != 0 || navGlass.paddingTop != padT || navGlass.paddingRight != 0 || navGlass.paddingBottom != padB) {
+                navGlass.setPadding(0, padT, 0, padB)
+                needNavRelayout = true
+            }
+            applyNavGlassStyle(1f)
+        } else {
+            val availW = (w - Insets.left - Insets.right).coerceAtLeast(dp(240))
+            val traits = app.soniva.ui.HigLayout.traitsOf(this, root, land)
+            // Keep identical bar width and vertical padding across Default <-> Floating so toggling Tab Design never jumps!
+            val useRegularBar = land || traits.isRegularWidth
+            nav.setSideBySide(false)
+            val targetNavW = if (useRegularBar) minOf(availW, dp(460)) else MATCH
+            val targetGravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            if (nlp.width != targetNavW || nlp.height != WRAP || nlp.gravity != targetGravity || nlp.leftMargin != 0) {
+                nlp.width = targetNavW
+                nlp.height = WRAP
+                nlp.gravity = targetGravity
+                nlp.leftMargin = 0
+                nav.layoutParams = nlp
+                needNavRelayout = true
+            }
+            val symH = if (land) maxOf(Insets.left, Insets.right) else 0
+            val padL = if (land) symH else Insets.left
+            val padT = dp(if (land) 6f else 12f)
+            val padR = if (land) symH else Insets.right
+            val padB = Insets.bottom + dp(if (land) 4 else 6)
+            if (navGlass.paddingLeft != padL || navGlass.paddingTop != padT || navGlass.paddingRight != padR || navGlass.paddingBottom != padB) {
+                navGlass.setPadding(padL, padT, padR, padB)
+                needNavRelayout = true
+            }
+            applyNavGlassStyle()
         }
         if (needNavRelayout) {
             nav.requestLayout()
@@ -408,15 +463,17 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
     }
 
     private fun syncScreenOrientation(scr: Screen?, land: Boolean = isLandscape) {
-        if (scr == null || scr.view == null || scr.lastOrientationLand == land) return
+        val cover = !land && isCoverCompact
+        if (scr == null || scr.view == null || (scr.lastOrientationLand == land && scr.lastCoverCompact == cover)) return
         scr.lastOrientationLand = land
+        scr.lastCoverCompact = cover
         scr.onOrientationChanged(land)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (!::root.isInitialized) return
-        val land = Prefs.landscapeEnabled && newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val land = Prefs.landscapeEnabled && app.soniva.ui.HigLayout.isWideLandscape(newConfig, resources.displayMetrics)
         GlassLayout.suspendCapturesFor(340L)
         Insets.setup(this)
         Insets.syncForOrientation(this, land, Prefs.hideStatusBarLandscape)
@@ -572,7 +629,8 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         } else {
             navGlass.visibility = View.VISIBLE
             applyExpand(expand.value)
-            player.visibility = if (Player.current != null) View.VISIBLE else View.GONE
+            player.visibility = if (Player.current != null || (isCoverCompact && !isLandscape)) View.VISIBLE else View.GONE
+            if (isCoverCompact && !isLandscape) updateNavBarLayout()
         }
     }
 
@@ -823,8 +881,11 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         when (item) {
             is Song -> if (context != null && context.size > 1) Player.playQueue(context, index, "") else Player.playRadio(item)
             is Album -> push(BrowseScreen(this, item.browseId, null, item.title, item.thumb))
-            is Playlist -> if (item.isMix && item.watchPlaylistId != null) Player.playPlaylistId(item.watchPlaylistId, null, item.title)
-                           else push(BrowseScreen(this, item.browseId, null, item.title, item.thumb))
+            is Playlist -> {
+                val mixId = item.watchPlaylistId
+                if (item.isMix && mixId != null) Player.playPlaylistId(mixId, null, item.title)
+                else push(BrowseScreen(this, item.browseId, null, item.title, item.thumb))
+            }
             is Artist -> push(BrowseScreen(this, item.browseId, null, item.title, item.thumb))
             is Category -> push(BrowseScreen(this, item.browseId, item.params, item.title, null))
         }
@@ -902,11 +963,11 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
                 }
                 if (!isSc && !isLocal) {
                     item.artists.firstOrNull { it.id != null }?.let { a -> actions.add(Triple(Ic.ARTIST, "アーティストへ移動") { collapsePlayer(); openArtist(a.id!!, a.name) }) }
-                    item.album?.id?.let { id -> actions.add(Triple(Ic.ALBUM, "アルバムへ移動") { collapsePlayer(); openAlbum(id, item.album.name) }) }
+                    item.album?.let { alb -> alb.id?.let { id -> actions.add(Triple(Ic.ALBUM, "アルバムへ移動") { collapsePlayer(); openAlbum(id, alb.name) }) } }
                 } else if (isLocal && item.artistText.isNotBlank()) {
                     actions.add(Triple(Ic.ARTIST, "アーティストを検索") { collapsePlayer(); openArtistForSong(item) })
                 }
-                if (!isLocal && ((isSc && Prefs.scLoggedIn) || (!isSc && Prefs.loggedIn))) {
+                if (!isLocal) {
                     val liked = Player.likedIds.contains(item.videoId)
                     actions.add(Triple(if (liked) Ic.FAV else Ic.FAV_O, if (liked) "高評価を取り消す" else "高く評価") { like(item, !liked) })
                 }
@@ -1026,10 +1087,23 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
     }
 
     fun like(song: Song, like: Boolean) {
+        if (LocalMusic.isLocal(song.videoId)) {
+            snack("エラー: ローカル曲は高く評価できません")
+            return
+        }
+        val isSc = SoundCloud.isTrack(song.videoId)
+        if (isSc && !Prefs.scLoggedIn) {
+            snack("エラー: 高く評価するには SoundCloud にログインしてください")
+            return
+        }
+        if (!isSc && !Prefs.loggedIn) {
+            snack("エラー: 高く評価するには YouTube Music にログインしてください")
+            return
+        }
         if (like) Player.likedIds.add(song.videoId) else Player.likedIds.remove(song.videoId)
         player.refreshLike()
         App.bg({
-            if (SoundCloud.isTrack(song.videoId)) SoundCloud.like(SoundCloud.trackId(song.videoId), like)
+            if (isSc) SoundCloud.like(SoundCloud.trackId(song.videoId), like)
             else YTM.like(song.videoId, like)
         }) { r ->
             r.onSuccess { snack(if (like) "高く評価しました" else "高評価を取り消しました") }
@@ -1631,43 +1705,54 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
     private fun showMenu(item: Item, actions: List<Triple<String, String, () -> Unit>>) {
         closeMenu()
         val s = Theme.scheme
+        val rootH = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val isShortSheet = isCoverCompact || rootH < dp(520)
         val layer = FrameLayout(this)
         val scrim = View(this).apply { setBackgroundColor(0x88000000.toInt()); alpha = 0f; setOnClickListener { closeMenu() } }
         layer.addView(scrim, flp(MATCH, MATCH))
         val frostTint = ColorMath.blend(s.surfaceContainerHigh, s.primaryContainer, if (s.dark) 0.28f else 0.16f)
         val sheet = GlassLayout(this).apply { source = if (expand.value > 0.5f) player else content; radius = dpf(Shape.XL); tint = frostTint; tintAlpha = 0.80f }
         val col = vbox {
-            setPadding(0, dp(8), 0, dp(16) + Insets.bottom)
+            setPadding(0, dp(8), 0, dp(if (isShortSheet) 12 else 16) + Insets.bottom)
             val handleCol = if (!Prefs.blur && !AppTheme.isSolid() && !AppTheme.isEverything()) {
                 ColorMath.blend(frostTint or (0xFF shl 24), s.onSurfaceVariant or (0xFF shl 24), 0.42f) or (0xFF shl 24)
             } else s.onSurfaceVariant
             val handleAlpha = if (!Prefs.blur && !AppTheme.isSolid() && !AppTheme.isEverything()) 1f else 0.4f
-            addView(View(context).apply { bgd = app.soniva.ui.shape(handleCol, 2f); alpha = handleAlpha }, lp(dp(32), dp(4), gravity = Gravity.CENTER_HORIZONTAL, b = dp(12)))
+            addView(View(context).apply { bgd = app.soniva.ui.shape(handleCol, 2f); alpha = handleAlpha }, lp(dp(32), dp(4), gravity = Gravity.CENTER_HORIZONTAL, b = dp(if (isShortSheet) 8 else 12)))
             addView(hbox {
-                setPadding(dp(20), dp(4), dp(20), dp(12))
+                setPadding(dp(if (isShortSheet) 16 else 20), dp(if (isShortSheet) 2 else 4), dp(if (isShortSheet) 16 else 20), dp(if (isShortSheet) 8 else 12))
+                val artSz = dp(if (isShortSheet) 42 else 56)
                 val art = ArtView(context).apply { radiusDp = Shape.M; circle = item is Artist }
-                addView(art, lp(dp(56), dp(56), r = dp(16)))
+                addView(art, lp(artSz, artSz, r = dp(if (isShortSheet) 12 else 16)))
                 art.load(item.thumb, dp(112))
                 addView(vbox {
                     addView(text(item.title, Type.TitleMedium, s.onSurface, 2))
                     addView(text(item.subtitle, Type.BodyMedium, s.onSurfaceVariant, 1))
                 }, lp(0, WRAP, 1f))
             })
-            addView(View(context).apply { setBackgroundColor(s.outlineVariant) }, lp(MATCH, 1, l = dp(20), r = dp(20), b = dp(8)))
+            addView(View(context).apply { setBackgroundColor(s.outlineVariant) }, lp(MATCH, 1, l = dp(if (isShortSheet) 16 else 20), r = dp(if (isShortSheet) 16 else 20), b = dp(if (isShortSheet) 4 else 8)))
+            val rowPadH = dp(if (isShortSheet) 18 else 24)
+            val rowPadV = dp(if (isShortSheet) 11 else 14)
             actions.forEach { (icon, label, act) ->
                 val r = hbox {
-                    setPadding(dp(24), dp(14), dp(24), dp(14))
-                    addView(View(context).apply { bgd = IconDrawable(icon, s.onSurfaceVariant) }, lp(dp(24), dp(24), r = dp(20)))
-                    addView(text(label, Type.BodyLarge, s.onSurface))
+                    setPadding(rowPadH, rowPadV, rowPadH, rowPadV)
+                    addView(View(context).apply { bgd = IconDrawable(icon, s.onSurfaceVariant) }, lp(dp(22), dp(22), r = dp(if (isShortSheet) 16 else 20)))
+                    addView(text(label, if (isShortSheet) Type.BodyMedium else Type.BodyLarge, s.onSurface))
                     setOnClickListener { closeMenu(); act() }
                 }
                 Press.attach(r, 0.97f)
                 addView(r)
             }
         }
-        sheet.addView(col, flp(MATCH, WRAP))
+        val scroll = android.widget.ScrollView(this).apply {
+            isFillViewport = false
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(col, flp(MATCH, WRAP))
+        }
+        sheet.addView(scroll, flp(MATCH, WRAP))
         val sheetW = if (isLandscape) minOf((root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) - dp(32), dp(520)) else MATCH
-        layer.addView(sheet, flp(sheetW, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, dp(8), 0, dp(8), dp(8)))
+        layer.addView(sheet, flp(sheetW, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, dp(8), Insets.top + dp(12), dp(8), dp(8)))
         root.addView(layer, flp(MATCH, MATCH))
         menuLayer = layer
         scrim.springs.alpha.animateTo(1f, Motion.effectsDefault)
@@ -1822,6 +1907,7 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
     }
 
     fun onPlayerDragProgress(p: Float) {
+        if (Player.current == null && p > 0f) return
         if (p < 0.96f) syncScreenOrientation(stack.lastOrNull())
         expand.snapTo(p.coerceIn(0f, 1f))
     }
@@ -1845,6 +1931,7 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
     override fun onPlayerState() {
         if (Player.isActive) ensureTick()
         updateKeepScreenOn()
+        if (isCoverCompact && !isLandscape) updateNavBarLayout()
         val live = LinkedHashSet<Screen>()
         tabRoots.forEach { if (it != null) live.add(it) }
         live.addAll(stack)

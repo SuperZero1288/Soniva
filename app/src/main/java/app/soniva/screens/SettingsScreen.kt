@@ -129,6 +129,7 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
     private var appearancePreview: PlayerThemePreviewView? = null
     private var widgetPreview: WidgetPreviewView? = null
     private var builtForLand: Boolean? = null
+    private var builtForCover: Boolean? = null
     private var lastCardSurfaceColor = 0
     private var lastCardThemeP = -1f
     private var lastCardGrP = -1f
@@ -215,7 +216,8 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
     fun onPostRotationLayout() {
         if (!::body.isInitialized) return
         val (nowLand, _) = resolveEffectiveLayout()
-        if (builtForLand != null && builtForLand != nowLand) {
+        val nowCover = !nowLand && main.isCoverCompact
+        if ((builtForLand != null && builtForLand != nowLand) || (builtForCover != null && builtForCover != nowCover)) {
             rebuild(nowLand)
         } else {
             onInsetsChanged()
@@ -225,13 +227,19 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
     override fun onInsetsChanged() {
         if (!::body.isInitialized) return
         val (nowLand, availW) = resolveEffectiveLayout()
-        if (builtForLand != null && builtForLand != nowLand) {
+        val nowCover = !nowLand && main.isCoverCompact
+        if ((builtForLand != null && builtForLand != nowLand) || (builtForCover != null && builtForCover != nowCover)) {
             rebuild(nowLand)
             return
         }
         appearanceSplit?.let { split ->
-            val topOff = Insets.top + dp(if (nowLand) 52 else 64)
-            if (nowLand) {
+            val coverLeft = nowCover && appearancePreview != null
+            val topOff = Insets.top + dp(if (nowLand) 52 else if (coverLeft) 46 else 64)
+            if (coverLeft) {
+                split.setPadding(Insets.left, 0, Insets.right, 0)
+                appearancePreviewWrap?.setPadding(dp(4), topOff, 0, main.bottomPad + dp(4))
+                appearanceScrollWrap?.setPadding(0, topOff, 0, 0)
+            } else if (nowLand) {
                 val symV = maxOf(topOff - dp(6), Insets.bottom + dp(46))
                 split.setPadding(Insets.left, 0, Insets.right, 0)
                 appearancePreviewWrap?.setPadding(0, symV, 0, symV)
@@ -260,7 +268,9 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
         val sol = AppTheme.isSolid()
         val (vpW, _) = main.viewportSize(landHint)
         val traits = app.soniva.ui.HigLayout.traitsOf(ctx, main.root, landHint)
-        val land = if (sol) (!traits.isRegularHeight || traits.isRegularWidth) else landHint
+        val land = if (sol) {
+            ((!traits.isRegularHeight && traits.availWidthDp >= app.soniva.ui.HigLayout.MIN_LANDSCAPE_WIDTH_DP) || traits.isRegularWidth)
+        } else landHint
         val availW = (vpW - Insets.left - Insets.right).coerceAtLeast(dp(240))
         return land to availW
     }
@@ -382,6 +392,7 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
         val sol = AppTheme.isSolid()
         val (land, availW) = resolveEffectiveLayout(landHint)
         builtForLand = land
+        builtForCover = !land && main.isCoverCompact
         column.setPadding(Insets.left, 0, Insets.right, main.bottomPad + dp(16))
         val sidePad = when {
             sol && category != SettingsCat.OTHER -> app.soniva.ui.HigLayout.centeredGuideInsetPx(availW, Theme.density, app.soniva.ui.HigLayout.READABLE_MAX_WIDTH_DP)
@@ -1258,43 +1269,59 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
     // ------------------------------------------------------------------ Appearance (Compact Pinned Live Preview + Dual Edge Fade Masks)
 
     private fun buildPinnedPreviewSplit(land: Boolean, previewView: View) {
-        val topOffset = Insets.top + dp(if (land) 52 else 64)
+        val compactCover = !land && main.isCoverCompact
+        val coverLeftPreview = compactCover && previewView is PlayerThemePreviewView
+        (previewView as? PlayerThemePreviewView)?.setCoverPreviewMode(coverLeftPreview)
+        val topOffset = Insets.top + dp(if (coverLeftPreview) 46 else if (land || compactCover) 50 else 64)
         val symV = if (land) maxOf(topOffset - dp(6), Insets.bottom + dp(46)) else 0
 
         val pWrap = EdgeFadeFrame(
             ctx,
-            topDp = if (land) 0f else 18f,
-            bottomDp = if (land) 0f else 22f,
-            rightDp = if (land) 18f else 0f,
+            topDp = if (coverLeftPreview) 6f else if (land) 0f else if (compactCover) 10f else 18f,
+            bottomDp = if (coverLeftPreview) 6f else if (land) 0f else if (compactCover) 12f else 22f,
+            rightDp = if (coverLeftPreview) 6f else if (land) 18f else 0f,
         ).apply {
-            if (land) setPadding(0, symV, 0, symV) else setPadding(0, dp(2), 0, dp(6))
+            when {
+                coverLeftPreview -> setPadding(dp(4), topOffset, 0, main.bottomPad + dp(4))
+                land -> setPadding(0, symV, 0, symV)
+                else -> setPadding(0, dp(2), 0, dp(if (compactCover) 2 else 6))
+            }
             addView(previewView, flp(MATCH, MATCH, Gravity.CENTER))
         }
         appearancePreviewWrap = pWrap
 
         val sWrap = EdgeFadeFrame(
             ctx,
-            topDp = if (land) 20f else 28f,
-            bottomDp = 22f,
-            leftDp = if (land) 16f else 0f,
+            topDp = if (coverLeftPreview) 12f else if (land) 20f else if (compactCover) 14f else 28f,
+            bottomDp = if (compactCover) 12f else 22f,
+            leftDp = if (coverLeftPreview) 6f else if (land) 16f else 0f,
         ).apply {
-            if (land) setPadding(0, topOffset, 0, 0)
+            if (land || coverLeftPreview) setPadding(0, topOffset, 0, 0)
         }
         appearanceScrollWrap = sWrap
 
         val split = LinearLayout(ctx).apply {
-            orientation = if (land) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            setPadding(Insets.left, if (land) 0 else topOffset, Insets.right, 0)
+            orientation = if (land || coverLeftPreview) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            setPadding(Insets.left, if (land || coverLeftPreview) 0 else topOffset, Insets.right, 0)
         }
         column.setPadding(0, 0, 0, main.bottomPad + dp(16))
         if (scroll.parent === scaffoldRoot) scaffoldRoot.removeView(scroll)
         sWrap.addView(scroll, flp(MATCH, MATCH))
-        if (land) {
-            split.addView(pWrap, LinearLayout.LayoutParams(0, MATCH, 0.43f))
-            split.addView(sWrap, LinearLayout.LayoutParams(0, MATCH, 0.57f))
-        } else {
-            split.addView(pWrap, LinearLayout.LayoutParams(MATCH, 0, 0.36f))
-            split.addView(sWrap, LinearLayout.LayoutParams(MATCH, 0, 0.64f))
+        when {
+            coverLeftPreview -> {
+                // Cover display Appearance: tight vertical Cover Player (top) + Cover Home (bottom) on LEFT (33%), spacious settings on RIGHT (67%)
+                split.addView(pWrap, LinearLayout.LayoutParams(0, MATCH, 0.33f))
+                split.addView(sWrap, LinearLayout.LayoutParams(0, MATCH, 0.67f))
+            }
+            land -> {
+                split.addView(pWrap, LinearLayout.LayoutParams(0, MATCH, 0.43f))
+                split.addView(sWrap, LinearLayout.LayoutParams(0, MATCH, 0.57f))
+            }
+            else -> {
+                val previewW = if (compactCover) 0.28f else 0.36f
+                split.addView(pWrap, LinearLayout.LayoutParams(MATCH, 0, previewW))
+                split.addView(sWrap, LinearLayout.LayoutParams(MATCH, 0, 1f - previewW))
+            }
         }
         appearanceSplit = split
         scaffoldRoot.addView(split, 0, flp(MATCH, MATCH))
@@ -2141,11 +2168,15 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
             addView(switch(Ic.CLOSE, "タスクキルで再生を停止", "アプリを履歴から終了すると再生も停止します", Prefs.stopOnTaskKill) { Prefs.stopOnTaskKill = it })
         }
         group("歌詞") {
-            addView(switch(Ic.LYRICS, "歌詞を中央揃えにする", "再生画面の歌詞を中央寄せで表示します", Prefs.lyricsCenterAlign) {
+            addView(switch(Ic.LYRICS, "歌詞を中央揃えにする", "通常画面の歌詞を中央寄せで表示します", Prefs.lyricsCenterAlign) {
                 Prefs.lyricsCenterAlign = it
                 main.refreshLyricsLayout()
             })
-            addView(ctx.text("歌詞の文字サイズ", Type.LabelLarge, s.onSurfaceVariant).also { secondaryTexts.add(it) }, lp(l = dp(16), t = dp(6), b = dp(8)))
+            addView(switch(Ic.LYRICS, "サブディスプレイの歌詞を中央揃え", "カバー画面では通常画面と別設定で中央寄せ表示します", Prefs.coverLyricsCenterAlign) {
+                Prefs.coverLyricsCenterAlign = it
+                main.refreshLyricsLayout()
+            })
+            addView(ctx.text("歌詞の文字サイズ（通常画面）", Type.LabelLarge, s.onSurfaceVariant).also { secondaryTexts.add(it) }, lp(l = dp(16), t = dp(6), b = dp(8)))
             addView(
                 ConnectedGroup(
                     ctx,
@@ -2819,7 +2850,7 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
 
     private fun buildSonivaDetail(land: Boolean) {
         val s = Theme.scheme
-        val verRaw = versionName() ?: "FORM 00.02.000-beta.1"
+        val verRaw = versionName() ?: "FORM 00.01.000-beta.1"
         val verDisplay = app.soniva.net.GitHubUpdater.formatDisplay(verRaw)
         val verBadge = app.soniva.net.GitHubUpdater.splitDisplay(verRaw, compact = false)
         val verCompactBadge = app.soniva.net.GitHubUpdater.splitDisplay(verRaw, compact = true)
@@ -3429,7 +3460,11 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
         val s = Theme.scheme
         val sol = AppTheme.isSolid()
         val ev = AppTheme.isEverything()
-        val mDp = if (sol) app.soniva.ui.HigLayout.traitsOf(ctx, main.root, builtForLand ?: main.isLandscape).marginDp else 16
+        val mDp = when {
+            category == SettingsCat.APPEARANCE && builtForCover == true -> 8
+            sol -> app.soniva.ui.HigLayout.traitsOf(ctx, main.root, builtForLand ?: main.isLandscape).marginDp
+            else -> 16
+        }
         val hdr = ctx.text(title, if (ev || sol) Type.LabelMedium else Type.TitleSmall, if (ev || sol) s.onSurfaceVariant else s.primary)
         groupHeaders.add(hdr)
         parent.addView(hdr, lp(l = dp(mDp + 12), t = dp(if (sol) 18 else 12), b = dp(if (sol) 7 else 8)))

@@ -283,6 +283,23 @@ object Prefs {
     var lyricsFontSize: Int
         get() = if (::sp.isInitialized) sp.getInt("lyrics_font_size", 1).coerceIn(0, 3) else 1
         set(v) = put("lyrics_font_size", v.coerceIn(0, 3))
+    /** Separate cover-display lyrics alignment (default true = centered on flip cover displays). */
+    var coverLyricsCenterAlign: Boolean
+        get() = if (::sp.isInitialized) sp.getBoolean("cover_lyrics_center_align", true) else true
+        set(v) = put("cover_lyrics_center_align", v)
+    /** Separate cover-display lyrics font size level (0..3, default 1 = 標準). */
+    var coverLyricsFontSize: Int
+        get() = if (::sp.isInitialized) sp.getInt("cover_lyrics_font_size", 1).coerceIn(0, 3) else 1
+        set(v) = put("cover_lyrics_font_size", v.coerceIn(0, 3))
+
+    fun lyricsCenterAlignFor(cover: Boolean): Boolean = if (cover) coverLyricsCenterAlign else lyricsCenterAlign
+    fun setLyricsCenterAlignFor(cover: Boolean, v: Boolean) {
+        if (cover) coverLyricsCenterAlign = v else lyricsCenterAlign = v
+    }
+    fun lyricsFontSizeFor(cover: Boolean): Int = if (cover) coverLyricsFontSize else lyricsFontSize
+    fun setLyricsFontSizeFor(cover: Boolean, v: Int) {
+        if (cover) coverLyricsFontSize = v else lyricsFontSize = v
+    }
 
     var history: String get() = str("history", "[]"); set(v) = put("history", v)
     var lastQueue: String get() = str("last_queue", ""); set(v) = put("last_queue", v)
