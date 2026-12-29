@@ -410,13 +410,22 @@ fun AppearanceDualLivePreview(
     val thumbUrl = playerUi.current?.thumb
     var coverBmp by remember(thumbUrl) { mutableStateOf<ImageBitmap?>(DesktopArtCache.getBestCached(thumbUrl, 300)?.first?.bitmap) }
     var blurBmp by remember(thumbUrl) { mutableStateOf<ImageBitmap?>(null) }
+    var nothingFrost by remember(thumbUrl) { mutableStateOf<DesktopNothingAtmosphere.FrostPair?>(DesktopArtCache.getCachedNothingFrost(thumbUrl)) }
+    var solidLandPair by remember(thumbUrl) { mutableStateOf<DesktopSolidBleed.PairBitmap?>(null) }
+    var solidPortPair by remember(thumbUrl) { mutableStateOf<DesktopSolidBleed.PairBitmap?>(null) }
     LaunchedEffect(thumbUrl) {
         if (!thumbUrl.isNullOrBlank()) {
             DesktopArtCache.loadAsync(thumbUrl, 300, extractSeed = false) { loaded ->
                 if (loaded != null) coverBmp = loaded.bitmap
             }
+            DesktopArtCache.loadNothingFrostPairAsync(thumbUrl) { nothingFrost = it }
+            DesktopArtCache.loadSolidBleedAsync(thumbUrl, 360, 210, 0.25f, 0.50f, landscape = true) { solidLandPair = it }
+            DesktopArtCache.loadSolidBleedAsync(thumbUrl, 210, 360, 0.50f, 0.31f, landscape = false) { solidPortPair = it }
         } else {
             coverBmp = null
+            nothingFrost = null
+            solidLandPair = null
+            solidPortPair = null
         }
         DesktopArtCache.loadBlurredBackdropAsync(thumbUrl) { blurBmp = it }
     }
@@ -544,6 +553,8 @@ fun AppearanceDualLivePreview(
                     playerUi = playerUi,
                     coverBmp = coverBmp,
                     blurBmp = blurBmp,
+                    nothingFrost = nothingFrost,
+                    solidPair = if (landscapeMode) solidLandPair else solidPortPair,
                     landP = landP,
                     paths = paths,
                     measurer = measurer,
@@ -998,6 +1009,8 @@ private fun MiniNowPlayingCanvasReplica(
     playerUi: SonivaPlayerUiState,
     coverBmp: ImageBitmap?,
     blurBmp: ImageBitmap?,
+    nothingFrost: DesktopNothingAtmosphere.FrostPair?,
+    solidPair: DesktopSolidBleed.PairBitmap?,
     landP: Float,
     paths: PreviewVectorPaths,
     measurer: TextMeasurer,
@@ -1023,7 +1036,7 @@ private fun MiniNowPlayingCanvasReplica(
 
         val trackTitle = playerUi.current?.title?.ifBlank { null } ?: "新宝島"
         val trackArtist = playerUi.current?.artistText?.ifBlank { null } ?: "サカナクション"
-        val bpmText = playerUi.currentBpm?.let { "${it.bpmAt(0L).roundToInt()} BPM" } ?: "128 BPM"
+        val bpmText = playerUi.resolveLiveDisplayBpm(0L)?.let { "${it.first.roundToInt()} BPM" } ?: "128 BPM"
         val devLabel = (playerUi.outputName ?: "スピーカー").take(10)
         val playing = playerUi.isPlaying
 
@@ -1031,6 +1044,7 @@ private fun MiniNowPlayingCanvasReplica(
         val waveVis by animateFloatAsState(if (showWave) 1f else 0f, M3.spatialDefault(), label = "pvWaveVis")
         val waveUpW by animateFloatAsState(if (wavePos != WaveformPos.LOWER) 1f else 0f, M3.spatialDefault(), label = "pvWaveUp")
         val waveDownW by animateFloatAsState(if (wavePos != WaveformPos.UPPER) 1f else 0f, M3.spatialDefault(), label = "pvWaveDn")
+        val waveBothW by animateFloatAsState(if (wavePos == WaveformPos.BOTH) 1f else 0f, M3.spatialDefault(), label = "pvWaveBoth")
         val specVis by animateFloatAsState(if (showSpec) 1f else 0f, M3.spatialDefault(), label = "pvSpecVis")
 
         val artFx = remember { Animatable(1f) }
@@ -1116,8 +1130,7 @@ private fun MiniNowPlayingCanvasReplica(
             }
         }
 
-        val isEvStage = pw.evArt > 0.5f || pw.evCtrl > 0.5f
-        val cardCorner = (16f - 4f * max(pw.evArt, pw.evCtrl)).dp
+        val cardCorner = (16f - 4f * pw.evArt).dp
         val cardShape = RoundedCornerShape(cardCorner)
 
         Canvas(
@@ -1125,7 +1138,7 @@ private fun MiniNowPlayingCanvasReplica(
                 .fillMaxSize()
                 .shadow(8.dp, cardShape)
                 .clip(cardShape)
-                .then(if (isEvStage) Modifier.border(1.dp, cs.outline, cardShape) else Modifier),
+                .then(if (pw.evArt > 0.5f) Modifier.border(1.dp, cs.outline, cardShape) else Modifier),
         ) {
             val _t = animTick.value
             val phoneW = size.width
@@ -1146,37 +1159,72 @@ private fun MiniNowPlayingCanvasReplica(
             val redCol = Color(Scheme.NOTHING_RED)
             val headFam = if (evCtrlW > 0.5f) SonivaFonts.mono else SonivaFonts.sans
 
-            // 1) Base Tinted / Blurred Backdrop (honors Light & Dark mode!)
+            // 1) Base Tinted / Blurred / SolidBleed / NothingAtmosphere Backdrop (strictly owned by `playerArtTheme`!)
             val baseTop = lerp(cs.surface, cs.primaryContainer, if (isDarkStage) 0.36f else 0.24f)
             val baseMid = lerp(cs.surface, cs.primaryContainer, if (isDarkStage) 0.24f else 0.16f)
             val baseBot = lerp(cs.surfaceContainerLowest, cs.primaryContainer, if (isDarkStage) 0.18f else 0.12f)
             drawRect(Brush.verticalGradient(listOf(baseTop, baseMid, baseBot)))
 
             val bgBmp = blurBmp ?: coverBmp
-            if (bgBmp != null) {
-                val bgA = ((if (isDarkStage) 0.70f else 0.36f) * (1f - evArtW * 0.72f) + 0.22f * solArtW).coerceIn(0.16f, 0.92f)
-                drawCroppedBitmap(bgBmp, Rect(0f, 0f, phoneW, phoneH), alpha = bgA)
+            val nonEvW = (1f - evArtW).coerceIn(0f, 1f)
+            if (bgBmp != null && nonEvW > 0.01f) {
+                val bgA = (if (isDarkStage) 0.70f else 0.36f) * nonEvW * (1f - solArtW * 0.75f)
+                if (bgA > 0.01f) drawCroppedBitmap(bgBmp, Rect(0f, 0f, phoneW, phoneH), alpha = bgA)
             }
-
-            // Smooth Portrait <-> Landscape Scrim (fades out cleanly as Everything Dot-Matrix Atmosphere takes over!)
-            val nonEvScrim = (1f - evArtW).coerceIn(0f, 1f)
-            if (nonEvScrim > 0.01f) {
-                val topScrimA = (if (isDarkStage) (0.42f - 0.16f * solArtW) else (0.64f - 0.12f * solArtW)) * nonEvScrim
-                val botScrimA = (if (isDarkStage) (0.90f - 0.08f * solArtW) else 0.92f) * nonEvScrim
-                drawRect(
-                    Brush.verticalGradient(
-                        0f to baseTop.copy(alpha = topScrimA),
-                        0.55f to baseMid.copy(alpha = (topScrimA + botScrimA) * 0.5f),
-                        1f to baseBot.copy(alpha = botScrimA),
-                    ),
+            // True Mobile SolidBleed full-bleed backdrop inside Preview when Solid Jacket is selected!
+            if (solArtW > 0.02f && solidPair != null) {
+                drawImage(
+                    image = solidPair.sharpOut,
+                    dstOffset = IntOffset.Zero,
+                    dstSize = IntSize(phoneW.roundToInt().coerceAtLeast(1), phoneH.roundToInt().coerceAtLeast(1)),
+                    alpha = solArtW.coerceIn(0f, 1f),
                 )
             }
+            // Standard Material/Lean Scrim + Solid Watercolor Control-Side Scrim
+            if (nonEvW > 0.01f) {
+                val stdWeight = (nonEvW - solArtW).coerceIn(0f, 1f)
+                if (stdWeight > 0.01f) {
+                    val topScrimA = (if (isDarkStage) 0.44f else 0.66f) * stdWeight
+                    val botScrimA = (if (isDarkStage) 0.90f else 0.92f) * stdWeight
+                    drawRect(
+                        Brush.verticalGradient(
+                            0f to baseTop.copy(alpha = topScrimA),
+                            0.55f to baseMid.copy(alpha = (topScrimA + botScrimA) * 0.5f),
+                            1f to baseBot.copy(alpha = botScrimA),
+                        ),
+                    )
+                }
+                if (solArtW > 0.01f) {
+                    val sBase = if (isDarkStage) Color.Black else cs.surface
+                    val sBrush = if (lp > 0.5f) {
+                        Brush.horizontalGradient(
+                            0f to Color.Transparent,
+                            0.44f to Color.Transparent,
+                            0.60f to sBase.copy(alpha = (if (isDarkStage) 0.42f else 0.58f) * solArtW),
+                            1f to sBase.copy(alpha = (if (isDarkStage) 0.72f else 0.80f) * solArtW),
+                        )
+                    } else {
+                        Brush.verticalGradient(
+                            0f to sBase.copy(alpha = (if (isDarkStage) 0.16f else 0.24f) * solArtW),
+                            0.45f to Color.Transparent,
+                            0.64f to sBase.copy(alpha = (if (isDarkStage) 0.46f else 0.62f) * solArtW),
+                            1f to sBase.copy(alpha = (if (isDarkStage) 0.82f else 0.88f) * solArtW),
+                        )
+                    }
+                    drawRect(sBrush)
+                }
+            }
 
-            // Everything (Nothing OS) Frosted Surface + Dot-Matrix Field honoring Light & Dark mode!
-            if (evArtW > 0.01f || evCtrlW > 0.01f) {
-                val evW = max(evArtW, evCtrlW)
-                drawRect(cs.surface.copy(alpha = (if (isDarkStage) 0.74f else 0.80f) * evW))
-                val dotCol = fgInk.copy(alpha = (if (isDarkStage) 0.20f else 0.15f) * evW)
+            // True Mobile `NothingAtmosphere` (frosted art + 4-stop veil + 1px grain + dot-matrix) strictly when `evArtW > 0`!
+            if (evArtW > 0.01f) {
+                drawRect((if (isDarkStage) Color(0xFF070809) else Color(0xFFF2F2F4)).copy(alpha = evArtW))
+                val fBmp = nothingFrost?.let { if (isDarkStage) it.dark else it.light }
+                if (fBmp != null) {
+                    drawCroppedBitmap(fBmp, Rect(0f, 0f, phoneW, phoneH), alpha = evArtW)
+                }
+                drawRect(DesktopNothingAtmosphere.veilBrush(hasFrostedBitmap = fBmp != null, dark = isDarkStage, strength = evArtW))
+                drawRect(DesktopNothingAtmosphere.grainBrush, alpha = evArtW)
+                val dotCol = fgInk.copy(alpha = (if (isDarkStage) 0.20f else 0.15f) * evArtW)
                 val step = (min(phoneW, phoneH) / 18f).coerceAtLeast(8f)
                 val dr = (0.58f * u).coerceAtLeast(0.45f)
                 var gy = step * 0.5f
@@ -1338,31 +1386,26 @@ private fun MiniNowPlayingCanvasReplica(
                 }
             }
 
-            // Jacket Image / Gradient Fill
-            val artPath = Path().apply { addRoundRect(RoundRect(artRect, CornerRadius(sqRad, sqRad))) }
-            clipPath(artPath) {
-                if (coverBmp != null) {
-                    drawCroppedBitmap(coverBmp, artRect)
-                } else {
-                    drawRect(
-                        Brush.linearGradient(
-                            listOf(lerp(cs.primary, cs.primaryContainer, 0.35f), lerp(cs.tertiary, cs.primaryContainer, 0.45f), cs.surfaceContainerHigh),
+            // Jacket Image / Gradient Fill (hidden when SolidBleed full-bleed composite already renders the seamless jacket!)
+            val showCardArtA = (1f - (if (solidPair != null) solArtW else 0f)).coerceIn(0f, 1f)
+            if (showCardArtA > 0.01f) {
+                val artPath = Path().apply { addRoundRect(RoundRect(artRect, CornerRadius(sqRad, sqRad))) }
+                clipPath(artPath) {
+                    if (coverBmp != null) {
+                        drawCroppedBitmap(coverBmp, artRect, alpha = showCardArtA)
+                    } else {
+                        drawRect(
+                            Brush.linearGradient(
+                                listOf(lerp(cs.primary, cs.primaryContainer, 0.35f), lerp(cs.tertiary, cs.primaryContainer, 0.45f), cs.surfaceContainerHigh),
+                                Offset(artRect.left, artRect.top),
+                                Offset(artRect.right, artRect.bottom),
+                            ),
                             Offset(artRect.left, artRect.top),
-                            Offset(artRect.right, artRect.bottom),
-                        ),
-                        Offset(artRect.left, artRect.top),
-                        Size(artRect.width, artRect.height),
-                    )
-                    drawPreviewIcon(paths.doubleNote, sqCX, sqCY, side * 0.34f, Color.White.copy(alpha = 0.85f))
-                }
-                // Solid 4-sided edge melt vignette directly into player backdrop (zero Offscreen FBO!)
-                if (solArtW > 0.02f) {
-                    val fe = side * 0.24f * solArtW
-                    val meltCol = baseMid.copy(alpha = 0.92f * solArtW)
-                    drawRect(Brush.horizontalGradient(listOf(meltCol, Color.Transparent), artRect.left, artRect.left + fe), Offset(artRect.left, artRect.top), Size(fe, side))
-                    drawRect(Brush.horizontalGradient(listOf(Color.Transparent, meltCol), artRect.right - fe, artRect.right), Offset(artRect.right - fe, artRect.top), Size(fe, side))
-                    drawRect(Brush.verticalGradient(listOf(meltCol, Color.Transparent), artRect.top, artRect.top + fe), Offset(artRect.left, artRect.top), Size(side, fe))
-                    drawRect(Brush.verticalGradient(listOf(Color.Transparent, meltCol), artRect.bottom - fe, artRect.bottom), Offset(artRect.left, artRect.bottom - fe), Size(side, fe))
+                            Size(artRect.width, artRect.height),
+                            alpha = showCardArtA,
+                        )
+                        drawPreviewIcon(paths.doubleNote, sqCX, sqCY, side * 0.34f, Color.White.copy(alpha = 0.85f * showCardArtA))
+                    }
                 }
             }
 
@@ -1415,35 +1458,31 @@ private fun MiniNowPlayingCanvasReplica(
             val ctrlPulse = if (ctrlFxP < 0.98f) sin(ctrlFxP * PI).toFloat() else 0f
 
             if (waveVis > 0.01f) {
-                val n = wavePeaks.size
-                val pitch = ctrlW / n
-                val maxBar = 8.5f * u * waveVis
-                if (evCtrlW > 0.5f) {
-                    val dotR = (0.95f * u).coerceAtLeast(0.8f)
-                    val stepY = dotR * 2.5f
-                    for (i in 0 until n) {
-                        val bx = ctrlL + (i + 0.5f) * pitch
-                        val played = bx <= splitX
-                        val amp = wavePeaks[i].coerceIn(0.14f, 1f) * maxBar
-                        val dots = (amp / stepY).toInt().coerceAtLeast(1)
-                        for (d in 0 until dots) {
-                            val c = if (played && d == dots - 1 && dots >= 2) redCol else if (played) activeCol else trackCol
-                            val dy = (d + 0.5f) * stepY
-                            if (waveUpW > 0.05f) drawCircle(c.copy(alpha = c.alpha * waveUpW), dotR, Offset(bx, seekY - dy))
-                            if (waveDownW > 0.05f) drawCircle(c.copy(alpha = c.alpha * waveDownW), dotR, Offset(bx, seekY + dy))
-                        }
-                    }
-                } else {
-                    val bw = if (leanCtrlW > 0.5f) (pitch * 0.36f).coerceIn(1.0f, 1.8f * u) else (pitch * 0.62f).coerceIn(1.3f, 3.2f * u)
-                    val cr = if (leanCtrlW > 0.5f) 0f else bw
-                    for (i in 0 until n) {
-                        val bx = ctrlL + (i + 0.5f) * pitch
-                        val amp = wavePeaks[i].coerceIn(0.12f, 1f) * maxBar
-                        val topY = seekY - amp * waveUpW
-                        val botY = seekY + amp * waveDownW
-                        drawRoundRect(if (bx <= splitX) activeCol else trackCol, Offset(bx - bw * 0.5f, topY), Size(bw, (botY - topY).coerceAtLeast(1.5f)), CornerRadius(cr, cr))
-                    }
-                }
+                // Exact Mobile SeekWaveformRenderer: separated upper & lower bars around seekY!
+                val waveHalfH = 9.5f * u
+                DesktopSeekWaveformRenderer.draw(
+                    scope = this,
+                    left = ctrlL,
+                    right = ctrlR,
+                    top = seekY - waveHalfH,
+                    bottom = seekY + waveHalfH,
+                    cy = seekY,
+                    progress = prog,
+                    buffered = 0.72f,
+                    peaks = wavePeaks,
+                    upWeight = waveUpW,
+                    downWeight = waveDownW,
+                    bothWeight = waveBothW,
+                    vis = waveVis,
+                    matW = matCtrlW,
+                    solidW = solCtrlW,
+                    leanW = leanCtrlW,
+                    evW = evCtrlW,
+                    activeColor = activeCol,
+                    inactiveColor = fgInk,
+                    unitPx = u * 0.65f,
+                    maxBarsOverride = 48,
+                )
             }
             if (solCtrlW > 0.01f) {
                 val barH = (4.4f - 2.4f * waveVis) * u

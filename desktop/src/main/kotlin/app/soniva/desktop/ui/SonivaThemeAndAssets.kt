@@ -68,11 +68,18 @@ import app.soniva.ui.Ic
 import app.soniva.ui.ImageUrls
 import app.soniva.ui.Scheme
 import okhttp3.Request
+import org.jetbrains.skia.BlendMode as SkiaBlendMode
+import org.jetbrains.skia.Canvas as SkiaCanvas
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
+import org.jetbrains.skia.FilterTileMode as SkiaFilterTileMode
 import org.jetbrains.skia.ImageInfo
+import org.jetbrains.skia.Matrix33
 import org.jetbrains.skia.Paint
+import org.jetbrains.skia.Rect as SkiaRect
 import org.jetbrains.skia.SamplingMode
+import org.jetbrains.skia.Shader as SkiaShader
+import org.jetbrains.skia.Surface as SkiaSurface
 import java.io.File
 import java.security.MessageDigest
 import java.util.Collections
@@ -321,19 +328,19 @@ object DesktopMaterialThemeState {
 
     /**
      * Exact mobile `Theme.buildActivePlayerScheme` (`Theme.kt:86-103`) + Light/Dark parity:
-     *  - `Everything` (Jacket or Controls) respects Light/Dark mode (`!isDark()` -> crisp white `#FFFFFF` hardware plinth on `#F2F2F2`).
-     *  - Material / Solid / Lean also honor Light/Dark mode on PC so switching `"テーマモード"` between Light & Dark
-     *    visibly transforms Now Playing surfaces, frosted backdrops, lyrics, and controls cleanly!
+     *  - `playerArtTheme` owns the Now Playing backdrop & Light/Dark Everything atmosphere (`isEverythingPlayerLight`).
+     *  - `playerCtrlTheme == EVERYTHING` styles ONLY controls/seekbar/chips/tabs/spectrum/mono-type without
+     *    hijacking a Material/Solid/Lean jacket's colorful dynamic backdrop!
      */
     fun isPlayerLight(): Boolean = !isDark()
     fun isEverythingPlayerLight(): Boolean =
-        (PlayerTheme.isEverythingArt(playerArtTheme) || PlayerTheme.isEverythingCtrl(playerCtrlTheme)) && !isDark()
+        PlayerTheme.isEverythingArt(playerArtTheme) && !isDark()
 
     fun currentPlayerScheme(): Scheme {
         val _r = prefsRev
         val dark = isDark()
         return when {
-            PlayerTheme.isEverythingArt(playerArtTheme) || PlayerTheme.isEverythingCtrl(playerCtrlTheme) -> Scheme.everything(dark)
+            PlayerTheme.isEverythingArt(playerArtTheme) -> Scheme.everything(dark)
             isMonochromeActive() -> Scheme.monochrome(dark)
             PlayerTheme.isSolidCtrl(playerCtrlTheme) -> Scheme.solid(effectiveSeed(), dark)
             AppTheme.isGraphite(appTheme) && !dynamicPlayer -> Scheme.graphite(effectiveSeed(), dark)
@@ -756,7 +763,448 @@ fun SonivaAppIcon(size: Dp = 24.dp, logoOnly: Boolean = false, modifier: Modifie
 }
 
 /**
- * Async Skia GPU image cache + disk cache + artwork seed extractor + blurred backdrop builder.
+ * 1:1 Skia Desktop port of Mobile `SolidBleed` (`app/src/main/java/app/soniva/ui/Blur.kt:453-755`):
+ * Mirrors & stretches the jacket's actual outer edge strips outward across 3 progressive blur tiers
+ * into pre-composited `(blurOut, sharpOut)` bitmaps so the Full Player draws Solid in 1 GPU drawImage
+ * call with zero per-frame saveLayer instability and zero double-image ghosting.
+ */
+object DesktopSolidBleed {
+    data class Tiers(val soft: SkiaImage?, val mid: SkiaImage?, val deep: SkiaImage?)
+    data class AxisMap(val scale: Float, val translate: Float)
+    data class PairBitmap(val blurOut: ImageBitmap, val sharpOut: ImageBitmap)
+    data class ExpandMorph(
+        val artEdgeFeatherPrimary: Float,
+        val artEdgeFeatherSecondary: Float,
+        val artSecondarySpan: Float,
+        val bleedAlpha: Float,
+        val bleedBlurMix: Float,
+        val artHide: Float,
+    )
+
+    fun stripFrac(marginPx: Float, coverSide: Float, stretch: Float, minFrac: Float, maxFrac: Float): Float {
+        if (marginPx <= 0.5f || coverSide <= 1f || stretch <= 0.1f) return minFrac
+        return ((marginPx / coverSide) / stretch).coerceIn(minFrac, maxFrac)
+    }
+
+    fun axisMap(srcStart: Float, srcEnd: Float, dstStart: Float, dstEnd: Float, mirrored: Boolean): AxisMap {
+        val sSpan = (srcEnd - srcStart).coerceAtLeast(1e-4f)
+        val dSpan = dstEnd - dstStart
+        return if (!mirrored) {
+            val sc = dSpan / sSpan
+            AxisMap(sc, dstStart - srcStart * sc)
+        } else {
+            val sc = -dSpan / sSpan
+            AxisMap(sc, dstEnd - srcStart * sc)
+        }
+    }
+
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    fun expandMorph(expandP: Float): ExpandMorph {
+        val p = expandP.coerceIn(0f, 1f)
+        val f = smoothstep(0.14f, 0.68f, p)
+        val settle = smoothstep(0.76f, 0.98f, p)
+        return ExpandMorph(
+            artEdgeFeatherPrimary = f,
+            artEdgeFeatherSecondary = f,
+            artSecondarySpan = 0.14f - 0.07f * settle,
+            bleedAlpha = smoothstep(0.14f, 0.72f, p),
+            bleedBlurMix = 1f - smoothstep(0.88f, 0.98f, p),
+            artHide = smoothstep(0.90f, 0.99f, p),
+        )
+    }
+
+    internal fun argbToSkiaImage(px: IntArray, w: Int, h: Int): SkiaImage {
+        val bytes = ByteArray(px.size * 4)
+        for (i in px.indices) {
+            val p = px[i]
+            val o = i * 4
+            bytes[o] = (p and 0xFF).toByte()
+            bytes[o + 1] = ((p ushr 8) and 0xFF).toByte()
+            bytes[o + 2] = ((p ushr 16) and 0xFF).toByte()
+            bytes[o + 3] = ((p ushr 24) and 0xFF).toByte()
+        }
+        return SkiaImage.makeRaster(ImageInfo(w, h, ColorType.BGRA_8888, ColorAlphaType.UNPREMUL), bytes, w * 4)
+    }
+
+    internal fun readSquareScaledArgb(img: SkiaImage, w: Int, h: Int): IntArray {
+        val out = IntArray(w * h)
+        SkiaSurface.makeRasterN32Premul(w, h).use { surf ->
+            val sq = min(img.width, img.height).toFloat()
+            val sx = (img.width - sq) * 0.5f
+            val sy = (img.height - sq) * 0.5f
+            surf.canvas.drawImageRect(
+                img,
+                SkiaRect.makeXYWH(sx, sy, sq, sq),
+                SkiaRect.makeWH(w.toFloat(), h.toFloat()),
+                SamplingMode.LINEAR,
+                null,
+                true,
+            )
+            surf.makeImageSnapshot().use { snap ->
+                snap.toComposeImageBitmap().readPixels(out)
+            }
+        }
+        return out
+    }
+
+    private fun makeSquareBlur(src: SkiaImage, size: Int, radius: Int): SkiaImage? = try {
+        val px = readSquareScaledArgb(src, size, size)
+        val tmp = IntArray(px.size)
+        BlurMath.blurPixels(px, tmp, size, size, radius = radius, passes = 3)
+        argbToSkiaImage(px, size, size)
+    } catch (_: Throwable) { null }
+
+    fun prepareTiers(src: SkiaImage): Tiers = Tiers(
+        soft = makeSquareBlur(src, 120, 3),
+        mid = makeSquareBlur(src, 64, 5),
+        deep = makeSquareBlur(src, 24, 6),
+    )
+
+    private fun drawMappedStrip(
+        c: SkiaCanvas,
+        img: SkiaImage,
+        p: Paint,
+        sL: Float, sT: Float, sR: Float, sB: Float,
+        dL: Float, dT: Float, dR: Float, dB: Float,
+        flipX: Boolean,
+        flipY: Boolean,
+    ) {
+        if (dR - dL <= 0.5f || dB - dT <= 0.5f) return
+        val mx = axisMap(sL, sR, dL, dR, flipX)
+        val my = axisMap(sT, sB, dT, dB, flipY)
+        val mat = Matrix33.makeTranslate(mx.translate, my.translate)
+            .makeConcat(Matrix33.makeScale(mx.scale, my.scale))
+        val sh = img.makeShader(SkiaFilterTileMode.CLAMP, SkiaFilterTileMode.CLAMP, SamplingMode.LINEAR, mat)
+        try {
+            p.shader = sh
+            c.drawRect(SkiaRect.makeLTRB(dL, dT, dR, dB), p)
+            p.shader = null
+        } finally {
+            sh.close()
+        }
+    }
+
+    private fun drawEdgeStretched(
+        c: SkiaCanvas,
+        img: SkiaImage,
+        wf: Float, hf: Float,
+        artL: Float, artT: Float, artR: Float, artB: Float,
+    ) {
+        if (img.width <= 0 || img.height <= 0) return
+        val bw = img.width.toFloat(); val bh = img.height.toFloat()
+        val sq = min(bw, bh)
+        val srcL = (bw - sq) * 0.5f
+        val srcT = (bh - sq) * 0.5f
+        val srcR = srcL + sq
+        val srcB = srcT + sq
+        val side = (artR - artL).coerceAtLeast(1f)
+        Paint().apply { isAntiAlias = true }.use { p ->
+            if ((artL > 0.5f || artR < wf - 0.5f) && (artT > 0.5f || artB < hf - 0.5f)) {
+                drawMappedStrip(c, img, p, srcL, srcT, srcR, srcB, 0f, 0f, wf, hf, flipX = false, flipY = false)
+            }
+            drawMappedStrip(c, img, p, srcL, srcT, srcR, srcB, artL, artT, artR, artB, flipX = false, flipY = false)
+            if (artT > 0.5f) {
+                val tf = stripFrac(artT, side, stretch = 2.3f, minFrac = 0.06f, maxFrac = 0.16f)
+                drawMappedStrip(c, img, p, srcL, srcT, srcR, srcT + sq * tf, artL, 0f, artR, artT, flipX = false, flipY = true)
+            }
+            val botH = hf - artB
+            if (botH > 0.5f) {
+                val bf = stripFrac(botH, side, stretch = 3.2f, minFrac = 0.12f, maxFrac = 0.28f)
+                drawMappedStrip(c, img, p, srcL, srcB - sq * bf, srcR, srcB, artL, artB, artR, hf, flipX = false, flipY = true)
+            }
+            if (artL > 0.5f) {
+                val lf = stripFrac(artL, side, stretch = 2.3f, minFrac = 0.06f, maxFrac = 0.16f)
+                drawMappedStrip(c, img, p, srcL, srcT, srcL + sq * lf, srcB, 0f, artT, artL, artB, flipX = true, flipY = false)
+            }
+            val rightW = wf - artR
+            if (rightW > 0.5f) {
+                val rf = stripFrac(rightW, side, stretch = 3.2f, minFrac = 0.12f, maxFrac = 0.28f)
+                drawMappedStrip(c, img, p, srcR - sq * rf, srcT, srcR, srcB, artR, artT, wf, artB, flipX = true, flipY = false)
+            }
+        }
+    }
+
+    private fun drawMaskedLayer(
+        c: SkiaCanvas,
+        wf: Float, hf: Float,
+        isL: Boolean,
+        stops: IntArray,
+        pos: FloatArray,
+        drawContent: (SkiaCanvas) -> Unit,
+    ) {
+        Paint().apply { isAntiAlias = true }.use { lp ->
+            Paint().apply {
+                isAntiAlias = true
+                blendMode = SkiaBlendMode.DST_IN
+            }.use { mp ->
+                val grad = if (isL) SkiaShader.makeLinearGradient(0f, 0f, wf, 0f, stops, pos)
+                else SkiaShader.makeLinearGradient(0f, 0f, 0f, hf, stops, pos)
+                try {
+                    mp.shader = grad
+                    val sc = c.saveLayer(0f, 0f, wf, hf, lp)
+                    drawContent(c)
+                    c.drawRect(SkiaRect.makeWH(wf, hf), mp)
+                    c.restoreToCount(sc)
+                } finally {
+                    mp.shader = null
+                    grad.close()
+                }
+            }
+        }
+    }
+
+    fun compose(
+        src: SkiaImage,
+        tiers: Tiers?,
+        cw: Int,
+        ch: Int,
+        cxFrac: Float,
+        cyFrac: Float,
+        landscape: Boolean,
+    ): PairBitmap? {
+        if (cw <= 0 || ch <= 0 || src.width <= 0 || src.height <= 0) return null
+        val wf = cw.toFloat(); val hf = ch.toFloat()
+        val cx = wf * cxFrac; val cy = hf * cyFrac
+        val side = if (!landscape) wf else min(hf, wf * 0.50f)
+        val artL = if (!landscape) 0f else (cx - side * 0.5f).coerceIn(0f, (wf - side).coerceAtLeast(0f))
+        val artR = (artL + side).coerceAtMost(wf)
+        val artT = (cy - side * 0.5f).coerceIn(0f, (hf - side).coerceAtLeast(0f))
+        val artB = (artT + side).coerceAtMost(hf)
+
+        val useTiers = tiers ?: prepareTiers(src)
+        val deep = useTiers.deep ?: useTiers.mid ?: src
+        val mid = useTiers.mid
+        val soft = useTiers.soft
+
+        val blurImg: SkiaImage = SkiaSurface.makeRasterN32Premul(cw, ch).use { surf ->
+            drawEdgeStretched(surf.canvas, deep, wf, hf, artL, artT, artR, artB)
+            surf.makeImageSnapshot()
+        }
+
+        val sharpImg: SkiaImage = SkiaSurface.makeRasterN32Premul(cw, ch).use { surf ->
+            val scCanvas = surf.canvas
+            scCanvas.drawImage(blurImg, 0f, 0f)
+
+            val axisLen = if (!landscape) hf else wf
+            val startPos = (if (!landscape) artT else artL) / axisLen
+            val endPos = (if (!landscape) artB else artR) / axisLen
+            val tailLen = (1f - endPos).coerceAtLeast(0.01f)
+
+            if (mid != null) {
+                val midTail1 = (endPos + tailLen * 0.36f).coerceAtMost(0.96f)
+                val midTail2 = (endPos + tailLen * 0.72f).coerceAtMost(0.99f)
+                val midEnd = (endPos + tailLen * 0.90f).coerceAtMost(1f)
+                drawMaskedLayer(
+                    scCanvas, wf, hf, landscape,
+                    stops = intArrayOf(0xD8000000.toInt(), 0xFF000000.toInt(), 0xFF000000.toInt(), 0x9E000000.toInt(), 0x26000000, 0x00000000),
+                    pos = floatArrayOf(0f, startPos.coerceIn(0f, 0.45f), endPos.coerceIn(0.20f, 0.94f), midTail1, midTail2, midEnd),
+                ) { c -> drawEdgeStretched(c, mid, wf, hf, artL, artT, artR, artB) }
+            }
+
+            if (soft != null) {
+                val softTail1 = (endPos + tailLen * 0.16f).coerceAtMost(0.96f)
+                val softTail2 = (endPos + tailLen * 0.34f).coerceAtMost(0.98f)
+                val softEnd = (endPos + tailLen * 0.48f).coerceAtMost(1f)
+                drawMaskedLayer(
+                    scCanvas, wf, hf, landscape,
+                    stops = intArrayOf(0x38000000, 0xE6000000.toInt(), 0xFF000000.toInt(), 0x99000000.toInt(), 0x28000000, 0x00000000),
+                    pos = floatArrayOf(0f, startPos.coerceIn(0f, 0.45f), endPos.coerceIn(0.20f, 0.94f), softTail1, softTail2, softEnd),
+                ) { c -> drawEdgeStretched(c, soft, wf, hf, artL, artT, artR, artB) }
+            }
+
+            // Tier 3: razor-sharp 1:1 square jacket softly feathered on all 4 sides into stretched borders
+            val bw = src.width.toFloat(); val bh = src.height.toFloat()
+            val sq = min(bw, bh)
+            val sL = (bw - sq) * 0.5f; val sT = (bh - sq) * 0.5f
+            val sideFrac = (side / axisLen).coerceAtLeast(0.10f)
+            val inStart = (startPos + sideFrac * 0.08f).coerceAtMost(endPos - sideFrac * 0.20f)
+            val outStart = (endPos - sideFrac * 0.15f).coerceAtLeast(inStart + 0.05f)
+            val outMid = (endPos - sideFrac * 0.05f).coerceAtLeast(outStart + 0.02f)
+            val hasLeadMargin = startPos > 0.008f
+            val perpStops = intArrayOf(0x00000000, 0xFF000000.toInt(), 0xFF000000.toInt(), 0x00000000)
+            val perpPos = floatArrayOf(0f, 0.07f, 0.93f, 1f)
+
+            drawMaskedLayer(
+                scCanvas, wf, hf, landscape,
+                stops = if (hasLeadMargin) {
+                    intArrayOf(0x00000000, 0x00000000, 0xFF000000.toInt(), 0xFF000000.toInt(), 0x8C000000.toInt(), 0x00000000)
+                } else {
+                    intArrayOf(0xFF000000.toInt(), 0xFF000000.toInt(), 0xFF000000.toInt(), 0x8C000000.toInt(), 0x00000000)
+                },
+                pos = if (hasLeadMargin) {
+                    floatArrayOf(0f, startPos, inStart, outStart, outMid, endPos)
+                } else {
+                    floatArrayOf(0f, inStart, outStart, outMid, endPos)
+                },
+            ) { c ->
+                Paint().apply { isAntiAlias = true }.use { p ->
+                    drawMappedStrip(c, src, p, sL, sT, sL + sq, sT + sq, artL, artT, artR, artB, flipX = false, flipY = false)
+                }
+                Paint().apply {
+                    isAntiAlias = true
+                    blendMode = SkiaBlendMode.DST_IN
+                }.use { perpPaint ->
+                    val perpGrad = if (!landscape) SkiaShader.makeLinearGradient(artL, 0f, artR, 0f, perpStops, perpPos)
+                    else SkiaShader.makeLinearGradient(0f, artT, 0f, artB, perpStops, perpPos)
+                    try {
+                        perpPaint.shader = perpGrad
+                        c.drawRect(SkiaRect.makeLTRB(artL, artT, artR, artB), perpPaint)
+                    } finally {
+                        perpPaint.shader = null
+                        perpGrad.close()
+                    }
+                }
+            }
+            surf.makeImageSnapshot()
+        }
+
+        val pair = PairBitmap(
+            blurOut = blurImg.toComposeImageBitmap(),
+            sharpOut = sharpImg.toComposeImageBitmap(),
+        )
+        blurImg.close()
+        sharpImg.close()
+        if (tiers == null) {
+            useTiers.soft?.close()
+            useTiers.mid?.close()
+            useTiers.deep?.close()
+        }
+        return pair
+    }
+}
+
+/**
+ * 1:1 Skia Desktop port of Mobile `NothingAtmosphere` (`app/src/main/java/app/soniva/ui/Blur.kt:1065-1295`):
+ *  - Dark mode: smooth 3-pass blurred artwork graded deep moody (`lum ~ 3..82/255`, capped `118/255`).
+ *  - Light mode: smooth 3-pass blurred artwork graded bright airy frosted paper (`lum ~ 186..244/255` + 28% jacket tint).
+ *  - 1:1 physical-pixel subtle micro-grain (`ImageShader` cached once -> zero per-frame allocation).
+ */
+object DesktopNothingAtmosphere {
+    const val TILE_SIZE = 256
+    const val FROST_SIZE = 160
+    data class FrostPair(val dark: ImageBitmap, val light: ImageBitmap)
+
+    val grainBrush: ShaderBrush by lazy {
+        val px = generateGrainPixels(TILE_SIZE)
+        val bmp = DesktopSolidBleed.argbToSkiaImage(px, TILE_SIZE, TILE_SIZE).use { it.toComposeImageBitmap() }
+        ShaderBrush(ImageShader(bmp, TileMode.Repeated, TileMode.Repeated))
+    }
+
+    fun frostedGlassPixels(srcPx: IntArray, w: Int, h: Int, dark: Boolean = true): IntArray {
+        val n = w * h
+        if (n <= 0 || srcPx.size < n) return IntArray(0)
+        val blurred = srcPx.copyOf(n)
+        val tmp = IntArray(n)
+        val rad = (min(w, h) * 0.088f).roundToInt().coerceAtLeast(4)
+        BlurMath.blurPixels(blurred, tmp, w, h, rad, passes = 3)
+        return gradeBlurredPixels(blurred, n, dark)
+    }
+
+    fun gradeBlurredPixels(blurred: IntArray, n: Int, dark: Boolean): IntArray {
+        var minL = 255f
+        var maxL = 0f
+        for (i in 0 until n) {
+            val p = blurred[i]
+            val r = (p ushr 16) and 0xFF; val g = (p ushr 8) and 0xFF; val b = p and 0xFF
+            val lum = 0.299f * r + 0.587f * g + 0.114f * b
+            if (lum < minL) minL = lum
+            if (lum > maxL) maxL = lum
+        }
+        val spanL = (maxL - minL).coerceAtLeast(20f)
+        val out = IntArray(n)
+        for (i in 0 until n) {
+            val p = blurred[i]
+            var r = ((p ushr 16) and 0xFF).toFloat()
+            var g = ((p ushr 8) and 0xFF).toFloat()
+            var b = (p and 0xFF).toFloat()
+            val lum = 0.299f * r + 0.587f * g + 0.114f * b
+            val normT = ((lum - minL) / spanL).coerceIn(0f, 1f)
+            val absT = (lum / 255f).coerceIn(0f, 1f)
+            val t = (normT * 0.62f + absT * 0.38f).coerceIn(0f, 1f)
+            val smooth = t * t * (3f - 2f * t)
+
+            if (dark) {
+                r = lum + (r - lum) * 0.82f
+                g = lum + (g - lum) * 0.82f
+                b = lum + (b - lum) * 0.82f
+                val curved = smooth * kotlin.math.sqrt(smooth.toDouble()).toFloat()
+                val targetLum = 2.5f + curved * 79.5f
+                val gain = targetLum / lum.coerceAtLeast(1.5f)
+                val nr = (r * gain + 1.5f).roundToInt().coerceIn(0, 118)
+                val ng = (g * gain + 1.5f).roundToInt().coerceIn(0, 118)
+                val nb = (b * gain + 2.0f).roundToInt().coerceIn(0, 122)
+                out[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+            } else {
+                r = lum + (r - lum) * 0.72f
+                g = lum + (g - lum) * 0.72f
+                b = lum + (b - lum) * 0.72f
+                val targetLum = 186.0f + smooth * 56.0f
+                val tintMix = 0.28f
+                val nr = (targetLum * (1f - tintMix) + (175f + r * 0.30f) * tintMix).roundToInt().coerceIn(168, 246)
+                val ng = (targetLum * (1f - tintMix) + (175f + g * 0.30f) * tintMix).roundToInt().coerceIn(168, 246)
+                val nb = (targetLum * (1f - tintMix) + (177f + b * 0.30f) * tintMix).roundToInt().coerceIn(170, 248)
+                out[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+        }
+        return out
+    }
+
+    fun frostedBackdropPair(src: SkiaImage, size: Int = FROST_SIZE): FrostPair? = try {
+        val px = DesktopSolidBleed.readSquareScaledArgb(src, size, size)
+        val n = size * size
+        val tmp = IntArray(n)
+        val rad = (size * 0.088f).roundToInt().coerceAtLeast(4)
+        BlurMath.blurPixels(px, tmp, size, size, rad, passes = 3)
+        val darkPx = gradeBlurredPixels(px, n, dark = true)
+        val lightPx = gradeBlurredPixels(px, n, dark = false)
+        val darkBmp = DesktopSolidBleed.argbToSkiaImage(darkPx, size, size).use { it.toComposeImageBitmap() }
+        val lightBmp = DesktopSolidBleed.argbToSkiaImage(lightPx, size, size).use { it.toComposeImageBitmap() }
+        FrostPair(dark = darkBmp, light = lightBmp)
+    } catch (_: Throwable) { null }
+
+    fun generateGrainPixels(size: Int = TILE_SIZE): IntArray {
+        val n = size * size
+        val out = IntArray(n)
+        var state = 0x4E544847_31505847L // "NTHG1PXG"
+        fun nextUnit(): Float {
+            state += -0x61c8864680b583ebL
+            var z = state
+            z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
+            z = (z xor (z ushr 27)) * -0x6b2fb644ecceee15L
+            z = z xor (z ushr 31)
+            return ((z ushr 40).toInt() / 8388607.5f) - 1f
+        }
+        for (i in 0 until n) {
+            val v = ((nextUnit() + nextUnit() + nextUnit()) * 0.57735f).coerceIn(-1.4f, 1.4f)
+            if (v >= 0f) {
+                val a = (v * 0.032f * 255f).toInt().coerceIn(0, 11)
+                out[i] = (a shl 24) or 0x00FFFFFF
+            } else {
+                val a = (-v * 0.040f * 255f).toInt().coerceIn(0, 14)
+                out[i] = (a shl 24)
+            }
+        }
+        return out
+    }
+
+    /** 4-stop vertical atmospheric veil matching Mobile `NothingAtmosphere.draw` (`Blur.kt:1265-1278`). */
+    fun veilBrush(hasFrostedBitmap: Boolean, dark: Boolean, strength: Float = 1f): Brush {
+        val a = strength.coerceIn(0f, 1f)
+        val base = if (dark) Color.Black else Color(0xFFF4F4F6)
+        val c0 = base.copy(alpha = (if (hasFrostedBitmap) (if (dark) 0.34f else 0.24f) else (if (dark) 0.66f else 0.74f)) * a)
+        val c1 = base.copy(alpha = (if (hasFrostedBitmap) (if (dark) 0.14f else 0.06f) else (if (dark) 0.50f else 0.62f)) * a)
+        val c2 = base.copy(alpha = (if (hasFrostedBitmap) (if (dark) 0.18f else 0.10f) else (if (dark) 0.54f else 0.66f)) * a)
+        val c3 = base.copy(alpha = (if (hasFrostedBitmap) (if (dark) 0.44f else 0.32f) else (if (dark) 0.72f else 0.80f)) * a)
+        return Brush.verticalGradient(0f to c0, 0.34f to c1, 0.70f to c2, 1f to c3)
+    }
+}
+
+/**
+ * Async Skia GPU image cache + disk cache + artwork seed extractor + blurred / SolidBleed / NothingAtmosphere builders.
  * Downscales oversized decoded bitmaps to [sizePx] on the background IO thread so scrolling lists
  * never upload or sample 1200x1200+ textures on 48dp thumbnails!
  */
@@ -771,6 +1219,16 @@ object DesktopArtCache {
     private val blurMem: MutableMap<String, ImageBitmap> = Collections.synchronizedMap(
         object : LinkedHashMap<String, ImageBitmap>(16, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean = size > 16
+        },
+    )
+    private val frostMem: MutableMap<String, DesktopNothingAtmosphere.FrostPair> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, DesktopNothingAtmosphere.FrostPair>(12, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DesktopNothingAtmosphere.FrostPair>?): Boolean = size > 12
+        },
+    )
+    private val solidMem: MutableMap<String, DesktopSolidBleed.PairBitmap> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, DesktopSolidBleed.PairBitmap>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DesktopSolidBleed.PairBitmap>?): Boolean = size > 8
         },
     )
     private val diskDir: File get() = File(SonivaRuntime.cacheDir, "img").apply { mkdirs() }
@@ -808,6 +1266,8 @@ object DesktopArtCache {
     fun clearCache() {
         mem.clear()
         blurMem.clear()
+        frostMem.clear()
+        solidMem.clear()
         try { diskDir.listFiles()?.forEach { it.delete() } } catch (_: Throwable) { }
     }
 
@@ -878,6 +1338,65 @@ object DesktopArtCache {
                 blurred
             } catch (_: Throwable) { null }
             SonivaRuntime.ui { onReady(bmp) }
+        }
+    }
+
+    fun getCachedNothingFrost(url: String?): DesktopNothingAtmosphere.FrostPair? =
+        if (url.isNullOrBlank()) null else frostMem[url]
+
+    /** Computes Mobile's tone-graded (dark, light) blurred Everything backdrop pair off-thread (~2ms). */
+    fun loadNothingFrostPairAsync(url: String?, onReady: (DesktopNothingAtmosphere.FrostPair?) -> Unit) {
+        if (url.isNullOrBlank()) { onReady(null); return }
+        frostMem[url]?.let { onReady(it); return }
+        SonivaRuntime.io.execute {
+            DesktopBootstrap.awaitServicesReady()
+            val pair = try {
+                val bytes = fetchBytes(url, 240) ?: return@execute SonivaRuntime.ui { onReady(null) }
+                SkiaImage.makeFromEncoded(bytes).use { skImg ->
+                    DesktopNothingAtmosphere.frostedBackdropPair(skImg)?.also { frostMem[url] = it }
+                }
+            } catch (_: Throwable) { null }
+            SonivaRuntime.ui { onReady(pair) }
+        }
+    }
+
+    fun getCachedSolidBleed(url: String?, cw: Int, ch: Int, landscape: Boolean): DesktopSolidBleed.PairBitmap? {
+        if (url.isNullOrBlank()) return null
+        val bucketW = (cw / 32).coerceAtLeast(2)
+        val bucketH = (ch / 32).coerceAtLeast(2)
+        return solidMem["$url|$bucketW|$bucketH|$landscape"]
+    }
+
+    /** Composes Mobile's 3-tier edge-stretched SolidBleed (blurOut, sharpOut) pair off-thread (~4ms). */
+    fun loadSolidBleedAsync(
+        url: String?,
+        refW: Int,
+        refH: Int,
+        cxFrac: Float,
+        cyFrac: Float,
+        landscape: Boolean,
+        onReady: (DesktopSolidBleed.PairBitmap?) -> Unit,
+    ) {
+        if (url.isNullOrBlank() || refW <= 0 || refH <= 0) { onReady(null); return }
+        val maxShort = 540f
+        val down = (maxShort / min(refW, refH).coerceAtLeast(1)).coerceAtMost(1f)
+        val cw = (refW * down).roundToInt().coerceAtLeast(64)
+        val ch = (refH * down).roundToInt().coerceAtLeast(64)
+        val bucketW = (cw / 32).coerceAtLeast(2)
+        val bucketH = (ch / 32).coerceAtLeast(2)
+        val key = "$url|$bucketW|$bucketH|$landscape"
+        solidMem[key]?.let { onReady(it); return }
+        SonivaRuntime.io.execute {
+            DesktopBootstrap.awaitServicesReady()
+            val pair = try {
+                val bytes = fetchBytes(url, 720) ?: return@execute SonivaRuntime.ui { onReady(null) }
+                SkiaImage.makeFromEncoded(bytes).use { skImg ->
+                    DesktopSolidBleed.compose(skImg, null, cw, ch, cxFrac, cyFrac, landscape)?.also {
+                        solidMem[key] = it
+                    }
+                }
+            } catch (_: Throwable) { null }
+            SonivaRuntime.ui { onReady(pair) }
         }
     }
 

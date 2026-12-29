@@ -11,13 +11,17 @@ import app.soniva.desktop.ui.DesktopEqStudioLogic
 import app.soniva.desktop.ui.DesktopHomePreviewGridMath
 import app.soniva.desktop.ui.DesktopJacketSwipeMath
 import app.soniva.desktop.ui.DesktopMaterialThemeState
+import app.soniva.desktop.ui.DesktopNothingAtmosphere
 import app.soniva.desktop.ui.DesktopOdometerMath
 import app.soniva.desktop.ui.DesktopOnboardingGate
 import app.soniva.desktop.ui.DesktopPlayerMorphMath
 import app.soniva.desktop.ui.DesktopPreviewMath
+import app.soniva.desktop.ui.DesktopSeekWaveformRenderer
 import app.soniva.desktop.ui.DesktopSettingsCat
 import app.soniva.desktop.ui.DesktopSmoothScrollMath
+import app.soniva.desktop.ui.DesktopSolidBleed
 import app.soniva.desktop.ui.DesktopSongMixColumnsMath
+import app.soniva.desktop.ui.DesktopStageGeometry
 import app.soniva.desktop.ui.DesktopSupernovaShakeMath
 import app.soniva.desktop.ui.DesktopTitleScrollMath
 import app.soniva.desktop.ui.DesktopWaveformDensityMath
@@ -27,6 +31,7 @@ import app.soniva.desktop.ui.SONIVA_DESKTOP_VERSION
 import app.soniva.desktop.ui.SonivaBrandIcon
 import app.soniva.desktop.ui.SonivaIconCache
 import app.soniva.desktop.ui.SonivaSnackController
+import app.soniva.WaveformPos
 import app.soniva.net.GitHubUpdater
 import app.soniva.player.CustomEqStore
 import app.soniva.player.DseeMode
@@ -710,6 +715,105 @@ class DesktopMvpTest {
             assertTrue("Preview Speed Dial must extend past card right edge (320f) at lp=$lp, got $rightmost", rightmost > 320f)
             assertTrue("Preview Speed Dial must include the Dice tile", grid.tiles.any { it.id == DesktopHomePreviewGridMath.DICE_ID })
         }
+    }
+
+    @Test
+    fun solidBleedNothingAtmosphereSeparatedWaveformSwipeAndRealtimeBpmWork() {
+        // 1) Mobile SolidBleed Skia pre-composite & expandMorph schedule
+        val sz = 64
+        val srcPx = IntArray(sz * sz) { i ->
+            val x = i % sz; val y = i / sz
+            val r = (40 + (x * 180) / sz).coerceIn(0, 255)
+            val g = (60 + (y * 160) / sz).coerceIn(0, 255)
+            val b = 210
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        val solidPair = DesktopSolidBleed.argbToSkiaImage(srcPx, sz, sz).use { img ->
+            DesktopSolidBleed.compose(img, null, cw = 240, ch = 140, cxFrac = 0.25f, cyFrac = 0.50f, landscape = true)
+        }
+        assertNotNull("DesktopSolidBleed.compose must return (blurOut, sharpOut) bitmaps", solidPair)
+        assertEquals(240, solidPair!!.blurOut.width)
+        assertEquals(140, solidPair.sharpOut.height)
+        val morphMid = DesktopSolidBleed.expandMorph(0.50f)
+        val morphEnd = DesktopSolidBleed.expandMorph(1.00f)
+        assertTrue("Mid-expand SolidBleed stays ambient-only to prevent double image", morphMid.bleedBlurMix >= 0.99f && morphMid.artHide <= 0.01f)
+        assertTrue("Settled SolidBleed reveals sharpOut and hides flying card cleanly", morphEnd.bleedBlurMix <= 0.01f && morphEnd.artHide >= 0.99f)
+
+        // 2) Mobile NothingAtmosphere Dark/Light grading + 1:1 physical-pixel subtle grain
+        val darkPx = DesktopNothingAtmosphere.frostedGlassPixels(srcPx, sz, sz, dark = true)
+        val lightPx = DesktopNothingAtmosphere.frostedGlassPixels(srcPx, sz, sz, dark = false)
+        assertEquals(srcPx.size, darkPx.size)
+        val maxDarkCh = darkPx.maxOf { maxOf((it ushr 16) and 0xFF, maxOf((it ushr 8) and 0xFF, it and 0xFF)) }
+        val minLightCh = lightPx.minOf { minOf((it ushr 16) and 0xFF, minOf((it ushr 8) and 0xFF, it and 0xFF)) }
+        assertTrue("Dark Everything frost must stay moody (max channel <= 122), got $maxDarkCh", maxDarkCh <= 122)
+        assertTrue("Light Everything frost must stay airy bright (min channel >= 168), got $minLightCh", minLightCh >= 168)
+        val grainPx = DesktopNothingAtmosphere.generateGrainPixels(64)
+        val maxGrainAlpha = grainPx.maxOf { (it ushr 24) and 0xFF }
+        assertTrue("1px micro-grain alpha must stay subtle (<= 14/255), got $maxGrainAlpha", maxGrainAlpha in 1..14)
+
+        // 3) Separated Seekbar Waveform geometry (upper & lower bars strictly separated around cy by 2*gap)
+        val split = DesktopSeekWaveformRenderer.computeBarSplit(
+            top = 0f, bottom = 48f, waveformPos = WaveformPos.BOTH, amp = 0.85f, unitPx = 1.5f, matW = 1f,
+        )
+        assertTrue("Upper bar must stay strictly above center baseline (${split.upperBottom} < ${split.cy})", split.upperBottom < split.cy)
+        assertTrue("Lower bar must stay strictly below center baseline (${split.lowerTop} > ${split.cy})", split.lowerTop > split.cy)
+        assertEquals("Physical separation gap must equal 2 * gapPx", split.gapPx * 2f, split.lowerTop - split.upperBottom, 0.01f)
+
+        // 4) 2-Phase Jacket Swipe: Phase 1 flings completely off-screen, Phase 2 enters from opposite side!
+        assertTrue("Next track flings off left (< 0)", DesktopJacketSwipeMath.flingOutTargetTx(1, 500f) == -500f)
+        assertTrue("Next track incoming starts on right (> 0)", DesktopJacketSwipeMath.incomingStartTx(1, 500f, isMaterial = true) > 300f)
+        assertTrue("Prev track flings off right (> 0)", DesktopJacketSwipeMath.flingOutTargetTx(-1, 500f) == 500f)
+        assertTrue("Prev track incoming starts on left (< 0)", DesktopJacketSwipeMath.incomingStartTx(-1, 500f, isMaterial = false) == -500f)
+
+        // 5) Resize invalidation on DesktopStageGeometry immediately discards stale pre-resize rects
+        val geo = DesktopStageGeometry()
+        geo.markFullLayout(1280f, 800f, isPortrait = false, stageTab = 0)
+        geo.fullJacketRect = Rect(40f, 100f, 440f, 500f)
+        assertTrue(geo.hasValidFullFor(1280f, 800f, isPortrait = false, stageTab = 0))
+        geo.markFullLayout(1600f, 900f, isPortrait = false, stageTab = 0)
+        assertFalse("Resizing window must invalidate stale full player rects before next animation", geo.hasValidFullFor(1600f, 900f, isPortrait = false, stageTab = 0))
+        assertTrue(geo.fullJacketRect.isEmpty)
+
+        // 6) Real-time PCM BPM tracker detects 118 BPM and tracks live tempo shift up to 152 BPM!
+        DesktopRealtimeBpmTracker.reset()
+        fun feedBeats(bpm: Double, seconds: Double) {
+            val sr = 48_000
+            val totalFrames = (sr * seconds).toInt()
+            val beatFrames = sr * 60.0 / bpm
+            val pulseFrames = (sr * 0.045).toInt()
+            val blockFrames = 512
+            val block = FloatArray(blockFrames * 2)
+            var frame = 0
+            while (frame < totalFrames) {
+                val n = minOf(blockFrames, totalFrames - frame)
+                for (i in 0 until n) {
+                    val f = frame + i
+                    val inBeat = (f % beatFrames).toInt()
+                    val v = if (inBeat < pulseFrames) {
+                        val env = 1.0 - (inBeat.toDouble() / pulseFrames)
+                        (sin(2.0 * PI * 95.0 * f / sr) * 0.85 * env).toFloat()
+                    } else 0f
+                    block[i * 2] = v
+                    block[i * 2 + 1] = v
+                }
+                DesktopRealtimeBpmTracker.pushInterleaved(block, n * 2, 2, sr)
+                frame += n
+            }
+        }
+        feedBeats(118.0, 6.5)
+        val est1 = DesktopRealtimeBpmTracker.estimateLiveBpm()
+        assertNotNull("Live BPM tracker must detect 118 BPM stream", est1)
+        assertTrue("Expected live BPM near 118, got $est1", est1!! in 114f..122f)
+
+        // Now shift the live playing tempo to 152 BPM across subsequent windows
+        repeat(4) {
+            feedBeats(152.0, 2.0)
+            DesktopRealtimeBpmTracker.estimateLiveBpm()
+        }
+        val est2 = DesktopRealtimeBpmTracker.estimateLiveBpm()
+        assertNotNull("Live BPM tracker must stay active after tempo change", est2)
+        assertTrue("Expected live BPM to track shift near 152, got $est2", est2!! in 146f..158f)
+        DesktopRealtimeBpmTracker.reset()
     }
 
     private fun writeSineWav(file: File, sampleRate: Int, channels: Int, durationSec: Double, freqHz: Double) {

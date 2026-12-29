@@ -460,8 +460,10 @@ class DesktopMasterMixer(
                 if (writtenBytes > 0) {
                     val qFrames = activeSink.queuedFrames.toLong()
                     queuedFrames = qFrames
+                    val writtenSamples = writtenBytes ushr 1
+                    DesktopRealtimeBpmTracker.pushInterleaved(mixFloat, writtenSamples, CHANNELS, MASTER_SR)
                     if (SpectrumTap.shouldCapture()) {
-                        SpectrumTap.pushInterleaved(mixFloat, writtenBytes ushr 1, CHANNELS, MASTER_SR, qFrames)
+                        SpectrumTap.pushInterleaved(mixFloat, writtenSamples, CHANNELS, MASTER_SR, qFrames)
                     }
                 }
             }

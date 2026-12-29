@@ -1350,7 +1350,7 @@ fun DesktopSearchScreen(
                 .clip(barShape)
                 .background(barBg)
                 .then(
-                    if (searchFocused || tw.everything > 0.4f) Modifier.border(if (searchFocused) 1.6.dp else 1.dp, barBorderCol, barShape)
+                    if (tw.everything > 0.4f) Modifier.border(1.dp, barBorderCol, barShape)
                     else Modifier,
                 )
                 .padding(start = 18.dp, end = 10.dp),
