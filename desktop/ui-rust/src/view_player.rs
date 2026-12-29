@@ -8,14 +8,14 @@
 
 use crate::model::{fmt_time_ms, Song};
 use crate::render_fx::{
-    OdometerCanvas, SeekbarProgram, SpectrumCanvas, odometer_widget, seekbar_widget,
-    solid_bleed, spectrum_widget,
+    OdometerCanvas, SeekbarProgram, SpectrumCanvas, dot_matrix_bg_widget, everything_plinth_widget,
+    odometer_widget, seekbar_widget, solid_bleed, spectrum_widget,
 };
 use crate::theme::{
-    AMBER_WARN, FONT_MONO, FONT_SANS, FONT_SANS_BOLD, NOTHING_RED, UiScheme, icons, lerp_color,
-    with_alpha,
+    AMBER_WARN, FONT_MONO, FONT_SANS, FONT_SANS_BOLD, NOTHING_RED, UiScheme, frosted_surface_bg,
+    icons, lerp_color, with_alpha,
 };
-use crate::view_chrome::{icon_btn, icon_svg, pill_btn};
+use crate::view_chrome::{icon_btn, icon_svg, m3_connected_group, pill_btn};
 use crate::{App, ChipPopup, Message};
 use iced::widget::{
     Space, button, column, container, image, mouse_area, opaque, row, scrollable, slider, stack,
@@ -127,6 +127,8 @@ pub fn view_full_player<'a>(app: &'a App) -> Option<Element<'a, Message>> {
                 .opacity(p)
                 .into(),
         );
+        // Crisp 20px Nothing dot-matrix grid overlay
+        bg_layers.push(dot_matrix_bg_widget(cs.on_surface, (if cs.dark { 0.14 } else { 0.12 }) * p));
     } else if is_solid_art {
         // 1:1 Mobile SolidBleed 3-tier edge-stretched watercolor full-bleed composite + blur-dissolve skip!
         let sm = solid_bleed::expand_morph(p);
@@ -161,19 +163,33 @@ pub fn view_full_player<'a>(app: &'a App) -> Option<Element<'a, Message>> {
                     .into(),
             );
         }
-        // Mobile Solid scrim keeping controls razor-readable over stretched artwork!
+        // Directional Solid control-side gradient scrim (jacket stays crystal clear; controls stay razor-readable!)
         let sc_col = if cs.dark { Color::BLACK } else { cs.surface };
-        let sc_a = (if cs.dark { 0.34 } else { 0.48 }) * p;
+        let grad = if !is_portrait {
+            iced::gradient::Linear::new(std::f32::consts::FRAC_PI_2)
+                .add_stop(0.0, Color::TRANSPARENT)
+                .add_stop(0.42, Color::TRANSPARENT)
+                .add_stop(0.58, with_alpha(sc_col, (if cs.dark { 0.38 } else { 0.56 }) * p))
+                .add_stop(0.78, with_alpha(sc_col, (if cs.dark { 0.58 } else { 0.72 }) * p))
+                .add_stop(1.0, with_alpha(sc_col, (if cs.dark { 0.72 } else { 0.80 }) * p))
+        } else {
+            iced::gradient::Linear::new(std::f32::consts::PI)
+                .add_stop(0.0, with_alpha(sc_col, (if cs.dark { 0.16 } else { 0.24 }) * p))
+                .add_stop(0.14, Color::TRANSPARENT)
+                .add_stop(0.46, Color::TRANSPARENT)
+                .add_stop(0.62, with_alpha(sc_col, (if cs.dark { 0.40 } else { 0.58 }) * p))
+                .add_stop(1.0, with_alpha(sc_col, (if cs.dark { 0.82 } else { 0.88 }) * p))
+        };
         bg_layers.push(
             container(Space::new().width(Length::Fill).height(Length::Fill))
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(with_alpha(sc_col, sc_a))),
+                    background: Some(Background::Gradient(iced::Gradient::Linear(grad))),
                     ..container::Style::default()
                 })
                 .into(),
         );
     } else {
-        // Material / Lean blurred artwork backdrop + Light/Dark-aware scrim
+        // Material / Lean blurred artwork backdrop + 3-stop vertical scrim
         if let Some(b) = app.blur_backdrop.as_ref() {
             bg_layers.push(
                 image(b.clone())
@@ -184,11 +200,16 @@ pub fn view_full_player<'a>(app: &'a App) -> Option<Element<'a, Message>> {
                     .into(),
             );
         }
-        let sc = lerp_color(cs.surface, cs.primary_container, if cs.dark { 0.24 } else { 0.16 });
+        let sc_top = lerp_color(cs.surface, cs.primary_container, if cs.dark { 0.36 } else { 0.24 });
+        let sc_bot = lerp_color(cs.surface_lowest, cs.primary_container, if cs.dark { 0.16 } else { 0.12 });
+        let grad = iced::gradient::Linear::new(std::f32::consts::PI)
+            .add_stop(0.0, with_alpha(sc_top, (if cs.dark { 0.48 } else { 0.68 }) * p))
+            .add_stop(0.52, with_alpha(sc_top, (if cs.dark { 0.72 } else { 0.84 }) * p))
+            .add_stop(1.0, with_alpha(sc_bot, 0.94 * p));
         bg_layers.push(
             container(Space::new().width(Length::Fill).height(Length::Fill))
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(with_alpha(sc, (if cs.dark { 0.66 } else { 0.78 }) * p))),
+                    background: Some(Background::Gradient(iced::Gradient::Linear(grad))),
                     ..container::Style::default()
                 })
                 .into(),
@@ -307,66 +328,31 @@ pub fn view_full_player<'a>(app: &'a App) -> Option<Element<'a, Message>> {
         // SolidBleed full-bleed composite already renders the seamless feathered jacket -> keep invisible swipe target!
         Space::new().width(Length::Fixed(jacket_sz)).height(Length::Fixed(jacket_sz)).into()
     } else if is_ev_art && !(is_portrait && app.player_stage_tab != 0) {
-        // Everything Nothing OS hardware plinth + live red LED + 5-dot progress bar!
+        // Everything Nothing OS hardware plinth: 4 corner L-brackets, 2 micro-dots, live red LED + 5-dot progress bar!
         let prog_f = if app.engine_state.dur > 0 {
             (app.display_pos_ms() as f32 / app.engine_state.dur as f32).clamp(0.0, 1.0)
         } else { 0.0 };
-        let active_dot = ((prog_f * 4.99) as usize).min(4);
-        let mut dots = row![].spacing(10).align_y(Alignment::Center);
-        for i in 0..5 {
-            let col = if i == active_dot {
-                NOTHING_RED
-            } else if i < active_dot {
-                cs.on_surface
-            } else {
-                with_alpha(cs.on_surface_variant, 0.42)
-            };
-            let dsz = if i == active_dot { 7.0 } else { 5.2 };
-            dots = dots.push(container(Space::new().width(dsz).height(dsz)).style(move |_| container::Style {
-                background: Some(Background::Color(col)),
-                border: Border { radius: 99.0.into(), ..Border::default() },
-                ..container::Style::default()
-            }));
-        }
-        let led_row = row![
-            row![
-                container(Space::new().width(5).height(5)).style(move |_| container::Style {
-                    background: Some(Background::Color(with_alpha(cs.on_surface_variant, 0.45))),
-                    border: Border { radius: 99.0.into(), ..Border::default() },
-                    ..container::Style::default()
-                }),
-                container(Space::new().width(5).height(5)).style(move |_| container::Style {
-                    background: Some(Background::Color(with_alpha(cs.on_surface_variant, 0.45))),
-                    border: Border { radius: 99.0.into(), ..Border::default() },
-                    ..container::Style::default()
-                }),
-            ].spacing(6),
-            Space::new().width(Length::Fill),
-            container(Space::new().width(8).height(8)).style(move |_| container::Style {
-                background: Some(Background::Color(if app.engine_state.playing { NOTHING_RED } else { with_alpha(cs.on_surface_variant, 0.45) })),
-                border: Border { radius: 99.0.into(), ..Border::default() },
-                ..container::Style::default()
-            }),
-        ].align_y(Alignment::Center);
 
         container(
-            column![
-                led_row,
-                container(art_img)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .clip(true)
-                    .style(move |_| container::Style {
-                        border: Border { radius: 14.0.into(), color: cs.outline_variant, width: 1.0 },
-                        ..container::Style::default()
-                    }),
-                container(dots).width(Length::Fill).align_x(Alignment::Center),
-            ]
-            .spacing(10),
+            stack![
+                everything_plinth_widget(cs, app.engine_state.playing, prog_f),
+                container(
+                    container(art_img)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .clip(true)
+                        .style(move |_| container::Style {
+                            border: Border { radius: 14.0.into(), color: cs.outline_variant, width: 1.0 },
+                            ..container::Style::default()
+                        }),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding { top: 22.0, right: 18.0, bottom: 22.0, left: 18.0 }),
+            ],
         )
         .width(Length::Fixed(jacket_sz))
         .height(Length::Fixed(jacket_sz))
-        .padding(16)
         .style(move |_| container::Style {
             background: Some(Background::Color(cs.surface_container)),
             border: Border { radius: 24.0.into(), color: cs.outline, width: 1.2 },
@@ -449,16 +435,29 @@ pub fn view_full_player<'a>(app: &'a App) -> Option<Element<'a, Message>> {
         app.engine_state.output_name.chars().take(18).collect()
     };
 
+    let dev_ic = if app.engine_state.output_name.is_empty() { icons::SPEAKER } else { icons::HEADPHONES };
     let mut chips = row![
-        pill_btn(
-            dev_label,
-            Some(if app.engine_state.output_name.is_empty() { icons::SPEAKER } else { icons::HEADPHONES }),
-            chip_bg,
-            cs.on_surface,
-            99.0,
-            chip_border,
-            Message::OpenChipPopup(ChipPopup::Output),
-        ),
+        button(
+            row![
+                icon_svg(dev_ic, 14.0, if is_ev_ctrl { NOTHING_RED } else { cs.on_surface }),
+                text(dev_label).size(12.0).font(ctrl_font).color(cs.on_surface),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([6, 11]))
+        .style(move |_t, status| button::Style {
+            background: Some(Background::Color(if matches!(status, button::Status::Hovered) {
+                lerp_color(chip_bg, Color::WHITE, 0.08)
+            } else {
+                chip_bg
+            })),
+            text_color: cs.on_surface,
+            border: Border { color: chip_border.unwrap_or(Color::TRANSPARENT), width: if chip_border.is_some() { 1.0 } else { 0.0 }, radius: 99.0.into() },
+            shadow: Shadow::default(),
+            snap: true,
+        })
+        .on_press(Message::OpenChipPopup(ChipPopup::Output)),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -627,7 +626,7 @@ pub fn view_full_player<'a>(app: &'a App) -> Option<Element<'a, Message>> {
     ]
     .align_y(Alignment::Center);
 
-    // Bottom Stage Tab Strip (`次に再生` | `歌詞` | `関連` — owned 100% by `player_ctrl_theme`!)
+    // Bottom Stage Tab Strip (`次に再生` | `歌詞` | `関連` — 110px slots × 42px pill, owned by `player_ctrl_theme`!)
     let stage_tabs = [(1, "次に再生", icons::QUEUE), (2, "歌詞", icons::LYRICS), (3, "関連", icons::EXPLORE)];
     let mut tab_strip = row![].spacing(4).align_y(Alignment::Center);
     for (id, label, ic) in stage_tabs {
@@ -642,15 +641,45 @@ pub fn view_full_player<'a>(app: &'a App) -> Option<Element<'a, Message>> {
         } else {
             with_alpha(cs.on_surface, 0.86)
         };
-        tab_strip = tab_strip.push(pill_btn(label.into(), Some(ic), bg, fg, 99.0, None, Message::TogglePlayerStage(id)));
+        tab_strip = tab_strip.push(
+            button(
+                container(
+                    row![icon_svg(ic, 16.0, fg), text(label).size(12.5).font(ctrl_font).color(fg)]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(108.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .style(move |_t, status| {
+                let fill = if sel { bg } else if matches!(status, button::Status::Hovered) { with_alpha(cs.on_surface, 0.08) } else { Color::TRANSPARENT };
+                button::Style {
+                    background: if fill.a > 0.005 { Some(Background::Color(fill)) } else { None },
+                    text_color: fg,
+                    border: Border { radius: 99.0.into(), ..Border::default() },
+                    shadow: Shadow::default(),
+                    snap: true,
+                }
+            })
+            .on_press(Message::TogglePlayerStage(id)),
+        );
     }
     let stage_strip_box = container(tab_strip)
+        .height(Length::Fixed(42.0))
         .padding(4)
+        .align_y(Alignment::Center)
         .style(move |_| container::Style {
             background: if is_solid_ctrl {
                 None
+            } else if is_ev_ctrl {
+                Some(Background::Color(cs.surface_container))
             } else {
-                Some(Background::Color(if is_ev_ctrl { cs.surface_container } else { with_alpha(cs.surface_high, 0.62) }))
+                Some(frosted_surface_bg(with_alpha(cs.surface_high, 0.68), cs.dark, prefs.blur))
             },
             border: Border {
                 color: if is_ev_ctrl { cs.outline } else { Color::TRANSPARENT },
@@ -660,31 +689,26 @@ pub fn view_full_player<'a>(app: &'a App) -> Option<Element<'a, Message>> {
             ..container::Style::default()
         });
 
-    let mut ctrl_col = column![].spacing(10).align_x(Alignment::Center);
-    if app.player_stage_tab != 0 {
-        ctrl_col = ctrl_col.push(
-            container(view_inline_stage(app, cs, song))
-                .width(Length::Fill)
-                .height(Length::Fill),
-        );
-    } else {
-        ctrl_col = ctrl_col.push(Space::new().height(Length::Fill));
-    }
+    // Responsive 50% | 50% Landscape vs Mobile Portrait Body (including Portrait 50px mini-jacket drawer header!)
+    let (active_header, main_body): (Element<'a, Message>, Element<'a, Message>) = if !is_portrait {
+        let mut ctrl_col = column![].spacing(10).align_x(Alignment::Center);
+        if app.player_stage_tab != 0 {
+            ctrl_col = ctrl_col.push(container(view_inline_stage(app, cs, song)).width(Length::Fill).height(Length::Fill));
+        } else {
+            ctrl_col = ctrl_col.push(Space::new().height(Length::Fill));
+        }
+        let mut core_ctrl = column![title_block].spacing(10).max_width(560.0);
+        if app.player_stage_tab == 0 {
+            core_ctrl = core_ctrl.push(chips);
+        }
+        core_ctrl = core_ctrl.push(column![seekbar, timestamps].spacing(2)).push(transport);
+        ctrl_col = ctrl_col.push(core_ctrl);
+        if app.player_stage_tab == 0 {
+            ctrl_col = ctrl_col.push(Space::new().height(Length::Fill));
+        }
+        ctrl_col = ctrl_col.push(stage_strip_box);
 
-    let mut core_ctrl = column![title_block].spacing(10).max_width(560.0);
-    if app.player_stage_tab == 0 {
-        core_ctrl = core_ctrl.push(chips);
-    }
-    core_ctrl = core_ctrl.push(column![seekbar, timestamps].spacing(2)).push(transport);
-    ctrl_col = ctrl_col.push(core_ctrl);
-    if app.player_stage_tab == 0 {
-        ctrl_col = ctrl_col.push(Space::new().height(Length::Fill));
-    }
-    ctrl_col = ctrl_col.push(stage_strip_box);
-
-    // Responsive 50% | 50% Landscape vs Mobile Portrait Body
-    let main_body: Element<'a, Message> = if !is_portrait {
-        row![
+        let body = row![
             container(swipeable_jacket)
                 .width(Length::FillPortion(1))
                 .height(Length::Fill)
@@ -697,29 +721,94 @@ pub fn view_full_player<'a>(app: &'a App) -> Option<Element<'a, Message>> {
                 .align_x(Alignment::Center),
         ]
         .height(Length::Fill)
-        .into()
+        .into();
+        (top_header.into(), body)
+    } else if app.player_stage_tab != 0 {
+        // Mobile Portrait Drawer Mode: 58px compact header with 50px mini jacket + full inline Queue/Lyrics/Related!
+        let mini_art: Element<'a, Message> = if let Some(h) = app.art_cache.get(&song.th) {
+            container(image(h.clone()).width(Length::Fixed(50.0)).height(Length::Fixed(50.0)).content_fit(ContentFit::Cover))
+                .width(Length::Fixed(50.0))
+                .height(Length::Fixed(50.0))
+                .clip(true)
+                .style(|_| container::Style { border: Border { radius: 10.0.into(), ..Border::default() }, ..container::Style::default() })
+                .into()
+        } else {
+            container(icon_svg(icons::NOTE, 20.0, cs.on_surface_variant))
+                .width(Length::Fixed(50.0))
+                .height(Length::Fixed(50.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| container::Style { background: Some(Background::Color(cs.surface_highest)), border: Border { radius: 10.0.into(), ..Border::default() }, ..container::Style::default() })
+                .into()
+        };
+        let mini_header = row![
+            mini_art,
+            column![
+                text(song.t.clone()).size(17.5).font(FONT_SANS_BOLD).color(cs.on_surface).wrapping(text::Wrapping::None),
+                text(song.display_artist()).size(13.5).font(FONT_SANS).color(cs.on_surface_variant).wrapping(text::Wrapping::None),
+            ]
+            .spacing(2)
+            .width(Length::Fill)
+            .clip(true),
+            icon_btn(if app.player_stage_tab == 2 { icons::SETTINGS } else { icons::EQUALIZER }, 40.0, 20.0, Color::TRANSPARENT, cs.on_surface, 20.0, None, Message::ToggleQuickSheet),
+            icon_btn(icons::DOWN, 40.0, 22.0, Color::TRANSPARENT, cs.on_surface, 20.0, None, Message::TogglePlayerStage(app.player_stage_tab)),
+        ]
+        .spacing(12)
+        .height(Length::Fixed(58.0))
+        .align_y(Alignment::Center);
+
+        let body = column![
+            container(view_inline_stage(app, cs, song)).width(Length::Fill).height(Length::Fill),
+            column![
+                column![seekbar, timestamps].spacing(2),
+                transport,
+                stage_strip_box,
+            ]
+            .spacing(10)
+            .max_width(520.0)
+            .align_x(Alignment::Center),
+        ]
+        .spacing(10)
+        .align_x(Alignment::Center)
+        .height(Length::Fill)
+        .into();
+        (mini_header.into(), body)
     } else {
-        column![
+        // Mobile Portrait Normal Mode: Centered Jacket + Meta/Chips + Seekbar + Transport + Pill Tabs
+        let body = column![
             container(swipeable_jacket)
                 .width(Length::Fill)
+                .height(Length::Fill)
                 .align_x(Alignment::Center)
-                .padding(Padding::from([6, 0])),
-            container(ctrl_col).width(Length::Fill).height(Length::Fill),
+                .align_y(Alignment::Center),
+            column![
+                title_block,
+                chips,
+                column![seekbar, timestamps].spacing(2),
+                transport,
+                stage_strip_box,
+            ]
+            .spacing(10)
+            .max_width(520.0)
+            .align_x(Alignment::Center),
         ]
         .spacing(8)
+        .align_x(Alignment::Center)
         .height(Length::Fill)
-        .into()
+        .into();
+        (top_header.into(), body)
     };
 
+    let side_pad = if is_portrait { 20.0 } else { 28.0 };
     let foreground = container(
-        column![top_header, main_body]
-            .spacing(8)
+        column![active_header, main_body]
+            .spacing(6)
             .width(Length::Fill)
             .height(Length::Fill),
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .padding(Padding { top: 44.0, right: 28.0, bottom: 84.0, left: 28.0 });
+    .padding(Padding { top: 44.0, right: side_pad, bottom: 86.0, left: side_pad });
 
     bg_layers.push(foreground.into());
 
@@ -774,21 +863,34 @@ fn view_inline_stage<'a>(app: &'a App, cs: UiScheme, song: &'a Song) -> Element<
             scrollable(col.padding(Padding::from([4, 6]))).height(Length::Fill).into()
         }
         2 => {
-            // 歌詞 (Large crisp PC lyrics sizes — user asked for generously sized lyrics!)
-            let scale = match app.engine_state.prefs.lyrics_font_size {
+            // 歌詞 (Exact enlarged Java PC lyrics sizes: Synced 26/32/38/44px Bold, Plain 20/24/28/32px!)
+            let tw = app.active_app_weights();
+            let scale: f32 = match app.engine_state.prefs.lyrics_font_size {
+                0 => 26.0,
+                1 => 32.0,
+                2 => 38.0,
+                _ => 44.0,
+            };
+            let plain_scale: f32 = match app.engine_state.prefs.lyrics_font_size {
                 0 => 20.0,
-                1 => 25.0,
-                2 => 30.0,
-                _ => 36.0,
+                1 => 24.0,
+                2 => 28.0,
+                _ => 32.0,
             };
             let align_x = if app.engine_state.prefs.lyrics_center_align { Alignment::Center } else { Alignment::Start };
-            let mut col = column![].spacing(14).align_x(align_x);
+            let mut col = column![].spacing(16).align_x(align_x);
             if let Some(lyr) = app.engine_state.lyrics.as_ref() {
                 col = col.push(
                     row![
-                        text(lyr.format_label.clone()).size(11.5).font(FONT_MONO).color(cs.on_surface_variant),
+                        container(text(lyr.format_label.clone()).size(11.5).font(FONT_MONO).color(cs.on_surface_variant))
+                            .padding(Padding::from([4, 10]))
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(with_alpha(cs.surface_high, 0.55))),
+                                border: Border { radius: 99.0.into(), ..Border::default() },
+                                ..container::Style::default()
+                            }),
                         Space::new().width(Length::Fill),
-                        pill_btn("ローカル .lrc".into(), Some(icons::FOLDER), with_alpha(cs.surface_high, 0.6), cs.on_surface, 99.0, None, Message::PickLrcFile),
+                        pill_btn("ローカル .lrc".into(), Some(icons::FOLDER), false, false, cs, tw, Message::PickLrcFile),
                     ]
                     .align_y(Alignment::Center),
                 );
@@ -801,16 +903,16 @@ fn view_inline_stage<'a>(app: &'a App, cs: UiScheme, song: &'a Song) -> Element<
                         let col_txt = if is_act {
                             cs.on_surface
                         } else if is_past {
-                            with_alpha(cs.on_surface, 0.40)
+                            with_alpha(cs.on_surface, 0.30)
                         } else {
-                            with_alpha(cs.on_surface, 0.58)
+                            with_alpha(cs.on_surface, 0.48)
                         };
                         let line_txt = if ln.t.trim().is_empty() { "♪" } else { ln.t.as_str() };
                         col = col.push(
                             button(
                                 text(line_txt)
-                                    .size(if is_act { scale * 1.10 } else { scale })
-                                    .font(if is_act { FONT_SANS_BOLD } else { FONT_SANS })
+                                    .size(if is_act { scale } else { scale * 0.86 })
+                                    .font(FONT_SANS_BOLD)
                                     .color(col_txt),
                             )
                             .width(Length::Fill)
@@ -826,7 +928,7 @@ fn view_inline_stage<'a>(app: &'a App, cs: UiScheme, song: &'a Song) -> Element<
                         );
                     }
                 } else if !lyr.plain_text.is_empty() {
-                    col = col.push(text(lyr.plain_text.clone()).size(scale * 0.85).font(FONT_SANS).color(cs.on_surface));
+                    col = col.push(text(lyr.plain_text.clone()).size(plain_scale).font(FONT_SANS).color(cs.on_surface));
                 }
             } else {
                 col = col.push(
@@ -835,14 +937,14 @@ fn view_inline_stage<'a>(app: &'a App, cs: UiScheme, song: &'a Song) -> Element<
                             .size(16)
                             .font(FONT_SANS_BOLD)
                             .color(cs.on_surface_variant),
-                        pill_btn("ローカル .lrc を読み込む".into(), Some(icons::FOLDER), cs.secondary_container, cs.on_secondary_container, 99.0, None, Message::PickLrcFile),
+                        pill_btn("ローカル .lrc を読み込む".into(), Some(icons::FOLDER), false, true, cs, tw, Message::PickLrcFile),
                     ]
                     .spacing(12)
                     .align_x(Alignment::Center),
                 );
             }
             let _ = song;
-            scrollable(col.padding(Padding::from([8, 12]))).height(Length::Fill).into()
+            scrollable(col.padding(Padding { top: 8.0, right: 12.0, bottom: 140.0, left: 12.0 })).height(Length::Fill).into()
         }
         _ => {
             // 関連トラック
@@ -1019,19 +1121,9 @@ fn view_chip_popup<'a>(app: &'a App, cs: UiScheme, kind: ChipPopup) -> Element<'
 
 fn view_quick_sheet<'a>(app: &'a App, cs: UiScheme) -> Element<'a, Message> {
     let p = &app.engine_state.prefs;
+    let tw = app.active_app_weights();
     let body: Element<'a, Message> = if app.player_stage_tab == 2 {
         // Lyrics Display Options
-        let sizes = [(0, "小"), (1, "標準"), (2, "大"), (3, "特大")];
-        let mut sz_row = row![].spacing(6);
-        for (id, lbl) in sizes {
-            let sel = p.lyrics_font_size == id;
-            sz_row = sz_row.push(pill_btn(
-                lbl.into(), None,
-                if sel { cs.primary } else { cs.surface_container },
-                if sel { cs.on_primary } else { cs.on_surface },
-                14.0, None, Message::SetPrefInt("lyrics_font_size", id),
-            ));
-        }
         column![
             row![
                 text("歌詞の表示設定").size(17).font(FONT_SANS_BOLD).color(cs.on_surface).width(Length::Fill),
@@ -1039,33 +1131,19 @@ fn view_quick_sheet<'a>(app: &'a App, cs: UiScheme) -> Element<'a, Message> {
             ].align_y(Alignment::Center),
             row![
                 text("中央揃え").size(14).color(cs.on_surface).width(Length::Fill),
-                pill_btn(if p.lyrics_center_align { "オン".into() } else { "オフ".into() }, None,
-                    if p.lyrics_center_align { cs.primary } else { cs.surface_container },
-                    if p.lyrics_center_align { cs.on_primary } else { cs.on_surface },
-                    99.0, None, Message::SetPrefBool("lyrics_center_align", !p.lyrics_center_align)),
+                pill_btn(if p.lyrics_center_align { "オン".into() } else { "オフ".into() }, None, p.lyrics_center_align, !p.lyrics_center_align, cs, tw, Message::SetPrefBool("lyrics_center_align", !p.lyrics_center_align)),
             ].align_y(Alignment::Center),
             text("文字サイズ").size(13).color(cs.on_surface_variant),
-            sz_row,
+            m3_connected_group(&["小", "標準", "大", "特大"], p.lyrics_font_size.clamp(0, 3) as usize, cs, tw, |i| Message::SetPrefInt("lyrics_font_size", i as i32)),
             row![
-                pill_btn("ローカル .lrc を読込".into(), Some(icons::FOLDER), cs.secondary_container, cs.on_secondary_container, 99.0, None, Message::PickLrcFile),
-                pill_btn("再取得".into(), Some(icons::REFRESH), cs.surface_container, cs.on_surface, 99.0, None, Message::ReloadLyrics),
+                pill_btn("ローカル .lrc を読込".into(), Some(icons::FOLDER), false, true, cs, tw, Message::PickLrcFile),
+                pill_btn("再取得".into(), Some(icons::REFRESH), false, false, cs, tw, Message::ReloadLyrics),
             ].spacing(8),
         ]
         .spacing(14)
         .into()
     } else {
         // Quick DSEE & EQ Sheet
-        let modes = [(0, "ナチュラル"), (1, "クリア"), (2, "ダイナミック")];
-        let mut m_row = row![].spacing(6);
-        for (id, lbl) in modes {
-            let sel = p.dsee_mode == id;
-            m_row = m_row.push(pill_btn(
-                lbl.into(), None,
-                if sel { cs.primary } else { cs.surface_container },
-                if sel { cs.on_primary } else { cs.on_surface },
-                14.0, None, Message::SetPrefInt("dsee_mode", id),
-            ));
-        }
         column![
             row![
                 text("サウンドエフェクト").size(17).font(FONT_SANS_BOLD).color(cs.on_surface).width(Length::Fill),
@@ -1073,20 +1151,14 @@ fn view_quick_sheet<'a>(app: &'a App, cs: UiScheme) -> Element<'a, Message> {
             ].align_y(Alignment::Center),
             row![
                 text("DSEE 高音質補完").size(14).font(FONT_SANS_BOLD).color(cs.on_surface).width(Length::Fill),
-                pill_btn(if p.dsee_enabled { "オン".into() } else { "オフ".into() }, None,
-                    if p.dsee_enabled { cs.primary } else { cs.surface_container },
-                    if p.dsee_enabled { cs.on_primary } else { cs.on_surface },
-                    99.0, None, Message::SetPrefBool("dsee_enabled", !p.dsee_enabled)),
+                pill_btn(if p.dsee_enabled { "オン".into() } else { "オフ".into() }, None, p.dsee_enabled, !p.dsee_enabled, cs, tw, Message::SetPrefBool("dsee_enabled", !p.dsee_enabled)),
             ].align_y(Alignment::Center),
-            m_row,
+            m3_connected_group(&["ナチュラル", "クリア", "ダイナミック"], p.dsee_mode.clamp(0, 2) as usize, cs, tw, |i| Message::SetPrefInt("dsee_mode", i as i32)),
             row![
                 text("イコライザー").size(14).font(FONT_SANS_BOLD).color(cs.on_surface).width(Length::Fill),
-                pill_btn(if p.eq_enabled { "オン".into() } else { "オフ".into() }, None,
-                    if p.eq_enabled { cs.primary } else { cs.surface_container },
-                    if p.eq_enabled { cs.on_primary } else { cs.on_surface },
-                    99.0, None, Message::SetPrefBool("eq_enabled", !p.eq_enabled)),
+                pill_btn(if p.eq_enabled { "オン".into() } else { "オフ".into() }, None, p.eq_enabled, !p.eq_enabled, cs, tw, Message::SetPrefBool("eq_enabled", !p.eq_enabled)),
             ].align_y(Alignment::Center),
-            pill_btn("詳細イコライザー設定を開く".into(), Some(icons::EQUALIZER), cs.secondary_container, cs.on_secondary_container, 99.0, None, Message::OpenEqSettings),
+            pill_btn("詳細イコライザー設定を開く".into(), Some(icons::EQUALIZER), false, true, cs, tw, Message::OpenEqSettings),
         ]
         .spacing(12)
         .into()

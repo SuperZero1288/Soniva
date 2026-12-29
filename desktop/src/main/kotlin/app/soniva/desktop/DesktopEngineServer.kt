@@ -667,9 +667,43 @@ class DesktopEngineServer(
                     DesktopBootstrap.flushPrefs()
                 }
             }
+            "auth_ytm_remove" -> {
+                val id = req.optString("id")
+                if (id.isNotEmpty()) {
+                    Accounts.removeSaved(id)
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "auth_ytm_cookie" -> {
+                val ck = req.optString("cookie").trim()
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var err: String? = null
+                Accounts.applyCookie(ck) { r ->
+                    r.onFailure { err = it.message ?: "Cookie が無効です" }
+                    r.onSuccess { Player.syncLikedIds() }
+                    DesktopBootstrap.flushPrefs()
+                    latch.countDown()
+                }
+                latch.await(10, TimeUnit.SECONDS)
+                if (err != null) res.put("ok", false).put("error", err)
+            }
             "auth_ytm_logout" -> {
                 Accounts.signOutGoogle()
                 DesktopBootstrap.flushPrefs()
+            }
+            "setlist_create" -> {
+                val title = req.optString("title").trim()
+                if (title.isNotEmpty()) {
+                    SetlistStore.create(title)
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "setlist_delete" -> {
+                val id = req.optString("id").trim()
+                if (id.isNotEmpty()) {
+                    SetlistStore.delete(id)
+                    DesktopBootstrap.flushPrefs()
+                }
             }
             "auth_sc_token" -> {
                 val tok = req.optString("token").trim()

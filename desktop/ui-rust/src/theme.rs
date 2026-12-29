@@ -70,6 +70,9 @@ impl Spring {
     pub fn spatial_fast(initial: f32) -> Self { Self::new(initial, 540.0, 0.98) }
     pub fn spatial_default(initial: f32) -> Self { Self::new(initial, 340.0, 0.97) }
     pub fn liquid(initial: f32) -> Self { Self::new(initial, 290.0, 0.96) }
+    pub fn liquid_soft(initial: f32) -> Self { Self::new(initial, 210.0, 0.98) }
+    pub fn effects_fast(initial: f32) -> Self { Self::new(initial, 1150.0, 1.0) }
+    pub fn effects_default(initial: f32) -> Self { Self::new(initial, 540.0, 1.0) }
     pub fn theme_morph(initial: f32) -> Self { Self::new(initial, 185.0, 0.98) }
 
     pub fn snap(&mut self, v: f32) {
@@ -126,6 +129,7 @@ pub struct UiScheme {
     pub on_secondary_container: Color,
     pub tertiary: Color,
     pub tertiary_container: Color,
+    pub on_tertiary_container: Color,
     pub surface: Color,
     pub surface_lowest: Color,
     pub surface_low: Color,
@@ -139,6 +143,7 @@ pub struct UiScheme {
     pub inverse_surface: Color,
     pub inverse_on_surface: Color,
     pub error: Color,
+    pub on_error: Color,
 }
 
 impl From<&SchemeArgb> for UiScheme {
@@ -154,6 +159,7 @@ impl From<&SchemeArgb> for UiScheme {
             on_secondary_container: argb_to_color(s.onSecondaryContainer),
             tertiary: argb_to_color(s.tertiary),
             tertiary_container: argb_to_color(s.tertiaryContainer),
+            on_tertiary_container: argb_to_color(s.onTertiaryContainer),
             surface: argb_to_color(s.surface),
             surface_lowest: argb_to_color(s.surfaceContainerLowest),
             surface_low: argb_to_color(s.surfaceContainerLow),
@@ -167,6 +173,7 @@ impl From<&SchemeArgb> for UiScheme {
             inverse_surface: argb_to_color(s.inverseSurface),
             inverse_on_surface: argb_to_color(s.inverseOnSurface),
             error: argb_to_color(s.error),
+            on_error: argb_to_color(s.onError),
         }
     }
 }
@@ -185,6 +192,7 @@ impl UiScheme {
             on_secondary_container: lerp_color(a.on_secondary_container, b.on_secondary_container, tc),
             tertiary: lerp_color(a.tertiary, b.tertiary, tc),
             tertiary_container: lerp_color(a.tertiary_container, b.tertiary_container, tc),
+            on_tertiary_container: lerp_color(a.on_tertiary_container, b.on_tertiary_container, tc),
             surface: lerp_color(a.surface, b.surface, tc),
             surface_lowest: lerp_color(a.surface_lowest, b.surface_lowest, tc),
             surface_low: lerp_color(a.surface_low, b.surface_low, tc),
@@ -198,6 +206,7 @@ impl UiScheme {
             inverse_surface: lerp_color(a.inverse_surface, b.inverse_surface, tc),
             inverse_on_surface: lerp_color(a.inverse_on_surface, b.inverse_on_surface, tc),
             error: lerp_color(a.error, b.error, tc),
+            on_error: lerp_color(a.on_error, b.on_error, tc),
         }
     }
 
@@ -242,15 +251,128 @@ impl AppThemeWeights {
     }
 
     pub fn card_radius(&self) -> f32 {
-        26.0 * self.material + 16.0 * self.solid + 14.0 * self.graphite + 12.0 * self.everything
+        28.0 * self.material + 16.0 * self.solid + 14.0 * self.graphite + 12.0 * self.everything
     }
 
     pub fn dock_radius(&self) -> f32 {
-        29.0 * (1.0 - self.graphite) + 18.0 * self.graphite
+        29.0 * (1.0 - self.graphite) + 20.0 * self.graphite
+    }
+
+    pub fn pill_radius(&self) -> f32 {
+        99.0 * (self.material + self.everything) + 12.0 * self.solid + 11.0 * self.graphite
+    }
+
+    pub fn chip_radius(&self) -> f32 {
+        99.0 * (1.0 - self.graphite) + 11.0 * self.graphite
+    }
+
+    pub fn label_font(&self) -> Font {
+        if self.everything > 0.5 { FONT_MONO } else { FONT_SANS_BOLD }
     }
 
     pub fn head_font(&self) -> Font {
-        if self.everything > 0.5 { FONT_MONO } else { FONT_SANS_BOLD }
+        if self.everything > 0.5 { FONT_SANS_BOLD } else { FONT_SANS_BOLD }
+    }
+}
+
+/// Exact port of Java `sonivaFrostedSurface`: translucent frosted vertical gradient + top specular sheen
+/// when Material Blur is enabled (zero expensive FBO readback).
+pub fn frosted_surface_bg(fill: Color, dark: bool, blur_enabled: bool) -> iced::Background {
+    if !blur_enabled {
+        return iced::Background::Color(Color { a: 1.0, ..fill });
+    }
+    let eff_a = (fill.a * 0.78).clamp(0.64, 0.88);
+    let sheen = if dark { 0.09 } else { 0.34 };
+    let top_rgb = lerp_color(fill, Color::WHITE, sheen);
+    let top = Color { a: eff_a, ..top_rgb };
+    let mid = Color { a: (eff_a + 0.04).min(0.92), ..fill };
+    let bot = Color { a: (eff_a + 0.08).min(0.94), ..fill };
+    iced::Background::Gradient(iced::Gradient::Linear(
+        iced::gradient::Linear::new(std::f32::consts::PI)
+            .add_stop(0.0, top)
+            .add_stop(0.38, mid)
+            .add_stop(1.0, bot),
+    ))
+}
+
+/// Exact port of Java `rememberDockSurfaceStyle`: per-theme frosted fill, border (Graphite strictly ZERO!), and corner radius.
+pub fn dock_surface_style(
+    cs: UiScheme,
+    tw: AppThemeWeights,
+    is_play_bar: bool,
+    blur_enabled: bool,
+) -> (iced::Background, Color, f32) {
+    let dark = cs.dark;
+    let mat_mix = if is_play_bar {
+        if dark { 0.30 } else { 0.18 }
+    } else if dark {
+        0.24
+    } else {
+        0.14
+    };
+    let mat_fill = lerp_color(cs.surface_high, cs.primary_container, mat_mix);
+    let sol_fill = if dark { Color::from_rgb8(0x1C, 0x1C, 0x20) } else { Color::from_rgb8(0xF6, 0xF6, 0xFA) };
+    let gra_fill = if dark { Color::from_rgb8(0x16, 0x16, 0x16) } else { Color::WHITE };
+    let ev_fill = cs.surface_container;
+
+    let fill = Color::from_rgba(
+        mat_fill.r * tw.material + sol_fill.r * tw.solid + gra_fill.r * tw.graphite + ev_fill.r * tw.everything,
+        mat_fill.g * tw.material + sol_fill.g * tw.solid + gra_fill.g * tw.graphite + ev_fill.g * tw.everything,
+        mat_fill.b * tw.material + sol_fill.b * tw.solid + gra_fill.b * tw.graphite + ev_fill.b * tw.everything,
+        1.0,
+    );
+
+    let sol_border = if dark { with_alpha(Color::WHITE, 0.12) } else { with_alpha(Color::BLACK, 0.07) };
+    let ev_border = with_alpha(cs.outline, 0.85);
+    let border = Color::from_rgba(
+        sol_border.r * tw.solid + ev_border.r * tw.everything,
+        sol_border.g * tw.solid + ev_border.g * tw.everything,
+        sol_border.b * tw.solid + ev_border.b * tw.everything,
+        sol_border.a * tw.solid + ev_border.a * tw.everything,
+    );
+    (frosted_surface_bg(fill, dark, blur_enabled), border, tw.dock_radius())
+}
+
+/// Seasonal Home shelf theme matching `:core` `SeasonStyle.detectSeason`.
+pub struct SeasonVisual {
+    pub tag: &'static str,
+    pub bg_start: Color,
+    pub bg_end: Color,
+    pub accent: Color,
+}
+
+pub fn detect_season_visual(title: &str, dark: bool) -> Option<SeasonVisual> {
+    let low = title.to_lowercase();
+    let is_winter = low.contains("winter") || title.contains('冬') || title.contains("クリスマス") || low.contains("christmas") || title.contains("雪");
+    let is_spring = low.contains("spring") || title.contains('春') || title.contains("桜") || title.contains("卒業");
+    let is_summer = low.contains("summer") || title.contains('夏') || title.contains("海") || title.contains("花火");
+    let is_autumn = low.contains("autumn") || low.contains("fall") || title.contains('秋') || title.contains("紅葉");
+    if is_winter {
+        Some(if dark {
+            SeasonVisual { tag: "WINTER", bg_start: Color::from_rgb8(0x13, 0x22, 0x38), bg_end: Color::from_rgb8(0x1D, 0x33, 0x52), accent: Color::from_rgb8(0x90, 0xCA, 0xF9) }
+        } else {
+            SeasonVisual { tag: "WINTER", bg_start: Color::from_rgb8(0xE3, 0xF2, 0xFD), bg_end: Color::from_rgb8(0xD2, 0xE7, 0xFA), accent: Color::from_rgb8(0x15, 0x65, 0xC0) }
+        })
+    } else if is_spring {
+        Some(if dark {
+            SeasonVisual { tag: "SPRING", bg_start: Color::from_rgb8(0x2D, 0x19, 0x24), bg_end: Color::from_rgb8(0x42, 0x22, 0x34), accent: Color::from_rgb8(0xF4, 0x8F, 0xB1) }
+        } else {
+            SeasonVisual { tag: "SPRING", bg_start: Color::from_rgb8(0xFC, 0xE4, 0xEC), bg_end: Color::from_rgb8(0xF8, 0xD3, 0xE0), accent: Color::from_rgb8(0xAD, 0x14, 0x57) }
+        })
+    } else if is_summer {
+        Some(if dark {
+            SeasonVisual { tag: "SUMMER", bg_start: Color::from_rgb8(0x0E, 0x2C, 0x36), bg_end: Color::from_rgb8(0x17, 0x45, 0x52), accent: Color::from_rgb8(0x4D, 0xD0, 0xE1) }
+        } else {
+            SeasonVisual { tag: "SUMMER", bg_start: Color::from_rgb8(0xE0, 0xF7, 0xFA), bg_end: Color::from_rgb8(0xC8, 0xEE, 0xF5), accent: Color::from_rgb8(0x00, 0x69, 0x78) }
+        })
+    } else if is_autumn {
+        Some(if dark {
+            SeasonVisual { tag: "AUTUMN", bg_start: Color::from_rgb8(0x2F, 0x1D, 0x14), bg_end: Color::from_rgb8(0x48, 0x2B, 0x1B), accent: Color::from_rgb8(0xFF, 0xB7, 0x4D) }
+        } else {
+            SeasonVisual { tag: "AUTUMN", bg_start: Color::from_rgb8(0xFF, 0xF3, 0xE0), bg_end: Color::from_rgb8(0xFC, 0xE2, 0xC2), accent: Color::from_rgb8(0xBF, 0x36, 0x0C) }
+        })
+    } else {
+        None
     }
 }
 
@@ -346,6 +468,13 @@ pub mod icons {
     pub const OPEN_IN_NEW: &str = "M18 19H6c-.55 0-1-.45-1-1V6c0-.55.45-1 1-1h5c.55 0 1-.45 1-1s-.45-1-1-1H5c-1.11 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2v-6c0-.55-.45-1-1-1s-1 .45-1 1v5c0 .55-.45 1-1 1zM14 4c0 .55.45 1 1 1h2.59l-9.13 9.13c-.39.39-.39 1.02 0 1.41.39.39 1.02.39 1.41 0L19 6.41V9c0 .55.45 1 1 1s1-.45 1-1V4c0-.55-.45-1-1-1h-5c-.55 0-1 .45-1 1z";
     pub const MINIMIZE: &str = "M5 11h14v2H5z";
     pub const MAXIMIZE: &str = "M5 5h14v14H5V5zm2 2v10h10V7H7z";
+    pub const CHEVRON_RIGHT: &str = "M9.29 6.71a.996.996 0 0 0 0 1.41L13.17 12l-3.88 3.88a.996.996 0 1 0 1.41 1.41l4.59-4.59a.996.996 0 0 0 0-1.41L10.7 6.7c-.38-.38-1.02-.38-1.41.01z";
+    pub const HISTORY: &str = "M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z";
+    pub const FULLSCREEN: &str = "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z";
+    pub const ADD: &str = "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z";
+    pub const PLAY_NEXT: &str = "M3 10h11v2H3v-2zm0-4h11v2H3V6zm0 8h7v2H3v-2zm13-1v8l6-4-6-4z";
+    #[allow(dead_code)]
+    pub const SHARE: &str = "M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92s2.92-1.31 2.92-2.92-1.31-2.92-2.92-2.92z";
     pub const DELETE: &str = "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V9c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v10zM18 4h-2.5l-.71-.71c-.18-.18-.44-.29-.7-.29H9.91c-.26 0-.52.11-.7.29L8.5 4H6c-.55 0-1 .45-1 1s.45 1 1 1h12c.55 0 1-.45 1-1s-.45-1-1-1z";
 
     /// PC Special Monochrome Edition Soniva Brand Icon (black squircle + brushed silver scallop).

@@ -1193,8 +1193,18 @@ impl<'a, M: Clone + 'static> canvas::Program<M> for GraphicEqCanvas<'a, M> {
 }
 
 // ============================================================================
-// 6) 1:1 Mobile Dual Live Preview Canvas (Home + Now Playing, 横 <-> 縦 morph)
+// 6) 1:1 Mobile Dual Live Preview Canvas (Home + Now Playing, 横 <-> 縦 + Focus)
 // ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewFocus {
+    #[default]
+    Full,
+    SpeedDial,
+    Artwork,
+    Controls,
+    Spectrum,
+}
 
 pub struct DualPreviewCanvas<'a> {
     pub core_scheme: UiScheme,
@@ -1206,6 +1216,8 @@ pub struct DualPreviewCanvas<'a> {
     pub track_artist: String,
     pub bpm_label: String,
     pub land_p: f32,
+    pub focus: PreviewFocus,
+    pub focus_p: f32,
     pub anim_time: f32,
     pub spec: &'a [f32],
 }
@@ -1223,16 +1235,32 @@ impl<'a, M> canvas::Program<M> for DualPreviewCanvas<'a> {
         let lp = self.land_p.clamp(0.0, 1.0);
         let gap = 12.0;
 
-        // Smooth Portrait (side-by-side tall phones) <-> Landscape (stacked wide windows) layout with ZERO overlap!
-        let port_w = ((w - gap) * 0.5).min(h * 0.58);
-        let port_h = (port_w / 0.56).min(h);
+        // Portrait: side-by-side 0.54 aspect; Landscape: stacked vertically if pane is tall (<1.55), side-by-side if wide
+        let port_w = ((w - gap) * 0.5).min(h * 0.54);
+        let port_h = (port_w / 0.54).min(h);
         let p_off_x = (w - (port_w * 2.0 + gap)) * 0.5;
         let p_off_y = (h - port_h) * 0.5;
 
-        let land_h = ((h - gap) * 0.5).min(w * 0.55);
-        let land_w = (land_h * 1.72).min(w);
-        let l_off_x = (w - land_w) * 0.5;
-        let l_off_y = (h - (land_h * 2.0 + gap)) * 0.5;
+        let wide_land = (w / h.max(1.0)) >= 1.55;
+        let (l_home, l_player) = if wide_land {
+            let lw = ((w - gap) * 0.5).min(h * 1.66);
+            let lh = (lw / 1.66).min(h);
+            let ox = (w - (lw * 2.0 + gap)) * 0.5;
+            let oy = (h - lh) * 0.5;
+            (
+                Rectangle { x: ox, y: oy, width: lw, height: lh },
+                Rectangle { x: ox + lw + gap, y: oy, width: lw, height: lh },
+            )
+        } else {
+            let lh = ((h - gap) * 0.5).min(w / 1.66);
+            let lw = (lh * 1.66).min(w);
+            let ox = (w - lw) * 0.5;
+            let oy = (h - (lh * 2.0 + gap)) * 0.5;
+            (
+                Rectangle { x: ox, y: oy, width: lw, height: lh },
+                Rectangle { x: ox, y: oy + lh + gap, width: lw, height: lh },
+            )
+        };
 
         let lerp_rect = |a: Rectangle, b: Rectangle, t: f32| Rectangle {
             x: a.x + (b.x - a.x) * t,
@@ -1240,35 +1268,77 @@ impl<'a, M> canvas::Program<M> for DualPreviewCanvas<'a> {
             width: a.width + (b.width - a.width) * t,
             height: a.height + (b.height - a.height) * t,
         };
-        let home_rect = lerp_rect(
+        let mut home_rect = lerp_rect(
             Rectangle { x: p_off_x, y: p_off_y, width: port_w, height: port_h },
-            Rectangle { x: l_off_x, y: l_off_y, width: land_w, height: land_h },
+            l_home,
             lp,
         );
-        let player_rect = lerp_rect(
+        let mut player_rect = lerp_rect(
             Rectangle { x: p_off_x + port_w + gap, y: p_off_y, width: port_w, height: port_h },
-            Rectangle { x: l_off_x, y: l_off_y + land_h + gap, width: land_w, height: land_h },
+            l_player,
             lp,
         );
 
-        self.draw_home_mini(&mut frame, home_rect, lp);
-        self.draw_player_mini(&mut frame, player_rect, lp);
+        // Zero-overlap orbital separation during Portrait <-> Landscape morph (`DesktopPreviewMath`)
+        let ov_x = (home_rect.x + home_rect.width).min(player_rect.x + player_rect.width) - home_rect.x.max(player_rect.x);
+        let ov_y = (home_rect.y + home_rect.height).min(player_rect.y + player_rect.height) - home_rect.y.max(player_rect.y);
+        if ov_x > 0.0 && ov_y > 0.0 {
+            let sep = ov_x.min(ov_y) * 0.54;
+            home_rect.x -= sep * 0.6;
+            home_rect.y -= sep * 0.6;
+            player_rect.x += sep * 0.6;
+            player_rect.y += sep * 0.6;
+        }
+
+        // PreviewFocus Camera Zoom + Pan (`SonivaAppearancePreview.kt`)
+        let fp = self.focus_p.clamp(0.0, 1.0);
+        let (target_scale, anchor) = match self.focus {
+            PreviewFocus::Full => (1.0, Point::new(w * 0.5, h * 0.5)),
+            PreviewFocus::SpeedDial => (1.44, Point::new(home_rect.x + home_rect.width * 0.5, home_rect.y + home_rect.height * 0.44)),
+            PreviewFocus::Artwork => (1.54, Point::new(
+                player_rect.x + player_rect.width * (0.50 + (0.26 - 0.50) * lp),
+                player_rect.y + player_rect.height * (0.34 + (0.52 - 0.34) * lp),
+            )),
+            PreviewFocus::Controls => (1.58, Point::new(
+                player_rect.x + player_rect.width * (0.50 + (0.74 - 0.50) * lp),
+                player_rect.y + player_rect.height * (0.74 + (0.54 - 0.74) * lp),
+            )),
+            PreviewFocus::Spectrum => (1.46, Point::new(player_rect.x + player_rect.width * 0.5, player_rect.y + player_rect.height * 0.68)),
+        };
+        let cam_scale = 1.0 + (target_scale - 1.0) * fp;
+        let xform_rect = |r: Rectangle| -> Rectangle {
+            let sx = w * 0.5 + (r.x - anchor.x) * cam_scale;
+            let sy = h * 0.5 + (r.y - anchor.y) * cam_scale;
+            Rectangle { x: sx, y: sy, width: r.width * cam_scale, height: r.height * cam_scale }
+        };
+        let home_x = xform_rect(home_rect);
+        let player_x = xform_rect(player_rect);
+        let home_dim = match self.focus {
+            PreviewFocus::Artwork | PreviewFocus::Controls | PreviewFocus::Spectrum => 1.0 - 0.72 * fp,
+            _ => 1.0,
+        };
+        let player_dim = match self.focus {
+            PreviewFocus::SpeedDial => 1.0 - 0.72 * fp,
+            _ => 1.0,
+        };
+
+        self.draw_home_mini(&mut frame, home_x, lp, home_dim);
+        self.draw_player_mini(&mut frame, player_x, lp, player_dim);
         vec![frame.into_geometry()]
     }
 }
 
 impl<'a> DualPreviewCanvas<'a> {
-    fn draw_home_mini(&self, frame: &mut Frame, r: Rectangle, lp: f32) {
+    fn draw_home_mini(&self, frame: &mut Frame, r: Rectangle, lp: f32, dim_a: f32) {
         let cs = self.core_scheme;
-        let u = ((r.width / 200.0) * (1.0 - lp) + (r.height / 170.0) * lp).max(0.45);
+        let u = ((r.width / 200.0) * (1.0 - lp) + (r.height / 170.0) * lp).max(0.42);
         let rad = (14.0 * self.tw.material + 13.0 * self.tw.solid + 11.0 * self.tw.graphite + 10.0 * self.tw.everything) * u;
         let bg = Path::rounded_rectangle(r.position(), r.size(), rad.into());
-        frame.fill(&bg, cs.surface);
+        frame.fill(&bg, with_alpha(cs.surface, dim_a));
         if self.tw.everything > 0.4 {
-            frame.stroke(&bg, Stroke::default().with_width(1.0).with_color(cs.outline));
-            // Dot matrix field
+            frame.stroke(&bg, Stroke::default().with_width(1.0).with_color(with_alpha(cs.outline, dim_a)));
             let step = (r.width.min(r.height) / 14.0).max(9.0);
-            let dc = with_alpha(cs.on_surface, 0.14 * self.tw.everything);
+            let dc = with_alpha(cs.on_surface, 0.14 * self.tw.everything * dim_a);
             let mut y = r.y + step * 0.5;
             while y < r.y + r.height {
                 let mut x = r.x + step * 0.5;
@@ -1282,23 +1352,49 @@ impl<'a> DualPreviewCanvas<'a> {
 
         let pad = 10.0 * u;
         let font_h = if self.tw.everything > 0.5 { FONT_MONO } else { FONT_SANS_BOLD };
+        // Mini titlebar & greeting
+        frame.fill(&Path::circle(Point::new(r.x + pad + 4.0 * u, r.y + 8.0 * u), 3.4 * u), with_alpha(Color::from_rgb8(0xD0, 0xD0, 0xD8), dim_a));
         frame.fill_text(CanvasText {
-            content: if self.tw.everything > 0.5 { "SONIVA".into() } else { "ホーム".into() },
-            position: Point::new(r.x + pad, r.y + 12.0 * u),
-            color: cs.on_surface,
-            size: (10.0 * u).into(),
+            content: if self.tw.everything > 0.5 { "SONIVA".into() } else { "Soniva".into() },
+            position: Point::new(r.x + pad + 10.0 * u, r.y + 4.5 * u),
+            color: with_alpha(cs.on_surface, dim_a),
+            size: (7.4 * u).into(),
+            font: font_h,
+            ..CanvasText::default()
+        });
+        frame.fill_text(CanvasText {
+            content: "ホーム".into(),
+            position: Point::new(r.x + pad, r.y + 16.0 * u),
+            color: with_alpha(cs.on_surface, dim_a),
+            size: (9.4 * u).into(),
             font: font_h,
             ..CanvasText::default()
         });
 
-        // Overflowing Speed Dial grid (rows 1..4) extending past right edge just like real Home!
-        let rows = self.prefs.speed_dial_rows.clamp(1, 4) as usize;
         let dock_h = 18.0 * u;
         let dock_top = r.y + r.height - dock_h - 6.0 * u;
-        let grid_top = r.y + 28.0 * u;
-        let avail_h = (dock_top - grid_top - 8.0 * u).max(20.0);
-        let t_gap = 3.5 * u;
-        let tile_sz = ((avail_h - t_gap * (rows.saturating_sub(1)) as f32) / rows as f32).clamp(10.0 * u, 26.0 * u);
+        let sd_top = r.y + 29.0 * u;
+        let sd_h = (dock_top - sd_top - 26.0 * u).max(26.0 * u);
+
+        // Optional Category BG container
+        if self.prefs.home_category_bg != 0 {
+            let cat_col = if self.prefs.home_category_bg == 1 {
+                lerp_color(cs.surface_container, cs.primary_container, if cs.dark { 0.36 } else { 0.42 })
+            } else if cs.dark {
+                Color::from_rgb8(0x1A, 0x1B, 0x1F)
+            } else {
+                Color::from_rgb8(0xED, 0xEE, 0xF2)
+            };
+            frame.fill(
+                &Path::rounded_rectangle(Point::new(r.x + pad * 0.6, sd_top - 3.0 * u), Size::new(r.width - pad * 1.2, sd_h + 6.0 * u), (9.0 * u).into()),
+                with_alpha(cat_col, dim_a),
+            );
+        }
+
+        // Overflowing Speed Dial grid (1..4 rows) extending past right edge just like real Home!
+        let rows = self.prefs.speed_dial_rows.clamp(1, 4) as usize;
+        let t_gap = 3.2 * u;
+        let tile_sz = ((sd_h - t_gap * (rows.saturating_sub(1)) as f32) / rows as f32).clamp(9.0 * u, 26.0 * u);
         let cols = ((r.width - pad) / (tile_sz + t_gap)).ceil() as usize + 1;
         let tile_r = (5.0 * self.tw.material + 4.5 * self.tw.solid + 3.8 * self.tw.graphite + 2.5 * self.tw.everything) * u;
         let pal = [cs.primary_container, cs.secondary_container, cs.tertiary_container, cs.surface_highest];
@@ -1306,27 +1402,52 @@ impl<'a> DualPreviewCanvas<'a> {
         for row in 0..rows {
             for col in 0..cols {
                 let tx = r.x + pad + col as f32 * (tile_sz + t_gap);
-                let ty = grid_top + row as f32 * (tile_sz + t_gap);
+                let ty = sd_top + row as f32 * (tile_sz + t_gap);
                 if tx >= r.x + r.width - 2.0 { continue; }
                 let clipped_w = tile_sz.min((r.x + r.width - 2.0) - tx);
-                let c = pal[(row * 5 + col) % pal.len()];
-                frame.fill(&Path::rounded_rectangle(Point::new(tx, ty), Size::new(clipped_w, tile_sz), tile_r.into()), c);
+                let is_dice = row == rows - 1 && col == (cols.saturating_sub(2)).min(3);
+                let c = if is_dice {
+                    lerp_color(cs.surface_highest, cs.primary_container, 0.50)
+                } else {
+                    pal[(row * 5 + col) % pal.len()]
+                };
+                frame.fill(&Path::rounded_rectangle(Point::new(tx, ty), Size::new(clipped_w, tile_sz), tile_r.into()), with_alpha(c, dim_a));
+                if is_dice && clipped_w > tile_sz * 0.7 {
+                    let pr = (tile_sz * 0.08).max(1.0);
+                    for (fx, fy) in [(0.30, 0.30), (0.70, 0.30), (0.50, 0.50), (0.30, 0.70), (0.70, 0.70)] {
+                        frame.fill(&Path::circle(Point::new(tx + tile_sz * fx, ty + tile_sz * fy), pr), with_alpha(cs.primary, dim_a));
+                    }
+                }
             }
         }
 
-        // Bottom Floating Dock preview
-        let dock_w = (r.width - pad * 1.6).max(40.0);
+        // Mini "曲のミックス" rows below Speed Dial
+        let mix_y = sd_top + sd_h + 7.0 * u;
+        if mix_y + 12.0 * u < dock_top {
+            frame.fill(&Path::rounded_rectangle(Point::new(r.x + pad, mix_y), Size::new(10.0 * u, 10.0 * u), (2.5 * u).into()), with_alpha(cs.primary_container, dim_a));
+            frame.fill(&Path::rounded_rectangle(Point::new(r.x + pad + 14.0 * u, mix_y + 1.5 * u), Size::new((r.width - pad * 3.0).max(20.0), 3.0 * u), (1.5 * u).into()), with_alpha(cs.on_surface, 0.55 * dim_a));
+            frame.fill(&Path::rounded_rectangle(Point::new(r.x + pad + 14.0 * u, mix_y + 6.5 * u), Size::new((r.width - pad * 5.0).max(14.0), 2.2 * u), (1.1 * u).into()), with_alpha(cs.on_surface_variant, 0.45 * dim_a));
+        }
+
+        // Bottom Floating Dock preview (reacts to blurEnabled, showTabLabels, appTheme!)
+        let dock_w = (r.width - pad * 1.4).max(40.0);
         let dx = r.x + (r.width - dock_w) * 0.5;
         let d_rad = if self.tw.graphite > 0.5 { 6.0 * u } else { dock_h * 0.5 };
-        frame.fill(&Path::rounded_rectangle(Point::new(dx, dock_top), Size::new(dock_w, dock_h), d_rad.into()), cs.surface_high);
-        frame.fill(&Path::rounded_rectangle(Point::new(dx + 3.0 * u, dock_top + 3.0 * u), Size::new(dock_w * 0.24, dock_h - 6.0 * u), (d_rad * 0.8).into()), cs.secondary_container);
-        frame.fill(&Path::circle(Point::new(dx + dock_w * 0.56, dock_top + dock_h * 0.5), 4.0 * u), if self.tw.everything > 0.5 { NOTHING_RED } else { cs.primary });
+        let dock_a = if self.prefs.blur { 0.80 * dim_a } else { dim_a };
+        frame.fill(&Path::rounded_rectangle(Point::new(dx, dock_top), Size::new(dock_w, dock_h), d_rad.into()), with_alpha(cs.surface_high, dock_a));
+        if self.tw.everything > 0.4 {
+            frame.stroke(&Path::rounded_rectangle(Point::new(dx, dock_top), Size::new(dock_w, dock_h), d_rad.into()), Stroke::default().with_width(0.8).with_color(with_alpha(cs.outline, dim_a)));
+        }
+        let tab_w = if self.prefs.desktop_show_tab_labels { dock_w * 0.34 } else { dock_w * 0.22 };
+        frame.fill(&Path::rounded_rectangle(Point::new(dx + 3.0 * u, dock_top + 3.0 * u), Size::new(tab_w, dock_h - 6.0 * u), (d_rad * 0.78).into()), with_alpha(cs.secondary_container, dim_a));
+        frame.fill(&Path::circle(Point::new(dx + dock_w * 0.62, dock_top + dock_h * 0.5), 4.2 * u), with_alpha(if self.tw.everything > 0.5 { NOTHING_RED } else { cs.primary }, dim_a));
+        frame.fill(&Path::circle(Point::new(dx + dock_w - 8.5 * u, dock_top + dock_h * 0.5), 3.6 * u), with_alpha(cs.on_surface_variant, 0.7 * dim_a));
     }
 
-    fn draw_player_mini(&self, frame: &mut Frame, r: Rectangle, lp: f32) {
+    fn draw_player_mini(&self, frame: &mut Frame, r: Rectangle, lp: f32, dim_a: f32) {
         let cs = self.player_scheme;
         let pw = self.pw;
-        let u = ((r.width / 200.0) * (1.0 - lp) + (r.height / 170.0) * lp).max(0.45);
+        let u = ((r.width / 200.0) * (1.0 - lp) + (r.height / 170.0) * lp).max(0.42);
         let rad = (14.0 - 4.0 * pw.ev_art) * u;
         let bg = Path::rounded_rectangle(r.position(), r.size(), rad.into());
 
@@ -1334,13 +1455,13 @@ impl<'a> DualPreviewCanvas<'a> {
         let base_col = if pw.ev_art > 0.5 {
             if cs.dark { Color::from_rgb8(7, 8, 9) } else { Color::from_rgb8(242, 242, 244) }
         } else {
-            lerp_color(cs.surface, cs.primary_container, if pw.solid_art > 0.5 { 0.42 } else { 0.26 })
+            lerp_color(cs.surface, cs.primary_container, if pw.solid_art > 0.5 { 0.44 } else { 0.24 })
         };
-        frame.fill(&bg, base_col);
+        frame.fill(&bg, with_alpha(base_col, dim_a));
 
         if pw.ev_art > 0.4 {
             let step = (r.width.min(r.height) / 14.0).max(9.0);
-            let dc = with_alpha(cs.on_surface, 0.16 * pw.ev_art);
+            let dc = with_alpha(cs.on_surface, 0.16 * pw.ev_art * dim_a);
             let mut y = r.y + step * 0.5;
             while y < r.y + r.height {
                 let mut x = r.x + step * 0.5;
@@ -1350,15 +1471,15 @@ impl<'a> DualPreviewCanvas<'a> {
                 }
                 y += step;
             }
-            frame.stroke(&bg, Stroke::default().with_width(1.0).with_color(cs.outline));
+            frame.stroke(&bg, Stroke::default().with_width(1.0).with_color(with_alpha(cs.outline, dim_a)));
         }
 
-        // Live Audio Spectrum inside Preview
+        // Live Audio Spectrum inside Preview (obeys player_ctrl_theme!)
         if self.prefs.spectrum_enabled {
             let n = 28usize;
             let sw = r.width / n as f32;
-            let max_h = r.height * 0.34;
-            let bar_col = with_alpha(if pw.ev_ctrl > 0.5 { cs.on_surface } else { cs.primary }, 0.38);
+            let max_h = r.height * 0.40;
+            let bar_col = with_alpha(if pw.ev_ctrl > 0.5 { cs.on_surface } else { cs.primary }, 0.36 * dim_a);
             for i in 0..n {
                 let v = self.spec.get(i * self.spec.len() / n.max(1)).copied().unwrap_or_else(|| {
                     0.25 + 0.55 * ((self.anim_time * 2.4 + i as f32 * 0.45).sin() * 0.5 + 0.5)
@@ -1369,10 +1490,10 @@ impl<'a> DualPreviewCanvas<'a> {
         }
 
         // Continuous Portrait <-> Landscape 50/50 Jacket & Controls
-        let pad = 12.0 * u;
-        let art_side = (r.width * 0.40 * lp + r.width * 0.62 * (1.0 - lp)).min(r.height * (0.68 * lp + 0.42 * (1.0 - lp)));
+        let pad = 11.0 * u;
+        let art_side = (r.width * 0.40 * lp + r.width * 0.62 * (1.0 - lp)).min(r.height * (0.68 * lp + 0.40 * (1.0 - lp)));
         let art_cx = r.x + r.width * (0.50 * (1.0 - lp) + 0.26 * lp);
-        let art_cy = r.y + r.height * (0.31 * (1.0 - lp) + 0.52 * lp);
+        let art_cy = r.y + r.height * (0.30 * (1.0 - lp) + 0.52 * lp);
         let art_rad = (12.0 * pw.mat_art + 6.0 * pw.ev_art) * u;
         let art_pos = Point::new(art_cx - art_side * 0.5, art_cy - art_side * 0.5);
 
@@ -1380,65 +1501,80 @@ impl<'a> DualPreviewCanvas<'a> {
             let pp = 5.0 * u;
             frame.fill(
                 &Path::rounded_rectangle(Point::new(art_pos.x - pp, art_pos.y - pp), Size::new(art_side + pp * 2.0, art_side + pp * 2.0), (8.0 * u).into()),
-                cs.surface_container,
+                with_alpha(cs.surface_container, dim_a),
             );
-            frame.fill(&Path::circle(Point::new(art_pos.x + art_side, art_pos.y - pp * 0.3), 2.2 * u), NOTHING_RED);
+            frame.fill(&Path::circle(Point::new(art_pos.x + art_side, art_pos.y - pp * 0.3), 2.2 * u), with_alpha(NOTHING_RED, dim_a));
         }
-        frame.fill(&Path::rounded_rectangle(art_pos, Size::new(art_side, art_side), art_rad.into()), lerp_color(cs.primary, cs.tertiary, 0.35));
+        frame.fill(&Path::rounded_rectangle(art_pos, Size::new(art_side, art_side), art_rad.into()), with_alpha(lerp_color(cs.primary, cs.tertiary, 0.35), dim_a));
+        if pw.lean_art > 0.4 {
+            frame.stroke(&Path::rectangle(art_pos, Size::new(art_side, art_side)), Stroke::default().with_width(1.0).with_color(with_alpha(cs.on_surface, 0.28 * dim_a)));
+        }
 
         let ctrl_l = r.x + pad + (r.width * 0.50 - pad) * lp;
         let ctrl_r = r.x + r.width - pad;
         let ctrl_w = (ctrl_r - ctrl_l).max(30.0);
-        let title_y = r.y + r.height * (0.58 * (1.0 - lp) + 0.26 * lp);
+        let title_y = r.y + r.height * (0.56 * (1.0 - lp) + 0.22 * lp);
         let font_c = if pw.ev_ctrl > 0.5 { FONT_MONO } else { FONT_SANS_BOLD };
         frame.fill_text(CanvasText {
             content: self.track_title.clone(),
             position: Point::new(ctrl_l, title_y),
-            color: cs.on_surface,
-            size: (9.2 * u).into(),
+            color: with_alpha(cs.on_surface, dim_a),
+            size: (9.0 * u).into(),
             font: font_c,
             ..CanvasText::default()
         });
         frame.fill_text(CanvasText {
             content: format!("{} • {}", self.track_artist, self.bpm_label),
-            position: Point::new(ctrl_l, title_y + 11.5 * u),
-            color: cs.on_surface_variant,
-            size: (6.4 * u).into(),
+            position: Point::new(ctrl_l, title_y + 11.0 * u),
+            color: with_alpha(cs.on_surface_variant, dim_a),
+            size: (6.2 * u).into(),
             font: FONT_SANS,
             ..CanvasText::default()
         });
 
         // Seekbar / Separated Waveform
         let seek_y = title_y + 26.0 * u;
-        let act_col = if pw.ev_ctrl > 0.5 || pw.solid_ctrl > 0.5 || pw.lean_ctrl > 0.5 { cs.on_surface } else { cs.primary };
+        let act_col = with_alpha(if pw.ev_ctrl > 0.5 || pw.solid_ctrl > 0.5 || pw.lean_ctrl > 0.5 { cs.on_surface } else { cs.primary }, dim_a);
         if self.prefs.seek_waveform {
             let synth: Vec<f32> = (0..36).map(|i| 0.22 + 0.72 * ((i as f32 * 0.63).sin().abs())).collect();
             draw_separated_waveform(
                 frame, ctrl_l, ctrl_r, seek_y - 9.0 * u, seek_y + 9.0 * u, seek_y,
-                0.44, 0.72, &synth, self.prefs.seek_waveform_pos, 1.0, pw, act_col, cs.on_surface, u * 0.62, 42,
+                0.44, 0.72, &synth, self.prefs.seek_waveform_pos, dim_a, pw, act_col, with_alpha(cs.on_surface, dim_a), u * 0.62, 42,
             );
         } else {
             let sh = (3.5 * pw.solid_ctrl + 2.2 * pw.mat_ctrl + 1.2 * pw.lean_ctrl + 1.8 * pw.ev_ctrl) * u;
-            frame.fill(&Path::rounded_rectangle(Point::new(ctrl_l, seek_y - sh * 0.5), Size::new(ctrl_w, sh), sh.into()), with_alpha(cs.on_surface, 0.22));
+            frame.fill(&Path::rounded_rectangle(Point::new(ctrl_l, seek_y - sh * 0.5), Size::new(ctrl_w, sh), sh.into()), with_alpha(cs.on_surface, 0.22 * dim_a));
             frame.fill(&Path::rounded_rectangle(Point::new(ctrl_l, seek_y - sh * 0.5), Size::new(ctrl_w * 0.44, sh), sh.into()), act_col);
             if pw.ev_ctrl > 0.5 {
-                frame.fill(&Path::circle(Point::new(ctrl_l + ctrl_w * 0.44, seek_y), 3.0 * u), NOTHING_RED);
+                frame.fill(&Path::circle(Point::new(ctrl_l + ctrl_w * 0.44, seek_y), 3.0 * u), with_alpha(NOTHING_RED, dim_a));
             }
         }
 
-        // Transport Play Button (owned strictly by player_ctrl_theme!)
-        let ctrl_y = seek_y + 22.0 * u;
+        // Transport Play Button + Prev/Next + Shuffle/Repeat (owned strictly by player_ctrl_theme!)
+        let ctrl_y = seek_y + 21.0 * u;
         let cx = ctrl_l + ctrl_w * 0.5;
-        let play_r = 12.0 * u;
+        let play_r = 11.5 * u;
         if pw.ev_ctrl > 0.5 {
-            frame.fill(&Path::circle(Point::new(cx, ctrl_y), play_r), NOTHING_RED);
+            frame.fill(&Path::circle(Point::new(cx, ctrl_y), play_r), with_alpha(NOTHING_RED, dim_a));
         } else if pw.mat_ctrl > 0.5 {
-            frame.fill(&Path::circle(Point::new(cx, ctrl_y), play_r), cs.primary);
+            frame.fill(&Path::rounded_rectangle(Point::new(cx - play_r, ctrl_y - play_r), Size::new(play_r * 2.0, play_r * 2.0), (play_r * 0.68).into()), with_alpha(cs.primary, dim_a));
         } else if pw.lean_ctrl > 0.5 {
-            frame.stroke(&Path::circle(Point::new(cx, ctrl_y), play_r), Stroke::default().with_width(1.2 * u).with_color(cs.on_surface));
+            frame.stroke(&Path::circle(Point::new(cx, ctrl_y), play_r), Stroke::default().with_width(1.2 * u).with_color(with_alpha(cs.on_surface, dim_a)));
         }
-        frame.fill(&Path::circle(Point::new(cx - 24.0 * u, ctrl_y), 4.0 * u), cs.on_surface);
-        frame.fill(&Path::circle(Point::new(cx + 24.0 * u, ctrl_y), 4.0 * u), cs.on_surface);
+        frame.fill(&Path::circle(Point::new(cx - 22.0 * u, ctrl_y), 3.8 * u), with_alpha(cs.on_surface, dim_a));
+        frame.fill(&Path::circle(Point::new(cx + 22.0 * u, ctrl_y), 3.8 * u), with_alpha(cs.on_surface, dim_a));
+        frame.fill(&Path::circle(Point::new(cx - 38.0 * u, ctrl_y), 2.2 * u), with_alpha(cs.on_surface_variant, 0.7 * dim_a));
+        frame.fill(&Path::circle(Point::new(cx + 38.0 * u, ctrl_y), 2.2 * u), with_alpha(cs.on_surface_variant, 0.7 * dim_a));
+
+        // Bottom 3-tab strip replica
+        let tab_y = r.y + r.height - 14.0 * u;
+        if tab_y > ctrl_y + 13.0 * u {
+            let tw_b = (ctrl_w * 0.76).max(36.0);
+            frame.fill(
+                &Path::rounded_rectangle(Point::new(cx - tw_b * 0.5, tab_y), Size::new(tw_b, 9.0 * u), (4.5 * u).into()),
+                with_alpha(cs.surface_high, 0.65 * dim_a),
+            );
+        }
     }
 }
 
@@ -1597,7 +1733,7 @@ impl SupernovaState {
                 p.vx *= (-dt * 2.2).exp();
                 p.vy *= (-dt * 2.2).exp();
             }
-            if self.explode_time >= 1.35 {
+            if self.explode_time >= 1.55 {
                 self.active = false;
                 return true;
             }
@@ -1608,6 +1744,7 @@ impl SupernovaState {
 
 pub struct SupernovaCanvas<'a, M> {
     pub sn: &'a SupernovaState,
+    #[allow(dead_code)]
     pub primary: Color,
     pub on_move: Box<dyn Fn(f32, f32) -> M + 'a>,
     pub on_release: M,
@@ -1646,56 +1783,354 @@ impl<'a, M: Clone + 'static> canvas::Program<M> for SupernovaCanvas<'a, M> {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
-        let bg_a = if self.sn.exploded {
-            (1.0 - self.sn.explode_time / 1.35).clamp(0.0, 1.0)
-        } else if self.sn.black_hole {
-            0.96
-        } else {
-            self.sn.charge * 0.92
-        };
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgba(0.02, 0.02, 0.04, bg_a));
-
         let cx = self.sn.smooth_px * w;
         let cy = self.sn.smooth_py * h;
 
+        // Exact Mobile SUPERNOVA palette (`DesktopSupernovaArtGeometry`)
+        let sn_space = Color::from_rgb8(0x12, 0x0B, 0x19);
+        let sn_wine = Color::from_rgb8(0x53, 0x0D, 0x3A);
+        let sn_peach = Color::from_rgb8(0xFF, 0xDF, 0xEE);
+        let sn_coral = Color::from_rgb8(0xFF, 0x80, 0xB1);
+        let sn_gold = Color::from_rgb8(0xFF, 0xB8, 0x20);
+        let sn_rose = Color::from_rgb8(0xAE, 0x06, 0x39);
+        let sn_red = Color::from_rgb8(0xFF, 0x26, 0x42);
+        let sn_pink = Color::from_rgb8(0xFF, 0x00, 0x7F);
+        let sn_star = Color::from_rgb8(0xB0, 0x8A, 0xA4);
+        let sn_ink = Color::from_rgb8(0x19, 0x03, 0x12);
+
+        let bg_alpha = if self.sn.black_hole {
+            if self.sn.exploded {
+                (1.0 - ((self.sn.explode_time - 0.95) / 0.55).clamp(0.0, 1.0)) * 0.96
+            } else {
+                0.96
+            }
+        } else {
+            (self.sn.charge * 1.15).clamp(0.0, 0.94)
+        };
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), with_alpha(sn_space, bg_alpha));
+
         if self.sn.black_hole {
             for p in &self.sn.particles {
-                let col = lerp_color(self.primary, Color::WHITE, p.hue_mix);
-                let a = if self.sn.exploded { (1.0 - self.sn.explode_time / 1.2).clamp(0.0, 1.0) } else { 0.88 };
+                let col = if p.hue_mix > 0.72 { sn_peach } else if p.hue_mix > 0.4 { sn_coral } else { sn_star };
+                let a = if self.sn.exploded { (1.0 - self.sn.explode_time / 1.15).clamp(0.0, 1.0) } else { 0.88 };
                 frame.fill(&Path::circle(Point::new(p.x * w, p.y * h), p.radius), with_alpha(col, a));
             }
             if !self.sn.exploded {
-                let core_r = (36.0 * (1.0 - 0.52 * self.sn.compress)).max(12.0);
-                // Accretion halo
-                frame.stroke(
-                    &Path::circle(Point::new(cx, cy), core_r * 1.48),
-                    Stroke::default().with_width(5.0).with_color(with_alpha(self.primary, 0.72)),
-                );
-                frame.stroke(
-                    &Path::circle(Point::new(cx, cy), core_r * 1.18),
-                    Stroke::default().with_width(2.0).with_color(with_alpha(Color::WHITE, 0.85)),
-                );
-                frame.fill(&Path::circle(Point::new(cx, cy), core_r), Color::BLACK);
+                // Act 2: Mobile 8-lobe Wine -> Rose -> Gold/Pink -> Peach -> Ink Black Hole
+                let sc = (w.min(h) / 512.0).clamp(0.45, 1.55) * (1.0 - 0.14 * self.sn.compress);
+                let draw_seal = |f: &mut Frame, base_r: f32, col: Color, rot: f32| {
+                    let path = Path::new(|b| {
+                        let segs = 64usize;
+                        for k in 0..=segs {
+                            let a = (k as f32 / segs as f32) * PI * 2.0 + rot;
+                            let r = base_r * (1.0 + 0.085 * (a * 8.0).sin());
+                            let pt = Point::new(cx + a.cos() * r, cy + a.sin() * r);
+                            if k == 0 { b.move_to(pt); } else { b.line_to(pt); }
+                        }
+                        b.close();
+                    });
+                    f.fill(&path, col);
+                };
+                let spin = self.sn.bh_time * (0.9 + self.sn.compress * 2.4);
+                draw_seal(&mut frame, 157.0 * sc, sn_wine, spin * 0.4);
+                draw_seal(&mut frame, 143.0 * sc, sn_rose, -spin * 0.6);
+                frame.stroke(&Path::circle(Point::new(cx, cy), 126.0 * sc), Stroke::default().with_width(6.0 * sc).with_color(with_alpha(sn_gold, 0.82)));
+                frame.fill(&Path::circle(Point::new(cx, cy), 109.0 * sc), sn_pink);
+                frame.fill(&Path::circle(Point::new(cx, cy), 103.0 * sc), sn_peach);
+                frame.fill(&Path::circle(Point::new(cx, cy), 96.0 * sc), sn_ink);
+                // Spiral filaments
+                frame.stroke(&Path::circle(Point::new(cx, cy), 118.0 * sc), Stroke::default().with_width(3.0 * sc).with_color(with_alpha(sn_coral, 0.78)));
             } else {
-                // Expanding supernova shockwave & white-out flash
+                // Act 3: Supernova Starburst -> CRT 3-layer Collapse -> Big Bang Return!
                 let t = self.sn.explode_time;
-                let ring_r = t * w.max(h) * 0.9;
-                frame.stroke(
-                    &Path::circle(Point::new(cx, cy), ring_r),
-                    Stroke::default().with_width(14.0 * (1.0 - (t / 1.35).min(1.0))).with_color(with_alpha(self.primary, (1.0 - t / 1.2).clamp(0.0, 1.0))),
-                );
-                let flash = (1.0 - t * 2.4).clamp(0.0, 1.0);
-                if flash > 0.01 {
-                    frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgba(1.0, 1.0, 1.0, flash * 0.92));
+                if t < 0.55 {
+                    let p = (t / 0.55).clamp(0.0, 1.0);
+                    let r = p * w.max(h) * 0.85;
+                    frame.fill(&Path::circle(Point::new(cx, cy), r), with_alpha(sn_red, (1.0 - p) * 0.75));
+                    frame.fill(&Path::circle(Point::new(cx, cy), r * 0.78), with_alpha(sn_coral, (1.0 - p * 0.5) * 0.88));
+                    frame.fill(&Path::circle(Point::new(cx, cy), r * 0.62), with_alpha(Color::WHITE, p.min(1.0)));
+                } else if t < 1.05 {
+                    // CRT power-off horizontal -> pin collapse (PINK -> CORAL -> WHITE)
+                    let u = ((t - 0.55) / 0.50).clamp(0.0, 1.0);
+                    frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::BLACK);
+                    for (delay, col) in [(0.08_f32, sn_pink), (0.04, sn_coral), (0.0, Color::WHITE)] {
+                        let lu = (u - delay).clamp(0.0, 1.0);
+                        let (rw, rh) = if lu < 0.55 {
+                            let v = lu / 0.55;
+                            (w, (h * (1.0 - v)).max(4.0))
+                        } else {
+                            let v = (lu - 0.55) / 0.45;
+                            ((w * (1.0 - v)).max(4.0), 4.0)
+                        };
+                        frame.fill(
+                            &Path::rounded_rectangle(Point::new((w - rw) * 0.5, (h - rh) * 0.5), Size::new(rw, rh), 2.0.into()),
+                            col,
+                        );
+                    }
+                } else {
+                    // Big Bang Bloom dissolving smoothly into Home!
+                    let u = ((t - 1.05) / 0.50).clamp(0.0, 1.0);
+                    let fade = (1.0 - u).clamp(0.0, 1.0);
+                    let rad = u * w.max(h) * 0.65;
+                    frame.fill(&Path::circle(Point::new(cx, cy), rad), with_alpha(sn_red, fade * 0.55));
+                    frame.fill(&Path::circle(Point::new(cx, cy), rad * 0.62), with_alpha(sn_coral, fade * 0.65));
+                    frame.fill(&Path::circle(Point::new(cx, cy), rad * 0.25), with_alpha(sn_peach, fade * 0.85));
                 }
             }
         } else {
-            // Act 1: Charging orb converging at center
-            let r = 18.0 + self.sn.charge * 44.0;
-            frame.fill(&Path::circle(Point::new(w * 0.5, h * 0.5), r * 1.4), with_alpha(self.primary, 0.28 * self.sn.charge));
-            frame.fill(&Path::circle(Point::new(w * 0.5, h * 0.5), r), with_alpha(Color::WHITE, 0.85 * self.sn.charge));
+            // Act 1: Charging coral/ink singularity + orbiting bodies
+            let r = (14.0 + self.sn.charge * 46.0).max(10.0);
+            for p in &self.sn.particles {
+                let a = (self.sn.charge * 1.4).clamp(0.0, 0.85);
+                frame.fill(&Path::circle(Point::new(p.x * w, p.y * h), p.radius * 0.85), with_alpha(sn_peach, a));
+            }
+            frame.fill(&Path::circle(Point::new(w * 0.5, h * 0.5), r * 1.35), with_alpha(sn_coral, 0.35 * self.sn.charge));
+            frame.fill(&Path::circle(Point::new(w * 0.5, h * 0.5), r), with_alpha(sn_coral, 0.90 * self.sn.charge));
+            frame.fill(&Path::circle(Point::new(w * 0.5, h * 0.5), r * 0.68), with_alpha(sn_ink, 0.95 * self.sn.charge));
+            if self.sn.charge > 0.74 {
+                let wf = ((self.sn.charge - 0.74) / 0.26).clamp(0.0, 1.0);
+                frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgba(1.0, 1.0, 1.0, wf * 0.85));
+            }
         }
 
+        vec![frame.into_geometry()]
+    }
+}
+
+// ============================================================================
+// 8) Shared GPU Canvas Primitives (DotMatrix, SpeedDial Dice, M3Switch, EqMiniCurve, EverythingPlinth)
+// ============================================================================
+
+/// Everything theme 20px crisp dot-matrix background canvas (`onSurface @ 0.11 * w_ev`).
+pub struct DotMatrixBgCanvas {
+    pub color: Color,
+    pub alpha: f32,
+}
+
+impl<M> canvas::Program<M> for DotMatrixBgCanvas {
+    type State = ();
+    fn draw(&self, _s: &(), renderer: &Renderer, _t: &Theme, bounds: Rectangle, _c: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        if self.alpha <= 0.005 {
+            return vec![frame.into_geometry()];
+        }
+        let col = with_alpha(self.color, self.alpha);
+        let step = 20.0_f32;
+        let mut y = step * 0.5;
+        while y < bounds.height {
+            let mut x = step * 0.5;
+            while x < bounds.width {
+                frame.fill(&Path::circle(Point::new(x, y), 0.9), col);
+                x += step;
+            }
+            y += step;
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Exact 5-pip Speed Dial random Dice tile (`SpeedDialDiceTile`).
+pub struct SpeedDialDiceCanvas {
+    pub bg: Color,
+    pub pip: Color,
+    pub border: Option<Color>,
+    pub radius: f32,
+}
+
+impl<M> canvas::Program<M> for SpeedDialDiceCanvas {
+    type State = ();
+    fn draw(&self, _s: &(), renderer: &Renderer, _t: &Theme, bounds: Rectangle, _c: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let p = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), self.radius.into());
+        frame.fill(&p, self.bg);
+        if let Some(bc) = self.border {
+            frame.stroke(&p, Stroke::default().with_width(1.0).with_color(bc));
+        }
+        let side = bounds.width.min(bounds.height);
+        let r = (side * 0.072).max(3.5);
+        for (fx, fy) in [(0.28, 0.28), (0.72, 0.28), (0.50, 0.50), (0.28, 0.72), (0.72, 0.72)] {
+            frame.fill(&Path::circle(Point::new(bounds.width * fx, bounds.height * fy), r), self.pip);
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Exact 4-theme M3Switch (`Material` 52x32 bordered, `Solid` 51x31 Apple, `Graphite` 50x29 borderless, `Everything` 52x30 + #D71921 dot).
+pub struct M3SwitchCanvas {
+    pub checked: bool,
+    pub cs: UiScheme,
+    pub tw: AppThemeWeights,
+}
+
+impl<M> canvas::Program<M> for M3SwitchCanvas {
+    type State = ();
+    fn draw(&self, _s: &(), renderer: &Renderer, _t: &Theme, bounds: Rectangle, _c: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let cy = h * 0.5;
+        let r = h * 0.5;
+        let track = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), r.into());
+
+        let ev = self.tw.everything > 0.5;
+        let sol = self.tw.solid > 0.5;
+        let gra = self.tw.graphite > 0.5;
+
+        let track_col = if self.checked {
+            if ev { self.cs.inverse_surface } else { self.cs.primary }
+        } else if sol {
+            if self.cs.dark { Color::from_rgb8(0x39, 0x39, 0x3D) } else { Color::from_rgb8(0xE5, 0xE5, 0xEA) }
+        } else if gra {
+            if self.cs.dark { Color::from_rgb8(0x24, 0x24, 0x28) } else { Color::from_rgb8(0xDE, 0xDE, 0xE2) }
+        } else {
+            self.cs.surface_highest
+        };
+        frame.fill(&track, track_col);
+
+        if ev {
+            frame.stroke(&track, Stroke::default().with_width(1.0).with_color(self.cs.outline));
+        } else if !sol && !gra && !self.checked {
+            frame.stroke(&track, Stroke::default().with_width(2.0).with_color(self.cs.outline));
+        }
+
+        let thumb_d = if sol {
+            25.0
+        } else if gra {
+            22.0
+        } else if ev {
+            22.0
+        } else if self.checked {
+            24.0
+        } else {
+            16.0
+        };
+        let thumb_r = thumb_d * 0.5;
+        let pad_x = (h - thumb_d) * 0.5;
+        let cx = if self.checked { w - pad_x - thumb_r } else { pad_x + thumb_r };
+        let thumb_col = if sol {
+            Color::WHITE
+        } else if ev {
+            if self.checked { self.cs.inverse_on_surface } else { self.cs.on_surface }
+        } else if self.checked {
+            self.cs.on_primary
+        } else {
+            self.cs.outline
+        };
+        frame.fill(&Path::circle(Point::new(cx, cy), thumb_r), thumb_col);
+        if ev && self.checked {
+            frame.fill(&Path::circle(Point::new(cx, cy), 3.2), NOTHING_RED);
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+/// 46px mini logarithmic response curve banner for 3-column EQ preset cards (`EqPresetCard`).
+pub struct EqMiniCurveCanvas {
+    pub bands: Vec<f32>,
+    pub color: Color,
+    pub zero_line: Color,
+}
+
+impl<M> canvas::Program<M> for EqMiniCurveCanvas {
+    type State = ();
+    fn draw(&self, _s: &(), renderer: &Renderer, _t: &Theme, bounds: Rectangle, _c: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let mid = h * 0.5;
+        frame.stroke(
+            &Path::line(Point::new(0.0, mid), Point::new(w, mid)),
+            Stroke::default().with_width(1.0).with_color(self.zero_line),
+        );
+        if self.bands.len() < 2 {
+            return vec![frame.into_geometry()];
+        }
+        let n = self.bands.len();
+        let pts: Vec<Point> = self.bands.iter().enumerate().map(|(i, &db)| {
+            let x = (i as f32 / (n - 1) as f32) * w;
+            let y = mid - (db.clamp(-12.0, 12.0) / 12.0) * (h * 0.40);
+            Point::new(x, y)
+        }).collect();
+        let curve = Path::new(|b| {
+            b.move_to(pts[0]);
+            for i in 0..pts.len() - 1 {
+                let p0 = pts[i];
+                let p1 = pts[i + 1];
+                let mx = (p0.x + p1.x) * 0.5;
+                b.bezier_curve_to(Point::new(mx, p0.y), Point::new(mx, p1.y), p1);
+            }
+        });
+        let fill_poly = Path::new(|b| {
+            b.move_to(Point::new(pts[0].x, mid));
+            b.line_to(pts[0]);
+            for i in 0..pts.len() - 1 {
+                let p0 = pts[i];
+                let p1 = pts[i + 1];
+                let mx = (p0.x + p1.x) * 0.5;
+                b.bezier_curve_to(Point::new(mx, p0.y), Point::new(mx, p1.y), p1);
+            }
+            b.line_to(Point::new(pts[pts.len() - 1].x, mid));
+            b.close();
+        });
+        frame.fill(&fill_poly, with_alpha(self.color, 0.18));
+        frame.stroke(&curve, Stroke::default().with_width(2.0).with_color(self.color).with_line_cap(canvas::LineCap::Round));
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Everything Player Jacket Hardware Plinth decorations: 4 corner L-brackets, 2 micro-dots, live #D71921 LED, bottom 5-dot progress.
+pub struct EverythingPlinthCanvas {
+    pub cs: UiScheme,
+    pub playing: bool,
+    pub progress: f32,
+}
+
+impl<M> canvas::Program<M> for EverythingPlinthCanvas {
+    type State = ();
+    fn draw(&self, _s: &(), renderer: &Renderer, _t: &Theme, bounds: Rectangle, _c: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let arm = 13.0_f32;
+        let pad = 7.0_f32;
+        let st = Stroke::default().with_width(1.6).with_color(with_alpha(self.cs.on_surface, 0.42));
+        // 4 corner L-brackets
+        let corners = [
+            (Point::new(pad, pad + arm), Point::new(pad, pad), Point::new(pad + arm, pad)),
+            (Point::new(w - pad - arm, pad), Point::new(w - pad, pad), Point::new(w - pad, pad + arm)),
+            (Point::new(pad, h - pad - arm), Point::new(pad, h - pad), Point::new(pad + arm, h - pad)),
+            (Point::new(w - pad - arm, h - pad), Point::new(w - pad, h - pad), Point::new(w - pad, h - pad - arm)),
+        ];
+        for (a, b, c) in corners {
+            let p = Path::new(|pb| { pb.move_to(a); pb.line_to(b); pb.line_to(c); });
+            frame.stroke(&p, st);
+        }
+        // Top-left 2 micro-dots
+        frame.fill(&Path::circle(Point::new(26.0, 11.0), 2.6), with_alpha(self.cs.on_surface_variant, 0.55));
+        frame.fill(&Path::circle(Point::new(35.0, 11.0), 2.6), with_alpha(self.cs.on_surface_variant, 0.32));
+        // Top-right live LED
+        let led_c = Point::new(w - 28.0, 11.0);
+        if self.playing {
+            frame.fill(&Path::circle(led_c, 7.5), with_alpha(NOTHING_RED, 0.28));
+            frame.fill(&Path::circle(led_c, 4.0), NOTHING_RED);
+        } else {
+            frame.fill(&Path::circle(led_c, 3.6), with_alpha(self.cs.on_surface_variant, 0.42));
+        }
+        // Bottom 5-dot progress bar
+        let active_idx = ((self.progress.clamp(0.0, 0.999)) * 5.0).floor() as usize;
+        let pitch = 14.0;
+        let start_x = w * 0.5 - 2.0 * pitch;
+        let cy = h - 9.5;
+        for i in 0..5 {
+            let pt = Point::new(start_x + i as f32 * pitch, cy);
+            if i == active_idx {
+                frame.fill(&Path::circle(pt, 3.4), NOTHING_RED);
+            } else if i < active_idx {
+                frame.fill(&Path::circle(pt, 2.4), self.cs.on_surface);
+            } else {
+                frame.fill(&Path::circle(pt, 2.4), with_alpha(self.cs.on_surface_variant, 0.40));
+            }
+        }
         vec![frame.into_geometry()]
     }
 }
@@ -1722,6 +2157,27 @@ pub fn dual_preview_widget<'a, M: 'static>(prog: DualPreviewCanvas<'a>, h: f32) 
 
 pub fn supernova_widget<'a, M: Clone + 'static>(prog: SupernovaCanvas<'a, M>) -> Element<'a, M> {
     Canvas::new(prog).width(Length::Fill).height(Length::Fill).into()
+}
+
+pub fn dot_matrix_bg_widget<'a, M: 'static>(color: Color, alpha: f32) -> Element<'a, M> {
+    Canvas::new(DotMatrixBgCanvas { color, alpha }).width(Length::Fill).height(Length::Fill).into()
+}
+
+pub fn speed_dial_dice_widget<'a, M: 'static>(bg: Color, pip: Color, border: Option<Color>, radius: f32, side: f32) -> Element<'a, M> {
+    Canvas::new(SpeedDialDiceCanvas { bg, pip, border, radius }).width(Length::Fixed(side)).height(Length::Fixed(side)).into()
+}
+
+pub fn m3_switch_widget<'a, M: 'static>(checked: bool, cs: UiScheme, tw: AppThemeWeights) -> Element<'a, M> {
+    let (w, h) = if tw.solid > 0.5 { (51.0, 31.0) } else if tw.graphite > 0.5 { (50.0, 29.0) } else if tw.everything > 0.5 { (52.0, 30.0) } else { (52.0, 32.0) };
+    Canvas::new(M3SwitchCanvas { checked, cs, tw }).width(Length::Fixed(w)).height(Length::Fixed(h)).into()
+}
+
+pub fn eq_mini_curve_widget<'a, M: 'static>(bands: Vec<f32>, color: Color, zero_line: Color) -> Element<'a, M> {
+    Canvas::new(EqMiniCurveCanvas { bands, color, zero_line }).width(Length::Fill).height(Length::Fixed(46.0)).into()
+}
+
+pub fn everything_plinth_widget<'a, M: 'static>(cs: UiScheme, playing: bool, progress: f32) -> Element<'a, M> {
+    Canvas::new(EverythingPlinthCanvas { cs, playing, progress }).width(Length::Fill).height(Length::Fill).into()
 }
 
 pub fn _keep_amber_used() -> Color { AMBER_WARN }
