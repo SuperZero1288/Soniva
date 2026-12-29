@@ -561,6 +561,7 @@ class DesktopEngineServer(
                         "spectrum_height" -> Prefs.spectrumHeight = p.optInt(k)
                         "spectrum_opacity" -> Prefs.spectrumOpacity = p.optInt(k)
                         "spectrum_smooth_pct" -> Prefs.spectrumSmoothPct = p.optInt(k)
+                        "spectrum_advanced" -> Prefs.spectrumAdvanced = p.optBoolean(k)
                         "home_category_bg" -> Prefs.homeCategoryBg = p.optInt(k)
                         "speed_dial_rows" -> Prefs.speedDialRows = p.optInt(k)
                         "speed_dial_mask" -> Prefs.speedDialMask = p.optInt(k)
@@ -796,7 +797,7 @@ class DesktopEngineServer(
     }
 
     private fun buildTickJson(posMs: Long, playing: Boolean): JSONObject {
-        val bands = 48
+        val bands = Prefs.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_BARS)
         if (playing) {
             val sr = SpectrumTap.readSpeakerWindow(pcmBuf, SpectrumMath.FFT_SIZE)
             if (sr > 0) {
@@ -966,6 +967,7 @@ class DesktopEngineServer(
                 put("spectrum_height", Prefs.spectrumHeight)
                 put("spectrum_opacity", Prefs.spectrumOpacity)
                 put("spectrum_smooth_pct", Prefs.spectrumSmoothPct)
+                put("spectrum_advanced", Prefs.spectrumAdvanced)
                 put("home_category_bg", Prefs.homeCategoryBg)
                 put("speed_dial_rows", Prefs.speedDialRows)
                 put("speed_dial_mask", Prefs.speedDialMask)

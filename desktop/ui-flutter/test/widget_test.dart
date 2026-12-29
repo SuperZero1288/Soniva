@@ -590,4 +590,283 @@ void main() {
     expect(find.text('音楽を聴く'), findsOneWidget);
     store.dispose();
   });
+
+  testWidgets('Audio spectrum rises flush from window bottom edge (bottom == 0)',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = const EngineState(
+        current: Song(v: 'vid1', t: 'Track', artistText: 'Artist'),
+        prefs: PrefsData(spectrumEnabled: true),
+      );
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('playbar_expand_area')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    final specSlot = tester.widget<Positioned>(
+      find.byKey(const Key('now_playing_spectrum_slot')),
+    );
+    expect(specSlot.bottom, 0.0);
+    expect(
+      tester.getBottomLeft(find.byKey(const Key('now_playing_spectrum_slot'))).dy,
+      closeTo(840.0, 0.5),
+    );
+    store.dispose();
+  });
+
+  testWidgets('Live appearance preview animates prefs even on shared mutable SonivaStore',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = const EngineState(
+        prefs: PrefsData(
+          speedDialRows: 2,
+          seekWaveform: false,
+          spectrumEnabled: false,
+          homeCategoryBg: 0,
+          blur: true,
+          desktopShowTabLabels: true,
+        ),
+      );
+    store.selectTab(DesktopTab.settings);
+    store.openSettingsPage(SettingsPage.appearance);
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Mutate prefs on the EXACT SAME SonivaStore instance (matching real HTTP/SSE updates!)
+    store.state = const EngineState(
+      prefs: PrefsData(
+        speedDialRows: 4,
+        seekWaveform: true,
+        seekWaveformPos: 0,
+        spectrumEnabled: true,
+        homeCategoryBg: 1,
+        blur: false,
+        desktopShowTabLabels: false,
+      ),
+    );
+    store.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+
+    final paint = tester.widget<CustomPaint>(
+      find.byKey(const Key('appearance_live_preview_paint')),
+    );
+    final dynamic painter = paint.painter;
+    expect((painter.rowsP as double), greaterThan(3.6));
+    expect((painter.waveOnP as double), greaterThan(0.85));
+    expect((painter.specOnP as double), greaterThan(0.85));
+    expect((painter.catAccentP as double), greaterThan(0.85));
+    expect((painter.blurP as double), lessThan(0.15));
+    expect((painter.tabLblP as double), lessThan(0.15));
+    store.dispose();
+  });
+
+  test('nearestSpectrumPresetIndex and arrangeSpectrumBands match :core SpectrumParams', () {
+    expect(nearestSpectrumPresetIndex(28, kSpectrumDensityPresets), 0);
+    expect(nearestSpectrumPresetIndex(48, kSpectrumDensityPresets), 1);
+    expect(nearestSpectrumPresetIndex(80, kSpectrumDensityPresets), 2);
+
+    final raw = [1.0, 0.7, 0.4, 0.1];
+    expect(arrangeSpectrumBands(raw, 0), raw);
+    final center = arrangeSpectrumBands(raw, 1);
+    expect(center[1], greaterThan(center[0])); // center stronger than edge
+    expect(center[2], greaterThan(center[3]));
+    final mirror = arrangeSpectrumBands(raw, 2);
+    expect(mirror[0], mirror[3]); // left-right mirror symmetry
+    expect(mirror[1], mirror[2]);
+  });
+
+  testWidgets('FrostedGlass toggles Material Blur smoothly without remounting child State',
+      (tester) async {
+    int initCount = 0;
+    bool blurOn = false;
+    late StateSetter setLocal;
+
+    await tester.pumpWidget(MaterialApp(
+      home: StatefulBuilder(builder: (_, setState) {
+        setLocal = setState;
+        return FrostedGlass(
+          borderRadius: BorderRadius.circular(20),
+          tint: const Color(0xFF22202A),
+          blur: blurOn,
+          width: 200,
+          height: 60,
+          child: _MountCounterWidget(onInit: () => initCount++),
+        );
+      }),
+    ));
+    expect(initCount, 1);
+
+    setLocal(() => blurOn = true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(initCount, 1); // Child State preserved mid-animation!
+    await tester.pumpAndSettle();
+    expect(initCount, 1);
+
+    setLocal(() => blurOn = false);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    await tester.pumpAndSettle();
+    expect(initCount, 1);
+  });
+
+  testWidgets('LiquidTabBar glides showLabels smoothly through intermediate labelReveal without overflow',
+      (tester) async {
+    double reveal = 1.0;
+    late StateSetter setLocal;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: StatefulBuilder(builder: (_, setState) {
+          setLocal = setState;
+          return LiquidTabBar(
+            items: const [
+              (label: 'ホーム', icon: Icons.home_outlined, selectedIcon: Icons.home_rounded),
+              (label: '検索', icon: Icons.search_rounded, selectedIcon: Icons.search_rounded),
+              (label: 'ライブラリ', icon: Icons.library_music_outlined, selectedIcon: Icons.library_music_rounded),
+            ],
+            selectedIndex: 0,
+            slotWidth: 66.0 + 48.0 * reveal,
+            height: 64,
+            pillHeight: 46,
+            showLabels: reveal >= 0.5,
+            labelReveal: reveal,
+            pillColor: Colors.purple,
+            activeFg: Colors.white,
+            inactiveFg: Colors.grey,
+            onSelect: (_) {},
+          );
+        }),
+      ),
+    ));
+    for (final step in const [0.8, 0.5, 0.25, 0.05, 0.0, 0.4, 1.0]) {
+      setLocal(() => reveal = step);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(find.text('ホーム'), findsOneWidget);
+  });
+
+  testWidgets('Audio Spectrum settings expose all mobile controls and switch presets <-> sliders',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = const EngineState(
+        prefs: PrefsData(spectrumEnabled: true, spectrumAdvanced: false),
+      );
+    store.selectTab(DesktopTab.settings);
+    store.openSettingsPage(SettingsPage.appearance);
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+
+    expect(find.text('周波数の並び'), findsOneWidget);
+    expect(find.text('モーションブラー'), findsOneWidget);
+    expect(find.text('高度なカスタム'), findsOneWidget);
+    expect(find.text('設定をリセット'), findsOneWidget);
+    expect(tester.getSize(find.byKey(const Key('spectrum_basic_presets'))).height, greaterThan(100));
+    expect(tester.getSize(find.byKey(const Key('spectrum_advanced_sliders'))).height, 0.0);
+
+    // Enable 高度なカスタム -> collapses preset buttons & expands 5 precision sliders!
+    store.state = const EngineState(
+      prefs: PrefsData(spectrumEnabled: true, spectrumAdvanced: true),
+    );
+    store.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    expect(tester.getSize(find.byKey(const Key('spectrum_basic_presets'))).height, 0.0);
+    expect(tester.getSize(find.byKey(const Key('spectrum_advanced_sliders'))).height, greaterThan(150));
+    store.dispose();
+  });
+
+  testWidgets('Synced lyrics accurately center active multi-line lyric inside viewport',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    // 28 wrapped long lines so a naive height guess would drift way off-screen!
+    final lines = List.generate(
+      28,
+      (i) => LyricLine(
+        s: i * 4000,
+        e: (i + 1) * 4000,
+        t: 'Line $i: これはとても長い同期歌詞のテスト文字列で複数行に折り返されます',
+      ),
+    );
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = EngineState(
+        current: const Song(v: 'vid_lyr', t: 'Test Song', artistText: 'Tester'),
+        dur: 120000,
+        lyricsResolved: true,
+        lyrics: LyricsInfo(synced: true, formatLabel: 'LRC', lines: lines),
+      );
+    store.tickNotifier.value = const TickFrame(pos: 73000, dur: 120000, playing: true);
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('playbar_expand_area')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    // Open Lyrics tab (active line is index 18 -> 72000ms)
+    await tester.tap(find.text('歌詞'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final activeFinder = find.textContaining('Line 18:');
+    expect(activeFinder, findsOneWidget);
+    final activeCenterY = tester.getCenter(activeFinder).dy;
+    final scrollRect = tester.getRect(find.byType(SingleChildScrollView).last);
+    // Must be centered right inside the lyrics viewport (within 24px of vertical center!)
+    expect((activeCenterY - scrollRect.center.dy).abs(), lessThan(24.0));
+
+    // Advance playback to Line 24 (96500ms) -> smoothly centers Line 24 too!
+    store.tickNotifier.value = const TickFrame(pos: 96500, dur: 120000, playing: true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 650));
+
+    final nextCenterY = tester.getCenter(find.textContaining('Line 24:')).dy;
+    expect((nextCenterY - scrollRect.center.dy).abs(), lessThan(24.0));
+    store.dispose();
+  });
+}
+
+class _MountCounterWidget extends StatefulWidget {
+  final VoidCallback onInit;
+  const _MountCounterWidget({required this.onInit});
+  @override
+  State<_MountCounterWidget> createState() => _MountCounterWidgetState();
+}
+
+class _MountCounterWidgetState extends State<_MountCounterWidget> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  Widget build(BuildContext context) => const Text('ok');
 }

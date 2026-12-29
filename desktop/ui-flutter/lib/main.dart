@@ -573,6 +573,7 @@ class _SonivaShellState extends State<SonivaShell>
         height: kDockHeight,
         pillHeight: 46,
         showLabels: dm.showLabels,
+        labelReveal: dm.showLabelsP,
         pillColor: cs.secondaryContainer,
         activeFg: cs.onSecondaryContainer,
         inactiveFg: cs.onSurfaceVariant,

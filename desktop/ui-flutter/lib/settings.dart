@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -1225,15 +1226,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
               ),
-              _switchRow(
-                'オーディオスペクトラム',
-                '再生画面の背景に音の周波数に合わせて動くバーを表示',
-                prefs.spectrumEnabled,
-                cs,
-                (v) {
-                  _setFocus(PreviewFocus.spectrum);
-                  store.setPref('spectrum_enabled', v);
-                },
+              buildSpectrumSettingsSection(
+                store: store,
+                cs: cs,
+                onFocusSpectrum: () => _setFocus(PreviewFocus.spectrum),
               ),
             ],
           ),
@@ -2712,6 +2708,28 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
   double _animTime = 0.0;
   Duration _lastTick = Duration.zero;
   Size _lastSize = Size.zero;
+  late PrefsData _lastPrefs;
+  late double _lastUiScale;
+
+  // Persistent-tile Speed Dial row morph (mobile HomePreviewGridMath parity!)
+  late final AnimationController _sdMorphCtrl =
+      AnimationController.unbounded(vsync: this, value: 1.0);
+  late int _sdFromRows;
+  late int _sdToRows;
+
+  // Live preview Audio Spectrum smoothed bands + 3-frame motion-blur trails
+  List<double> _specLive = List.filled(48, 0.0);
+  List<double> _specT1 = List.filled(48, 0.0);
+  List<double> _specT2 = List.filled(48, 0.0);
+  List<double> _specT3 = List.filled(48, 0.0);
+
+  // Real playing artwork & Speed Dial thumbnails (mobile PlayerThemePreviewView.refreshTrack parity!)
+  String _loadedArtUrl = '';
+  ui.Image? _artImage;
+  ImageStream? _artStream;
+  ImageStreamListener? _artListener;
+  final Map<String, ui.Image> _sdImages = {};
+  final Map<String, (ImageStream, ImageStreamListener)> _sdStreams = {};
 
   static const List<double> _sampleWave = [
     0.26, 0.42, 0.58, 0.49, 0.72, 0.88, 0.64, 0.52, 0.76, 0.94, 0.82, 0.60,
@@ -2722,14 +2740,174 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
   @override
   void initState() {
     super.initState();
+    // Eagerly capture initial prefs & scale so the VERY FIRST setting change diffs cleanly!
+    _lastPrefs = widget.store.state.prefs;
+    _lastUiScale = widget.store.uiScale;
+    _sdFromRows = _lastPrefs.speedDialRows.clamp(1, 4);
+    _sdToRows = _sdFromRows;
+    widget.store.addListener(_syncPrefsFromStore);
+    _syncArtworkStreams();
     _ticker = createTicker((elapsed) {
       final dt = _lastTick == Duration.zero
           ? 0.016
           : ((elapsed - _lastTick).inMicroseconds / 1e6).clamp(0.001, 0.04);
       _lastTick = elapsed;
-      if (mounted) setState(() => _animTime += dt);
+      _animTime += dt;
+      _stepPreviewSpectrum(dt);
+      if (mounted) setState(() {});
     })
       ..start();
+  }
+
+  void _stepPreviewSpectrum(double dt) {
+    final p = widget.store.state.prefs;
+    final count = p.spectrumDensity.clamp(16, 96);
+    if (_specLive.length != count) {
+      List<double> resize(List<double> src) => List.generate(count, (i) {
+            if (src.isEmpty) return 0.0;
+            final idx =
+                ((i / math.max(1, count - 1)) * (src.length - 1)).round();
+            return src[idx.clamp(0, src.length - 1)];
+          });
+      _specLive = resize(_specLive);
+      _specT1 = resize(_specT1);
+      _specT2 = resize(_specT2);
+      _specT3 = resize(_specT3);
+    }
+    _specT3 = List.of(_specT2);
+    _specT2 = List.of(_specT1);
+    _specT1 = List.of(_specLive);
+
+    final tk = widget.store.tickNotifier.value;
+    final List<double> target;
+    if (tk.playing && tk.spec.isNotEmpty) {
+      // Live PCM FFT bands resampled cleanly to configured preview density
+      target = List.generate(count, (i) {
+        final idx =
+            ((i / math.max(1, count - 1)) * (tk.spec.length - 1)).round();
+        return tk.spec[idx.clamp(0, tk.spec.length - 1)].clamp(0.0, 1.0);
+      });
+    } else {
+      // Mobile SpectrumMath.syntheticLogBands-inspired bass->treble curve arranged by spectrumLayout!
+      final raw = List.generate(count, (i) {
+        final f = i / math.max(1, count - 1);
+        final bassWeight = 1.0 - 0.32 * f;
+        final v = (0.24 +
+                0.38 * math.sin(f * 11.0 + _animTime * 3.6).abs() +
+                0.24 * math.cos(f * 19.0 - _animTime * 2.3).abs() +
+                0.14 * math.sin(f * 5.0 + _animTime * 1.4).abs()) *
+            bassWeight;
+        return v.clamp(0.06, 0.96);
+      });
+      target = arrangeSpectrumBands(raw, p.spectrumLayout);
+    }
+
+    final sm = (p.spectrumSmoothPct / 100.0).clamp(0.0, 1.0);
+    final omega = lerpDouble(34.0, 5.5, sm)!;
+    final k = 1.0 - math.exp(-omega * dt);
+    for (int i = 0; i < count; i++) {
+      _specLive[i] += (target[i] - _specLive[i]) * k;
+    }
+  }
+
+  void _syncArtworkStreams() {
+    final cur = widget.store.state.current;
+    final nextArt = cur != null ? widget.store.artUrl(cur.th, size: 320) : '';
+    if (nextArt != _loadedArtUrl) {
+      if (_artStream != null && _artListener != null) {
+        _artStream!.removeListener(_artListener!);
+      }
+      _artStream = null;
+      _artListener = null;
+      _loadedArtUrl = nextArt;
+      if (nextArt.isEmpty) {
+        _artImage = null;
+      } else {
+        final provider =
+            NetworkImage(nextArt, headers: widget.store.authHeaders);
+        final stream = provider.resolve(const ImageConfiguration());
+        late final ImageStreamListener listener;
+        listener = ImageStreamListener(
+          (info, _) {
+            if (mounted && _loadedArtUrl == nextArt) {
+              setState(() => _artImage = info.image);
+            }
+          },
+          onError: (_, _) {},
+        );
+        _artStream = stream;
+        _artListener = listener;
+        stream.addListener(listener);
+      }
+    }
+
+    // Load up to 6 real Speed Dial thumbnails for authentic Home preview
+    for (final song in widget.store.home.speedDial.take(6)) {
+      final url = widget.store.artUrl(song.th, size: 160);
+      if (url.isEmpty || _sdStreams.containsKey(url)) continue;
+      final provider = NetworkImage(url, headers: widget.store.authHeaders);
+      final stream = provider.resolve(const ImageConfiguration());
+      late final ImageStreamListener listener;
+      listener = ImageStreamListener(
+        (info, _) {
+          if (mounted) setState(() => _sdImages[url] = info.image);
+        },
+        onError: (_, _) {},
+      );
+      _sdStreams[url] = (stream, listener);
+      stream.addListener(listener);
+    }
+  }
+
+  void _syncPrefsFromStore() {
+    if (!mounted) return;
+    final p = widget.store.state.prefs;
+    final op = _lastPrefs;
+    final scale = widget.store.uiScale;
+
+    _syncArtworkStreams();
+
+    if (p.speedDialRows != op.speedDialRows) {
+      _sdFromRows = _sdToRows;
+      _sdToRows = p.speedDialRows.clamp(1, 4);
+      _sdMorphCtrl.value = 0.0;
+      _spring(_sdMorphCtrl, 1.0, SonivaMotion.liquid);
+      _spring(_rowsCtrl, p.speedDialRows.clamp(1, 4).toDouble(),
+          SonivaMotion.liquid);
+    }
+    if (p.seekWaveform != op.seekWaveform) {
+      _spring(_waveOnCtrl, p.seekWaveform ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+    }
+    if (p.seekWaveformPos != op.seekWaveformPos) {
+      _spring(_wavePosCtrl, p.seekWaveformPos.clamp(0, 2).toDouble(),
+          SonivaMotion.spatialDefault);
+    }
+    if (p.spectrumEnabled != op.spectrumEnabled) {
+      _spring(_specOnCtrl, p.spectrumEnabled ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+    }
+    if (p.desktopShowTabLabels != op.desktopShowTabLabels) {
+      _spring(_tabLblCtrl, p.desktopShowTabLabels ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+    }
+    if (p.blur != op.blur) {
+      _spring(_blurCtrl, p.blur ? 1.0 : 0.0, SonivaMotion.spatialDefault);
+    }
+    if (p.dynPlayer != op.dynPlayer) {
+      _spring(_dynArtCtrl, p.dynPlayer ? 1.0 : 0.0, SonivaMotion.themeMorph);
+    }
+    if ((scale - _lastUiScale).abs() > 0.003) {
+      _lastUiScale = scale;
+      _spring(_uiScaleCtrl, scale, SonivaMotion.spatialDefault);
+    }
+    if (p.homeCategoryBg != op.homeCategoryBg) {
+      _spring(_catBgAccentCtrl, p.homeCategoryBg == 1 ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+      _spring(_catBgGrayCtrl, p.homeCategoryBg == 2 ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+    }
+    _lastPrefs = p;
   }
 
   void _spring(AnimationController c, double target, SpringDescription desc) {
@@ -2765,9 +2943,10 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
   @override
   void didUpdateWidget(covariant _LiveAppearancePreviewCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final p = widget.store.state.prefs;
-    final op = oldWidget.store.state.prefs;
-
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_syncPrefsFromStore);
+      widget.store.addListener(_syncPrefsFromStore);
+    }
     if (widget.landscape != oldWidget.landscape) {
       _spring(_landCtrl, widget.landscape ? 1.0 : 0.0, SonivaMotion.liquid);
       _updateCamera(_lastSize);
@@ -2775,48 +2954,23 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     if (widget.focus != oldWidget.focus) {
       _updateCamera(_lastSize);
     }
-    if (p.speedDialRows != op.speedDialRows) {
-      _spring(_rowsCtrl, p.speedDialRows.clamp(1, 4).toDouble(),
-          SonivaMotion.liquid);
-    }
-    if (p.seekWaveform != op.seekWaveform) {
-      _spring(_waveOnCtrl, p.seekWaveform ? 1.0 : 0.0,
-          SonivaMotion.spatialDefault);
-    }
-    if (p.seekWaveformPos != op.seekWaveformPos) {
-      _spring(_wavePosCtrl, p.seekWaveformPos.clamp(0, 2).toDouble(),
-          SonivaMotion.spatialDefault);
-    }
-    if (p.spectrumEnabled != op.spectrumEnabled) {
-      _spring(_specOnCtrl, p.spectrumEnabled ? 1.0 : 0.0,
-          SonivaMotion.spatialDefault);
-    }
-    if (p.desktopShowTabLabels != op.desktopShowTabLabels) {
-      _spring(_tabLblCtrl, p.desktopShowTabLabels ? 1.0 : 0.0,
-          SonivaMotion.spatialDefault);
-    }
-    if (p.blur != op.blur) {
-      _spring(_blurCtrl, p.blur ? 1.0 : 0.0, SonivaMotion.spatialDefault);
-    }
-    if (p.dynPlayer != op.dynPlayer) {
-      _spring(_dynArtCtrl, p.dynPlayer ? 1.0 : 0.0, SonivaMotion.themeMorph);
-    }
-    if ((widget.store.uiScale - _uiScaleCtrl.value).abs() > 0.004) {
-      _spring(_uiScaleCtrl, widget.store.uiScale, SonivaMotion.spatialDefault);
-    }
-    if (p.homeCategoryBg != op.homeCategoryBg) {
-      _spring(_catBgAccentCtrl, p.homeCategoryBg == 1 ? 1.0 : 0.0,
-          SonivaMotion.spatialDefault);
-      _spring(_catBgGrayCtrl, p.homeCategoryBg == 2 ? 1.0 : 0.0,
-          SonivaMotion.spatialDefault);
-    }
+    _syncPrefsFromStore();
   }
 
   @override
   void dispose() {
+    widget.store.removeListener(_syncPrefsFromStore);
+    if (_artStream != null && _artListener != null) {
+      _artStream!.removeListener(_artListener!);
+    }
+    for (final entry in _sdStreams.values) {
+      entry.$1.removeListener(entry.$2);
+    }
+    _sdStreams.clear();
     _ticker.dispose();
     _landCtrl.dispose();
     _rowsCtrl.dispose();
+    _sdMorphCtrl.dispose();
     _waveOnCtrl.dispose();
     _wavePosCtrl.dispose();
     _specOnCtrl.dispose();
@@ -3022,6 +3176,7 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                         animation: Listenable.merge([
                           _landCtrl,
                           _rowsCtrl,
+                          _sdMorphCtrl,
                           _waveOnCtrl,
                           _wavePosCtrl,
                           _specOnCtrl,
@@ -3042,7 +3197,13 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                           final dynP = _dynArtCtrl.value.clamp(0.0, 1.0);
                           final effCs = _previewEffectiveScheme(cs, dynP);
                           final effPs = _previewEffectiveScheme(widget.ps, dynP);
+                          final realWf = widget.store.state.waveform;
+                          final sdThumbImgs = [
+                            for (final s in widget.store.home.speedDial.take(6))
+                              _sdImages[widget.store.artUrl(s.th, size: 160)],
+                          ];
                           return CustomPaint(
+                            key: const Key('appearance_live_preview_paint'),
                             size: sz,
                             painter: _DualPreviewPainter(
                               cs: effCs,
@@ -3052,8 +3213,13 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                               artist:
                                   widget.store.state.current?.displayArtist ??
                                       'サカナクション',
+                              artImage: _artImage,
+                              sdThumbImages: sdThumbImgs,
                               landP: _landCtrl.value.clamp(0.0, 1.0),
                               rowsP: _rowsCtrl.value.clamp(1.0, 4.0),
+                              sdFromRows: _sdFromRows,
+                              sdToRows: _sdToRows,
+                              sdMorphP: _sdMorphCtrl.value.clamp(0.0, 1.0),
                               waveOnP: _waveOnCtrl.value.clamp(0.0, 1.0),
                               wavePosP: _wavePosCtrl.value.clamp(0.0, 2.0),
                               specOnP: _specOnCtrl.value.clamp(0.0, 1.0),
@@ -3068,8 +3234,13 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                               homeDim: _playerFocusCtrl.value.clamp(0.0, 1.0),
                               playerDim: _homeFocusCtrl.value.clamp(0.0, 1.0),
                               timeSec: _animTime,
-                              spec: widget.store.tickNotifier.value.spec,
-                              sampleWave: _sampleWave,
+                              specLive: _specLive,
+                              specT1: _specT1,
+                              specT2: _specT2,
+                              specT3: _specT3,
+                              sampleWave: (realWf != null && realWf.isNotEmpty)
+                                  ? realWf
+                                  : _sampleWave,
                             ),
                           );
                         },
@@ -3092,8 +3263,13 @@ class _DualPreviewPainter extends CustomPainter {
   final PrefsData prefs;
   final String title;
   final String artist;
+  final ui.Image? artImage;
+  final List<ui.Image?> sdThumbImages;
   final double landP;
   final double rowsP;
+  final int sdFromRows;
+  final int sdToRows;
+  final double sdMorphP;
   final double waveOnP;
   final double wavePosP;
   final double specOnP;
@@ -3108,7 +3284,10 @@ class _DualPreviewPainter extends CustomPainter {
   final double homeDim;
   final double playerDim;
   final double timeSec;
-  final List<double> spec;
+  final List<double> specLive;
+  final List<double> specT1;
+  final List<double> specT2;
+  final List<double> specT3;
   final List<double> sampleWave;
 
   const _DualPreviewPainter({
@@ -3117,8 +3296,13 @@ class _DualPreviewPainter extends CustomPainter {
     required this.prefs,
     required this.title,
     required this.artist,
+    required this.artImage,
+    required this.sdThumbImages,
     required this.landP,
     required this.rowsP,
+    required this.sdFromRows,
+    required this.sdToRows,
+    required this.sdMorphP,
     required this.waveOnP,
     required this.wavePosP,
     required this.specOnP,
@@ -3133,9 +3317,40 @@ class _DualPreviewPainter extends CustomPainter {
     required this.homeDim,
     required this.playerDim,
     required this.timeSec,
-    required this.spec,
+    required this.specLive,
+    required this.specT1,
+    required this.specT2,
+    required this.specT3,
     required this.sampleWave,
   });
+
+  static void _drawImageCover(
+      Canvas canvas, ui.Image img, Rect dst, Radius radius, double alpha) {
+    final iw = img.width.toDouble();
+    final ih = img.height.toDouble();
+    if (iw <= 0 || ih <= 0) return;
+    final srcAspect = iw / ih;
+    final dstAspect = dst.width / math.max(1.0, dst.height);
+    Rect src;
+    if (srcAspect > dstAspect) {
+      final sw = ih * dstAspect;
+      src = Rect.fromLTWH((iw - sw) * 0.5, 0, sw, ih);
+    } else {
+      final sh = iw / dstAspect;
+      src = Rect.fromLTWH(0, (ih - sh) * 0.5, iw, sh);
+    }
+    canvas.save();
+    canvas.clipRRect(RRect.fromRectAndRadius(dst, radius));
+    canvas.drawImageRect(
+      img,
+      src,
+      dst,
+      Paint()
+        ..filterQuality = FilterQuality.medium
+        ..color = Colors.white.withValues(alpha: alpha.clamp(0.0, 1.0)),
+    );
+    canvas.restore();
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -3444,45 +3659,103 @@ class _DualPreviewPainter extends CustomPainter {
         5.5 * u * lerpDouble(1.0, scaleF, 0.4)!, cs.onSurface,
         bold: true);
 
-    final rowsInt = rowsP.round().clamp(1, 4);
+    // Mobile HomePreviewGridMath persistent-tile Speed Dial morph (zero row-snap pop!)
     final gridTop = sdBox.top + 13 * u;
     final gridH = math.max(12.0, sdBox.bottom - gridTop - 5 * u);
     final gap = 2.8 * u;
-    final tile =
-        ((gridH - (rowsP - 1.0) * gap) / rowsP).clamp(7.0 * u, 26.0 * u);
-    final cols = ((sdBox.width - 12 * u) / (tile + gap)).floor().clamp(3, 9);
+    Map<int, (Rect, bool)> computeSlots(int rCnt) {
+      final tSz = ((gridH - (rCnt - 1.0) * gap) / rCnt).clamp(7.0 * u, 26.0 * u);
+      final cCnt = ((sdBox.width - 12 * u) / (tSz + gap)).floor().clamp(3, 9);
+      final map = <int, (Rect, bool)>{};
+      int id = 0;
+      for (int c = 0; c < cCnt; c++) {
+        for (int r = 0; r < rCnt; r++) {
+          final tr = Rect.fromLTWH(
+            sdBox.left + 6 * u + c * (tSz + gap),
+            gridTop + r * (tSz + gap),
+            tSz,
+            tSz,
+          );
+          final isDice = c == cCnt - 1 && r == rCnt - 1;
+          map[isDice ? -1 : id++] = (tr, isDice);
+        }
+      }
+      return map;
+    }
+
+    final fromSlots = computeSlots(sdFromRows.clamp(1, 4));
+    final toSlots = computeSlots(sdToRows.clamp(1, 4));
+    final mt = sdMorphP.clamp(0.0, 1.0);
     const tileColors = [
       Color(0xFF2B7A8C), Color(0xFFB85D78), Color(0xFF5A6AC2),
       Color(0xFFC98A3C), Color(0xFF3E8E6E), Color(0xFF8C52B5),
     ];
-    canvas.save();
-    canvas.clipRRect(RRect.fromRectAndRadius(sdBox, Radius.circular(9 * u)));
-    for (int r = 0; r < rowsInt; r++) {
-      for (int c = 0; c < cols; c++) {
-        final tx = sdBox.left + 6 * u + c * (tile + gap);
-        final ty = gridTop + r * (tile + gap);
-        final isDice = r == rowsInt - 1 && c == cols - 1;
-        final tr = Rect.fromLTWH(tx, ty, tile, tile);
-        if (isDice) {
-          canvas.drawRRect(
-            RRect.fromRectAndRadius(tr, Radius.circular(3.5 * u)),
-            Paint()..color = cs.primaryContainer,
-          );
-          final pr = math.max(0.9, tile * 0.085);
-          final pipP = Paint()..color = cs.onPrimaryContainer;
-          for (final (fx, fy) in const [
-            (0.28, 0.28), (0.72, 0.28), (0.50, 0.50), (0.28, 0.72), (0.72, 0.72),
-          ]) {
-            canvas.drawCircle(Offset(tx + tile * fx, ty + tile * fy), pr, pipP);
-          }
+
+    void paintSdTile(int id, Rect tr, bool isDice, double alpha) {
+      if (alpha <= 0.01) return;
+      final rad = Radius.circular(3.5 * u);
+      if (isDice) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(tr, rad),
+          Paint()..color = cs.primaryContainer.withValues(alpha: alpha),
+        );
+        final pr = math.max(0.9, tr.width * 0.085);
+        final pipP =
+            Paint()..color = cs.onPrimaryContainer.withValues(alpha: alpha);
+        for (final (fx, fy) in const [
+          (0.28, 0.28), (0.72, 0.28), (0.50, 0.50), (0.28, 0.72), (0.72, 0.72),
+        ]) {
+          canvas.drawCircle(
+              Offset(tr.left + tr.width * fx, tr.top + tr.height * fy), pr, pipP);
+        }
+      } else {
+        final ui.Image? realThumb = (id == 0 && artImage != null)
+            ? artImage
+            : (id < sdThumbImages.length ? sdThumbImages[id] : null);
+        if (realThumb != null) {
+          _drawImageCover(canvas, realThumb, tr, rad, alpha);
         } else {
           final col = Color.lerp(
-              tileColors[(r * 5 + c) % tileColors.length], cs.primary, 0.22)!;
+                  tileColors[id % tileColors.length], cs.primary, 0.22)!
+              .withValues(alpha: alpha);
           canvas.drawRRect(
-            RRect.fromRectAndRadius(tr, Radius.circular(3.5 * u)),
-            Paint()..color = col,
-          );
+              RRect.fromRectAndRadius(tr, rad), Paint()..color = col);
         }
+      }
+    }
+
+    canvas.save();
+    canvas.clipRRect(RRect.fromRectAndRadius(sdBox, Radius.circular(9 * u)));
+    if (mt < 0.995) {
+      final exitA = (1.0 - mt * 1.45).clamp(0.0, 1.0);
+      if (exitA > 0.01) {
+        for (final e in fromSlots.entries) {
+          if (!toSlots.containsKey(e.key)) {
+            final s = lerpDouble(1.0, 0.85, mt)!;
+            final r = Rect.fromCenter(
+              center: e.value.$1.center,
+              width: e.value.$1.width * s,
+              height: e.value.$1.height * s,
+            );
+            paintSdTile(e.key, r, e.value.$2, exitA);
+          }
+        }
+      }
+    }
+    final enterA = ((mt - 0.12) / 0.88).clamp(0.0, 1.0);
+    for (final e in toSlots.entries) {
+      final prev = fromSlots[e.key];
+      if (prev != null) {
+        final r = Rect.lerp(prev.$1, e.value.$1, mt)!;
+        paintSdTile(e.key, r, e.value.$2, 1.0);
+      } else if (enterA > 0.01) {
+        final s = lerpDouble(0.85, 1.0, mt)!;
+        final r = Rect.fromCenter(
+          center: e.value.$1.center,
+          width: e.value.$1.width * s,
+          height: e.value.$1.height * s,
+        );
+        paintSdTile(e.key, r, e.value.$2, enterA);
       }
     }
     canvas.restore();
@@ -3576,47 +3849,89 @@ class _DualPreviewPainter extends CustomPainter {
     final frameR = RRect.fromRectAndRadius(pr, Radius.circular(14 * u));
     canvas.clipRRect(frameR);
 
-    // Rich atmospheric Now Playing backdrop
-    canvas.drawRect(
-      pr,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            Color.lerp(ps.surface, ps.primaryContainer, ps.dark ? 0.44 : 0.36)!,
-            Color.lerp(ps.surface, ps.tertiaryContainer, ps.dark ? 0.24 : 0.18)!,
-            ps.surface,
-          ],
-        ).createShader(pr),
-    );
+    // Rich atmospheric Now Playing backdrop (real blurred playing artwork when available!)
+    final baseBg =
+        Color.lerp(ps.surface, ps.primaryContainer, ps.dark ? 0.16 : 0.14)!;
+    canvas.drawRect(pr, Paint()..color = baseBg);
+    if (artImage != null) {
+      canvas.saveLayer(
+        pr,
+        Paint()..imageFilter = ImageFilter.blur(sigmaX: 11 * u, sigmaY: 11 * u),
+      );
+      _drawImageCover(canvas, artImage!, pr, Radius.zero, 1.0);
+      canvas.restore();
+      canvas.drawRect(
+        pr,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            stops: const [0.0, 0.55, 1.0],
+            colors: [
+              baseBg.withValues(alpha: ps.dark ? 0.40 : 0.52),
+              baseBg.withValues(alpha: ps.dark ? 0.74 : 0.80),
+              baseBg.withValues(alpha: 0.94),
+            ],
+          ).createShader(pr),
+      );
+    } else {
+      canvas.drawRect(
+        pr,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color.lerp(ps.surface, ps.primaryContainer, ps.dark ? 0.44 : 0.36)!,
+              Color.lerp(ps.surface, ps.tertiaryContainer, ps.dark ? 0.24 : 0.18)!,
+              ps.surface,
+            ],
+          ).createShader(pr),
+      );
+    }
 
     _paintWindowChrome(canvas, pr, u, ps.onSurface, ps.onSurfaceVariant);
 
-    // Live animated 32-bar Audio Spectrum rising cleanly behind stage!
-    if (specOnP > 0.01) {
-      const n = 32;
+    // Live animated Audio Spectrum honoring ALL 7 mobile params (density/gap/height/opacity/layout/motionBlur/smooth)
+    // rising flush from the very bottom edge (`pr.bottom`)!
+    if (specOnP > 0.01 && specLive.isNotEmpty) {
+      final n = specLive.length;
       final sw = pr.width / n;
-      for (int i = 0; i < n; i++) {
-        final v = spec.isNotEmpty
-            ? spec[(i * spec.length ~/ n).clamp(0, spec.length - 1)]
-            : (0.24 +
-                    0.38 * math.sin(i * 0.42 + timeSec * 3.5).abs() +
-                    0.24 * math.cos(i * 0.78 - timeSec * 2.2).abs())
-                .clamp(0.08, 0.96);
-        final bh = math.max(2.0, v * pr.height * 0.42 * specOnP);
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTWH(pr.left + i * sw + 0.7, pr.bottom - 18 * u - bh,
-                math.max(1.4, sw - 1.4), bh),
-            const Radius.circular(2),
-          ),
-          Paint()..color = ps.primary.withValues(alpha: 0.48 * specOnP),
-        );
+      final bwRatio = (1.0 - prefs.spectrumGap.clamp(10, 85) / 100.0)
+          .clamp(0.15, 0.90);
+      final bw = math.max(1.2, sw * bwRatio);
+      final hScale = (prefs.spectrumHeight.clamp(25, 100) / 100.0);
+      final maxH = pr.height * 0.56 * hScale * specOnP;
+      final opScale = (prefs.spectrumOpacity.clamp(15, 100) / 100.0) * specOnP;
+      final rad = Radius.circular(bw * 0.5);
+      final spPaint = Paint();
+
+      void drawBars(List<double> vals, double layerAlpha) {
+        spPaint.color =
+            ps.primary.withValues(alpha: (layerAlpha * opScale).clamp(0.0, 1.0));
+        for (int i = 0; i < vals.length; i++) {
+          final bh = math.max(1.5, vals[i].clamp(0.0, 1.0) * maxH);
+          final x = pr.left + i * sw + (sw - bw) * 0.5;
+          canvas.drawRRect(
+            RRect.fromRectAndCorners(
+              Rect.fromLTWH(x, pr.bottom - bh, bw, bh),
+              topLeft: rad,
+              topRight: rad,
+            ),
+            spPaint,
+          );
+        }
       }
+
+      if (prefs.spectrumMotionBlur) {
+        drawBars(specT3, 0.14);
+        drawBars(specT2, 0.24);
+        drawBars(specT1, 0.36);
+      }
+      drawBars(specLive, 0.58);
     }
 
-    // Jacket morphing smoothly Portrait <-> Landscape
+    // Jacket morphing smoothly Portrait <-> Landscape (draws REAL playing artwork when loaded!)
     final stageTop = pr.top + 16 * u;
     final stageH = pr.height - 40 * u;
     final artS = math.min(
@@ -3628,33 +3943,36 @@ class _DualPreviewPainter extends CustomPainter {
     final artY =
         stageTop + stageH * (0.26 * (1 - landP) + 0.48 * landP) - artS * 0.5;
     final artRect = Rect.fromLTWH(artX, artY, artS, artS);
-    // Subtle artwork drop shadow
     canvas.drawRRect(
-      RRect.fromRectAndRadius(artRect.shift(Offset(0, 3 * u)), Radius.circular(10 * u)),
+      RRect.fromRectAndRadius(
+          artRect.shift(Offset(0, 3 * u)), Radius.circular(10 * u)),
       Paint()
         ..color = Colors.black.withValues(alpha: 0.30)
         ..maskFilter = MaskFilter.blur(BlurStyle.normal, 7 * u),
     );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(artRect, Radius.circular(10 * u)),
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [ps.primary, Color.lerp(ps.primary, ps.tertiary, 0.52)!],
-        ).createShader(artRect),
-    );
-    // Subtle album cover motif inside jacket
-    canvas.drawCircle(
-      artRect.center,
-      artS * 0.26,
-      Paint()..color = Colors.white.withValues(alpha: 0.18),
-    );
-    canvas.drawCircle(
-      artRect.center,
-      artS * 0.10,
-      Paint()..color = ps.onPrimary.withValues(alpha: 0.75),
-    );
+    if (artImage != null) {
+      _drawImageCover(canvas, artImage!, artRect, Radius.circular(10 * u), 1.0);
+    } else {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(artRect, Radius.circular(10 * u)),
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [ps.primary, Color.lerp(ps.primary, ps.tertiary, 0.52)!],
+          ).createShader(artRect),
+      );
+      canvas.drawCircle(
+        artRect.center,
+        artS * 0.26,
+        Paint()..color = Colors.white.withValues(alpha: 0.18),
+      );
+      canvas.drawCircle(
+        artRect.center,
+        artS * 0.10,
+        Paint()..color = ps.onPrimary.withValues(alpha: 0.75),
+      );
+    }
 
     // Controls block (Right half in Landscape, stacked under jacket in Portrait)
     final ctrlL = pr.left + 14 * u + (pr.width * 0.49 - 14 * u) * landP;
@@ -4068,4 +4386,330 @@ class _EqMiniCurvePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _EqMiniCurvePainter old) =>
       old.color != color || old.bands != bands;
+}
+
+/// Shared Mobile-Ported Audio Spectrum Customization Section (`SettingsScreen.buildSpectrumSettingsSection`):
+/// Used by BOTH Settings ("外観とテーマ") and Initial Setup Wizard ("再生画面とホーム").
+Widget buildSpectrumSettingsSection({
+  required SonivaStore store,
+  required SonivaScheme cs,
+  VoidCallback? onFocusSpectrum,
+}) {
+  final prefs = store.state.prefs;
+
+  void fireFocus() => onFocusSpectrum?.call();
+
+  Widget subHdr(String text) => Padding(
+        padding: const EdgeInsets.only(top: 10, bottom: 6),
+        child: Text(
+          text,
+          style: TextStyle(
+            fontFamily: kFontSans,
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+      );
+
+  Widget toggle(String title, String sub, bool val, ValueChanged<bool> onCh) =>
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                  if (sub.isNotEmpty)
+                    Text(
+                      sub,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            M3Switch(value: val, cs: cs, onChanged: onCh),
+          ],
+        ),
+      );
+
+  Widget sliderRow({
+    required String title,
+    required int val,
+    required int minVal,
+    required int maxVal,
+    required int step,
+    required String suffix,
+    required String prefKey,
+  }) {
+    final norm = ((val - minVal) / (maxVal - minVal)).clamp(0.0, 1.0);
+    int snap(double n) {
+      final raw = minVal + n * (maxVal - minVal);
+      return ((raw / step).round() * step).clamp(minVal, maxVal);
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, bottom: 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '$val$suffix',
+                style: TextStyle(
+                  fontFamily: kFontMono,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+            ],
+          ),
+          SonivaSmoothVolumeSlider(
+            value: norm,
+            cs: cs,
+            onChanged: (n) {
+              fireFocus();
+              final next = snap(n);
+              if (next != val) store.setPref(prefKey, next);
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      toggle(
+        'オーディオスペクトラム',
+        '再生画面の背景に音の周波数に合わせて動くバーを表示',
+        prefs.spectrumEnabled,
+        (v) {
+          fireFocus();
+          store.setPref('spectrum_enabled', v);
+        },
+      ),
+      CollapsibleSection(
+        key: const Key('spectrum_details_collapsible'),
+        expanded: prefs.spectrumEnabled,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              subHdr('周波数の並び'),
+              M3ConnectedGroup(
+                labels: const ['低音→高音', '中央音圧', '左右対称'],
+                selected: prefs.spectrumLayout.clamp(0, 2),
+                cs: cs,
+                onSelect: (i) {
+                  fireFocus();
+                  store.setPref('spectrum_layout', i);
+                },
+              ),
+              const SizedBox(height: 6),
+              toggle(
+                'モーションブラー',
+                'バーの動きになめらかな残像を加える',
+                prefs.spectrumMotionBlur,
+                (v) {
+                  fireFocus();
+                  store.setPref('spectrum_motion_blur', v);
+                },
+              ),
+              toggle(
+                '高度なカスタム',
+                'スライダーで密度・間隔・高さ・透明度・なめらかさを細かく調整',
+                prefs.spectrumAdvanced,
+                (v) {
+                  fireFocus();
+                  store.setPref('spectrum_advanced', v);
+                },
+              ),
+              // 1) Button preset mode (when "高度なカスタム" is OFF)
+              CollapsibleSection(
+                key: const Key('spectrum_basic_presets'),
+                expanded: !prefs.spectrumAdvanced,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    subHdr('バーの密度'),
+                    M3ConnectedGroup(
+                      labels: const ['少なめ', '標準', '多め'],
+                      selected: nearestSpectrumPresetIndex(
+                          prefs.spectrumDensity, kSpectrumDensityPresets),
+                      cs: cs,
+                      onSelect: (i) {
+                        fireFocus();
+                        store.setPref(
+                            'spectrum_density', kSpectrumDensityPresets[i]);
+                      },
+                    ),
+                    subHdr('バー同士の間隔'),
+                    M3ConnectedGroup(
+                      labels: const ['狭い', '標準', '広い'],
+                      selected: nearestSpectrumPresetIndex(
+                          prefs.spectrumGap, kSpectrumGapPresets),
+                      cs: cs,
+                      onSelect: (i) {
+                        fireFocus();
+                        store.setPref('spectrum_gap', kSpectrumGapPresets[i]);
+                      },
+                    ),
+                    subHdr('バーの高さ'),
+                    M3ConnectedGroup(
+                      labels: const ['低め', '標準', '高め'],
+                      selected: nearestSpectrumPresetIndex(
+                          prefs.spectrumHeight, kSpectrumHeightPresets),
+                      cs: cs,
+                      onSelect: (i) {
+                        fireFocus();
+                        store.setPref(
+                            'spectrum_height', kSpectrumHeightPresets[i]);
+                      },
+                    ),
+                    subHdr('バーの透明度'),
+                    M3ConnectedGroup(
+                      labels: const ['うすめ', '標準', '濃いめ'],
+                      selected: nearestSpectrumPresetIndex(
+                          prefs.spectrumOpacity, kSpectrumOpacityPresets),
+                      cs: cs,
+                      onSelect: (i) {
+                        fireFocus();
+                        store.setPref(
+                            'spectrum_opacity', kSpectrumOpacityPresets[i]);
+                      },
+                    ),
+                    subHdr('動きのなめらかさ'),
+                    M3ConnectedGroup(
+                      labels: const ['キビキビ', '標準', 'なめらか'],
+                      selected: nearestSpectrumPresetIndex(
+                          prefs.spectrumSmoothPct, kSpectrumSmoothPresets),
+                      cs: cs,
+                      onSelect: (i) {
+                        fireFocus();
+                        store.setPref(
+                            'spectrum_smooth_pct', kSpectrumSmoothPresets[i]);
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              // 2) Precision slider mode (when "高度なカスタム" is ON)
+              CollapsibleSection(
+                key: const Key('spectrum_advanced_sliders'),
+                expanded: prefs.spectrumAdvanced,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    sliderRow(
+                      title: 'バーの密度',
+                      val: prefs.spectrumDensity,
+                      minVal: 16,
+                      maxVal: 96,
+                      step: 2,
+                      suffix: '本',
+                      prefKey: 'spectrum_density',
+                    ),
+                    sliderRow(
+                      title: 'バー同士の間隔',
+                      val: prefs.spectrumGap,
+                      minVal: 10,
+                      maxVal: 85,
+                      step: 5,
+                      suffix: '%',
+                      prefKey: 'spectrum_gap',
+                    ),
+                    sliderRow(
+                      title: 'バーの高さ',
+                      val: prefs.spectrumHeight,
+                      minVal: 25,
+                      maxVal: 100,
+                      step: 5,
+                      suffix: '%',
+                      prefKey: 'spectrum_height',
+                    ),
+                    sliderRow(
+                      title: 'バーの透明度',
+                      val: prefs.spectrumOpacity,
+                      minVal: 15,
+                      maxVal: 100,
+                      step: 5,
+                      suffix: '%',
+                      prefKey: 'spectrum_opacity',
+                    ),
+                    sliderRow(
+                      title: '動きのなめらかさ',
+                      val: prefs.spectrumSmoothPct,
+                      minVal: 0,
+                      maxVal: 100,
+                      step: 5,
+                      suffix: '%',
+                      prefKey: 'spectrum_smooth_pct',
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: M3PillButton(
+                  label: '設定をリセット',
+                  icon: Icons.refresh_rounded,
+                  tonal: true,
+                  cs: cs,
+                  onTap: () {
+                    fireFocus();
+                    store.postAction(
+                      {
+                        'cmd': 'set_prefs',
+                        'prefs': {
+                          'spectrum_layout': 0,
+                          'spectrum_motion_blur': false,
+                          'spectrum_density': 48,
+                          'spectrum_gap': 50,
+                          'spectrum_height': 82,
+                          'spectrum_opacity': 55,
+                          'spectrum_smooth_pct': 20,
+                        },
+                      },
+                      snackOk: 'オーディオスペクトラム設定をリセットしました',
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ],
+  );
 }

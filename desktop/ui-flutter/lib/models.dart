@@ -622,9 +622,14 @@ class PrefsData {
   final bool seekWaveform;
   final int seekWaveformPos;
   final bool spectrumEnabled;
+  final int spectrumLayout;
   final bool spectrumMotionBlur;
+  final int spectrumDensity;
+  final int spectrumGap;
   final int spectrumHeight;
   final int spectrumOpacity;
+  final int spectrumSmoothPct;
+  final bool spectrumAdvanced;
   final int homeCategoryBg;
   final int speedDialRows;
   final int speedDialMask;
@@ -669,9 +674,14 @@ class PrefsData {
     this.seekWaveform = false,
     this.seekWaveformPos = 2,
     this.spectrumEnabled = false,
-    this.spectrumMotionBlur = true,
-    this.spectrumHeight = 65,
-    this.spectrumOpacity = 45,
+    this.spectrumLayout = 0,
+    this.spectrumMotionBlur = false,
+    this.spectrumDensity = 48,
+    this.spectrumGap = 50,
+    this.spectrumHeight = 82,
+    this.spectrumOpacity = 55,
+    this.spectrumSmoothPct = 20,
+    this.spectrumAdvanced = false,
     this.homeCategoryBg = 0,
     this.speedDialRows = 2,
     this.speedDialMask = 7,
@@ -727,9 +737,14 @@ class PrefsData {
         seekWaveform: j['seek_waveform'] == true,
         seekWaveformPos: (j['seek_waveform_pos'] as num?)?.toInt() ?? 2,
         spectrumEnabled: j['spectrum_enabled'] == true,
-        spectrumMotionBlur: j['spectrum_motion_blur'] != false,
-        spectrumHeight: (j['spectrum_height'] as num?)?.toInt() ?? 65,
-        spectrumOpacity: (j['spectrum_opacity'] as num?)?.toInt() ?? 45,
+        spectrumLayout: (j['spectrum_layout'] as num?)?.toInt() ?? 0,
+        spectrumMotionBlur: j['spectrum_motion_blur'] == true,
+        spectrumDensity: ((j['spectrum_density'] as num?)?.toInt() ?? 48).clamp(16, 96),
+        spectrumGap: ((j['spectrum_gap'] as num?)?.toInt() ?? 50).clamp(10, 85),
+        spectrumHeight: ((j['spectrum_height'] as num?)?.toInt() ?? 82).clamp(25, 100),
+        spectrumOpacity: ((j['spectrum_opacity'] as num?)?.toInt() ?? 55).clamp(15, 100),
+        spectrumSmoothPct: ((j['spectrum_smooth_pct'] as num?)?.toInt() ?? 20).clamp(0, 100),
+        spectrumAdvanced: j['spectrum_advanced'] == true,
         homeCategoryBg: (j['home_category_bg'] as num?)?.toInt() ?? 0,
         speedDialRows: (j['speed_dial_rows'] as num?)?.toInt() ?? 2,
         speedDialMask: (j['speed_dial_mask'] as num?)?.toInt() ?? 7,

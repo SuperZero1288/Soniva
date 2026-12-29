@@ -671,28 +671,43 @@ class _SpringPressState extends State<SpringPress>
   }
 }
 
-/// Exact mobile `Blur.kt` 1.35x saturation boost matrix (Android `ColorMatrix.setSaturation(1.35f)`).
-const List<double> _kFrostSat135 = [
-  1.27545, -0.25025, -0.02520, 0, 0,
-  -0.07455, 1.09975, -0.02520, 0, 0,
-  -0.07455, -0.25025, 1.32480, 0, 0,
-  0, 0, 0, 1, 0,
-];
+/// Exact mobile `Blur.kt` 1.35x saturation boost matrix interpolated smoothly from identity (`t=0`) to 1.35x (`t=1`).
+List<double> _lerpFrostSatMatrix(double t) {
+  final tc = t.clamp(0.0, 1.0);
+  final s = 1.0 + 0.35 * tc;
+  final inv = 1.0 - s;
+  final r = 0.213 * inv;
+  final g = 0.715 * inv;
+  final b = 0.072 * inv;
+  return [
+    r + s, g, b, 0, 0,
+    r, g + s, b, 0, 0,
+    r, g, b + s, 0, 0,
+    0, 0, 0, 1, 0,
+  ];
+}
 
 /// Builds a smooth, zero-mosaic 2-pass cascaded Gaussian `ImageFilter` (each pass stays below
 /// Skia's coarse 8x/16x mipmap downsample cutoff so high-contrast edges NEVER pixelate into blocks!).
-ImageFilter buildSmoothBlurFilter(double sigma, {bool boostSaturation = false}) {
-  // Split total blur into two equal Gaussian passes: sqrt(s1^2 + s2^2) == sigma,
-  // capped at 11.5 per pass so Skia stays in high-precision smooth kernel mode.
-  final pass = (sigma * 0.68).clamp(3.0, 11.5);
+/// Scales continuously down to `sigma == 0` with zero threshold jump for silky blur toggles.
+ImageFilter buildSmoothBlurFilter(
+  double sigma, {
+  bool boostSaturation = false,
+  double saturationMix = 1.0,
+}) {
+  final pass = (sigma.clamp(0.0, 48.0) * 0.68).clamp(0.0, 11.5);
+  if (pass <= 0.04) {
+    return ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0, tileMode: TileMode.clamp);
+  }
   final first = ImageFilter.blur(
     sigmaX: pass,
     sigmaY: pass,
     tileMode: TileMode.clamp,
   );
-  final mid = boostSaturation
+  final satT = boostSaturation ? saturationMix.clamp(0.0, 1.0) : 0.0;
+  final mid = satT > 0.01
       ? ImageFilter.compose(
-          outer: const ColorFilter.matrix(_kFrostSat135),
+          outer: ColorFilter.matrix(_lerpFrostSatMatrix(satT)),
           inner: first,
         )
       : first;
@@ -707,8 +722,9 @@ ImageFilter buildSmoothBlurFilter(double sigma, {bool boostSaturation = false}) 
 }
 
 /// Authentic mobile Material 3 Expressive creamy matte frosted blur (`Blur.kt` `GlassLayout`):
-/// Smooth 2-pass cascaded GPU blur (zero blocky pixels!) + 1.35x saturation + tonal tint + ZERO border!
-class FrostedGlass extends StatelessWidget {
+/// Smoothly animates GPU blur sigma, saturation boost, and frosted tint translucency when toggling
+/// Material Blur ON/OFF, while keeping `BackdropFilter` invariant in the tree (zero child remount!).
+class FrostedGlass extends StatefulWidget {
   final Widget child;
   final BorderRadius borderRadius;
   final Color tint;
@@ -733,45 +749,89 @@ class FrostedGlass extends StatelessWidget {
   });
 
   @override
+  State<FrostedGlass> createState() => _FrostedGlassState();
+}
+
+class _FrostedGlassState extends State<FrostedGlass>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 420),
+    value: widget.blur ? 1.0 : 0.0,
+  );
+
+  @override
+  void didUpdateWidget(covariant FrostedGlass oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.blur != oldWidget.blur) {
+      if (widget.blur) {
+        _ctrl.forward();
+      } else {
+        _ctrl.reverse();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final inner = Container(
-      width: width,
-      height: height,
-      padding: padding,
-      decoration: BoxDecoration(
-        color: blur ? tint.withValues(alpha: 0.66) : tint,
-        gradient: blur
-            ? LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Color.lerp(tint, Colors.white, 0.05)!.withValues(alpha: 0.68),
-                  tint.withValues(alpha: 0.64),
-                ],
-              )
-            : null,
-        borderRadius: borderRadius,
-      ),
-      child: child,
-    );
+    return AnimatedBuilder(
+      animation: _ctrl,
+      child: widget.child,
+      builder: (_, child) {
+        final t = Curves.easeInOutCubic.transform(_ctrl.value);
+        final curSigma = widget.sigma * t;
+        final topTint = Color.lerp(widget.tint, Colors.white, 0.05 * t)!
+            .withValues(alpha: lerpDouble(1.0, 0.68, t)!);
+        final botTint =
+            widget.tint.withValues(alpha: lerpDouble(1.0, 0.64, t)!);
 
-    final clipped = ClipRRect(
-      borderRadius: borderRadius,
-      child: blur
-          ? BackdropFilter(
-              filter: buildSmoothBlurFilter(sigma, boostSaturation: true),
-              child: inner,
-            )
-          : inner,
-    );
+        final inner = Container(
+          width: widget.width,
+          height: widget.height,
+          padding: widget.padding,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [topTint, botTint],
+            ),
+            borderRadius: widget.borderRadius,
+          ),
+          child: child,
+        );
 
-    if (boxShadow == null || boxShadow!.isEmpty) return clipped;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: borderRadius,
-        boxShadow: boxShadow,
-      ),
-      child: clipped,
+        // Keep BackdropFilter permanently in the tree via `enabled:` so toggling Material Blur
+        // NEVER remounts descendant state (LiquidTabBar, sliders, etc.)!
+        final clipped = ClipRRect(
+          borderRadius: widget.borderRadius,
+          child: BackdropFilter(
+            enabled: curSigma > 0.06,
+            filter: buildSmoothBlurFilter(
+              curSigma,
+              boostSaturation: true,
+              saturationMix: t,
+            ),
+            child: inner,
+          ),
+        );
+
+        if (widget.boxShadow == null || widget.boxShadow!.isEmpty) {
+          return clipped;
+        }
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: widget.borderRadius,
+            boxShadow: widget.boxShadow,
+          ),
+          child: clipped,
+        );
+      },
     );
   }
 }
@@ -1340,6 +1400,7 @@ class LiquidTabBar extends StatefulWidget {
   final double height;
   final double pillHeight;
   final bool showLabels;
+  final double? labelReveal;
   final Color pillColor;
   final Color activeFg;
   final Color inactiveFg;
@@ -1353,6 +1414,7 @@ class LiquidTabBar extends StatefulWidget {
     this.height = 58,
     this.pillHeight = 42,
     this.showLabels = true,
+    this.labelReveal,
     required this.pillColor,
     required this.activeFg,
     required this.inactiveFg,
@@ -1374,6 +1436,10 @@ class _LiquidTabBarState extends State<LiquidTabBar>
     duration: const Duration(milliseconds: 180),
     value: 1,
   );
+  late final AnimationController _labelCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.labelReveal ?? (widget.showLabels ? 1.0 : 0.0),
+  );
   int? _prevSel;
   static const double _insetX = 8.0;
 
@@ -1390,6 +1456,17 @@ class _LiquidTabBarState extends State<LiquidTabBar>
   @override
   void didUpdateWidget(covariant LiquidTabBar oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.labelReveal != null) {
+      _labelCtrl.value = widget.labelReveal!.clamp(0.0, 1.0);
+    } else if (widget.showLabels != oldWidget.showLabels) {
+      _labelCtrl.animateWith(SpringSimulation(
+        SonivaMotion.liquid,
+        _labelCtrl.value.clamp(0.0, 1.0),
+        widget.showLabels ? 1.0 : 0.0,
+        _labelCtrl.velocity,
+      ));
+    }
+
     if (widget.selectedIndex == null) {
       _alphaCtrl.reverse();
       _prevSel = null;
@@ -1422,6 +1499,7 @@ class _LiquidTabBarState extends State<LiquidTabBar>
     _leftCtrl.dispose();
     _rightCtrl.dispose();
     _alphaCtrl.dispose();
+    _labelCtrl.dispose();
     super.dispose();
   }
 
@@ -1450,22 +1528,29 @@ class _LiquidTabBarState extends State<LiquidTabBar>
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: _insetX),
-            child: Row(
-              children: [
-                for (int i = 0; i < widget.items.length; i++)
-                  _LiquidTabCell(
-                    label: widget.items[i].label,
-                    icon: widget.items[i].icon,
-                    selectedIcon: widget.items[i].selectedIcon,
-                    selected: widget.selectedIndex == i,
-                    showLabel: widget.showLabels,
-                    width: widget.slotWidth,
-                    height: widget.height,
-                    activeFg: widget.activeFg,
-                    inactiveFg: widget.inactiveFg,
-                    onTap: () => widget.onSelect(i),
-                  ),
-              ],
+            child: AnimatedBuilder(
+              animation: _labelCtrl,
+              builder: (_, _) {
+                final reveal = (widget.labelReveal ?? _labelCtrl.value)
+                    .clamp(0.0, 1.0);
+                return Row(
+                  children: [
+                    for (int i = 0; i < widget.items.length; i++)
+                      _LiquidTabCell(
+                        label: widget.items[i].label,
+                        icon: widget.items[i].icon,
+                        selectedIcon: widget.items[i].selectedIcon,
+                        selected: widget.selectedIndex == i,
+                        labelReveal: reveal,
+                        width: widget.slotWidth,
+                        height: widget.height,
+                        activeFg: widget.activeFg,
+                        inactiveFg: widget.inactiveFg,
+                        onTap: () => widget.onSelect(i),
+                      ),
+                  ],
+                );
+              },
             ),
           ),
         ],
@@ -1515,7 +1600,7 @@ class _LiquidTabCell extends StatelessWidget {
   final IconData icon;
   final IconData selectedIcon;
   final bool selected;
-  final bool showLabel;
+  final double labelReveal;
   final double width;
   final double height;
   final Color activeFg;
@@ -1527,7 +1612,7 @@ class _LiquidTabCell extends StatelessWidget {
     required this.icon,
     required this.selectedIcon,
     required this.selected,
-    required this.showLabel,
+    required this.labelReveal,
     required this.width,
     required this.height,
     required this.activeFg,
@@ -1538,35 +1623,60 @@ class _LiquidTabCell extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final fg = selected ? activeFg : inactiveFg;
+    final r = labelReveal.clamp(0.0, 1.0);
+    final textAlpha = ((r - 0.16) / 0.84).clamp(0.0, 1.0);
     return SpringPress(
       scaleTo: 0.90,
       onTap: onTap,
       child: SizedBox(
         width: width,
         height: height,
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            TweenAnimationBuilder<double>(
-              tween: Tween(begin: 1.0, end: selected ? 1.08 : 1.0),
-              duration: const Duration(milliseconds: 220),
-              curve: Curves.easeOutBack,
-              builder: (_, sc, c) => Transform.scale(scale: sc, child: c),
-              child: Icon(selected ? selectedIcon : icon, size: 21, color: fg),
-            ),
-            if (showLabel) ...[
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: TextStyle(
-                  fontFamily: kFontSans,
-                  fontSize: 12.5,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                  color: fg,
-                ),
+        child: ClipRect(
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TweenAnimationBuilder<double>(
+                tween: Tween(begin: 1.0, end: selected ? 1.08 : 1.0),
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutBack,
+                builder: (_, sc, c) => Transform.scale(scale: sc, child: c),
+                child: Icon(selected ? selectedIcon : icon, size: 21, color: fg),
               ),
+              if (r > 0.005)
+                Flexible(
+                  child: ClipRect(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      widthFactor: r,
+                      child: Opacity(
+                        opacity: textAlpha,
+                        child: Transform.translate(
+                          offset: Offset(-6.0 * (1.0 - r), 0),
+                          child: Padding(
+                            padding: const EdgeInsets.only(left: 6),
+                            child: Text(
+                              label,
+                              softWrap: false,
+                              maxLines: 1,
+                              overflow: TextOverflow.fade,
+                              style: TextStyle(
+                                fontFamily: kFontSans,
+                                fontSize: 12.5,
+                                fontWeight: selected
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: fg,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
             ],
-          ],
+          ),
         ),
       ),
     );
@@ -2367,12 +2477,61 @@ class _SmoothVolumePainter extends CustomPainter {
       old.cs != cs;
 }
 
-/// 144 Hz GPU Audio Spectrum with 3-frame motion trails.
+/// Exact `:core` `SpectrumParams` preset tiers & layout arrangement helpers (unit-tested).
+const List<int> kSpectrumDensityPresets = [28, 48, 76];
+const List<int> kSpectrumGapPresets = [25, 50, 75];
+const List<int> kSpectrumHeightPresets = [45, 75, 100];
+const List<int> kSpectrumOpacityPresets = [30, 55, 85];
+const List<int> kSpectrumSmoothPresets = [15, 45, 80];
+
+int nearestSpectrumPresetIndex(int value, List<int> presets) {
+  int best = 0;
+  int bestDist = (value - presets[0]).abs();
+  for (int i = 1; i < presets.length; i++) {
+    final d = (value - presets[i]).abs();
+    if (d < bestDist) {
+      bestDist = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
+/// Arranges bass->treble bands according to `:core` `SpectrumLayout`:
+/// `0` = 低音→高音 (Linear), `1` = 中央音圧 (Center energy), `2` = 左右対称 (Mirror).
+List<double> arrangeSpectrumBands(List<double> raw, int layout) {
+  final n = raw.length;
+  if (n <= 1 || layout == 0) return raw;
+  final out = List<double>.filled(n, 0.0);
+  if (layout == 1) {
+    final mid = (n - 1) * 0.5;
+    final maxD = math.max(1.0, mid);
+    for (int i = 0; i < n; i++) {
+      final d = ((i - mid).abs() / maxD).clamp(0.0, 1.0);
+      final srcIdx = (d * (n - 1)).round().clamp(0, n - 1);
+      out[i] = raw[srcIdx];
+    }
+    return out;
+  }
+  // layout == 2: Left-right symmetric mirror (edges = bass, center = treble)
+  final half = math.max(1, n ~/ 2);
+  for (int i = 0; i < n; i++) {
+    final distFromEdge = i < half ? i : (n - 1 - i);
+    final f = (distFromEdge / math.max(1, half - 1)).clamp(0.0, 1.0);
+    final srcIdx = (f * (n - 1)).round().clamp(0, n - 1);
+    out[i] = raw[srcIdx];
+  }
+  return out;
+}
+
+/// 144 Hz GPU Audio Spectrum with full mobile customization (gap, smoothness, 3-frame motion trails).
 class AudioSpectrumView extends StatefulWidget {
   final ValueListenable<TickFrame> tick;
   final Color color;
   final bool motionBlur;
   final int opacityPct;
+  final int gapPct;
+  final int smoothPct;
 
   const AudioSpectrumView({
     super.key,
@@ -2380,6 +2539,8 @@ class AudioSpectrumView extends StatefulWidget {
     required this.color,
     required this.motionBlur,
     required this.opacityPct,
+    this.gapPct = 50,
+    this.smoothPct = 20,
   });
 
   @override
@@ -2389,16 +2550,30 @@ class AudioSpectrumView extends StatefulWidget {
 class _AudioSpectrumViewState extends State<AudioSpectrumView>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
-  List<double> _live = List.filled(36, 0);
-  List<double> _t1 = List.filled(36, 0);
-  List<double> _t2 = List.filled(36, 0);
-  List<double> _t3 = List.filled(36, 0);
+  List<double> _live = List.filled(48, 0);
+  List<double> _t1 = List.filled(48, 0);
+  List<double> _t2 = List.filled(48, 0);
+  List<double> _t3 = List.filled(48, 0);
   Duration _last = Duration.zero;
 
   @override
   void initState() {
     super.initState();
     _ticker = createTicker(_step)..start();
+  }
+
+  static List<double> _resample(List<double> src, int nextLen) {
+    if (src.isEmpty || nextLen <= 0) return List.filled(nextLen, 0.0);
+    if (src.length == nextLen) return src;
+    final maxOld = math.max(1, src.length - 1).toDouble();
+    final maxNew = math.max(1, nextLen - 1).toDouble();
+    return List.generate(nextLen, (i) {
+      final pos = (i / maxNew) * maxOld;
+      final lo = pos.floor().clamp(0, src.length - 1);
+      final hi = math.min(src.length - 1, lo + 1);
+      final f = pos - lo;
+      return src[lo] + (src[hi] - src[lo]) * f;
+    });
   }
 
   void _step(Duration elapsed) {
@@ -2410,15 +2585,18 @@ class _AudioSpectrumViewState extends State<AudioSpectrumView>
     final target = tk.spec;
     if (target.isEmpty) return;
     if (_live.length != target.length) {
-      _live = List.filled(target.length, 0);
-      _t1 = List.filled(target.length, 0);
-      _t2 = List.filled(target.length, 0);
-      _t3 = List.filled(target.length, 0);
+      _live = _resample(_live, target.length);
+      _t1 = _resample(_t1, target.length);
+      _t2 = _resample(_t2, target.length);
+      _t3 = _resample(_t3, target.length);
     }
     _t3 = List.of(_t2);
     _t2 = List.of(_t1);
     _t1 = List.of(_live);
-    final k = 1.0 - math.exp(-22.0 * dt);
+    // Smoothness 0% = crisp & snappy (omega=34) .. 100% = velvety slow (omega=5.5)
+    final sm = (widget.smoothPct / 100.0).clamp(0.0, 1.0);
+    final omega = lerpDouble(34.0, 5.5, sm)!;
+    final k = 1.0 - math.exp(-omega * dt);
     bool any = false;
     for (int i = 0; i < _live.length; i++) {
       final tgt = tk.playing ? target[i] : 0.0;
@@ -2445,6 +2623,7 @@ class _AudioSpectrumViewState extends State<AudioSpectrumView>
         color: widget.color,
         motionBlur: widget.motionBlur,
         opacity: (widget.opacityPct / 100.0).clamp(0.15, 1.0),
+        barWidthRatio: (1.0 - widget.gapPct.clamp(10, 85) / 100.0).clamp(0.15, 0.90),
       ),
     );
   }
@@ -2455,6 +2634,7 @@ class _SpectrumPainter extends CustomPainter {
   final Color color;
   final bool motionBlur;
   final double opacity;
+  final double barWidthRatio;
 
   const _SpectrumPainter({
     required this.live,
@@ -2464,6 +2644,7 @@ class _SpectrumPainter extends CustomPainter {
     required this.color,
     required this.motionBlur,
     required this.opacity,
+    required this.barWidthRatio,
   });
 
   @override
@@ -2471,9 +2652,9 @@ class _SpectrumPainter extends CustomPainter {
     if (live.isEmpty || size.width < 20) return;
     final n = live.length;
     final step = size.width / n;
-    final bw = math.max(2.0, step * 0.66);
+    final bw = math.max(1.8, step * barWidthRatio);
     final r = Radius.circular(bw * 0.5);
-    final maxH = size.height * 0.92;
+    final maxH = size.height * 0.94;
     final paint = Paint();
 
     void pass(List<double> vals, double a) {
@@ -2482,9 +2663,10 @@ class _SpectrumPainter extends CustomPainter {
         final bh = math.max(2.0, vals[i].clamp(0.0, 1.0) * maxH);
         final x = i * step + (step - bw) * 0.5;
         canvas.drawRRect(
-          RRect.fromRectAndRadius(
+          RRect.fromRectAndCorners(
             Rect.fromLTWH(x, size.height - bh, bw, bh),
-            r,
+            topLeft: r,
+            topRight: r,
           ),
           paint,
         );

@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import 'engine.dart';
@@ -45,11 +47,25 @@ bool canLikeSong(Song? song, AuthInfo auth) {
   return song.isSoundCloud ? auth.scLoggedIn : auth.ytmLoggedIn;
 }
 
+/// Pure active synced-lyric line resolver matching mobile `LyricsView` (unit-tested).
+int findActiveLyricIndex(List<LyricLine> lines, int posMs) {
+  if (lines.isEmpty) return -1;
+  int idx = 0;
+  for (int i = lines.length - 1; i >= 0; i--) {
+    if (posMs >= lines[i].s) {
+      idx = i;
+      break;
+    }
+  }
+  return idx;
+}
+
 /// Shared dock layout metrics so PlayBar and Now Playing morph share exact pixel coordinates.
 class DockMetrics {
   final bool compact;
   final bool ultra;
   final bool showLabels;
+  final double showLabelsP;
   final double gap;
   final double tabSlotW;
   final double tabW;
@@ -62,6 +78,7 @@ class DockMetrics {
     required this.compact,
     required this.ultra,
     required this.showLabels,
+    required this.showLabelsP,
     required this.gap,
     required this.tabSlotW,
     required this.tabW,
@@ -70,6 +87,7 @@ class DockMetrics {
     required this.setW,
     required this.playbarRect,
   });
+
   static DockMetrics lerp(DockMetrics a, DockMetrics b, double t) {
     final tc = t.clamp(0.0, 1.0);
     if (tc <= 0.0005) return a;
@@ -78,6 +96,7 @@ class DockMetrics {
       compact: tc >= 0.5 ? b.compact : a.compact,
       ultra: tc >= 0.5 ? b.ultra : a.ultra,
       showLabels: tc >= 0.5 ? b.showLabels : a.showLabels,
+      showLabelsP: lerpDouble(a.showLabelsP, b.showLabelsP, tc)!,
       gap: lerpDouble(a.gap, b.gap, tc)!,
       tabSlotW: lerpDouble(a.tabSlotW, b.tabSlotW, tc)!,
       tabW: lerpDouble(a.tabW, b.tabW, tc)!,
@@ -128,6 +147,7 @@ DockMetrics _buildDockMetrics({
     compact: cp >= 0.5,
     ultra: up >= 0.5,
     showLabels: sp >= 0.5,
+    showLabelsP: sp,
     gap: gap,
     tabSlotW: tabSlotW,
     tabW: tabW,
@@ -765,10 +785,6 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   int _seekHintSide = 0;
   Timer? _seekHintTimer;
 
-  // Auto-scroll controller for synced lyrics
-  final SmoothScrollController _lyricsScroll = SmoothScrollController();
-  int _lastActiveLyricIdx = -1;
-
   @override
   void initState() {
     super.initState();
@@ -964,7 +980,6 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     _dockUltraCtrl.dispose();
     _popupCtrl.dispose();
     _seekHintTimer?.cancel();
-    _lyricsScroll.dispose();
     super.dispose();
   }
 
@@ -1279,16 +1294,17 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                   .withValues(alpha: 0.16 * pauseDim * p),
                             ),
 
-                          // 1c) 144Hz GPU Audio Spectrum
+                          // 1c) 144Hz GPU Audio Spectrum rising flush from window bottom edge!
                           if (prefs.spectrumEnabled && p > 0.35 && d < 0.78)
                             Positioned(
+                              key: const Key('now_playing_spectrum_slot'),
                               left: 0,
                               right: 0,
-                              bottom: 76,
+                              bottom: 0,
                               height: (size.height *
                                       (prefs.spectrumHeight / 100.0) *
-                                      0.48)
-                                  .clamp(96.0, 360.0),
+                                      0.56)
+                                  .clamp(130.0, 420.0),
                               child: IgnorePointer(
                                 child: Opacity(
                                   opacity: chromeAlpha *
@@ -1298,6 +1314,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                     color: ps.primary,
                                     motionBlur: prefs.spectrumMotionBlur,
                                     opacityPct: prefs.spectrumOpacity,
+                                    gapPct: prefs.spectrumGap,
+                                    smoothPct: prefs.spectrumSmoothPct,
                                   ),
                                 ),
                               ),
@@ -2506,94 +2524,21 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                         ),
                 )
               : lyr.synced && lyr.lines.isNotEmpty
-                  ? ValueListenableBuilder<TickFrame>(
-                      valueListenable: widget.store.tickNotifier,
-                      builder: (_, tk, _) {
-                        int activeIdx = 0;
-                        for (int i = lyr.lines.length - 1; i >= 0; i--) {
-                          if (tk.pos >= lyr.lines[i].s) {
-                            activeIdx = i;
-                            break;
-                          }
-                        }
-                        if (activeIdx != _lastActiveLyricIdx &&
-                            _lyricsScroll.hasClients) {
-                          _lastActiveLyricIdx = activeIdx;
-                          final estY = (activeIdx * (syncedSz * 1.95) - 110)
-                              .clamp(0.0, _lyricsScroll.position.maxScrollExtent);
-                          _lyricsScroll.animateTo(
-                            estY,
-                            duration: const Duration(milliseconds: 360),
-                            curve: SonivaMotion.sharpEnter,
-                          );
-                        }
-                        return _fadeMaskVertical(
-                          SmoothDesktopScroll(
-                            controller: _lyricsScroll,
-                            padding: const EdgeInsets.symmetric(
-                                vertical: 34, horizontal: 6),
-                            child: Column(
-                              crossAxisAlignment: center
-                                  ? CrossAxisAlignment.center
-                                  : CrossAxisAlignment.start,
-                              children: [
-                                for (int i = 0; i < lyr.lines.length; i++)
-                                  SpringPress(
-                                    scaleTo: 0.985,
-                                    onTap: () => widget.store.postAction(
-                                        {'cmd': 'seek', 'ms': lyr.lines[i].s}),
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                          vertical: 10),
-                                      child: SizedBox(
-                                        width: double.infinity,
-                                        child: AnimatedDefaultTextStyle(
-                                          duration:
-                                              const Duration(milliseconds: 240),
-                                          curve: SonivaMotion.sharpEnter,
-                                          textAlign: center
-                                              ? TextAlign.center
-                                              : TextAlign.left,
-                                          style: TextStyle(
-                                            fontFamily: lyricFont,
-                                            fontSize: i == activeIdx
-                                                ? syncedSz
-                                                : math.max(
-                                                    21.0, syncedSz * 0.84),
-                                            fontWeight: syncedWeight,
-                                            height: 1.32,
-                                            color: i == activeIdx
-                                                ? ps.onSurface
-                                                : ps.onSurface.withValues(
-                                                    alpha: i < activeIdx
-                                                        ? 0.34
-                                                        : 0.48),
-                                          ),
-                                          child: Text(
-                                            lyr.lines[i].t.trim().isEmpty
-                                                ? '♪'
-                                                : lyr.lines[i].t,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                if (lyr.footer.isNotEmpty) ...[
-                                  const SizedBox(height: 16),
-                                  Text(
-                                    lyr.footer,
-                                    style: TextStyle(
-                                      fontFamily: lyricFont,
-                                      fontSize: 12.5,
-                                      color: ps.onSurfaceVariant,
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        );
-                      },
+                  ? _fadeMaskVertical(
+                      _SyncedLyricsView(
+                        key: ValueKey(
+                            'synced_lyr_${widget.store.state.current?.v ?? ''}_${lyr.lines.length}'),
+                        lines: lyr.lines,
+                        footer: lyr.footer,
+                        tick: widget.store.tickNotifier,
+                        center: center,
+                        fontFamily: lyricFont,
+                        fontSize: syncedSz,
+                        fontWeight: syncedWeight,
+                        ps: ps,
+                        onSeekLine: (ms) =>
+                            widget.store.postAction({'cmd': 'seek', 'ms': ms}),
+                      ),
                     )
                   : _fadeMaskVertical(
                       SmoothDesktopScroll(
@@ -3613,6 +3558,298 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
           ),
         );
       },
+    );
+  }
+}
+
+/// Exact viewport-centered, Apple-Music-smooth Synced Lyrics View:
+/// - Measures each line's real laid-out `RenderBox` via `RenderAbstractViewport.getOffsetToReveal(..., 0.50)`
+///   so wrapped / large-font lines ALWAYS land in the exact vertical center of the viewport (never off-screen!).
+/// - Uses constant `fontSize` + smooth GPU `Transform.scale` + opacity + subtle distance blur so text NEVER
+///   re-wraps or jitters during line focus transitions!
+class _SyncedLyricsView extends StatefulWidget {
+  final List<LyricLine> lines;
+  final String footer;
+  final ValueListenable<TickFrame> tick;
+  final bool center;
+  final String fontFamily;
+  final double fontSize;
+  final FontWeight fontWeight;
+  final SonivaScheme ps;
+  final ValueChanged<int> onSeekLine;
+
+  const _SyncedLyricsView({
+    super.key,
+    required this.lines,
+    required this.footer,
+    required this.tick,
+    required this.center,
+    required this.fontFamily,
+    required this.fontSize,
+    required this.fontWeight,
+    required this.ps,
+    required this.onSeekLine,
+  });
+
+  @override
+  State<_SyncedLyricsView> createState() => _SyncedLyricsViewState();
+}
+
+class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
+  final SmoothScrollController _scroll = SmoothScrollController();
+  late List<GlobalKey> _lineKeys =
+      List.generate(widget.lines.length, (_) => GlobalKey());
+  int _activeIdx = -1;
+  bool _hasCenteredOnce = false;
+  DateTime _manualPauseUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  double _lastViewportH = 0.0;
+  bool _programmaticScrolling = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _activeIdx = findActiveLyricIndex(widget.lines, widget.tick.value.pos);
+    widget.tick.addListener(_onTick);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _centerOnLine(_activeIdx, animate: false);
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _SyncedLyricsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.tick != widget.tick) {
+      oldWidget.tick.removeListener(_onTick);
+      widget.tick.addListener(_onTick);
+    }
+    if (oldWidget.lines.length != widget.lines.length) {
+      _lineKeys = List.generate(widget.lines.length, (_) => GlobalKey());
+      _hasCenteredOnce = false;
+      _activeIdx = findActiveLyricIndex(widget.lines, widget.tick.value.pos);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _centerOnLine(_activeIdx, animate: false);
+      });
+    } else if (oldWidget.fontSize != widget.fontSize ||
+        oldWidget.center != widget.center) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _centerOnLine(_activeIdx, animate: true);
+      });
+    }
+  }
+
+  void _onTick() {
+    if (!mounted) return;
+    final next = findActiveLyricIndex(widget.lines, widget.tick.value.pos);
+    if (next != _activeIdx) {
+      setState(() => _activeIdx = next);
+      if (DateTime.now().isAfter(_manualPauseUntil)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _centerOnLine(next, animate: _hasCenteredOnce);
+        });
+      }
+    }
+  }
+
+  void _centerOnLine(int index, {required bool animate}) {
+    if (index < 0 || index >= _lineKeys.length || !_scroll.hasClients) return;
+    final ctx = _lineKeys[index].currentContext;
+    if (ctx == null) return;
+    final ro = ctx.findRenderObject();
+    if (ro == null || !ro.attached) return;
+    final viewport = RenderAbstractViewport.maybeOf(ro);
+    if (viewport == null) return;
+
+    final pos = _scroll.position;
+    final revealed = viewport.getOffsetToReveal(ro, 0.50);
+    final target = revealed.offset.clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    _hasCenteredOnce = true;
+
+    if ((pos.pixels - target).abs() < 0.8) return;
+    if (!animate) {
+      _programmaticScrolling = true;
+      _scroll.jumpTo(target);
+      _programmaticScrolling = false;
+      return;
+    }
+    _programmaticScrolling = true;
+    _scroll
+        .animateTo(
+          target,
+          duration: const Duration(milliseconds: 560),
+          curve: const Cubic(0.16, 1.0, 0.30, 1.0),
+        )
+        .whenComplete(() => _programmaticScrolling = false);
+  }
+
+  @override
+  void dispose() {
+    widget.tick.removeListener(_onTick);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (_, box) {
+      final vh = math.max(180.0, box.maxHeight);
+      if ((vh - _lastViewportH).abs() > 8.0) {
+        _lastViewportH = vh;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && DateTime.now().isAfter(_manualPauseUntil)) {
+            _centerOnLine(_activeIdx, animate: _hasCenteredOnce);
+          }
+        });
+      }
+      final edgePad = (vh * 0.44).clamp(64.0, 280.0);
+
+      return NotificationListener<UserScrollNotification>(
+        onNotification: (n) {
+          if (!_programmaticScrolling &&
+              n.direction != ScrollDirection.idle) {
+            _manualPauseUntil =
+                DateTime.now().add(const Duration(milliseconds: 3500));
+          }
+          return false;
+        },
+        child: SmoothDesktopScroll(
+          controller: _scroll,
+          padding: EdgeInsets.symmetric(vertical: edgePad, horizontal: 8),
+          child: Column(
+            crossAxisAlignment: widget.center
+                ? CrossAxisAlignment.center
+                : CrossAxisAlignment.start,
+            children: [
+              for (int i = 0; i < widget.lines.length; i++)
+                _SyncedLyricLineRow(
+                  key: _lineKeys[i],
+                  text: widget.lines[i].t.trim().isEmpty
+                      ? '♪'
+                      : widget.lines[i].t,
+                  active: i == _activeIdx,
+                  passed: i < _activeIdx,
+                  distance: (i - _activeIdx).abs(),
+                  center: widget.center,
+                  fontFamily: widget.fontFamily,
+                  fontSize: widget.fontSize,
+                  fontWeight: widget.fontWeight,
+                  color: widget.ps.onSurface,
+                  onTap: () {
+                    _manualPauseUntil = DateTime.fromMillisecondsSinceEpoch(0);
+                    setState(() => _activeIdx = i);
+                    widget.onSeekLine(widget.lines[i].s);
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted) _centerOnLine(i, animate: true);
+                    });
+                  },
+                ),
+              if (widget.footer.isNotEmpty) ...[
+                const SizedBox(height: 22),
+                Text(
+                  widget.footer,
+                  style: TextStyle(
+                    fontFamily: widget.fontFamily,
+                    fontSize: 12.5,
+                    color: widget.ps.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    });
+  }
+}
+
+/// GPU-accelerated single lyric line with smooth spring scale, opacity, and subtle depth blur
+/// (constant `fontSize` guarantees ZERO text re-wrapping or layout jitter during focus transitions!).
+class _SyncedLyricLineRow extends StatelessWidget {
+  final String text;
+  final bool active;
+  final bool passed;
+  final int distance;
+  final bool center;
+  final String fontFamily;
+  final double fontSize;
+  final FontWeight fontWeight;
+  final Color color;
+  final VoidCallback onTap;
+
+  const _SyncedLyricLineRow({
+    super.key,
+    required this.text,
+    required this.active,
+    required this.passed,
+    required this.distance,
+    required this.center,
+    required this.fontFamily,
+    required this.fontSize,
+    required this.fontWeight,
+    required this.color,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final targetScale = active ? 1.0 : 0.87;
+    final targetAlpha = active
+        ? 1.0
+        : passed
+            ? (distance <= 1 ? 0.36 : 0.24)
+            : (distance <= 1 ? 0.52 : 0.34);
+    final targetBlur = active
+        ? 0.0
+        : (distance == 1 ? 0.55 : (distance == 2 ? 1.25 : 2.0));
+
+    return SpringPress(
+      scaleTo: 0.975,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 11),
+        child: SizedBox(
+          width: double.infinity,
+          child: TweenAnimationBuilder<double>(
+            tween: Tween(begin: targetScale, end: targetScale),
+            duration: const Duration(milliseconds: 440),
+            curve: const Cubic(0.16, 1.0, 0.30, 1.0),
+            builder: (_, sc, child) => Transform.scale(
+              scale: sc,
+              alignment: center ? Alignment.center : Alignment.centerLeft,
+              child: child,
+            ),
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(begin: targetBlur, end: targetBlur),
+              duration: const Duration(milliseconds: 440),
+              curve: Curves.easeOutCubic,
+              builder: (_, sigma, child) => ImageFiltered(
+                enabled: sigma > 0.12,
+                imageFilter: ImageFilter.blur(
+                  sigmaX: sigma,
+                  sigmaY: sigma,
+                  tileMode: TileMode.decal,
+                ),
+                child: child,
+              ),
+              child: AnimatedOpacity(
+                duration: const Duration(milliseconds: 380),
+                curve: Curves.easeOutCubic,
+                opacity: targetAlpha,
+                child: Text(
+                  text,
+                  textAlign: center ? TextAlign.center : TextAlign.left,
+                  style: TextStyle(
+                    fontFamily: fontFamily,
+                    fontSize: fontSize,
+                    fontWeight: fontWeight,
+                    height: 1.32,
+                    color: color,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
