@@ -1,7 +1,9 @@
 import 'dart:math' as math;
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 
 import 'engine.dart';
 import 'models.dart';
@@ -29,7 +31,86 @@ const List<int> kEqCustomColors = [
   0xFFE91E63, 0xFFE53935, 0xFFFBC02D, 0xFF78909C,
 ];
 
-/// Mobile-replicated Settings Hub (zero sidebar) pushing cleanly into Material 3 Expressive sub-pages!
+/// Ported directly from mobile `PlayerThemePreviewView.kt` (`PreviewFocus` & `PreviewCameraMath`).
+enum PreviewFocus { full, artwork, controls, speedDial, spectrum, tabBar }
+
+class PreviewCameraTransform {
+  final double zoom;
+  final double panX;
+  final double panY;
+  const PreviewCameraTransform(this.zoom, this.panX, this.panY);
+}
+
+/// Pure dual-preview camera framing calculator matching mobile `PreviewCameraMath.targetDual` (unit-tested).
+PreviewCameraTransform computePreviewCamera(
+  PreviewFocus focus,
+  Rect homeR,
+  Rect playerR,
+  Size avail,
+  bool landscape,
+) {
+  if (focus == PreviewFocus.full || avail.width <= 1 || avail.height <= 1) {
+    return const PreviewCameraTransform(1.0, 0.0, 0.0);
+  }
+  final isHome =
+      focus == PreviewFocus.speedDial || focus == PreviewFocus.tabBar;
+  final target = isHome ? homeR : playerR;
+  if (target.width <= 1 || target.height <= 1) {
+    return const PreviewCameraTransform(1.0, 0.0, 0.0);
+  }
+
+  final fitW = (avail.width * 0.90) / target.width;
+  final fitH = (avail.height * 0.88) / target.height;
+  final baseFit = math.min(fitW, fitH);
+  final double wantZoom;
+  if (landscape) {
+    wantZoom = switch (focus) {
+      PreviewFocus.tabBar => (baseFit * 1.18).clamp(1.0, 2.25),
+      PreviewFocus.speedDial => (baseFit * 1.08).clamp(1.0, 2.05),
+      PreviewFocus.controls => (baseFit * 1.24).clamp(1.0, 2.30),
+      PreviewFocus.spectrum => (baseFit * 1.12).clamp(1.0, 2.10),
+      PreviewFocus.artwork => (baseFit * 1.24).clamp(1.0, 2.30),
+      PreviewFocus.full => 1.0,
+    };
+  } else {
+    wantZoom = switch (focus) {
+      PreviewFocus.tabBar => math.min(1.62, fitW).clamp(1.0, 2.10),
+      PreviewFocus.speedDial => math.min(1.48, fitW).clamp(1.0, 2.00),
+      PreviewFocus.controls => math.min(1.52, fitW).clamp(1.0, 2.05),
+      PreviewFocus.spectrum => math.min(1.44, fitW).clamp(1.0, 2.00),
+      PreviewFocus.artwork => math.min(1.50, fitW).clamp(1.0, 2.05),
+      PreviewFocus.full => 1.0,
+    };
+  }
+
+  final anchorFx = landscape
+      ? switch (focus) {
+          PreviewFocus.artwork => 0.27,
+          PreviewFocus.controls => 0.72,
+          PreviewFocus.spectrum => 0.56,
+          _ => 0.50,
+        }
+      : 0.50;
+  final anchorFy = switch (focus) {
+    PreviewFocus.tabBar => 0.86,
+    PreviewFocus.speedDial => 0.44,
+    PreviewFocus.artwork => landscape ? 0.50 : 0.34,
+    PreviewFocus.controls => landscape ? 0.56 : 0.72,
+    PreviewFocus.spectrum => 0.68,
+    PreviewFocus.full => 0.50,
+  };
+
+  final anchorPt = Offset(
+    target.left + target.width * anchorFx,
+    target.top + target.height * anchorFy,
+  );
+  final center = Offset(avail.width * 0.5, avail.height * 0.5);
+  final panX = (center.dx - anchorPt.dx) * wantZoom;
+  final panY = (center.dy - anchorPt.dy) * wantZoom;
+  return PreviewCameraTransform(wantZoom, panX, panY);
+}
+
+/// Mobile-replicated Settings Hub (zero sidebar, inline collapsible Accounts!) pushing cleanly into M3E sub-pages!
 class SettingsScreen extends StatefulWidget {
   final SonivaStore store;
   final SonivaScheme cs;
@@ -46,45 +127,35 @@ class SettingsScreen extends StatefulWidget {
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
-class _SettingsScreenState extends State<SettingsScreen>
-    with SingleTickerProviderStateMixin {
+class _SettingsScreenState extends State<SettingsScreen> {
+  // Appearance live preview state
   bool _previewLandscape = true;
-  late final AnimationController _landCtrl = AnimationController.unbounded(
-    vsync: this,
-    value: 1.0,
-  );
+  PreviewFocus _previewFocus = PreviewFocus.full;
 
-  // Accounts inline accordions
+  // Settings Hub inline collapsible account section (never pushes to another page!)
+  bool _accountsExpanded = false;
   bool _savedOpen = true;
   bool _googleOpen = true;
   bool _cookieOpen = false;
   bool _scOpen = false;
+
   final _cookieCtrl = TextEditingController();
   final _scTokCtrl = TextEditingController();
   final _eqNameCtrl = TextEditingController();
   late final _dcNameCtrl =
       TextEditingController(text: widget.store.state.prefs.dcActName);
 
-  final GlobalKey _aboutLogoKey = GlobalKey();
-
-  void _togglePreview() {
-    setState(() => _previewLandscape = !_previewLandscape);
-    _landCtrl.animateWith(SpringSimulation(
-      SonivaMotion.liquid,
-      _landCtrl.value,
-      _previewLandscape ? 1.0 : 0.0,
-      _landCtrl.velocity,
-    ));
-  }
-
   @override
   void dispose() {
-    _landCtrl.dispose();
     _cookieCtrl.dispose();
     _scTokCtrl.dispose();
     _eqNameCtrl.dispose();
     _dcNameCtrl.dispose();
     super.dispose();
+  }
+
+  void _setFocus(PreviewFocus f) {
+    if (_previewFocus != f) setState(() => _previewFocus = f);
   }
 
   @override
@@ -93,37 +164,42 @@ class _SettingsScreenState extends State<SettingsScreen>
     final cs = widget.cs;
     final page = store.settingsPage;
 
-    return SmoothDesktopScroll(
-      fadeSurface: cs.surface,
-      fadeStart: 22,
-      fadeEnd: 60,
-      padding: const EdgeInsets.fromLTRB(28, 10, 28, 108),
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 280),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
-        transitionBuilder: (child, anim) => FadeTransition(
-          opacity: anim,
-          child: SlideTransition(
-            position: Tween<Offset>(
-              begin: Offset(0.08 * store.settingsDirection, 0),
-              end: Offset.zero,
-            ).animate(anim),
-            child: child,
-          ),
-        ),
-        child: KeyedSubtree(
-          key: ValueKey(page),
-          child: page == null
-              ? _buildHub(store, cs)
-              : _buildSubpage(page, store, cs),
-        ),
+    return AnimatedSwitcher(
+      duration: SonivaMotion.pageTransitionDur,
+      switchInCurve: SonivaMotion.sharpEnter,
+      switchOutCurve: SonivaMotion.sharpExit,
+      layoutBuilder: (cur, prev) => Stack(
+        fit: StackFit.expand,
+        alignment: Alignment.topLeft,
+        children: [...prev, ?cur],
+      ),
+      transitionBuilder: (child, anim) => buildSonivaPageTransition(
+        child,
+        anim,
+        store.settingsDirection >= 0,
+      ),
+      child: KeyedSubtree(
+        key: ValueKey(page),
+        child: page == null
+            ? _buildScrollWrapper(cs, _buildHub(store, cs))
+            : page == SettingsPage.appearance
+                ? _buildAppearancePage(store, cs)
+                : _buildScrollWrapper(cs, _buildSubpage(page, store, cs)),
       ),
     );
   }
 
+  Widget _buildScrollWrapper(SonivaScheme cs, Widget child) =>
+      SmoothDesktopScroll(
+        fadeSurface: cs.surface,
+        fadeStart: 22,
+        fadeEnd: 64,
+        padding: const EdgeInsets.fromLTRB(28, 12, 28, 114),
+        child: child,
+      );
+
   // ==========================================================================
-  // Hub (Unified Account Hero + 2x2 Category Tiles + Soniva について)
+  // Hub (Inline Collapsible Account Card + 2x2 Category Tiles + Soniva について)
   // ==========================================================================
 
   Widget _buildHub(SonivaStore store, SonivaScheme cs) {
@@ -164,7 +240,7 @@ class _SettingsScreenState extends State<SettingsScreen>
 
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 820),
+        constraints: const BoxConstraints(maxWidth: 860),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -172,65 +248,85 @@ class _SettingsScreenState extends State<SettingsScreen>
               '設定',
               style: TextStyle(
                 fontFamily: kFontSans,
-                fontSize: 28,
+                fontSize: 30,
                 fontWeight: FontWeight.w600,
                 color: cs.onSurface,
               ),
             ),
             const SizedBox(height: 16),
 
-            // Account Hero Card
-            SpringPress(
-              scaleTo: 0.98,
-              onTap: () => store.openSettingsPage(SettingsPage.accounts),
-              child: Container(
-                padding: const EdgeInsets.all(20),
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainer,
-                  borderRadius: BorderRadius.circular(28),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 56,
-                      height: 56,
-                      decoration: BoxDecoration(
-                        color: cs.primaryContainer,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(Icons.account_circle_rounded,
-                          size: 30, color: cs.onPrimaryContainer),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+            // Inline Collapsible Account Hero Card (matches mobile SettingsScreen unifiedAccountCard!)
+            Container(
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: cs.surfaceContainer,
+                borderRadius: BorderRadius.circular(28),
+              ),
+              child: Column(
+                children: [
+                  SpringPress(
+                    scaleTo: 0.99,
+                    onTap: () =>
+                        setState(() => _accountsExpanded = !_accountsExpanded),
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Row(
                         children: [
-                          Text(
-                            accTitle,
-                            style: TextStyle(
-                              fontFamily: kFontSans,
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                              color: cs.onSurface,
+                          Container(
+                            width: 58,
+                            height: 58,
+                            decoration: BoxDecoration(
+                              color: cs.primaryContainer,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(Icons.account_circle_rounded,
+                                size: 32, color: cs.onPrimaryContainer),
+                          ),
+                          const SizedBox(width: 16),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  accTitle,
+                                  style: TextStyle(
+                                    fontFamily: kFontSans,
+                                    fontSize: 18.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onSurface,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  accSub,
+                                  style: TextStyle(
+                                    fontFamily: kFontSans,
+                                    fontSize: 13.5,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                          const SizedBox(height: 3),
-                          Text(
-                            accSub,
-                            style: TextStyle(
-                              fontFamily: kFontSans,
-                              fontSize: 13,
-                              color: cs.onSurfaceVariant,
-                            ),
+                          AnimatedRotation(
+                            duration: const Duration(milliseconds: 220),
+                            curve: SonivaMotion.sharpEnter,
+                            turns: _accountsExpanded ? 0.5 : 0.0,
+                            child: Icon(Icons.expand_more_rounded,
+                                size: 26, color: cs.onSurfaceVariant),
                           ),
                         ],
                       ),
                     ),
-                    Icon(Icons.chevron_right_rounded,
-                        size: 24, color: cs.onSurfaceVariant),
-                  ],
-                ),
+                  ),
+                  CollapsibleSection(
+                    expanded: _accountsExpanded,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+                      child: _buildInlineAccountsBody(store, cs),
+                    ),
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: 14),
@@ -246,7 +342,10 @@ class _SettingsScreenState extends State<SettingsScreen>
                     cs.primaryContainer,
                     cs.onPrimaryContainer,
                     cs,
-                    () => store.openSettingsPage(SettingsPage.appearance),
+                    () {
+                      _previewFocus = PreviewFocus.full;
+                      store.openSettingsPage(SettingsPage.appearance);
+                    },
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -295,7 +394,7 @@ class _SettingsScreenState extends State<SettingsScreen>
 
             // About Soniva Full-Width Card
             SpringPress(
-              scaleTo: 0.98,
+              scaleTo: 0.985,
               onTap: () => store.openSettingsPage(SettingsPage.about),
               child: Container(
                 padding: const EdgeInsets.all(18),
@@ -306,14 +405,14 @@ class _SettingsScreenState extends State<SettingsScreen>
                 child: Row(
                   children: [
                     Container(
-                      width: 46,
-                      height: 46,
+                      width: 48,
+                      height: 48,
                       decoration: BoxDecoration(
                         color: cs.secondaryContainer,
                         borderRadius: BorderRadius.circular(16),
                       ),
                       child: Icon(Icons.info_outline_rounded,
-                          size: 24, color: cs.onSecondaryContainer),
+                          size: 25, color: cs.onSecondaryContainer),
                     ),
                     const SizedBox(width: 14),
                     Expanded(
@@ -324,7 +423,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                             'Soniva について',
                             style: TextStyle(
                               fontFamily: kFontSans,
-                              fontSize: 16,
+                              fontSize: 16.5,
                               fontWeight: FontWeight.w600,
                               color: cs.onSurface,
                             ),
@@ -333,7 +432,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                             'FORM ${store.state.version} • 更新確認・リンク・初期設定',
                             style: TextStyle(
                               fontFamily: kFontSans,
-                              fontSize: 12.5,
+                              fontSize: 13,
                               color: cs.onSurfaceVariant,
                             ),
                           ),
@@ -353,14 +452,14 @@ class _SettingsScreenState extends State<SettingsScreen>
                           '更新あり',
                           style: TextStyle(
                             fontFamily: kFontSans,
-                            fontSize: 11,
+                            fontSize: 11.5,
                             fontWeight: FontWeight.w600,
                             color: cs.onPrimary,
                           ),
                         ),
                       ),
                     Icon(Icons.chevron_right_rounded,
-                        size: 22, color: cs.onSurfaceVariant),
+                        size: 24, color: cs.onSurfaceVariant),
                   ],
                 ),
               ),
@@ -368,6 +467,308 @@ class _SettingsScreenState extends State<SettingsScreen>
           ],
         ),
       ),
+    );
+  }
+
+  /// Inline YouTube Music + SoundCloud account management expanded directly inside the Settings Hub card!
+  Widget _buildInlineAccountsBody(SonivaStore store, SonivaScheme cs) {
+    final auth = store.state.auth;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.4)),
+        const SizedBox(height: 14),
+
+        // YouTube Music section
+        Row(
+          children: [
+            Icon(Icons.play_circle_rounded, size: 20, color: cs.primary),
+            const SizedBox(width: 8),
+            _sectionTitle('YouTube Music', cs),
+            const Spacer(),
+            if (auth.ytmLoggedIn)
+              M3PillButton(
+                label: 'サインアウト',
+                cs: cs,
+                padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+                onTap: () => store.postAction(
+                    {'cmd': 'auth_ytm_logout'},
+                    snackOk: 'サインアウトしました'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          auth.ytmLoggedIn
+              ? 'ログイン中: ${auth.ytmName} ${auth.ytmHandle}'
+              : '未ログイン（ログインすると高音質ストリームとライブラリ同期が使えます）',
+          style: TextStyle(
+            fontFamily: kFontSans,
+            fontSize: 13,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (auth.ytmAccounts.isNotEmpty) ...[
+          _accordionBtn(
+            '保存済みアカウント (${auth.ytmAccounts.length})',
+            _savedOpen,
+            cs,
+            () => setState(() => _savedOpen = !_savedOpen),
+          ),
+          CollapsibleSection(
+            expanded: _savedOpen,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 6),
+              child: Column(
+                children: [
+                  for (final acc in auth.ytmAccounts)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: cs.surfaceHigh,
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(acc.name,
+                                    style: TextStyle(
+                                        fontFamily: kFontSans,
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                        color: cs.onSurface)),
+                                Text(acc.handle,
+                                    style: TextStyle(
+                                        fontFamily: kFontSans,
+                                        fontSize: 12,
+                                        color: cs.onSurfaceVariant)),
+                              ],
+                            ),
+                          ),
+                          M3PillButton(
+                            label: '切替',
+                            tonal: true,
+                            cs: cs,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 13, vertical: 7),
+                            onTap: () => store.postAction(
+                                {'cmd': 'auth_ytm_switch', 'id': acc.id},
+                                snackOk: 'アカウントを切り替えました'),
+                          ),
+                          const SizedBox(width: 6),
+                          M3IconBtn(
+                            icon: Icons.delete_outline_rounded,
+                            size: 32,
+                            fg: cs.error,
+                            onTap: () => store.postAction(
+                                {'cmd': 'auth_ytm_remove', 'id': acc.id},
+                                snackOk: 'アカウントを削除しました'),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+        _accordionBtn(
+          'ブラウザで Google ログイン',
+          _googleOpen,
+          cs,
+          () => setState(() => _googleOpen = !_googleOpen),
+        ),
+        CollapsibleSection(
+          expanded: _googleOpen,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 10, bottom: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (auth.ytmPendingCode.isNotEmpty)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceHigh,
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'ブラウザに下のコードを入力して認証を完了してください:',
+                          style: TextStyle(
+                            fontFamily: kFontSans,
+                            fontSize: 13,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        SelectableText(
+                          auth.ytmPendingCode,
+                          style: TextStyle(
+                            fontFamily: kFontMono,
+                            fontSize: 28,
+                            fontWeight: FontWeight.w600,
+                            color: cs.primary,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            M3PillButton(
+                              label: '認証ページを開く',
+                              icon: Icons.open_in_new_rounded,
+                              primary: true,
+                              cs: cs,
+                              onTap: () => store.postAction({
+                                'cmd': 'open_url',
+                                'url': auth.ytmPendingUrl,
+                              }),
+                            ),
+                            const SizedBox(width: 8),
+                            M3PillButton(
+                              label: 'キャンセル',
+                              cs: cs,
+                              onTap: () =>
+                                  store.postAction({'cmd': 'auth_ytm_cancel'}),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  )
+                else
+                  M3PillButton(
+                    label: 'Google ログインを開始',
+                    icon: Icons.login_rounded,
+                    primary: true,
+                    cs: cs,
+                    onTap: () => store.postAction({'cmd': 'auth_ytm_start'}),
+                  ),
+                if (auth.ytmError.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(auth.ytmError,
+                      style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 12.5,
+                          color: cs.error)),
+                ],
+              ],
+            ),
+          ),
+        ),
+        _accordionBtn(
+          'Cookie で直接ログイン',
+          _cookieOpen,
+          cs,
+          () => setState(() => _cookieOpen = !_cookieOpen),
+        ),
+        CollapsibleSection(
+          expanded: _cookieOpen,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 10, bottom: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _textBox(_cookieCtrl, 'SAPISID=... を貼り付け', cs),
+                ),
+                const SizedBox(width: 8),
+                M3PillButton(
+                  label: '適用',
+                  icon: Icons.check_rounded,
+                  primary: true,
+                  cs: cs,
+                  onTap: () async {
+                    final ck = _cookieCtrl.text.trim();
+                    if (ck.isEmpty) return;
+                    _cookieCtrl.clear();
+                    await store.postAction(
+                      {'cmd': 'auth_ytm_cookie', 'cookie': ck},
+                      snackOk: 'YouTube Music にログインしました',
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 16),
+        Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.4)),
+        const SizedBox(height: 14),
+
+        // SoundCloud section
+        Row(
+          children: [
+            Icon(Icons.cloud_rounded, size: 20, color: cs.tertiary),
+            const SizedBox(width: 8),
+            _sectionTitle('SoundCloud', cs),
+            const Spacer(),
+            if (auth.scLoggedIn)
+              M3PillButton(
+                label: '連携解除',
+                cs: cs,
+                padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+                onTap: () => store.postAction({'cmd': 'auth_sc_logout'},
+                    snackOk: 'SoundCloud 連携を解除しました'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          auth.scLoggedIn
+              ? '連携中: ${auth.scName}'
+              : 'OAuth トークンを貼り付けると SoundCloud のいいねを同期できます',
+          style: TextStyle(
+            fontFamily: kFontSans,
+            fontSize: 13,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 8),
+        _accordionBtn(
+          'OAuth トークンで連携',
+          _scOpen,
+          cs,
+          () => setState(() => _scOpen = !_scOpen),
+        ),
+        CollapsibleSection(
+          expanded: _scOpen,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _textBox(_scTokCtrl, 'oauth_token を貼り付け…', cs),
+                ),
+                const SizedBox(width: 8),
+                M3PillButton(
+                  label: '連携する',
+                  icon: Icons.cloud_done_rounded,
+                  primary: true,
+                  cs: cs,
+                  onTap: () async {
+                    final tok = _scTokCtrl.text.trim();
+                    if (tok.isEmpty) return;
+                    _scTokCtrl.clear();
+                    await store.postAction(
+                      {'cmd': 'auth_sc_token', 'token': tok},
+                      snackOk: 'SoundCloud と連携しました',
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -393,20 +794,20 @@ class _SettingsScreenState extends State<SettingsScreen>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Container(
-              width: 46,
-              height: 46,
+              width: 48,
+              height: 48,
               decoration: BoxDecoration(
                 color: badgeBg,
                 borderRadius: BorderRadius.circular(16),
               ),
-              child: Icon(ic, size: 23, color: badgeFg),
+              child: Icon(ic, size: 24, color: badgeFg),
             ),
             const SizedBox(height: 14),
             Text(
               title,
               style: TextStyle(
                 fontFamily: kFontSans,
-                fontSize: 16.5,
+                fontSize: 17,
                 fontWeight: FontWeight.w600,
                 color: cs.onSurface,
               ),
@@ -418,7 +819,7 @@ class _SettingsScreenState extends State<SettingsScreen>
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontFamily: kFontSans,
-                fontSize: 12.5,
+                fontSize: 13,
                 color: cs.onSurfaceVariant,
               ),
             ),
@@ -429,113 +830,100 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   // ==========================================================================
-  // Sub-page Wrapper
+  // 1) Full-Height Appearance Split Page (Pinned Full-Height Live Preview + Focus!)
   // ==========================================================================
 
-  Widget _buildSubpage(SettingsPage page, SonivaStore store, SonivaScheme cs) {
-    final title = switch (page) {
-      SettingsPage.appearance => '外観とテーマ',
-      SettingsPage.accounts => 'アカウント連携',
-      SettingsPage.playback => '再生と動作',
-      SettingsPage.equalizer => 'イコライザー',
-      SettingsPage.discord => 'Discord 連携',
-      SettingsPage.about => 'Soniva について',
-    };
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _buildAppearancePage(SonivaStore store, SonivaScheme cs) {
+    final header = Row(
       children: [
-        Row(
-          children: [
-            M3IconBtn(
-              icon: Icons.arrow_back_rounded,
-              bg: cs.surfaceHigh,
-              fg: cs.onSurface,
-              onTap: () => store.openSettingsPage(null),
-            ),
-            const SizedBox(width: 12),
-            Text(
-              title,
-              style: TextStyle(
-                fontFamily: kFontSans,
-                fontSize: 24,
-                fontWeight: FontWeight.w600,
-                color: cs.onSurface,
-              ),
-            ),
-          ],
+        M3IconBtn(
+          icon: Icons.arrow_back_rounded,
+          size: 42,
+          iconSize: 22,
+          bg: cs.surfaceHigh,
+          fg: cs.onSurface,
+          onTap: () => store.openSettingsPage(null),
         ),
-        const SizedBox(height: 18),
-        switch (page) {
-          SettingsPage.appearance => _buildAppearance(store, cs),
-          SettingsPage.accounts => _buildAccounts(store, cs),
-          SettingsPage.playback => _buildPlayback(store, cs),
-          SettingsPage.equalizer => _buildEqualizer(store, cs),
-          SettingsPage.discord => _buildDiscord(store, cs),
-          SettingsPage.about => _buildAbout(store, cs),
-        },
+        const SizedBox(width: 12),
+        Text(
+          '外観とテーマ',
+          style: TextStyle(
+            fontFamily: kFontSans,
+            fontSize: 25,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurface,
+          ),
+        ),
       ],
     );
-  }
 
-  // ==========================================================================
-  // 1) Appearance (Live Dual Preview + Material 3 Expressive Controls)
-  // ==========================================================================
+    final previewCard = _LiveAppearancePreviewCard(
+      store: store,
+      cs: cs,
+      ps: widget.ps,
+      landscape: _previewLandscape,
+      focus: _previewFocus,
+      onToggleLandscape: () =>
+          setState(() => _previewLandscape = !_previewLandscape),
+      onFocusChanged: _setFocus,
+    );
 
-  Widget _buildAppearance(SonivaStore store, SonivaScheme cs) {
-    final prefs = store.state.prefs;
-    final previewCard = _sectionCard(
-      cs,
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    final controls = _buildAppearanceControls(store, cs);
+
+    return LayoutBuilder(builder: (_, box) {
+      if (box.maxWidth >= 900) {
+        // Pinned full-height split layout: Preview stretches ALL the way down!
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(28, 12, 28, 92),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                'ライブプレビュー',
-                style: TextStyle(
-                  fontFamily: kFontSans,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurface,
+              header,
+              const SizedBox(height: 16),
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(flex: 47, child: previewCard),
+                    const SizedBox(width: 18),
+                    Expanded(
+                      flex: 53,
+                      child: SmoothDesktopScroll(
+                        fadeSurface: cs.surface,
+                        fadeStart: 14,
+                        fadeEnd: 32,
+                        padding: const EdgeInsets.only(bottom: 24),
+                        child: controls,
+                      ),
+                    ),
+                  ],
                 ),
-              ),
-              const Spacer(),
-              M3PillButton(
-                label: _previewLandscape ? '横表示' : '縦表示',
-                icon: Icons.screen_rotation_rounded,
-                tonal: true,
-                cs: cs,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-                onTap: _togglePreview,
               ),
             ],
           ),
-          const SizedBox(height: 14),
-          SizedBox(
-            height: 360,
-            width: double.infinity,
-            child: AnimatedBuilder(
-              animation: Listenable.merge([_landCtrl, store.tickNotifier]),
-              builder: (_, _) => CustomPaint(
-                painter: _DualPreviewPainter(
-                  cs: cs,
-                  ps: widget.ps,
-                  prefs: prefs,
-                  title: store.state.current?.t ?? '新宝島',
-                  artist: store.state.current?.displayArtist ?? 'サカナクション',
-                  landP: _landCtrl.value.clamp(0.0, 1.0),
-                  spec: store.tickNotifier.value.spec,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
+        );
+      }
 
-    final controls = Column(
+      // Narrow fallback: taller preview stacked above controls
+      return _buildScrollWrapper(
+        cs,
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            header,
+            const SizedBox(height: 16),
+            SizedBox(height: 440, child: previewCard),
+            const SizedBox(height: 16),
+            controls,
+          ],
+        ),
+      );
+    });
+  }
+
+  Widget _buildAppearanceControls(SonivaStore store, SonivaScheme cs) {
+    final prefs = store.state.prefs;
+    return Column(
       children: [
         _sectionCard(
           cs,
@@ -548,8 +936,11 @@ class _SettingsScreenState extends State<SettingsScreen>
                 labels: const ['ライト', 'ダーク', '自動'],
                 selected: switch (prefs.themeMode) { 1 => 0, 2 => 1, _ => 2 },
                 cs: cs,
-                onSelect: (i) =>
-                    store.setPref('theme_mode', switch (i) { 0 => 1, 1 => 2, _ => 0 }),
+                onSelect: (i) {
+                  _setFocus(PreviewFocus.full);
+                  store.setPref(
+                      'theme_mode', switch (i) { 0 => 1, 1 => 2, _ => 0 });
+                },
               ),
               const SizedBox(height: 12),
               _switchRow(
@@ -557,31 +948,37 @@ class _SettingsScreenState extends State<SettingsScreen>
                 '再生中のアートワークから Material パレットを動的生成',
                 prefs.dynPlayer,
                 cs,
-                (v) => store.setPref('dyn_player', v),
+                (v) {
+                  _setFocus(PreviewFocus.full);
+                  store.setPref('dyn_player', v);
+                },
               ),
               const SizedBox(height: 10),
               Text(
                 'アクセントシード',
                 style: TextStyle(
                   fontFamily: kFontSans,
-                  fontSize: 13,
+                  fontSize: 13.5,
                   fontWeight: FontWeight.w600,
                   color: cs.onSurfaceVariant,
                 ),
               ),
               const SizedBox(height: 8),
               Wrap(
-                spacing: 8,
-                runSpacing: 8,
+                spacing: 9,
+                runSpacing: 9,
                 children: [
                   for (final (_, argb) in kSeedPalette)
                     SpringPress(
                       scaleTo: 0.88,
-                      onTap: () => store.setPref('seed', argb),
+                      onTap: () {
+                        _setFocus(PreviewFocus.full);
+                        store.setPref('seed', argb);
+                      },
                       child: AnimatedContainer(
                         duration: const Duration(milliseconds: 200),
-                        width: 34,
-                        height: 34,
+                        width: 36,
+                        height: 36,
                         decoration: BoxDecoration(
                           color: Color(argb),
                           shape: BoxShape.circle,
@@ -591,7 +988,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                         ),
                         child: prefs.seed == argb
                             ? const Icon(Icons.check_rounded,
-                                size: 17, color: Colors.white)
+                                size: 18, color: Colors.white)
                             : null,
                       ),
                     ),
@@ -609,10 +1006,13 @@ class _SettingsScreenState extends State<SettingsScreen>
               _sectionTitle('デスクトップ表示・ウィンドウ', cs),
               const SizedBox(height: 10),
               M3ConnectedGroup(
-                labels: const ['100%', '112%', '124%'],
+                labels: const ['標準', '大きめ', '特大'],
                 selected: prefs.desktopUiScaleIdx.clamp(0, 2),
                 cs: cs,
-                onSelect: (i) => store.setPref('desktop_ui_scale_idx', i),
+                onSelect: (i) {
+                  _setFocus(PreviewFocus.full);
+                  store.setPref('desktop_ui_scale_idx', i);
+                },
               ),
               const SizedBox(height: 10),
               _switchRow(
@@ -620,7 +1020,10 @@ class _SettingsScreenState extends State<SettingsScreen>
                 'オフにすると下部タブバーをアイコンのみのコンパクト表示にします',
                 prefs.desktopShowTabLabels,
                 cs,
-                (v) => store.setPref('desktop_show_tab_labels', v),
+                (v) {
+                  _setFocus(PreviewFocus.tabBar);
+                  store.setPref('desktop_show_tab_labels', v);
+                },
               ),
               _switchRow(
                 'ウィンドウマネージャーの影響を受ける',
@@ -634,7 +1037,10 @@ class _SettingsScreenState extends State<SettingsScreen>
                 'タブバーやチップに本物の GPU すりガラス透過ブラーを適用',
                 prefs.blur,
                 cs,
-                (v) => store.setPref('blur', v),
+                (v) {
+                  _setFocus(PreviewFocus.tabBar);
+                  store.setPref('blur', v);
+                },
               ),
             ],
           ),
@@ -652,7 +1058,10 @@ class _SettingsScreenState extends State<SettingsScreen>
                 '曲の音量変化に合わせた分離型波形シークバーを表示',
                 prefs.seekWaveform,
                 cs,
-                (v) => store.setPref('seek_waveform', v),
+                (v) {
+                  _setFocus(PreviewFocus.controls);
+                  store.setPref('seek_waveform', v);
+                },
               ),
               CollapsibleSection(
                 expanded: prefs.seekWaveform,
@@ -662,7 +1071,10 @@ class _SettingsScreenState extends State<SettingsScreen>
                     labels: const ['中央', '下寄せ', '上寄せ'],
                     selected: prefs.seekWaveformPos.clamp(0, 2),
                     cs: cs,
-                    onSelect: (i) => store.setPref('seek_waveform_pos', i),
+                    onSelect: (i) {
+                      _setFocus(PreviewFocus.controls);
+                      store.setPref('seek_waveform_pos', i);
+                    },
                   ),
                 ),
               ),
@@ -671,14 +1083,17 @@ class _SettingsScreenState extends State<SettingsScreen>
                 '再生画面の背景に 144Hz リアルタイム周波数バーを表示',
                 prefs.spectrumEnabled,
                 cs,
-                (v) => store.setPref('spectrum_enabled', v),
+                (v) {
+                  _setFocus(PreviewFocus.spectrum);
+                  store.setPref('spectrum_enabled', v);
+                },
               ),
               const SizedBox(height: 10),
               Text(
                 'スピードダイヤル縦の列数',
                 style: TextStyle(
                   fontFamily: kFontSans,
-                  fontSize: 13,
+                  fontSize: 13.5,
                   fontWeight: FontWeight.w600,
                   color: cs.onSurfaceVariant,
                 ),
@@ -688,14 +1103,17 @@ class _SettingsScreenState extends State<SettingsScreen>
                 labels: const ['1列', '2列', '3列', '4列'],
                 selected: (prefs.speedDialRows.clamp(1, 4) - 1),
                 cs: cs,
-                onSelect: (i) => store.setPref('speed_dial_rows', i + 1),
+                onSelect: (i) {
+                  _setFocus(PreviewFocus.speedDial);
+                  store.setPref('speed_dial_rows', i + 1);
+                },
               ),
               const SizedBox(height: 12),
               Text(
                 'ホームカテゴリの背景',
                 style: TextStyle(
                   fontFamily: kFontSans,
-                  fontSize: 13,
+                  fontSize: 13.5,
                   fontWeight: FontWeight.w600,
                   color: cs.onSurfaceVariant,
                 ),
@@ -705,350 +1123,77 @@ class _SettingsScreenState extends State<SettingsScreen>
                 labels: const ['なし', 'アクセント', 'グレー'],
                 selected: prefs.homeCategoryBg.clamp(0, 2),
                 cs: cs,
-                onSelect: (i) => store.setPref('home_category_bg', i),
+                onSelect: (i) {
+                  _setFocus(PreviewFocus.speedDial);
+                  store.setPref('home_category_bg', i);
+                },
               ),
             ],
           ),
         ),
       ],
     );
-
-    return LayoutBuilder(builder: (_, box) {
-      if (box.maxWidth >= 900) {
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(flex: 44, child: previewCard),
-            const SizedBox(width: 18),
-            Expanded(flex: 56, child: controls),
-          ],
-        );
-      }
-      return Column(children: [previewCard, const SizedBox(height: 14), controls]);
-    });
   }
 
   // ==========================================================================
-  // 2) Accounts (100% Inline Collapsible Accordions)
+  // Sub-page Wrapper (Playback / Equalizer / Discord / About)
   // ==========================================================================
 
-  Widget _buildAccounts(SonivaStore store, SonivaScheme cs) {
-    final auth = store.state.auth;
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 820),
-        child: Column(
+  Widget _buildSubpage(SettingsPage page, SonivaStore store, SonivaScheme cs) {
+    final title = switch (page) {
+      SettingsPage.appearance => '外観とテーマ',
+      SettingsPage.playback => '再生と動作',
+      SettingsPage.equalizer => 'イコライザー',
+      SettingsPage.discord => 'Discord 連携',
+      SettingsPage.about => 'Soniva について',
+    };
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
           children: [
-            _sectionCard(
-              cs,
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      _sectionTitle('YouTube Music', cs),
-                      const Spacer(),
-                      if (auth.ytmLoggedIn)
-                        M3PillButton(
-                          label: 'サインアウト',
-                          cs: cs,
-                          onTap: () => store.postAction(
-                              {'cmd': 'auth_ytm_logout'},
-                              snackOk: 'サインアウトしました'),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    auth.ytmLoggedIn
-                        ? 'ログイン中: ${auth.ytmName} ${auth.ytmHandle}'
-                        : '未ログイン（ログインすると高音質ストリームとライブラリ同期が使えます）',
-                    style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 13,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  if (auth.ytmAccounts.isNotEmpty) ...[
-                    _accordionBtn(
-                      '保存済みアカウント (${auth.ytmAccounts.length})',
-                      _savedOpen,
-                      cs,
-                      () => setState(() => _savedOpen = !_savedOpen),
-                    ),
-                    CollapsibleSection(
-                      expanded: _savedOpen,
-                      child: Padding(
-                        padding: const EdgeInsets.only(top: 8, bottom: 8),
-                        child: Column(
-                          children: [
-                            for (final acc in auth.ytmAccounts)
-                              Container(
-                                margin: const EdgeInsets.only(bottom: 6),
-                                padding: const EdgeInsets.all(12),
-                                decoration: BoxDecoration(
-                                  color: cs.surfaceHigh,
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                                child: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(acc.name,
-                                              style: TextStyle(
-                                                  fontFamily: kFontSans,
-                                                  fontSize: 14,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: cs.onSurface)),
-                                          Text(acc.handle,
-                                              style: TextStyle(
-                                                  fontFamily: kFontSans,
-                                                  fontSize: 12,
-                                                  color: cs.onSurfaceVariant)),
-                                        ],
-                                      ),
-                                    ),
-                                    M3PillButton(
-                                      label: '切替',
-                                      tonal: true,
-                                      cs: cs,
-                                      onTap: () => store.postAction(
-                                          {'cmd': 'auth_ytm_switch', 'id': acc.id},
-                                          snackOk: 'アカウントを切り替えました'),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    M3IconBtn(
-                                      icon: Icons.delete_outline_rounded,
-                                      size: 32,
-                                      fg: cs.error,
-                                      onTap: () => store.postAction(
-                                          {'cmd': 'auth_ytm_remove', 'id': acc.id},
-                                          snackOk: 'アカウントを削除しました'),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                  _accordionBtn(
-                    'ブラウザで Google ログイン',
-                    _googleOpen,
-                    cs,
-                    () => setState(() => _googleOpen = !_googleOpen),
-                  ),
-                  CollapsibleSection(
-                    expanded: _googleOpen,
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 10, bottom: 10),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (auth.ytmPendingCode.isNotEmpty)
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.all(14),
-                              decoration: BoxDecoration(
-                                color: cs.surfaceHigh,
-                                borderRadius: BorderRadius.circular(18),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'ブラウザに下のコードを入力して認証を完了してください:',
-                                    style: TextStyle(
-                                      fontFamily: kFontSans,
-                                      fontSize: 13,
-                                      color: cs.onSurfaceVariant,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  SelectableText(
-                                    auth.ytmPendingCode,
-                                    style: TextStyle(
-                                      fontFamily: kFontMono,
-                                      fontSize: 28,
-                                      fontWeight: FontWeight.w600,
-                                      color: cs.primary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 10),
-                                  Row(
-                                    children: [
-                                      M3PillButton(
-                                        label: '認証ページを開く',
-                                        icon: Icons.open_in_new_rounded,
-                                        primary: true,
-                                        cs: cs,
-                                        onTap: () => store.postAction({
-                                          'cmd': 'open_url',
-                                          'url': auth.ytmPendingUrl,
-                                        }),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      M3PillButton(
-                                        label: 'キャンセル',
-                                        cs: cs,
-                                        onTap: () => store
-                                            .postAction({'cmd': 'auth_ytm_cancel'}),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            )
-                          else
-                            M3PillButton(
-                              label: 'Google ログインを開始',
-                              icon: Icons.login_rounded,
-                              primary: true,
-                              cs: cs,
-                              onTap: () =>
-                                  store.postAction({'cmd': 'auth_ytm_start'}),
-                            ),
-                          if (auth.ytmError.isNotEmpty) ...[
-                            const SizedBox(height: 6),
-                            Text(auth.ytmError,
-                                style: TextStyle(
-                                    fontFamily: kFontSans,
-                                    fontSize: 12.5,
-                                    color: cs.error)),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                  _accordionBtn(
-                    'Cookie で直接ログイン',
-                    _cookieOpen,
-                    cs,
-                    () => setState(() => _cookieOpen = !_cookieOpen),
-                  ),
-                  CollapsibleSection(
-                    expanded: _cookieOpen,
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 10),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: _textBox(
-                                _cookieCtrl, 'SAPISID=... を貼り付け', cs),
-                          ),
-                          const SizedBox(width: 8),
-                          M3PillButton(
-                            label: '適用',
-                            icon: Icons.check_rounded,
-                            primary: true,
-                            cs: cs,
-                            onTap: () async {
-                              final ck = _cookieCtrl.text.trim();
-                              if (ck.isEmpty) return;
-                              _cookieCtrl.clear();
-                              await store.postAction(
-                                {'cmd': 'auth_ytm_cookie', 'cookie': ck},
-                                snackOk: 'YouTube Music にログインしました',
-                              );
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+            M3IconBtn(
+              icon: Icons.arrow_back_rounded,
+              size: 42,
+              iconSize: 22,
+              bg: cs.surfaceHigh,
+              fg: cs.onSurface,
+              onTap: () => store.openSettingsPage(null),
             ),
-            const SizedBox(height: 14),
-            _sectionCard(
-              cs,
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      _sectionTitle('SoundCloud', cs),
-                      const Spacer(),
-                      if (auth.scLoggedIn)
-                        M3PillButton(
-                          label: '連携解除',
-                          cs: cs,
-                          onTap: () => store.postAction(
-                              {'cmd': 'auth_sc_logout'},
-                              snackOk: 'SoundCloud 連携を解除しました'),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    auth.scLoggedIn
-                        ? '連携中: ${auth.scName}'
-                        : 'OAuth トークンを貼り付けると SoundCloud のいいねを同期できます',
-                    style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 13,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  _accordionBtn(
-                    'OAuth トークンで連携',
-                    _scOpen,
-                    cs,
-                    () => setState(() => _scOpen = !_scOpen),
-                  ),
-                  CollapsibleSection(
-                    expanded: _scOpen,
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 10),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: _textBox(_scTokCtrl, 'oauth_token を貼り付け…', cs),
-                          ),
-                          const SizedBox(width: 8),
-                          M3PillButton(
-                            label: '連携する',
-                            icon: Icons.cloud_done_rounded,
-                            primary: true,
-                            cs: cs,
-                            onTap: () async {
-                              final tok = _scTokCtrl.text.trim();
-                              if (tok.isEmpty) return;
-                              _scTokCtrl.clear();
-                              await store.postAction(
-                                {'cmd': 'auth_sc_token', 'token': tok},
-                                snackOk: 'SoundCloud と連携しました',
-                              );
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
+            const SizedBox(width: 12),
+            Text(
+              title,
+              style: TextStyle(
+                fontFamily: kFontSans,
+                fontSize: 25,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurface,
               ),
             ),
           ],
         ),
-      ),
+        const SizedBox(height: 18),
+        switch (page) {
+          SettingsPage.appearance => _buildAppearanceControls(store, cs),
+          SettingsPage.playback => _buildPlayback(store, cs),
+          SettingsPage.equalizer => _buildEqualizer(store, cs),
+          SettingsPage.discord => _buildDiscord(store, cs),
+          SettingsPage.about => _buildAbout(store, cs),
+        },
+      ],
     );
   }
 
   // ==========================================================================
-  // 3) Playback, Local Folders, DSEE & Lyrics
+  // 2) Playback, Local Folders, DSEE & Lyrics
   // ==========================================================================
 
   Widget _buildPlayback(SonivaStore store, SonivaScheme cs) {
     final prefs = store.state.prefs;
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 820),
+        constraints: const BoxConstraints(maxWidth: 840),
         child: Column(
           children: [
             _sectionCard(
@@ -1161,7 +1306,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                               child: Row(
                                 children: [
                                   Icon(Icons.folder_rounded,
-                                      size: 17, color: cs.primary),
+                                      size: 18, color: cs.primary),
                                   const SizedBox(width: 10),
                                   Expanded(
                                     child: Text(
@@ -1175,7 +1320,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                   ),
                                   M3IconBtn(
                                     icon: Icons.delete_outline_rounded,
-                                    size: 30,
+                                    size: 32,
                                     fg: cs.error,
                                     onTap: () async {
                                       await store.postAction(
@@ -1240,7 +1385,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                   Text('シーク移動ステップ',
                       style: TextStyle(
                           fontFamily: kFontSans,
-                          fontSize: 13,
+                          fontSize: 13.5,
                           fontWeight: FontWeight.w600,
                           color: cs.onSurfaceVariant)),
                   const SizedBox(height: 6),
@@ -1294,7 +1439,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   // ==========================================================================
-  // 4) 10-Band PC Graphic Equalizer Studio
+  // 3) 10-Band PC Graphic Equalizer Studio
   // ==========================================================================
 
   Widget _buildEqualizer(SonivaStore store, SonivaScheme cs) {
@@ -1374,7 +1519,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 '${store.eqBands[i] >= 0 ? '+' : ''}${store.eqBands[i].toStringAsFixed(1)}',
                                 style: TextStyle(
                                   fontFamily: kFontMono,
-                                  fontSize: 10.5,
+                                  fontSize: 11,
                                   color: store.eqBands[i].abs() > 0.1
                                       ? cs.primary
                                       : cs.onSurfaceVariant,
@@ -1384,7 +1529,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 kEqBandLabels[i],
                                 style: TextStyle(
                                   fontFamily: kFontMono,
-                                  fontSize: 10.5,
+                                  fontSize: 11,
                                   color: cs.onSurfaceVariant,
                                 ),
                               ),
@@ -1444,8 +1589,8 @@ class _SettingsScreenState extends State<SettingsScreen>
                             scaleTo: 0.88,
                             onTap: () => setState(() => store.eqNewColorIdx = ci),
                             child: Container(
-                              width: 26,
-                              height: 26,
+                              width: 28,
+                              height: 28,
                               decoration: BoxDecoration(
                                 color: Color(kEqCustomColors[ci]),
                                 shape: BoxShape.circle,
@@ -1466,7 +1611,7 @@ class _SettingsScreenState extends State<SettingsScreen>
               'プリセット',
               style: TextStyle(
                 fontFamily: kFontSans,
-                fontSize: 16.5,
+                fontSize: 17,
                 fontWeight: FontWeight.w600,
                 color: cs.onSurface,
               ),
@@ -1525,7 +1670,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           fontFamily: kFontSans,
-                                          fontSize: 14,
+                                          fontSize: 14.5,
                                           fontWeight: FontWeight.w600,
                                           color: active
                                               ? cs.onPrimaryContainer
@@ -1577,7 +1722,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   // ==========================================================================
-  // 5) Discord Rich Presence (#1E1F22 Live Preview Card)
+  // 4) Discord Rich Presence (#1E1F22 Live Preview Card)
   // ==========================================================================
 
   Widget _buildDiscord(SonivaStore store, SonivaScheme cs) {
@@ -1592,7 +1737,7 @@ class _SettingsScreenState extends State<SettingsScreen>
 
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 820),
+        constraints: const BoxConstraints(maxWidth: 840),
         child: Column(
           children: [
             Container(
@@ -1610,7 +1755,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     'Listening to $actHeader',
                     style: const TextStyle(
                       fontFamily: kFontSans,
-                      fontSize: 11.5,
+                      fontSize: 12,
                       fontWeight: FontWeight.w600,
                       color: Color(0xFFB5BAC1),
                     ),
@@ -1624,7 +1769,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                               ? store.artUrl(cur.th, size: 160)
                               : '',
                           headers: store.authHeaders,
-                          size: 64,
+                          size: 66,
                           radius: 12,
                           cs: cs,
                         ),
@@ -1640,7 +1785,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                   : 'Soniva Desktop',
                               style: const TextStyle(
                                 fontFamily: kFontSans,
-                                fontSize: 14.5,
+                                fontSize: 15,
                                 fontWeight: FontWeight.w600,
                                 color: Color(0xFFF2F3F5),
                               ),
@@ -1650,7 +1795,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 cur?.displayArtist ?? 'サカナクション',
                                 style: const TextStyle(
                                   fontFamily: kFontSans,
-                                  fontSize: 12.5,
+                                  fontSize: 13,
                                   color: Color(0xFFB5BAC1),
                                 ),
                               ),
@@ -1659,7 +1804,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 '01:24 / 05:05',
                                 style: TextStyle(
                                   fontFamily: kFontMono,
-                                  fontSize: 11.5,
+                                  fontSize: 12,
                                   color: Color(0xFFB5BAC1),
                                 ),
                               ),
@@ -1690,7 +1835,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                   : store.state.discord.status,
                               style: TextStyle(
                                 fontFamily: kFontSans,
-                                fontSize: 12.5,
+                                fontSize: 13,
                                 color: cs.onSurfaceVariant,
                               ),
                             ),
@@ -1764,7 +1909,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   // ==========================================================================
-  // 6) About Soniva (Hero w/ SUPERNOVA Logo Trigger + Links + Setup Wizard)
+  // 5) About Soniva (Frameless Accent-Linked Logo + Mobile Links w/ Icons)
   // ==========================================================================
 
   Widget _buildAbout(SonivaStore store, SonivaScheme cs) {
@@ -1777,19 +1922,9 @@ class _SettingsScreenState extends State<SettingsScreen>
       _ => 'GitHub Releases で更新を確認',
     };
 
-    void triggerSupernova() {
-      Offset origin = const Offset(360, 220);
-      final box =
-          _aboutLogoKey.currentContext?.findRenderObject() as RenderBox?;
-      if (box != null) {
-        origin = box.localToGlobal(box.size.center(Offset.zero));
-      }
-      store.launchSupernova(origin);
-    }
-
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 820),
+        constraints: const BoxConstraints(maxWidth: 840),
         child: Column(
           children: [
             Container(
@@ -1808,16 +1943,12 @@ class _SettingsScreenState extends State<SettingsScreen>
               ),
               child: Row(
                 children: [
-                  // Press & hold logo right here -> launches mobile's authentic 3D SUPERNOVA Easter Egg!
-                  MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: Listener(
-                      onPointerDown: (_) => triggerSupernova(),
-                      child: KeyedSubtree(
-                        key: _aboutLogoKey,
-                        child: const SonivaLogo(size: 86),
-                      ),
-                    ),
+                  // Frameless Soniva logo linked directly to active accent color (matches mobile About!)
+                  SonivaLogo(
+                    size: 92,
+                    framed: false,
+                    scallopColor: cs.primary,
+                    playColor: cs.onPrimary,
                   ),
                   const SizedBox(width: 20),
                   Expanded(
@@ -1828,7 +1959,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           'Soniva Desktop',
                           style: TextStyle(
                             fontFamily: kFontSans,
-                            fontSize: 26,
+                            fontSize: 27,
                             fontWeight: FontWeight.w600,
                             color: cs.onSurface,
                           ),
@@ -1845,7 +1976,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                             'FORM ${store.state.version} • ${store.state.os}',
                             style: TextStyle(
                               fontFamily: kFontMono,
-                              fontSize: 12,
+                              fontSize: 12.5,
                               color: cs.onPrimaryContainer,
                             ),
                           ),
@@ -1855,7 +1986,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           'Flutter GPU Material 3 Expressive UI + Headless Audio Engine',
                           style: TextStyle(
                             fontFamily: kFontSans,
-                            fontSize: 12.5,
+                            fontSize: 13,
                             color: cs.onSurfaceVariant,
                           ),
                         ),
@@ -1879,7 +2010,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                         Text(updStatus,
                             style: TextStyle(
                                 fontFamily: kFontSans,
-                                fontSize: 12.5,
+                                fontSize: 13,
                                 color: cs.onSurfaceVariant)),
                         const SizedBox(height: 10),
                         M3PillButton(
@@ -1907,7 +2038,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                         Text('アートワークとパレットキャッシュを削除',
                             style: TextStyle(
                                 fontFamily: kFontSans,
-                                fontSize: 12.5,
+                                fontSize: 13,
                                 color: cs.onSurfaceVariant)),
                         const SizedBox(height: 10),
                         M3PillButton(
@@ -1945,20 +2076,34 @@ class _SettingsScreenState extends State<SettingsScreen>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _sectionTitle('リンク', cs),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 8),
                   _linkRow(
-                      '作者ホームページ (ZErrrrrO)', 'https://zerrrrro.vercel.app/g/',
-                      cs, store),
-                  _linkRow('Soniva GitHub リポジトリ',
-                      'https://github.com/SuperZero1288/Soniva', cs, store),
-                  _linkRow('GitHub プロフィール (@SuperZero1288)',
-                      'https://github.com/SuperZero1288', cs, store),
+                    Icons.language_rounded,
+                    '作者のウェブサイト',
+                    'zerrrrro.vercel.app/g/',
+                    'https://zerrrrro.vercel.app/g/',
+                    cs,
+                    store,
+                  ),
+                  Divider(
+                    height: 1,
+                    indent: 56,
+                    color: cs.outlineVariant.withValues(alpha: 0.35),
+                  ),
+                  _linkRow(
+                    Icons.code_rounded,
+                    '作者のGithub',
+                    'github.com/SuperZero1288',
+                    'https://github.com/SuperZero1288',
+                    cs,
+                    store,
+                  ),
                 ],
               ),
             ),
             const SizedBox(height: 14),
             SpringPress(
-              scaleTo: 0.98,
+              scaleTo: 0.985,
               onTap: () {
                 store.launchOverlay = LaunchOverlay.initialSetup;
                 store.showSnack('初期設定ウィザードを開きました');
@@ -1972,14 +2117,14 @@ class _SettingsScreenState extends State<SettingsScreen>
                 child: Row(
                   children: [
                     Container(
-                      width: 42,
-                      height: 42,
+                      width: 44,
+                      height: 44,
                       decoration: BoxDecoration(
                         color: cs.primaryContainer,
                         borderRadius: BorderRadius.circular(14),
                       ),
-                      child: Icon(Icons.auto_awesome_rounded,
-                          size: 21, color: cs.onPrimaryContainer),
+                      child: Icon(Icons.refresh_rounded,
+                          size: 22, color: cs.onPrimaryContainer),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -1990,7 +2135,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                             '初期設定ウィザードを開く',
                             style: TextStyle(
                               fontFamily: kFontSans,
-                              fontSize: 15,
+                              fontSize: 15.5,
                               fontWeight: FontWeight.w600,
                               color: cs.onSurface,
                             ),
@@ -1999,7 +2144,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                             'テーマや初期設定をもう一度やり直します',
                             style: TextStyle(
                               fontFamily: kFontSans,
-                              fontSize: 12.5,
+                              fontSize: 13,
                               color: cs.onSurfaceVariant,
                             ),
                           ),
@@ -2036,7 +2181,7 @@ class _SettingsScreenState extends State<SettingsScreen>
         text,
         style: TextStyle(
           fontFamily: kFontSans,
-          fontSize: 15.5,
+          fontSize: 16,
           fontWeight: FontWeight.w600,
           color: cs.onSurface,
         ),
@@ -2061,7 +2206,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                   title,
                   style: TextStyle(
                     fontFamily: kFontSans,
-                    fontSize: 14.5,
+                    fontSize: 15,
                     fontWeight: FontWeight.w600,
                     color: cs.onSurface,
                   ),
@@ -2071,7 +2216,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     subtitle,
                     style: TextStyle(
                       fontFamily: kFontSans,
-                      fontSize: 12,
+                      fontSize: 12.5,
                       color: cs.onSurfaceVariant,
                     ),
                   ),
@@ -2105,7 +2250,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                   title,
                   style: TextStyle(
                     fontFamily: kFontSans,
-                    fontSize: 14,
+                    fontSize: 14.5,
                     fontWeight: FontWeight.w600,
                     color: cs.onSurface,
                   ),
@@ -2113,6 +2258,7 @@ class _SettingsScreenState extends State<SettingsScreen>
               ),
               AnimatedRotation(
                 duration: const Duration(milliseconds: 220),
+                curve: SonivaMotion.sharpEnter,
                 turns: open ? 0.25 : 0.0,
                 child: Icon(Icons.chevron_right_rounded,
                     size: 20, color: cs.onSurfaceVariant),
@@ -2133,38 +2279,64 @@ class _SettingsScreenState extends State<SettingsScreen>
         ),
         child: TextField(
           controller: c,
-          style: TextStyle(fontFamily: kFontSans, fontSize: 13.5, color: cs.onSurface),
+          style: TextStyle(
+              fontFamily: kFontSans, fontSize: 14, color: cs.onSurface),
           decoration: InputDecoration(
             border: InputBorder.none,
             hintText: hint,
-            hintStyle: TextStyle(fontFamily: kFontSans, color: cs.onSurfaceVariant),
+            hintStyle: TextStyle(
+                fontFamily: kFontSans, color: cs.onSurfaceVariant),
           ),
         ),
       );
 
-  Widget _linkRow(String label, String url, SonivaScheme cs, SonivaStore store) =>
+  Widget _linkRow(
+    IconData icon,
+    String label,
+    String displayUrl,
+    String url,
+    SonivaScheme cs,
+    SonivaStore store,
+  ) =>
       SpringPress(
         scaleTo: 0.99,
         onTap: () => store.postAction({'cmd': 'open_url', 'url': url}),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 11),
           child: Row(
             children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: cs.secondaryContainer,
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                alignment: Alignment.center,
+                child: Icon(icon, size: 20, color: cs.onSecondaryContainer),
+              ),
+              const SizedBox(width: 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(label,
-                        style: TextStyle(
-                            fontFamily: kFontSans,
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w600,
-                            color: cs.onSurface)),
-                    Text(url,
-                        style: TextStyle(
-                            fontFamily: kFontMono,
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant)),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    Text(
+                      displayUrl,
+                      style: TextStyle(
+                        fontFamily: kFontMono,
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -2176,43 +2348,186 @@ class _SettingsScreenState extends State<SettingsScreen>
 }
 
 // ============================================================================
-// Live Material 3 Expressive Dual Preview Painter (`横 <-> 縦` Smooth Morph)
+// Live Real-Time Animated Dual Preview Card (`PlayerThemePreviewView` Port!)
+// - Stretches full height
+// - Smooth spring animations for ALL setting changes (rows, waveform, spectrum, tabs, blur, colors)
+// - Mobile PreviewFocus zoom/pan camera + interactive tap + "全体表示" reset pill!
 // ============================================================================
 
-class _DualPreviewPainter extends CustomPainter {
+class _LiveAppearancePreviewCard extends StatefulWidget {
+  final SonivaStore store;
   final SonivaScheme cs;
   final SonivaScheme ps;
-  final PrefsData prefs;
-  final String title;
-  final String artist;
-  final double landP;
-  final List<double> spec;
+  final bool landscape;
+  final PreviewFocus focus;
+  final VoidCallback onToggleLandscape;
+  final ValueChanged<PreviewFocus> onFocusChanged;
 
-  const _DualPreviewPainter({
+  const _LiveAppearancePreviewCard({
+    required this.store,
     required this.cs,
     required this.ps,
-    required this.prefs,
-    required this.title,
-    required this.artist,
-    required this.landP,
-    required this.spec,
+    required this.landscape,
+    required this.focus,
+    required this.onToggleLandscape,
+    required this.onFocusChanged,
   });
 
   @override
-  void paint(Canvas canvas, Size size) {
+  State<_LiveAppearancePreviewCard> createState() =>
+      _LiveAppearancePreviewCardState();
+}
+
+class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
+    with TickerProviderStateMixin {
+  late final AnimationController _landCtrl = AnimationController.unbounded(
+      vsync: this, value: widget.landscape ? 1.0 : 0.0);
+  late final AnimationController _rowsCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.speedDialRows.clamp(1, 4).toDouble());
+  late final AnimationController _waveOnCtrl = AnimationController.unbounded(
+      vsync: this, value: widget.store.state.prefs.seekWaveform ? 1.0 : 0.0);
+  late final AnimationController _wavePosCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.seekWaveformPos.clamp(0, 2).toDouble());
+  late final AnimationController _specOnCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.spectrumEnabled ? 1.0 : 0.0);
+  late final AnimationController _tabLblCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.desktopShowTabLabels ? 1.0 : 0.0);
+  late final AnimationController _blurCtrl = AnimationController.unbounded(
+      vsync: this, value: widget.store.state.prefs.blur ? 1.0 : 0.0);
+  late final AnimationController _zoomCtrl =
+      AnimationController.unbounded(vsync: this, value: 1.0);
+  late final AnimationController _panXCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  late final AnimationController _panYCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  late final AnimationController _homeFocusCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  late final AnimationController _playerFocusCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+
+  late final Ticker _ticker;
+  double _animTime = 0.0;
+  Duration _lastTick = Duration.zero;
+  Size _lastSize = Size.zero;
+
+  static const List<double> _sampleWave = [
+    0.26, 0.42, 0.58, 0.49, 0.72, 0.88, 0.64, 0.52, 0.76, 0.94, 0.82, 0.60,
+    0.45, 0.68, 0.86, 0.92, 0.70, 0.55, 0.78, 0.84, 0.62, 0.48, 0.74, 0.89,
+    0.76, 0.58, 0.42, 0.66, 0.82, 0.68, 0.50, 0.34,
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker((elapsed) {
+      final dt = _lastTick == Duration.zero
+          ? 0.016
+          : ((elapsed - _lastTick).inMicroseconds / 1e6).clamp(0.001, 0.04);
+      _lastTick = elapsed;
+      if (mounted) setState(() => _animTime += dt);
+    })
+      ..start();
+  }
+
+  void _spring(AnimationController c, double target, SpringDescription desc) {
+    c.animateWith(SpringSimulation(desc, c.value, target, c.velocity));
+  }
+
+  void _updateCamera(Size size) {
+    if (size.width <= 1 || size.height <= 1) return;
+    final (homeR, playerR) =
+        _computeDualRects(size, widget.landscape ? 1.0 : 0.0);
+    final cam = computePreviewCamera(
+      widget.focus,
+      homeR,
+      playerR,
+      size,
+      widget.landscape,
+    );
+    _spring(_zoomCtrl, cam.zoom, SonivaMotion.liquid);
+    _spring(_panXCtrl, cam.panX, SonivaMotion.liquid);
+    _spring(_panYCtrl, cam.panY, SonivaMotion.liquid);
+    final isHome = widget.focus == PreviewFocus.speedDial ||
+        widget.focus == PreviewFocus.tabBar;
+    final isPlayer = widget.focus == PreviewFocus.artwork ||
+        widget.focus == PreviewFocus.controls ||
+        widget.focus == PreviewFocus.spectrum;
+    _spring(_homeFocusCtrl, isHome ? 1.0 : 0.0, SonivaMotion.spatialDefault);
+    _spring(
+        _playerFocusCtrl, isPlayer ? 1.0 : 0.0, SonivaMotion.spatialDefault);
+  }
+
+  @override
+  void didUpdateWidget(covariant _LiveAppearancePreviewCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final p = widget.store.state.prefs;
+    final op = oldWidget.store.state.prefs;
+
+    if (widget.landscape != oldWidget.landscape) {
+      _spring(_landCtrl, widget.landscape ? 1.0 : 0.0, SonivaMotion.liquid);
+      _updateCamera(_lastSize);
+    }
+    if (widget.focus != oldWidget.focus) {
+      _updateCamera(_lastSize);
+    }
+    if (p.speedDialRows != op.speedDialRows) {
+      _spring(_rowsCtrl, p.speedDialRows.clamp(1, 4).toDouble(),
+          SonivaMotion.liquid);
+    }
+    if (p.seekWaveform != op.seekWaveform) {
+      _spring(_waveOnCtrl, p.seekWaveform ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+    }
+    if (p.seekWaveformPos != op.seekWaveformPos) {
+      _spring(_wavePosCtrl, p.seekWaveformPos.clamp(0, 2).toDouble(),
+          SonivaMotion.spatialDefault);
+    }
+    if (p.spectrumEnabled != op.spectrumEnabled) {
+      _spring(_specOnCtrl, p.spectrumEnabled ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+    }
+    if (p.desktopShowTabLabels != op.desktopShowTabLabels) {
+      _spring(_tabLblCtrl, p.desktopShowTabLabels ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+    }
+    if (p.blur != op.blur) {
+      _spring(_blurCtrl, p.blur ? 1.0 : 0.0, SonivaMotion.spatialDefault);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    _landCtrl.dispose();
+    _rowsCtrl.dispose();
+    _waveOnCtrl.dispose();
+    _wavePosCtrl.dispose();
+    _specOnCtrl.dispose();
+    _tabLblCtrl.dispose();
+    _blurCtrl.dispose();
+    _zoomCtrl.dispose();
+    _panXCtrl.dispose();
+    _panYCtrl.dispose();
+    _homeFocusCtrl.dispose();
+    _playerFocusCtrl.dispose();
+    super.dispose();
+  }
+
+  static (Rect, Rect) _computeDualRects(Size size, double lp) {
     final w = size.width;
     final h = size.height;
-    if (w < 60 || h < 60) return;
-    final lp = landP.clamp(0.0, 1.0);
-    const gap = 12.0;
-
-    final pw = math.min((w - gap) * 0.5, h * 0.54);
-    final ph = math.min(pw / 0.54, h);
+    const gap = 14.0;
+    final pw = math.min((w - gap) * 0.48, h * 0.50);
+    final ph = math.min(pw / 0.52, h * 0.94);
     final px0 = (w - (pw * 2 + gap)) * 0.5;
     final py0 = (h - ph) * 0.5;
 
-    final lh = math.min((h - gap) * 0.5, w / 1.66);
-    final lw = math.min(lh * 1.66, w);
+    final lh = math.min((h - gap) * 0.48, w / 1.68);
+    final lw = math.min(lh * 1.68, w * 0.96);
     final lx0 = (w - lw) * 0.5;
     final ly0 = (h - (lh * 2 + gap)) * 0.5;
 
@@ -2221,129 +2536,547 @@ class _DualPreviewPainter extends CustomPainter {
     var pr = Rect.lerp(Rect.fromLTWH(px0 + pw + gap, py0, pw, ph),
         Rect.fromLTWH(lx0, ly0 + lh + gap, lw, lh), lp)!;
 
-    // Anti-overlap separation during mid-morph
     final ov = hr.intersect(pr);
     if (!ov.isEmpty && ov.width > 0 && ov.height > 0) {
       final sep = math.min(ov.width, ov.height) * 0.52;
       hr = hr.shift(Offset(-sep * 0.6, -sep * 0.6));
       pr = pr.shift(Offset(sep * 0.6, sep * 0.6));
     }
+    return (hr, pr);
+  }
 
-    final u = math.max(0.45, (hr.width / 190) * (1 - lp) + (hr.height / 160) * lp);
+  @override
+  Widget build(BuildContext context) {
+    final cs = widget.cs;
+    final prefs = widget.store.state.prefs;
+    final focused = widget.focus != PreviewFocus.full;
+    final focusLabel = switch (widget.focus) {
+      PreviewFocus.speedDial => 'ホーム・スピードダイヤル',
+      PreviewFocus.tabBar => '下部ドック・ブラー',
+      PreviewFocus.controls => 'シークバー・波形',
+      PreviewFocus.spectrum => 'オーディオスペクトラム',
+      PreviewFocus.artwork => 'ジャケット表示',
+      PreviewFocus.full => 'ライブプレビュー',
+    };
 
-    // Mini Home
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainer,
+        borderRadius: BorderRadius.circular(28),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                focusLabel,
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+              const Spacer(),
+              AnimatedOpacity(
+                duration: const Duration(milliseconds: 180),
+                opacity: focused ? 1.0 : 0.0,
+                child: IgnorePointer(
+                  ignoring: !focused,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: M3PillButton(
+                      label: '全体表示',
+                      icon: Icons.fullscreen_exit_rounded,
+                      primary: true,
+                      cs: cs,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 7),
+                      onTap: () => widget.onFocusChanged(PreviewFocus.full),
+                    ),
+                  ),
+                ),
+              ),
+              M3PillButton(
+                label: widget.landscape ? '横表示' : '縦表示',
+                icon: Icons.screen_rotation_rounded,
+                tonal: true,
+                cs: cs,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                onTap: widget.onToggleLandscape,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (_, box) {
+                final sz = Size(box.maxWidth, box.maxHeight);
+                if (sz != _lastSize) {
+                  _lastSize = sz;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) _updateCamera(sz);
+                  });
+                }
+                return ClipRRect(
+                  borderRadius: BorderRadius.circular(20),
+                  child: ColoredBox(
+                    color: cs.surfaceLowest,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTapUp: (d) {
+                        if (widget.focus != PreviewFocus.full) {
+                          widget.onFocusChanged(PreviewFocus.full);
+                          return;
+                        }
+                        final (hr, pr) = _computeDualRects(
+                            sz, _landCtrl.value.clamp(0.0, 1.0));
+                        if (hr.contains(d.localPosition)) {
+                          widget.onFocusChanged(PreviewFocus.speedDial);
+                        } else if (pr.contains(d.localPosition)) {
+                          widget.onFocusChanged(PreviewFocus.controls);
+                        }
+                      },
+                      child: AnimatedBuilder(
+                        animation: Listenable.merge([
+                          _landCtrl,
+                          _rowsCtrl,
+                          _waveOnCtrl,
+                          _wavePosCtrl,
+                          _specOnCtrl,
+                          _tabLblCtrl,
+                          _blurCtrl,
+                          _zoomCtrl,
+                          _panXCtrl,
+                          _panYCtrl,
+                          _homeFocusCtrl,
+                          _playerFocusCtrl,
+                          widget.store.tickNotifier,
+                        ]),
+                        builder: (_, _) => CustomPaint(
+                          size: sz,
+                          painter: _DualPreviewPainter(
+                            cs: cs,
+                            ps: widget.ps,
+                            prefs: prefs,
+                            title: widget.store.state.current?.t ?? '新宝島',
+                            artist:
+                                widget.store.state.current?.displayArtist ??
+                                    'サカナクション',
+                            landP: _landCtrl.value.clamp(0.0, 1.0),
+                            rowsP: _rowsCtrl.value.clamp(1.0, 4.0),
+                            waveOnP: _waveOnCtrl.value.clamp(0.0, 1.0),
+                            wavePosP: _wavePosCtrl.value.clamp(0.0, 2.0),
+                            specOnP: _specOnCtrl.value.clamp(0.0, 1.0),
+                            tabLblP: _tabLblCtrl.value.clamp(0.0, 1.0),
+                            blurP: _blurCtrl.value.clamp(0.0, 1.0),
+                            zoom: _zoomCtrl.value.clamp(0.85, 2.6),
+                            panX: _panXCtrl.value,
+                            panY: _panYCtrl.value,
+                            homeDim: _playerFocusCtrl.value.clamp(0.0, 1.0),
+                            playerDim: _homeFocusCtrl.value.clamp(0.0, 1.0),
+                            timeSec: _animTime,
+                            spec: widget.store.tickNotifier.value.spec,
+                            sampleWave: _sampleWave,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DualPreviewPainter extends CustomPainter {
+  final SonivaScheme cs;
+  final SonivaScheme ps;
+  final PrefsData prefs;
+  final String title;
+  final String artist;
+  final double landP;
+  final double rowsP;
+  final double waveOnP;
+  final double wavePosP;
+  final double specOnP;
+  final double tabLblP;
+  final double blurP;
+  final double zoom;
+  final double panX;
+  final double panY;
+  final double homeDim;
+  final double playerDim;
+  final double timeSec;
+  final List<double> spec;
+  final List<double> sampleWave;
+
+  const _DualPreviewPainter({
+    required this.cs,
+    required this.ps,
+    required this.prefs,
+    required this.title,
+    required this.artist,
+    required this.landP,
+    required this.rowsP,
+    required this.waveOnP,
+    required this.wavePosP,
+    required this.specOnP,
+    required this.tabLblP,
+    required this.blurP,
+    required this.zoom,
+    required this.panX,
+    required this.panY,
+    required this.homeDim,
+    required this.playerDim,
+    required this.timeSec,
+    required this.spec,
+    required this.sampleWave,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    if (w < 60 || h < 60) return;
+
+    final (hr, pr) =
+        _LiveAppearancePreviewCardState._computeDualRects(size, landP);
+    final u = math.max(
+        0.52, (hr.width / 195.0) * (1.0 - landP) + (hr.height / 165.0) * landP);
+
+    // Apply smooth focus camera transform around center
     canvas.save();
-    canvas.clipRRect(RRect.fromRectAndRadius(hr, Radius.circular(14 * u)));
-    canvas.drawRect(hr, Paint()..color = cs.surface);
-    _drawText(canvas, 'ホーム', Offset(hr.left + 10 * u, hr.top + 9 * u), 9.5 * u,
-        cs.onSurface, bold: true);
+    canvas.translate(w * 0.5 + panX, h * 0.5 + panY);
+    canvas.scale(zoom, zoom);
+    canvas.translate(-w * 0.5, -h * 0.5);
 
-    final rows = prefs.speedDialRows.clamp(1, 4);
-    final dockH = 16 * u;
-    final sdTop = hr.top + 25 * u;
-    final sdH = math.max(20.0, hr.height - dockH - 40 * u);
-    final tile = ((sdH - (rows - 1) * 3 * u) / rows).clamp(9 * u, 24 * u);
-    final cols = ((hr.width - 10 * u) / (tile + 3 * u)).ceil() + 1;
+    _paintHomePhone(canvas, hr, u);
+    _paintPlayerPhone(canvas, pr, u);
+
+    canvas.restore();
+  }
+
+  void _paintHomePhone(Canvas canvas, Rect hr, double u) {
+    canvas.save();
+    final frameR = RRect.fromRectAndRadius(hr, Radius.circular(15 * u));
+    canvas.clipRRect(frameR);
+    canvas.drawRect(hr, Paint()..color = cs.surface);
+
+    // Header
+    _drawText(canvas, 'ホーム', Offset(hr.left + 12 * u, hr.top + 10 * u),
+        10.5 * u, cs.onSurface,
+        bold: true);
+
+    // Speed Dial container box reflecting homeCategoryBg!
+    final cardBg = switch (prefs.homeCategoryBg) {
+      1 => Color.lerp(
+          cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.25 : 0.28)!,
+      2 => cs.surfaceLow,
+      _ => cs.surfaceContainer,
+    };
+    final dockH = 18 * u;
+    final boxTop = hr.top + 26 * u;
+    final boxH = math.max(36.0, hr.height - dockH - 42 * u);
+    final sdBox = Rect.fromLTWH(
+        hr.left + 8 * u, boxTop, hr.width - 16 * u, boxH * 0.72);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(sdBox, Radius.circular(10 * u)),
+      Paint()..color = cardBg,
+    );
+
+    // Smoothly animated Speed Dial grid (`rowsP` continuous 1..4!)
+    final rowsInt = rowsP.round().clamp(1, 4);
+    final sdPad = 6 * u;
+    final innerH = math.max(16.0, sdBox.height - sdPad * 2 - 11 * u);
+    final gap = 3.2 * u;
+    final tile =
+        ((innerH - (rowsP - 1.0) * gap) / rowsP).clamp(8.5 * u, 28 * u);
+    final cols = ((sdBox.width - sdPad) / (tile + gap)).ceil() + 1;
     final pal = [
       cs.primaryContainer,
       cs.secondaryContainer,
       cs.tertiaryContainer,
       cs.surfaceHighest,
     ];
-    for (int r = 0; r < rows; r++) {
+    _drawText(canvas, 'スピードダイヤル', Offset(sdBox.left + sdPad, sdBox.top + 3 * u),
+        6.5 * u, cs.onSurfaceVariant,
+        bold: true);
+    canvas.save();
+    canvas.clipRRect(RRect.fromRectAndRadius(sdBox, Radius.circular(10 * u)));
+    for (int r = 0; r < rowsInt; r++) {
       for (int c = 0; c < cols; c++) {
-        final tx = hr.left + 10 * u + c * (tile + 3 * u);
-        if (tx >= hr.right - 2) continue;
+        final tx = sdBox.left + sdPad + c * (tile + gap);
+        final ty = sdBox.top + 13 * u + r * (tile + gap);
+        if (tx >= sdBox.right + 4) continue;
         canvas.drawRRect(
           RRect.fromRectAndRadius(
-            Rect.fromLTWH(tx, sdTop + r * (tile + 3 * u), tile, tile),
-            Radius.circular(5 * u),
+            Rect.fromLTWH(tx, ty, tile, tile),
+            Radius.circular(4.5 * u),
           ),
           Paint()..color = pal[(r * 5 + c) % pal.length],
         );
       }
     }
+    canvas.restore();
+
+    // Secondary shelf bar below Speed Dial (reflecting homeCategoryBg!)
+    final mixTop = sdBox.bottom + 5 * u;
+    final mixH = math.max(12.0, hr.bottom - dockH - 12 * u - mixTop);
+    if (mixH > 10) {
+      final mixBg = switch (prefs.homeCategoryBg) {
+        1 => Color.lerp(
+            cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.22 : 0.25)!,
+        2 => cs.surfaceLow,
+        _ => cs.surface,
+      };
+      if (prefs.homeCategoryBg != 0) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(hr.left + 8 * u, mixTop, hr.width - 16 * u, mixH),
+            Radius.circular(9 * u),
+          ),
+          Paint()..color = mixBg,
+        );
+      }
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(
+              hr.left + 14 * u, mixTop + 5 * u, (hr.width - 28 * u) * 0.48, 4 * u),
+          Radius.circular(2 * u),
+        ),
+        Paint()..color = cs.onSurfaceVariant.withValues(alpha: 0.35),
+      );
+    }
+
+    // Bottom floating dock (animated width for tabLblP & sheen for blurP!)
     final dockY = hr.bottom - dockH - 6 * u;
+    final dockW = (hr.width - 16 * u) * lerpDouble(0.76, 0.94, tabLblP)!;
+    final dockX = hr.center.dx - dockW * 0.5;
+    final dockRect = Rect.fromLTWH(dockX, dockY, dockW, dockH);
+    final dockColor = cs.dockFill().withValues(alpha: lerpDouble(0.96, 0.72, blurP)!);
     canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(hr.left + 8 * u, dockY, hr.width - 16 * u, dockH),
-        Radius.circular(dockH * 0.5),
-      ),
-      Paint()..color = cs.dockFill(),
+      RRect.fromRectAndRadius(dockRect, Radius.circular(dockH * 0.5)),
+      Paint()..color = dockColor,
     );
+    if (blurP > 0.05) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(dockRect, Radius.circular(dockH * 0.5)),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 0.9 * u
+          ..color = Colors.white.withValues(alpha: 0.18 * blurP),
+      );
+    }
+    final activePillW = dockW * lerpDouble(0.22, 0.32, tabLblP)!;
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromLTWH(
-            hr.left + 11 * u, dockY + 3 * u, hr.width * 0.28, dockH - 6 * u),
-        Radius.circular(dockH * 0.4),
+            dockX + 3 * u, dockY + 3 * u, activePillW, dockH - 6 * u),
+        Radius.circular(dockH * 0.42),
       ),
       Paint()..color = cs.secondaryContainer,
     );
-    canvas.restore();
 
-    // Mini Now Playing
+    if (homeDim > 0.01) {
+      canvas.drawRect(
+          hr, Paint()..color = Colors.black.withValues(alpha: 0.42 * homeDim));
+    }
+    canvas.drawRRect(
+      frameR,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0
+        ..color = cs.outlineVariant.withValues(alpha: 0.35),
+    );
+    canvas.restore();
+  }
+
+  void _paintPlayerPhone(Canvas canvas, Rect pr, double u) {
     canvas.save();
-    canvas.clipRRect(RRect.fromRectAndRadius(pr, Radius.circular(14 * u)));
+    final frameR = RRect.fromRectAndRadius(pr, Radius.circular(15 * u));
+    canvas.clipRRect(frameR);
     canvas.drawRect(
-        pr, Paint()..color = Color.lerp(ps.surface, ps.primaryContainer, 0.26)!);
-    if (prefs.spectrumEnabled) {
-      const n = 24;
+      pr,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Color.lerp(ps.surface, ps.primaryContainer, 0.36)!,
+            Color.lerp(ps.surface, ps.primaryContainer, 0.16)!,
+          ],
+        ).createShader(pr),
+    );
+
+    // Live animated Audio Spectrum (`specOnP` smooth fade & rise!)
+    if (specOnP > 0.01) {
+      const n = 26;
       final sw = pr.width / n;
       for (int i = 0; i < n; i++) {
         final v = spec.isNotEmpty
             ? spec[(i * spec.length ~/ n).clamp(0, spec.length - 1)]
-            : 0.25 + 0.45 * (math.sin(i * 0.5) * 0.5 + 0.5);
-        final bh = math.max(2.0, v * pr.height * 0.34);
+            : (0.28 +
+                    0.34 * math.sin(i * 0.45 + timeSec * 3.4).abs() +
+                    0.22 * math.cos(i * 0.85 - timeSec * 2.1).abs())
+                .clamp(0.08, 0.95);
+        final bh = math.max(2.0, v * pr.height * 0.40 * specOnP);
         canvas.drawRRect(
           RRect.fromRectAndRadius(
-            Rect.fromLTWH(pr.left + i * sw + 1, pr.bottom - bh,
-                math.max(1.5, sw - 2), bh),
+            Rect.fromLTWH(pr.left + i * sw + 0.8, pr.bottom - bh,
+                math.max(1.5, sw - 1.6), bh),
             const Radius.circular(2),
           ),
-          Paint()..color = ps.primary.withValues(alpha: 0.38),
+          Paint()..color = ps.primary.withValues(alpha: 0.44 * specOnP),
         );
       }
     }
+
+    // Jacket morphing continuously Portrait <-> Landscape
     final artS = math.min(
-        pr.width * (0.60 * (1 - lp) + 0.38 * lp),
-        pr.height * (0.42 * (1 - lp) + 0.66 * lp));
-    final artX = pr.left + pr.width * (0.50 * (1 - lp) + 0.26 * lp) - artS * 0.5;
-    final artY = pr.top + pr.height * (0.31 * (1 - lp) + 0.50 * lp) - artS * 0.5;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-          Rect.fromLTWH(artX, artY, artS, artS), Radius.circular(11 * u)),
-      Paint()..color = Color.lerp(ps.primary, ps.tertiary, 0.35)!,
+      pr.width * (0.62 * (1 - landP) + 0.40 * landP),
+      pr.height * (0.44 * (1 - landP) + 0.72 * landP),
     );
-    final ctrlL = pr.left + 10 * u + (pr.width * 0.50 - 10 * u) * lp;
-    final ctrlW = math.max(28.0, pr.right - 10 * u - ctrlL);
-    final ty = pr.top + pr.height * (0.58 * (1 - lp) + 0.28 * lp);
-    _drawText(canvas, title, Offset(ctrlL, ty), 9 * u, ps.onSurface, bold: true);
-    _drawText(canvas, artist, Offset(ctrlL, ty + 11 * u), 6.5 * u,
+    final artX =
+        pr.left + pr.width * (0.50 * (1 - landP) + 0.25 * landP) - artS * 0.5;
+    final artY =
+        pr.top + pr.height * (0.31 * (1 - landP) + 0.50 * landP) - artS * 0.5;
+    final artRect = Rect.fromLTWH(artX, artY, artS, artS);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(artRect, Radius.circular(11 * u)),
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [ps.primary, Color.lerp(ps.primary, ps.tertiary, 0.45)!],
+        ).createShader(artRect),
+    );
+
+    final ctrlL = pr.left + 12 * u + (pr.width * 0.50 - 12 * u) * landP;
+    final ctrlW = math.max(32.0, pr.right - 12 * u - ctrlL);
+    final ty = pr.top + pr.height * (0.58 * (1 - landP) + 0.25 * landP);
+    _drawText(canvas, title, Offset(ctrlL, ty), 9.5 * u, ps.onSurface,
+        bold: true);
+    _drawText(canvas, artist, Offset(ctrlL, ty + 12 * u), 7 * u,
         ps.onSurfaceVariant);
-    final sy = ty + 25 * u;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(Rect.fromLTWH(ctrlL, sy - 1.5 * u, ctrlW, 3 * u),
-          Radius.circular(1.5 * u)),
-      Paint()..color = ps.onSurface.withValues(alpha: 0.20),
-    );
+
+    // Real-time animated Seekbar: smooth WavySeek <-> Separated Waveform morph!
+    final sy = ty + 29 * u;
+    const prog = 0.46;
+    final thumbX = ctrlL + ctrlW * prog;
+    if (waveOnP < 0.99) {
+      final alpha = 1.0 - waveOnP;
+      canvas.drawLine(
+        Offset(thumbX + 3.5 * u, sy),
+        Offset(ctrlL + ctrlW, sy),
+        Paint()
+          ..strokeWidth = 2.6 * u
+          ..strokeCap = StrokeCap.round
+          ..color = ps.secondaryContainer.withValues(alpha: 0.85 * alpha),
+      );
+      final wavePath = Path();
+      final actEnd = math.max(ctrlL, thumbX - 3.5 * u);
+      const steps = 28;
+      for (int i = 0; i <= steps; i++) {
+        final f = i / steps;
+        final x = ctrlL + (actEnd - ctrlL) * f;
+        final env = math.min(f * 5, (1 - f) * 5).clamp(0.0, 1.0);
+        final y = sy + math.sin(f * math.pi * 6 - timeSec * 4.2) * 2.0 * u * env;
+        if (i == 0) {
+          wavePath.moveTo(x, y);
+        } else {
+          wavePath.lineTo(x, y);
+        }
+      }
+      canvas.drawPath(
+        wavePath,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.6 * u
+          ..strokeCap = StrokeCap.round
+          ..color = ps.primary.withValues(alpha: alpha),
+      );
+    }
+    if (waveOnP > 0.01) {
+      final barHMax = 11.0 * u * waveOnP;
+      final baseOffset = (wavePosP - 1.0) * -2.8 * u;
+      final baseY = sy + baseOffset;
+      final count = sampleWave.length;
+      final step = ctrlW / count;
+      final bw = math.max(1.2, step * 0.58);
+      for (int i = 0; i < count; i++) {
+        final f = (i + 0.5) / count;
+        final x = ctrlL + f * ctrlW - bw * 0.5;
+        final a = sampleWave[i];
+        final col = (f <= prog ? ps.primary : ps.onSurface.withValues(alpha: 0.28))
+            .withValues(alpha: waveOnP);
+        final upF = (1.0 - (wavePosP - 1.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        final dnF = (1.0 - (1.0 - wavePosP).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        if (upF > 0.02) {
+          final bh = math.max(1.5, a * barHMax * upF);
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+                Rect.fromLTWH(x, baseY - 1.2 * u - bh, bw, bh),
+                Radius.circular(bw * 0.5)),
+            Paint()..color = col,
+          );
+        }
+        if (dnF > 0.02) {
+          final bh = math.max(1.5, a * barHMax * 0.7 * dnF);
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+                Rect.fromLTWH(x, baseY + 1.2 * u, bw, bh),
+                Radius.circular(bw * 0.5)),
+            Paint()..color = col.withValues(alpha: col.a * 0.65),
+          );
+        }
+      }
+    }
+    // Vertical pill thumb
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-          Rect.fromLTWH(ctrlL, sy - 1.5 * u, ctrlW * 0.45, 3 * u),
-          Radius.circular(1.5 * u)),
+        Rect.fromCenter(
+            center: Offset(thumbX, sy),
+            width: 2.5 * u,
+            height: lerpDouble(13.0, 18.0, waveOnP)! * u),
+        Radius.circular(1.3 * u),
+      ),
       Paint()..color = ps.primary,
     );
-    final cy = sy + 18 * u;
+
+    // Transport Controls
+    final cy = sy + 22 * u;
     final cx = ctrlL + ctrlW * 0.5;
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-          Rect.fromCenter(center: Offset(cx, cy), width: 20 * u, height: 20 * u),
-          Radius.circular(7 * u)),
+          Rect.fromCenter(center: Offset(cx, cy), width: 22 * u, height: 22 * u),
+          Radius.circular(7.5 * u)),
       Paint()..color = ps.primary,
     );
     canvas.drawCircle(
-        Offset(cx - 21 * u, cy), 4 * u, Paint()..color = ps.secondaryContainer);
+        Offset(cx - 23 * u, cy), 4.5 * u, Paint()..color = ps.secondaryContainer);
     canvas.drawCircle(
-        Offset(cx + 21 * u, cy), 4 * u, Paint()..color = ps.secondaryContainer);
+        Offset(cx + 23 * u, cy), 4.5 * u, Paint()..color = ps.secondaryContainer);
+
+    if (playerDim > 0.01) {
+      canvas.drawRect(
+          pr, Paint()..color = Colors.black.withValues(alpha: 0.42 * playerDim));
+    }
+    canvas.drawRRect(
+      frameR,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0
+        ..color = ps.outlineVariant.withValues(alpha: 0.35),
+    );
     canvas.restore();
   }
 
@@ -2361,7 +3094,7 @@ class _DualPreviewPainter extends CustomPainter {
       ),
       maxLines: 1,
       textDirection: TextDirection.ltr,
-    )..layout(maxWidth: 160);
+    )..layout(maxWidth: 180);
     tp.paint(c, pos);
   }
 

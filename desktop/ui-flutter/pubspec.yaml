@@ -17,8 +17,6 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-  assets:
-    - assets/images/supernova_wordmark.png
   fonts:
     - family: Geist
       fonts:

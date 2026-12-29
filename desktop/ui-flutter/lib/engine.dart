@@ -7,9 +7,30 @@ import 'package:flutter/services.dart';
 
 import 'models.dart';
 
-/// Native Windows / Linux / macOS chrome, WM-exemption & file dialog bridge.
+/// Native Windows / Linux / macOS chrome, WM-exemption, mouse nav & file dialog bridge.
 class WindowBridge {
   static const _ch = MethodChannel('soniva/window');
+  static VoidCallback? _onNavBack;
+  static VoidCallback? _onNavForward;
+  static bool _handlerInstalled = false;
+
+  static void setNavigationHandler({
+    VoidCallback? onBack,
+    VoidCallback? onForward,
+  }) {
+    _onNavBack = onBack;
+    _onNavForward = onForward;
+    if (!_handlerInstalled) {
+      _handlerInstalled = true;
+      _ch.setMethodCallHandler((call) async {
+        if (call.method == 'navBack') {
+          _onNavBack?.call();
+        } else if (call.method == 'navForward') {
+          _onNavForward?.call();
+        }
+      });
+    }
+  }
 
   static Future<void> startDrag() async {
     try {
@@ -82,9 +103,22 @@ enum LibraryTab { ytm, soundCloud, local, history, setlists }
 
 enum PlayerSubTab { queue, lyrics, related }
 
-enum SettingsPage { appearance, accounts, playback, equalizer, discord, about }
+enum SettingsPage { appearance, playback, equalizer, discord, about }
 
 enum LaunchOverlay { initialSetup, updateComplete }
+
+class _NavSnapshot {
+  final DesktopTab tab;
+  final SettingsPage? settingsPage;
+  final BrowseData? browse;
+  const _NavSnapshot(this.tab, this.settingsPage, this.browse);
+
+  bool sameAs(_NavSnapshot o) =>
+      tab == o.tab &&
+      settingsPage == o.settingsPage &&
+      browse?.title == o.browse?.title &&
+      (browse == null) == (o.browse == null);
+}
 
 /// Central application store connected to the headless JVM audio/API engine over local HTTP + SSE.
 class SonivaStore extends ChangeNotifier {
@@ -110,6 +144,9 @@ class SonivaStore extends ChangeNotifier {
   int libraryDirection = 1;
   SettingsPage? settingsPage;
   int settingsDirection = 1;
+  int browseDirection = 1;
+  final List<_NavSnapshot> _backStack = [];
+  final List<_NavSnapshot> _forwardStack = [];
   LaunchOverlay? launchOverlay;
   bool showUpdateDialog = false;
   bool _setupChecked = false;
@@ -150,10 +187,6 @@ class SonivaStore extends ChangeNotifier {
   bool snackVisible = false;
   Timer? _snackTimer;
 
-  // SUPERNOVA Easter Egg overlay flag
-  bool supernovaOpen = false;
-  Offset? supernovaOrigin;
-
   Map<String, String> get authHeaders =>
       token.isEmpty ? const {} : {'X-Soniva-Token': token};
 
@@ -164,9 +197,9 @@ class SonivaStore extends ChangeNotifier {
   }
 
   double get uiScale => switch (state.prefs.desktopUiScaleIdx) {
-        0 => 1.00,
-        2 => 1.24,
-        _ => 1.12,
+        0 => 1.04,
+        2 => 1.26,
+        _ => 1.15,
       };
 
   Future<void> start() async {
@@ -526,15 +559,79 @@ class SonivaStore extends ChangeNotifier {
     });
   }
 
-  // Navigation helpers
+  // Navigation helpers with Back/Forward mouse side-button history
+  _NavSnapshot get _curSnapshot => _NavSnapshot(activeTab, settingsPage, browse);
+
+  void _pushHistory() {
+    final snap = _curSnapshot;
+    if (_backStack.isEmpty || !_backStack.last.sameAs(snap)) {
+      _backStack.add(snap);
+      if (_backStack.length > 32) _backStack.removeAt(0);
+    }
+    _forwardStack.clear();
+  }
+
+  bool get canGoBack =>
+      _backStack.isNotEmpty ||
+      browse != null ||
+      (activeTab == DesktopTab.settings && settingsPage != null);
+
+  bool get canGoForward => _forwardStack.isNotEmpty;
+
+  bool goBack() {
+    if (_backStack.isNotEmpty) {
+      _forwardStack.add(_curSnapshot);
+      final prev = _backStack.removeLast();
+      _applySnapshot(prev, isForward: false);
+      return true;
+    }
+    if (browse != null) {
+      browseDirection = -1;
+      browse = null;
+      notifyListeners();
+      return true;
+    }
+    if (activeTab == DesktopTab.settings && settingsPage != null) {
+      settingsDirection = -1;
+      settingsPage = null;
+      notifyListeners();
+      return true;
+    }
+    return false;
+  }
+
+  bool goForward() {
+    if (_forwardStack.isEmpty) return false;
+    _backStack.add(_curSnapshot);
+    final next = _forwardStack.removeLast();
+    _applySnapshot(next, isForward: true);
+    return true;
+  }
+
+  void _applySnapshot(_NavSnapshot snap, {required bool isForward}) {
+    final dir = isForward ? 1 : -1;
+    tabDirection = snap.tab.index >= activeTab.index ? 1 : -1;
+    settingsDirection = dir;
+    browseDirection = dir;
+    activeTab = snap.tab;
+    settingsPage = snap.settingsPage;
+    browse = snap.browse;
+    notifyListeners();
+    if (activeTab == DesktopTab.library && browse == null) {
+      unawaited(refreshLibrary());
+    }
+  }
+
   void selectTab(DesktopTab tab) {
     if (activeTab == tab) {
-      if (tab == DesktopTab.settings && settingsPage != null) {
+      if (browse != null) {
+        closeBrowse();
+      } else if (tab == DesktopTab.settings && settingsPage != null) {
         openSettingsPage(null);
       }
-      if (browse != null) closeBrowse();
       return;
     }
+    _pushHistory();
     tabDirection = tab.index > activeTab.index ? 1 : -1;
     activeTab = tab;
     browse = null;
@@ -550,13 +647,17 @@ class SonivaStore extends ChangeNotifier {
   }
 
   void openSettingsPage(SettingsPage? page) {
+    if (settingsPage == page) return;
+    _pushHistory();
     settingsDirection = page != null ? 1 : -1;
     settingsPage = page;
     notifyListeners();
   }
 
   void openEqFromPlayer() {
+    _pushHistory();
     activeTab = DesktopTab.settings;
+    browse = null;
     settingsDirection = 1;
     settingsPage = SettingsPage.equalizer;
     notifyListeners();
@@ -592,6 +693,8 @@ class SonivaStore extends ChangeNotifier {
   }
 
   Future<void> openBrowse(String id, {String params = ''}) async {
+    _pushHistory();
+    browseDirection = 1;
     browseLoading = true;
     browse = const BrowseData(title: '読み込み中…');
     notifyListeners();
@@ -610,6 +713,9 @@ class SonivaStore extends ChangeNotifier {
   }
 
   void closeBrowse() {
+    if (browse == null) return;
+    _pushHistory();
+    browseDirection = -1;
     browse = null;
     notifyListeners();
   }
@@ -774,22 +880,6 @@ class SonivaStore extends ChangeNotifier {
         },
       }));
     }
-  }
-
-  void launchSupernova(Offset origin) {
-    supernovaOrigin = origin;
-    supernovaOpen = true;
-    notifyListeners();
-  }
-
-  void closeSupernova({bool goHome = false}) {
-    supernovaOpen = false;
-    if (goHome) {
-      activeTab = DesktopTab.home;
-      settingsPage = null;
-      browse = null;
-    }
-    notifyListeners();
   }
 
   Future<void> shutdownAndClose() async {

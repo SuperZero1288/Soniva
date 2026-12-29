@@ -5,6 +5,8 @@ import 'package:soniva_ui/main.dart';
 import 'package:soniva_ui/models.dart';
 import 'package:soniva_ui/motion_kit.dart';
 import 'package:soniva_ui/player.dart';
+import 'package:soniva_ui/screens.dart';
+import 'package:soniva_ui/settings.dart';
 
 void main() {
   test('PrefsData defaults desktopWmManaged to false (WM-exempt on Windows)', () {
@@ -38,11 +40,14 @@ void main() {
     expect(cols[2].upper, '0');
   });
 
-  test('JacketSwipePose matches mobile JacketSwipeMath tilt and fade', () {
+  test('JacketSwipePose tilts while dragging and fades completely to 0 off-screen', () {
     final pose = computeJacketDragPose(-96.0, 320.0);
     expect(pose.tx, closeTo(-81.6, 0.1));
     expect(pose.rotRad, lessThan(0));
     expect(pose.alpha, inInclusiveRange(0.55, 0.95));
+
+    final offScreen = computeJacketDragPose(420.0, 320.0);
+    expect(offScreen.alpha, 0.0);
   });
 
   test('EQ CSV parser clamps to [-12, +12] and roundtrips', () {
@@ -52,14 +57,74 @@ void main() {
     expect(parseEqBandsCsv(formatEqBandsCsv(parsed)), parsed);
   });
 
-  test('PlayBar origin rect sits inside bottom dock', () {
+  test('PlayBar origin rect matches 64px bottom dock metrics', () {
     final r = computePlaybarOriginRect(const Size(1360, 840), true);
-    expect(r.height, 58.0);
-    expect(r.bottom, closeTo(826.0, 0.5));
-    expect(r.width, 332.0);
+    expect(r.height, kDockHeight);
+    expect(r.bottom, closeTo(840.0 - kDockBottomPad, 0.5));
+    expect(r.width, 368.0);
   });
 
-  testWidgets('SonivaRootApp mounts Home, Settings Hub, and WM toggle cleanly',
+  test('pairHomeShelves pairs Mix (larger primary) beside Trending for both YTM & SoundCloud', () {
+    const song = MediaItem(kind: 'song', v: 'abc', t: 'Track 1');
+    const card = MediaItem(kind: 'playlist', browseId: 'VL1', title: 'Trending');
+    final rows = pairHomeShelves([
+      const Shelf(title: '急上昇のコミュニティ再生リスト', items: [card]),
+      const Shelf(title: '曲のミックス', isSongList: true, items: [song]),
+      const Shelf(title: 'SoundCloud トレンド', isSongList: true, items: [song]),
+      const Shelf(title: 'Artists to watch out for', items: [card]),
+      const Shelf(title: 'Curated by SoundCloud', items: [card]),
+    ]);
+    expect(rows.length, 3);
+    expect(rows[0].isPaired, isTrue);
+    expect(rows[0].primaryShelf.title, '曲のミックス');
+    expect(rows[0].secondaryShelf!.title, '急上昇のコミュニティ再生リスト');
+    expect(rows[1].isPaired, isTrue);
+    expect(rows[1].primaryShelf.title, 'SoundCloud トレンド');
+    expect(rows[1].secondaryShelf!.title, 'Artists to watch out for');
+    expect(rows[2].isPaired, isFalse);
+    expect(rows[2].primaryShelf.title, 'Curated by SoundCloud');
+  });
+
+  test('computePreviewCamera zooms cleanly onto Home and Player focuses', () {
+    const avail = Size(500, 620);
+    const homeR = Rect.fromLTWH(20, 40, 460, 260);
+    const playerR = Rect.fromLTWH(20, 320, 460, 260);
+
+    final full = computePreviewCamera(PreviewFocus.full, homeR, playerR, avail, true);
+    expect(full.zoom, 1.0);
+    expect(full.panX, 0.0);
+
+    final sd = computePreviewCamera(PreviewFocus.speedDial, homeR, playerR, avail, true);
+    expect(sd.zoom, greaterThan(1.0));
+    expect(sd.panY, greaterThan(0.0)); // Home is upper half -> pans down toward center
+
+    final ctrl = computePreviewCamera(PreviewFocus.controls, homeR, playerR, avail, true);
+    expect(ctrl.zoom, greaterThan(1.0));
+    expect(ctrl.panY, lessThan(0.0)); // Player is lower half -> pans up toward center
+  });
+
+  test('SonivaStore navigation history supports Back and Forward mouse side buttons', () {
+    final store = SonivaStore();
+    expect(store.activeTab, DesktopTab.home);
+    store.selectTab(DesktopTab.settings);
+    store.openSettingsPage(SettingsPage.about);
+    expect(store.settingsPage, SettingsPage.about);
+
+    expect(store.goBack(), isTrue);
+    expect(store.activeTab, DesktopTab.settings);
+    expect(store.settingsPage, isNull);
+
+    expect(store.goBack(), isTrue);
+    expect(store.activeTab, DesktopTab.home);
+
+    expect(store.goForward(), isTrue);
+    expect(store.activeTab, DesktopTab.settings);
+    expect(store.goForward(), isTrue);
+    expect(store.settingsPage, SettingsPage.about);
+    store.dispose();
+  });
+
+  testWidgets('SonivaRootApp renders Settings Hub inline accounts, WM toggle, and cleaned About links',
       (tester) async {
     tester.view.physicalSize = const Size(1360, 840);
     tester.view.devicePixelRatio = 1.0;
@@ -72,14 +137,44 @@ void main() {
     expect(find.text('Soniva'), findsWidgets);
     expect(find.text('ホーム'), findsOneWidget);
 
+    // Navigate to Settings Hub and expand Account accordion inline (no page push!)
     store.selectTab(DesktopTab.settings);
     await tester.pumpAndSettle();
     expect(find.text('設定'), findsOneWidget);
-    expect(find.text('外観とテーマ'), findsOneWidget);
-
-    store.openSettingsPage(SettingsPage.appearance);
+    await tester.tap(find.text('アカウント連携'));
     await tester.pumpAndSettle();
+    expect(store.settingsPage, isNull);
+    expect(find.text('Google ログインを開始'), findsOneWidget);
+
+    // Appearance split page shows live preview & WM toggle
+    store.openSettingsPage(SettingsPage.appearance);
+    await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('ウィンドウマネージャーの影響を受ける'), findsOneWidget);
+    expect(find.text('ライブプレビュー'), findsOneWidget);
+
+    // About page has cleaned links with no repo link or parentheses
+    store.openSettingsPage(SettingsPage.about);
+    await tester.pumpAndSettle();
+    expect(find.text('作者のウェブサイト'), findsOneWidget);
+    expect(find.text('作者のGithub'), findsOneWidget);
+    expect(find.textContaining('Soniva GitHub'), findsNothing);
+    expect(find.textContaining('(ZErrrrrO)'), findsNothing);
+    store.dispose();
+  });
+
+  testWidgets('Home loading pins header at top and shows mobile M3LoadingIndicator',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()..homeLoading = true;
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump(const Duration(milliseconds: 80));
+
+    expect(find.byType(M3LoadingIndicator), findsOneWidget);
+    final headerY = tester.getTopLeft(find.text('こんにちは')).dy;
+    expect(headerY, lessThan(100.0));
     store.dispose();
   });
 }

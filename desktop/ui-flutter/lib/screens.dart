@@ -147,7 +147,7 @@ class _SongRowTileState extends State<SongRowTile> {
   Widget build(BuildContext context) {
     final cs = widget.cs;
     final isCur = widget.store.state.current?.v == widget.song.v;
-    final artSz = widget.compact ? 44.0 : 48.0;
+    final artSz = widget.compact ? 48.0 : 52.0;
     final bg = isCur
         ? cs.primaryContainer.withValues(alpha: cs.dark ? 0.45 : 0.55)
         : _hovered
@@ -171,7 +171,7 @@ class _SongRowTileState extends State<SongRowTile> {
                 duration: const Duration(milliseconds: 160),
                 padding: EdgeInsets.symmetric(
                   horizontal: 10,
-                  vertical: widget.compact ? 6 : 8,
+                  vertical: widget.compact ? 7 : 9,
                 ),
                 decoration: BoxDecoration(
                   color: bg,
@@ -198,7 +198,7 @@ class _SongRowTileState extends State<SongRowTile> {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontFamily: kFontSans,
-                              fontSize: widget.compact ? 13.5 : 14.5,
+                              fontSize: widget.compact ? 14 : 15,
                               fontWeight: FontWeight.w600,
                               color: isCur ? cs.primary : cs.onSurface,
                             ),
@@ -210,7 +210,7 @@ class _SongRowTileState extends State<SongRowTile> {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontFamily: kFontSans,
-                              fontSize: widget.compact ? 11.5 : 12.5,
+                              fontSize: widget.compact ? 12 : 13,
                               color: cs.onSurfaceVariant,
                             ),
                           ),
@@ -300,7 +300,7 @@ class _MediaCardTileState extends State<MediaCardTile> {
   @override
   Widget build(BuildContext context) {
     final isArtist = widget.item.kind == 'artist';
-    const cardW = 172.0;
+    const cardW = 186.0;
     final cs = widget.cs;
 
     void onTap() {
@@ -387,6 +387,60 @@ class _MediaCardTileState extends State<MediaCardTile> {
   }
 }
 
+/// Pure shelf-row pairing helper (unit-tested):
+/// Pairs an adjacent Song Mix / Trending Tracks list shelf (`flex: 62`, larger) side-by-side
+/// with a Carousel / Trending Playlists shelf (`flex: 38`), for BOTH YouTube Music and SoundCloud!
+class HomeShelfRow {
+  final int primaryIdx;
+  final Shelf primaryShelf;
+  final int? secondaryIdx;
+  final Shelf? secondaryShelf;
+
+  const HomeShelfRow({
+    required this.primaryIdx,
+    required this.primaryShelf,
+    this.secondaryIdx,
+    this.secondaryShelf,
+  });
+
+  bool get isPaired => secondaryIdx != null && secondaryShelf != null;
+}
+
+bool _isSongListShelf(Shelf s) =>
+    (s.isSongList || s.listStyle) && s.items.any((e) => e.asSong != null);
+
+List<HomeShelfRow> pairHomeShelves(List<Shelf> shelves) {
+  final nonEmpty = <(int, Shelf)>[
+    for (int i = 0; i < shelves.length; i++)
+      if (shelves[i].items.isNotEmpty) (i, shelves[i]),
+  ];
+  final out = <HomeShelfRow>[];
+  int i = 0;
+  while (i < nonEmpty.length) {
+    final (idxA, shA) = nonEmpty[i];
+    if (i + 1 < nonEmpty.length) {
+      final (idxB, shB) = nonEmpty[i + 1];
+      final aIsMix = _isSongListShelf(shA);
+      final bIsMix = _isSongListShelf(shB);
+      if (aIsMix != bIsMix) {
+        // Always place the Song Mix / Track List shelf on the larger left slot (62%)
+        // and the Carousel / Trending shelf right next to it (38%)!
+        out.add(HomeShelfRow(
+          primaryIdx: aIsMix ? idxA : idxB,
+          primaryShelf: aIsMix ? shA : shB,
+          secondaryIdx: aIsMix ? idxB : idxA,
+          secondaryShelf: aIsMix ? shB : shA,
+        ));
+        i += 2;
+        continue;
+      }
+    }
+    out.add(HomeShelfRow(primaryIdx: idxA, primaryShelf: shA));
+    i += 1;
+  }
+  return out;
+}
+
 // ============================================================================
 // 1) Home Screen
 // ============================================================================
@@ -404,121 +458,160 @@ class HomeScreen extends StatelessWidget {
     final greeting = auth.ytmLoggedIn && auth.ytmName.isNotEmpty
         ? 'おかえりなさい、${auth.ytmName}'
         : 'こんにちは';
+    final rows = pairHomeShelves(store.home.shelves);
 
     return SmoothDesktopScroll(
       fadeSurface: cs.surface,
       fadeStart: 22,
-      fadeEnd: 60,
-      padding: const EdgeInsets.fromLTRB(28, 10, 28, 108),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+      fadeEnd: 64,
+      padding: const EdgeInsets.fromLTRB(28, 12, 28, 114),
+      child: LayoutBuilder(
+        builder: (_, box) {
+          final wide = box.maxWidth >= 1020;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              Row(
                 children: [
-                  Text(
-                    greeting,
-                    style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 13,
-                      color: cs.onSurfaceVariant,
-                    ),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        greeting,
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Soniva',
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 32,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'Soniva',
-                    style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 30,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurface,
-                    ),
+                  const Spacer(),
+                  M3IconBtn(
+                    icon: Icons.refresh_rounded,
+                    size: 42,
+                    iconSize: 21,
+                    bg: cs.surfaceHigh,
+                    fg: cs.onSurface,
+                    tooltip: 'ホームを更新',
+                    onTap: () => store.refreshHome(),
                   ),
                 ],
               ),
-              const Spacer(),
-              M3IconBtn(
-                icon: Icons.refresh_rounded,
-                bg: cs.surfaceHigh,
-                fg: cs.onSurface,
-                tooltip: 'ホームを更新',
-                onTap: () => store.refreshHome(),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
+              const SizedBox(height: 16),
 
-          // Mood Chips
-          if (store.home.chips.isNotEmpty) ...[
-            SmoothDesktopScroll(
-              axis: Axis.horizontal,
-              fadeSurface: cs.surface,
-              fadeStart: 16,
-              fadeEnd: 22,
-              child: Row(
-                children: [
-                  for (final c in store.home.chips) ...[
-                    FilterPill(
-                      label: c.title,
-                      selected: store.activeMood == c.params,
-                      cs: cs,
-                      blur: prefs.blur,
-                      onTap: () => store.selectMood(
-                        store.activeMood == c.params ? null : c.params,
-                      ),
+              // Mood Chips
+              if (store.home.chips.isNotEmpty) ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: SmoothDesktopScroll(
+                    axis: Axis.horizontal,
+                    fadeSurface: cs.surface,
+                    fadeStart: 16,
+                    fadeEnd: 22,
+                    child: Row(
+                      children: [
+                        for (final c in store.home.chips) ...[
+                          FilterPill(
+                            label: c.title,
+                            selected: store.activeMood == c.params,
+                            cs: cs,
+                            blur: prefs.blur,
+                            onTap: () => store.selectMood(
+                              store.activeMood == c.params ? null : c.params,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                        ],
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                  ],
-                ],
-              ),
-            ),
-            const SizedBox(height: 18),
-          ],
-
-          if (store.homeLoading &&
-              store.home.speedDial.isEmpty &&
-              store.home.shelves.isEmpty)
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 64),
-                child: Column(
-                  children: [
-                    Icon(Icons.graphic_eq_rounded, size: 40, color: cs.primary),
-                    const SizedBox(height: 10),
-                    Text(
-                      'ホームを読み込み中…',
-                      style: TextStyle(
-                        fontFamily: kFontSans,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
+                const SizedBox(height: 18),
+              ],
 
-          // Speed Dial Card (1–4 dynamic rows expanding smoothly + 5-pip Dice)
-          if (store.home.speedDial.isNotEmpty) ...[
-            _SpeedDialCard(store: store, cs: cs),
-            const SizedBox(height: 22),
-          ],
+              if (store.homeLoading &&
+                  store.home.speedDial.isEmpty &&
+                  store.home.shelves.isEmpty)
+                SizedBox(
+                  height: math.max(
+                    260.0,
+                    MediaQuery.sizeOf(context).height - 290.0,
+                  ),
+                  child: Center(
+                    child: M3LoadingIndicator(
+                      size: 56,
+                      contained: true,
+                      cs: cs,
+                    ),
+                  ),
+                ),
 
-          // Shelves
-          for (int i = 0; i < store.home.shelves.length; i++)
-            if (store.home.shelves[i].items.isNotEmpty) ...[
-              _HomeShelfSection(
-                store: store,
-                shelfIdx: i,
-                shelf: store.home.shelves[i],
-                cs: cs,
-              ),
-              const SizedBox(height: 22),
+              // Speed Dial Card (1–4 dynamic rows expanding smoothly + 5-pip Dice)
+              if (store.home.speedDial.isNotEmpty) ...[
+                _SpeedDialCard(store: store, cs: cs),
+                const SizedBox(height: 22),
+              ],
+
+              // Shelves (edge-to-edge backgrounds + Mix/Trending side-by-side pairing!)
+              for (final row in rows) ...[
+                if (wide && row.isPaired)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        flex: 62,
+                        child: _HomeShelfSection(
+                          store: store,
+                          shelfIdx: row.primaryIdx,
+                          shelf: row.primaryShelf,
+                          cs: cs,
+                        ),
+                      ),
+                      const SizedBox(width: 18),
+                      Expanded(
+                        flex: 38,
+                        child: _HomeShelfSection(
+                          store: store,
+                          shelfIdx: row.secondaryIdx!,
+                          shelf: row.secondaryShelf!,
+                          cs: cs,
+                        ),
+                      ),
+                    ],
+                  )
+                else ...[
+                  _HomeShelfSection(
+                    store: store,
+                    shelfIdx: row.primaryIdx,
+                    shelf: row.primaryShelf,
+                    cs: cs,
+                  ),
+                  if (row.isPaired) ...[
+                    const SizedBox(height: 22),
+                    _HomeShelfSection(
+                      store: store,
+                      shelfIdx: row.secondaryIdx!,
+                      shelf: row.secondaryShelf!,
+                      cs: cs,
+                    ),
+                  ],
+                ],
+                const SizedBox(height: 22),
+              ],
             ],
-        ],
+          );
+        },
       ),
     );
   }
@@ -553,7 +646,8 @@ class _SpeedDialCard extends StatelessWidget {
 
     return AnimatedContainer(
       duration: const Duration(milliseconds: 260),
-      curve: Curves.easeOutCubic,
+      curve: SonivaMotion.sharpEnter,
+      width: double.infinity,
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         color: cardBg,
@@ -833,19 +927,11 @@ class _HomeShelfSection extends StatelessWidget {
                     }
                   : null,
               child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 280),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                transitionBuilder: (child, anim) => FadeTransition(
-                  opacity: anim,
-                  child: SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(0.06, 0),
-                      end: Offset.zero,
-                    ).animate(anim),
-                    child: child,
-                  ),
-                ),
+                duration: const Duration(milliseconds: 220),
+                switchInCurve: SonivaMotion.sharpEnter,
+                switchOutCurve: SonivaMotion.sharpExit,
+                transitionBuilder: (child, anim) =>
+                    buildSonivaTabTransition(child, anim),
                 child: Row(
                   key: ValueKey('mix_${shelfIdx}_$curPage'),
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -907,37 +993,41 @@ class _HomeShelfSection extends StatelessWidget {
       });
     } else {
       body = Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           titleBlock,
           const SizedBox(height: 12),
-          SmoothDesktopScroll(
-            axis: Axis.horizontal,
-            fadeSurface: shelfBg,
-            fadeStart: 16,
-            fadeEnd: 24,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                for (final it in shelf.items) ...[
-                  MediaCardTile(
-                    store: store,
-                    item: it,
-                    shelfSongs: shelfSongs,
-                    shelfTitle: shelf.title,
-                    cs: cs,
-                  ),
-                  const SizedBox(width: 6),
+          SizedBox(
+            width: double.infinity,
+            child: SmoothDesktopScroll(
+              axis: Axis.horizontal,
+              fadeSurface: shelfBg,
+              fadeStart: 16,
+              fadeEnd: 24,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final it in shelf.items) ...[
+                    MediaCardTile(
+                      store: store,
+                      item: it,
+                      shelfSongs: shelfSongs,
+                      shelfTitle: shelf.title,
+                      cs: cs,
+                    ),
+                    const SizedBox(width: 6),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ],
       );
     }
 
-    if (!useBox) return body;
+    if (!useBox) return SizedBox(width: double.infinity, child: body);
     return Container(
+      width: double.infinity,
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         color: season == null ? shelfBg : null,
@@ -1113,7 +1203,18 @@ class BrowseScreen extends StatelessWidget {
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 28),
-            child: Column(
+            child: store.browseLoading && b.songs.isEmpty && b.shelves.isEmpty
+                ? SizedBox(
+                    height: 220,
+                    child: Center(
+                      child: M3LoadingIndicator(
+                        size: 52,
+                        contained: true,
+                        cs: cs,
+                      ),
+                    ),
+                  )
+                : Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 if (b.description.isNotEmpty) ...[
@@ -1387,16 +1488,13 @@ class _SearchScreenState extends State<SearchScreen> {
           const SizedBox(height: 18),
 
           if (store.searchLoading)
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 48),
-                child: Text(
-                  '検索中…',
-                  style: TextStyle(
-                    fontFamily: kFontSans,
-                    fontSize: 15,
-                    color: cs.onSurfaceVariant,
-                  ),
+            SizedBox(
+              height: 220,
+              child: Center(
+                child: M3LoadingIndicator(
+                  size: 52,
+                  contained: true,
+                  cs: cs,
                 ),
               ),
             )
@@ -1706,22 +1804,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           const SizedBox(height: 18),
           AnimatedSwitcher(
-            duration: const Duration(milliseconds: 280),
-            switchInCurve: Curves.easeOutCubic,
-            switchOutCurve: Curves.easeInCubic,
-            transitionBuilder: (child, anim) {
-              final dx = 0.08 * store.libraryDirection;
-              return FadeTransition(
-                opacity: anim,
-                child: SlideTransition(
-                  position: Tween<Offset>(
-                    begin: Offset(dx, 0),
-                    end: Offset.zero,
-                  ).animate(anim),
-                  child: child,
-                ),
-              );
-            },
+            duration: SonivaMotion.tabTransitionDur,
+            switchInCurve: SonivaMotion.sharpEnter,
+            switchOutCurve: SonivaMotion.sharpExit,
+            transitionBuilder: (child, anim) =>
+                buildSonivaTabTransition(child, anim),
             child: KeyedSubtree(
               key: ValueKey(active),
               child: _buildTabBody(active, store, cs),

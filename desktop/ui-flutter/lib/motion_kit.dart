@@ -2,7 +2,6 @@ import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
@@ -17,7 +16,7 @@ const String kFontSubeana = 'GenZenGothic Kai';
 
 const Color kAmberWarn = Color(0xFFFFC145);
 
-/// Mobile Soniva's exact Material 3 Expressive spring physics (`SpringsCore.kt`).
+/// Desktop-sharpened Material 3 Expressive motion curves & springs (snappier than mobile!).
 class SonivaMotion {
   static SpringDescription _from(double stiffness, double dampingRatio) =>
       SpringDescription.withDampingRatio(
@@ -26,15 +25,73 @@ class SonivaMotion {
         ratio: dampingRatio,
       );
 
-  static final SpringDescription spatialFast = _from(300, 0.90);
-  static final SpringDescription spatialDefault = _from(170, 0.92);
-  static final SpringDescription spatialSlow = _from(105, 0.95);
-  static final SpringDescription effectsFast = _from(900, 1.0);
-  static final SpringDescription effectsDefault = _from(380, 1.0);
-  static final SpringDescription effectsSlow = _from(170, 1.0);
-  static final SpringDescription liquid = _from(140, 0.88);
-  static final SpringDescription liquidSoft = _from(100, 0.92);
-  static final SpringDescription themeMorph = _from(145, 0.96);
+  /// Steep, decisive desktop entry curve (sharper acceleration & crisp settle than M3 mobile).
+  static const Curve sharpEnter = Cubic(0.04, 0.94, 0.12, 1.0);
+  static const Curve sharpExit = Cubic(0.32, 0.0, 0.85, 0.18);
+  static const Duration tabTransitionDur = Duration(milliseconds: 220);
+  static const Duration pageTransitionDur = Duration(milliseconds: 230);
+
+  static final SpringDescription spatialFast = _from(480, 0.94);
+  static final SpringDescription spatialDefault = _from(290, 0.94);
+  static final SpringDescription spatialSlow = _from(175, 0.95);
+  static final SpringDescription effectsFast = _from(1100, 1.0);
+  static final SpringDescription effectsDefault = _from(480, 1.0);
+  static final SpringDescription effectsSlow = _from(240, 1.0);
+  static final SpringDescription liquid = _from(240, 0.92);
+  static final SpringDescription liquidSoft = _from(170, 0.94);
+  static final SpringDescription themeMorph = _from(210, 0.96);
+}
+
+/// Mobile `MainActivity.switchTab` transition made sharper for desktop:
+/// incoming lifts crisply from +22px with fade + subtle scale; outgoing fades cleanly in place!
+Widget buildSonivaTabTransition(Widget child, Animation<double> anim) {
+  final isIncoming = anim.status != AnimationStatus.reverse;
+  return AnimatedBuilder(
+    animation: anim,
+    builder: (_, c) {
+      final v = anim.value;
+      if (!isIncoming) {
+        return Opacity(opacity: (v * v).clamp(0.0, 1.0), child: c);
+      }
+      final dy = (1.0 - v) * 22.0;
+      final sc = 0.986 + 0.014 * v;
+      return Opacity(
+        opacity: v.clamp(0.0, 1.0),
+        child: Transform.translate(
+          offset: Offset(0, dy),
+          child: Transform.scale(scale: sc, child: c),
+        ),
+      );
+    },
+    child: child,
+  );
+}
+
+/// Mobile `MainActivity.push / pop` transition made sharper for desktop:
+/// pushing page enters crisply from +16% while old page stays nearly anchored (-4%), never sliding wildly away!
+Widget buildSonivaPageTransition(
+    Widget child, Animation<double> anim, bool forward) {
+  final isIncoming = anim.status != AnimationStatus.reverse;
+  return AnimatedBuilder(
+    animation: anim,
+    builder: (_, c) {
+      final v = anim.value;
+      final double dxFrac;
+      if (isIncoming) {
+        dxFrac = forward ? (1.0 - v) * 0.14 : -(1.0 - v) * 0.04;
+      } else {
+        dxFrac = forward ? -(1.0 - v) * 0.04 : (1.0 - v) * 0.16;
+      }
+      return Opacity(
+        opacity: (isIncoming ? v : v * v).clamp(0.0, 1.0),
+        child: FractionalTranslation(
+          translation: Offset(dxFrac, 0),
+          child: c,
+        ),
+      );
+    },
+    child: child,
+  );
 }
 
 /// Global desktop scroll behavior enabling mouse click-drag inertial scrolling across every list & shelf.
@@ -54,9 +111,108 @@ class SonivaScrollBehavior extends MaterialScrollBehavior {
       const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
 }
 
-/// Silky 120–240 Hz mouse-wheel momentum wrapper (`exp(-15.5 * dt)` + instant direction reversal)
-/// combined with native click-drag fling inertia and GPU edge fade masks!
-/// Horizontal instances NEVER steal vertical wheel gestures.
+/// Custom `ScrollController` whose `ScrollPosition` hooks directly into `pointerScroll(delta)`
+/// so mouse wheel ticks feed a 120-240Hz exponential momentum ticker with ZERO Scrollable conflict!
+class SmoothScrollController extends ScrollController {
+  SmoothScrollController({super.initialScrollOffset, super.keepScrollOffset});
+
+  @override
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) {
+    return _SmoothScrollPosition(
+      physics: physics,
+      context: context,
+      initialPixels: initialScrollOffset,
+      keepScrollOffset: keepScrollOffset,
+      oldPosition: oldPosition,
+    );
+  }
+}
+
+class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
+  _SmoothScrollPosition({
+    required super.physics,
+    required super.context,
+    super.initialPixels,
+    super.keepScrollOffset,
+    super.oldPosition,
+  });
+
+  Ticker? _ticker;
+  double _target = 0.0;
+  bool _animating = false;
+  Duration _lastTick = Duration.zero;
+
+  void _stopWheel() {
+    _animating = false;
+    _ticker?.stop();
+  }
+
+  @override
+  void beginActivity(ScrollActivity? newActivity) {
+    // Yield immediately whenever user grabs drag-scroll or triggers programmatic animateTo.
+    if (_animating && newActivity != null && newActivity is! IdleScrollActivity) {
+      _stopWheel();
+    }
+    super.beginActivity(newActivity);
+  }
+
+  @override
+  void pointerScroll(double delta) {
+    if (delta.abs() < 0.01 || !hasPixels) return;
+    final scaled = delta * 1.15;
+    final cur = pixels;
+    if (!_animating) {
+      _target = cur;
+    } else {
+      final rem = _target - cur;
+      if ((rem > 1.0 && scaled < 0) || (rem < -1.0 && scaled > 0)) {
+        _target = cur;
+      }
+    }
+    _target = (_target + scaled).clamp(minScrollExtent, maxScrollExtent);
+    if ((_target - cur).abs() < 0.2) return;
+    _animating = true;
+    _lastTick = Duration.zero;
+    _ticker ??= context.vsync.createTicker(_onTick);
+    if (!_ticker!.isActive) _ticker!.start();
+  }
+
+  void _onTick(Duration elapsed) {
+    if (!_animating || !hasPixels) {
+      _stopWheel();
+      return;
+    }
+    final dt = _lastTick == Duration.zero
+        ? (1.0 / 120.0)
+        : ((elapsed - _lastTick).inMicroseconds / 1e6).clamp(0.001, 0.035);
+    _lastTick = elapsed;
+
+    _target = _target.clamp(minScrollExtent, maxScrollExtent);
+    final cur = pixels;
+    final diff = _target - cur;
+    if (diff.abs() < 0.25) {
+      setPixels(_target);
+      _stopWheel();
+      return;
+    }
+    final follow = 1.0 - math.exp(-18.5 * dt);
+    final next = (cur + diff * follow).clamp(minScrollExtent, maxScrollExtent);
+    setPixels(next);
+  }
+
+  @override
+  void dispose() {
+    _ticker?.dispose();
+    _ticker = null;
+    super.dispose();
+  }
+}
+
+/// Silky 120-240 Hz mouse-wheel momentum wrapper with ZERO per-frame rebuilds + GPU edge fade masks!
 class SmoothDesktopScroll extends StatefulWidget {
   final Widget child;
   final Axis axis;
@@ -81,204 +237,141 @@ class SmoothDesktopScroll extends StatefulWidget {
   State<SmoothDesktopScroll> createState() => _SmoothDesktopScrollState();
 }
 
-class _SmoothDesktopScrollState extends State<SmoothDesktopScroll>
-    with SingleTickerProviderStateMixin {
-  late final ScrollController _ctrl = widget.controller ?? ScrollController();
-  late final Ticker _ticker;
-  double _target = 0;
-  bool _animatingWheel = false;
-  Duration _lastTick = Duration.zero;
-  double _offset = 0;
-  double _maxExtent = 0;
+class _SmoothDesktopScrollState extends State<SmoothDesktopScroll> {
+  late final ScrollController _ctrl =
+      widget.controller ?? SmoothScrollController();
+  bool _showStart = false;
+  bool _showEnd = false;
 
   @override
   void initState() {
     super.initState();
-    _ticker = createTicker(_onTick);
-    _ctrl.addListener(_onScrollChanged);
+    _ctrl.addListener(_syncFadeFlags);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncFadeFlags());
   }
 
-  void _onScrollChanged() {
-    if (!_ctrl.hasClients) return;
+  void _syncFadeFlags() {
+    if (!mounted || !_ctrl.hasClients || widget.fadeSurface == null) return;
     final pos = _ctrl.position;
-    if ((_offset - pos.pixels).abs() > 0.5 ||
-        (_maxExtent - pos.maxScrollExtent).abs() > 0.5) {
+    final nextStart = pos.pixels > 2.0 && widget.fadeStart > 0;
+    final nextEnd = (pos.maxScrollExtent - pos.pixels) > 2.0 && widget.fadeEnd > 0;
+    if (nextStart != _showStart || nextEnd != _showEnd) {
       setState(() {
-        _offset = pos.pixels;
-        _maxExtent = pos.maxScrollExtent;
+        _showStart = nextStart;
+        _showEnd = nextEnd;
       });
     }
   }
 
-  void _onTick(Duration elapsed) {
-    if (!_ctrl.hasClients || !_animatingWheel) {
-      _ticker.stop();
-      return;
-    }
-    final dt = _lastTick == Duration.zero
-        ? 1 / 120
-        : ((elapsed - _lastTick).inMicroseconds / 1e6).clamp(0.001, 0.04);
-    _lastTick = elapsed;
-
-    final cur = _ctrl.offset;
-    final maxE = _ctrl.position.maxScrollExtent;
-    _target = _target.clamp(0.0, maxE);
-    final diff = _target - cur;
-    if (diff.abs() < 0.35) {
-      _ctrl.jumpTo(_target);
-      _animatingWheel = false;
-      _ticker.stop();
-      return;
-    }
-    final follow = 1.0 - math.exp(-15.5 * dt);
-    _ctrl.jumpTo((cur + diff * follow).clamp(0.0, maxE));
-  }
-
-  void _onPointerSignal(PointerSignalEvent event) {
-    if (event is! PointerScrollEvent || !_ctrl.hasClients) return;
-    final pos = _ctrl.position;
-    if (pos.maxScrollExtent <= 0.5) return;
-
-    final dx = event.scrollDelta.dx;
-    final dy = event.scrollDelta.dy;
-    final double delta;
-    if (widget.axis == Axis.vertical) {
-      if (dy.abs() <= 0.01) return;
-      delta = dy * 1.12;
-    } else {
-      // Horizontal shelf NEVER hijacks vertical mouse wheel!
-      if (dx.abs() <= dy.abs() || dx.abs() <= 0.01) return;
-      delta = dx * 1.12;
-    }
-
-    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
-      if (!_ctrl.hasClients) return;
-      final cur = _ctrl.offset;
-      if (!_animatingWheel) {
-        _target = cur;
-      } else {
-        final rem = _target - cur;
-        if ((rem > 1 && delta < 0) || (rem < -1 && delta > 0)) {
-          _target = cur;
-        }
-      }
-      _target = (_target + delta).clamp(0.0, _ctrl.position.maxScrollExtent);
-      _animatingWheel = true;
-      _lastTick = Duration.zero;
-      if (!_ticker.isActive) _ticker.start();
-    });
-  }
-
   @override
   void dispose() {
-    _ticker.dispose();
-    _ctrl.removeListener(_onScrollChanged);
+    _ctrl.removeListener(_syncFadeFlags);
     if (widget.controller == null) _ctrl.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    Widget view = Listener(
-      onPointerSignal: _onPointerSignal,
-      onPointerDown: (_) {
-        if (_animatingWheel) {
-          _animatingWheel = false;
-          _ticker.stop();
-        }
-      },
-      child: SingleChildScrollView(
-        controller: _ctrl,
-        scrollDirection: widget.axis,
-        padding: widget.padding,
-        physics: const BouncingScrollPhysics(
-          parent: AlwaysScrollableScrollPhysics(),
-        ),
-        child: widget.child,
+    Widget view = SingleChildScrollView(
+      controller: _ctrl,
+      scrollDirection: widget.axis,
+      padding: widget.padding,
+      physics: const BouncingScrollPhysics(
+        parent: AlwaysScrollableScrollPhysics(),
       ),
+      child: widget.child,
     );
+
+    if (widget.axis == Axis.vertical) {
+      view = SizedBox.expand(child: view);
+    }
 
     if (widget.fadeSurface != null) {
       final surf = widget.fadeSurface!;
       final clear = surf.withValues(alpha: 0);
-      final showStart = _offset > 2.0 && widget.fadeStart > 0;
-      final showEnd = (_maxExtent - _offset) > 2.0 && widget.fadeEnd > 0;
-      view = Stack(
-        children: [
-          view,
-          if (showStart && widget.axis == Axis.vertical)
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              height: widget.fadeStart,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [surf, clear],
+      view = NotificationListener<ScrollMetricsNotification>(
+        onNotification: (_) {
+          _syncFadeFlags();
+          return false;
+        },
+        child: Stack(
+          fit: widget.axis == Axis.vertical ? StackFit.expand : StackFit.loose,
+          children: [
+            view,
+            if (_showStart && widget.axis == Axis.vertical)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: widget.fadeStart,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [surf, clear],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          if (showEnd && widget.axis == Axis.vertical)
-            Positioned(
-              bottom: 0,
-              left: 0,
-              right: 0,
-              height: widget.fadeEnd,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [clear, surf.withValues(alpha: 0.92)],
+            if (_showEnd && widget.axis == Axis.vertical)
+              Positioned(
+                bottom: 0,
+                left: 0,
+                right: 0,
+                height: widget.fadeEnd,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [clear, surf.withValues(alpha: 0.92)],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          if (showStart && widget.axis == Axis.horizontal)
-            Positioned(
-              top: 0,
-              bottom: 0,
-              left: 0,
-              width: widget.fadeStart,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.centerLeft,
-                      end: Alignment.centerRight,
-                      colors: [surf, clear],
+            if (_showStart && widget.axis == Axis.horizontal)
+              Positioned(
+                top: 0,
+                bottom: 0,
+                left: 0,
+                width: widget.fadeStart,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                        colors: [surf, clear],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          if (showEnd && widget.axis == Axis.horizontal)
-            Positioned(
-              top: 0,
-              bottom: 0,
-              right: 0,
-              width: widget.fadeEnd,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.centerLeft,
-                      end: Alignment.centerRight,
-                      colors: [clear, surf],
+            if (_showEnd && widget.axis == Axis.horizontal)
+              Positioned(
+                top: 0,
+                bottom: 0,
+                right: 0,
+                width: widget.fadeEnd,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                        colors: [clear, surf],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       );
     }
     return view;
@@ -1123,7 +1216,7 @@ class _OdometerTextState extends State<OdometerText>
       height: widget.fontSize * 1.45,
       child: AnimatedBuilder(
         animation: _ctrl,
-        builder: (_, __) => CustomPaint(
+        builder: (_, _) => CustomPaint(
           painter: _OdometerPainter(
             value: _ctrl.value,
             suffix: widget.suffix,
@@ -1249,11 +1342,16 @@ class _WavySeekBarState extends State<WavySeekBar>
   );
   late final AnimationController _ampCtrl = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 340),
+    duration: const Duration(milliseconds: 300),
     value: widget.playing ? 1 : 0,
+  );
+  late final AnimationController _glideCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.progress,
   );
   bool _dragging = false;
   bool _hovered = false;
+  bool _gliding = false;
   double _dragFrac = 0;
 
   @override
@@ -1275,12 +1373,16 @@ class _WavySeekBarState extends State<WavySeekBar>
         });
       }
     }
+    if (!_dragging && !_gliding) {
+      _glideCtrl.value = widget.progress;
+    }
   }
 
   @override
   void dispose() {
     _waveCtrl.dispose();
     _ampCtrl.dispose();
+    _glideCtrl.dispose();
     super.dispose();
   }
 
@@ -1291,8 +1393,8 @@ class _WavySeekBarState extends State<WavySeekBar>
   @override
   Widget build(BuildContext context) {
     final h = widget.showWaveform && (widget.peaks?.isNotEmpty ?? false)
-        ? 52.0
-        : 36.0;
+        ? 54.0
+        : 38.0;
     return LayoutBuilder(
       builder: (_, box) => MouseRegion(
         cursor: _dragging ? SystemMouseCursors.grabbing : SystemMouseCursors.click,
@@ -1302,9 +1404,18 @@ class _WavySeekBarState extends State<WavySeekBar>
           behavior: HitTestBehavior.opaque,
           onTapDown: (d) {
             final f = _fracFor(d.localPosition, box.maxWidth);
+            _gliding = true;
+            _glideCtrl
+                .animateWith(SpringSimulation(
+                    SonivaMotion.spatialFast, _glideCtrl.value, f, 0))
+                .whenComplete(() {
+              _gliding = false;
+            });
             widget.onSeek(f);
           },
           onHorizontalDragStart: (d) {
+            _gliding = false;
+            _glideCtrl.stop();
             setState(() {
               _dragging = true;
               _dragFrac = _fracFor(d.localPosition, box.maxWidth);
@@ -1317,6 +1428,7 @@ class _WavySeekBarState extends State<WavySeekBar>
           },
           onHorizontalDragEnd: (_) {
             final f = _dragFrac;
+            _glideCtrl.value = f;
             setState(() => _dragging = false);
             widget.onDrag(null);
             widget.onSeek(f);
@@ -1329,10 +1441,12 @@ class _WavySeekBarState extends State<WavySeekBar>
             height: h,
             width: double.infinity,
             child: AnimatedBuilder(
-              animation: Listenable.merge([_waveCtrl, _ampCtrl]),
+              animation: Listenable.merge([_waveCtrl, _ampCtrl, _glideCtrl]),
               builder: (_, _) => CustomPaint(
                 painter: _WavySeekPainter(
-                  progress: _dragging ? _dragFrac : widget.progress,
+                  progress: _dragging
+                      ? _dragFrac
+                      : (_gliding ? _glideCtrl.value : widget.progress),
                   buffered: widget.buffered,
                   phase: _waveCtrl.value * math.pi * 2,
                   amp: _dragging ? 0.0 : _ampCtrl.value,
@@ -1388,8 +1502,8 @@ class _WavySeekPainter extends CustomPainter {
 
     if (showWaveform && peaks != null && peaks!.isNotEmpty) {
       _paintWaveform(canvas, size, left, right, p);
-      final tw = dragging ? 2.4 : 3.8;
-      final th = dragging ? size.height * 0.74 : size.height * 0.56;
+      final tw = dragging ? 2.2 : 4.0;
+      final th = math.max(16.0, size.height - 6.0);
       canvas.drawRRect(
         RRect.fromRectAndRadius(
           Rect.fromCenter(
@@ -1409,11 +1523,12 @@ class _WavySeekPainter extends CustomPainter {
     final activeEnd = math.max(left, thumbX - gap);
     final inactiveStart = math.min(right, thumbX + gap);
 
+    // Exact mobile `Widgets.kt` `WavySeek`: secondaryContainer inactive track + 4.2px stroke!
     final trackPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 4.0
+      ..strokeWidth = 4.2
       ..strokeCap = StrokeCap.round
-      ..color = cs.onSurface.withValues(alpha: cs.dark ? 0.18 : 0.14);
+      ..color = cs.secondaryContainer.withValues(alpha: cs.dark ? 0.88 : 0.78);
 
     if (inactiveStart < right) {
       canvas.drawLine(Offset(inactiveStart, cy), Offset(right, cy), trackPaint);
@@ -1422,7 +1537,11 @@ class _WavySeekPainter extends CustomPainter {
         canvas.drawLine(
           Offset(inactiveStart, cy),
           Offset(bufX, cy),
-          trackPaint..color = cs.primary.withValues(alpha: 0.30),
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 4.2
+            ..strokeCap = StrokeCap.round
+            ..color = cs.primary.withValues(alpha: 0.34),
         );
       }
     }
@@ -1430,20 +1549,21 @@ class _WavySeekPainter extends CustomPainter {
     if (activeEnd > left + 1) {
       final activePaint = Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 4.0
+        ..strokeWidth = 4.2
         ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
         ..color = cs.primary;
-      final waveAmp = 3.0 * amp;
+      final waveAmp = 3.2 * amp;
       if (waveAmp > 0.1) {
         final path = Path();
-        final steps = ((activeEnd - left) / 2.5).ceil().clamp(4, 400);
+        final steps = ((activeEnd - left) / 2.2).ceil().clamp(6, 440);
         for (int i = 0; i <= steps; i++) {
           final t = i / steps;
           final x = left + (activeEnd - left) * t;
           final env = math
-              .min((x - left) / 14.0, (activeEnd - x) / 14.0)
+              .min((x - left) / 12.0, (activeEnd - x) / 12.0)
               .clamp(0.0, 1.0);
-          final y = cy + math.sin((x / 36.0) * math.pi * 2 - phase) * waveAmp * env;
+          final y = cy + math.sin((x / 34.0) * math.pi * 2 - phase) * waveAmp * env;
           if (i == 0) {
             path.moveTo(x, y);
           } else {
@@ -1456,16 +1576,16 @@ class _WavySeekPainter extends CustomPainter {
       }
     }
 
-    // End stop dot
+    // Mobile M3E end-stop dot
     canvas.drawCircle(
       Offset(right, cy),
-      2.0,
-      Paint()..color = cs.primary.withValues(alpha: 0.55),
+      2.2,
+      Paint()..color = cs.primary,
     );
 
-    // M3E vertical pill thumb
-    final tw = dragging ? 2.4 : 4.0;
-    final th = dragging ? 28.0 : hovered ? 26.0 : 22.0;
+    // Exact mobile M3E tall vertical pill thumb (4px -> 2.2px on drag)
+    final tw = dragging ? 2.2 : 4.0;
+    final th = dragging ? 30.0 : hovered ? 28.0 : 26.0;
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromCenter(center: Offset(thumbX, cy), width: tw, height: th),
@@ -1665,6 +1785,145 @@ class _SpectrumPainter extends CustomPainter {
   bool shouldRepaint(covariant _SpectrumPainter old) => true;
 }
 
+/// Exact mobile `LoadingIndicator` (`Widgets.kt`): M3 Expressive 7-shape continuous rotating morph!
+class M3LoadingIndicator extends StatefulWidget {
+  final double size;
+  final bool contained;
+  final SonivaScheme cs;
+
+  const M3LoadingIndicator({
+    super.key,
+    this.size = 52,
+    this.contained = false,
+    required this.cs,
+  });
+
+  @override
+  State<M3LoadingIndicator> createState() => _M3LoadingIndicatorState();
+}
+
+class _M3LoadingIndicatorState extends State<M3LoadingIndicator>
+    with SingleTickerProviderStateMixin {
+  late final Ticker _ticker;
+  double _t = 0.0;
+  Duration _last = Duration.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker((d) {
+      final dt = _last == Duration.zero
+          ? 0.016
+          : ((d - _last).inMicroseconds / 1e6).clamp(0.001, 0.05);
+      _last = d;
+      if (mounted) setState(() => _t += dt);
+    })
+      ..start();
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: widget.size,
+      height: widget.size,
+      child: CustomPaint(
+        painter: _M3LoadingPainter(
+          t: _t,
+          contained: widget.contained,
+          cs: widget.cs,
+        ),
+      ),
+    );
+  }
+}
+
+class _M3LoadingPainter extends CustomPainter {
+  final double t;
+  final bool contained;
+  final SonivaScheme cs;
+
+  const _M3LoadingPainter({
+    required this.t,
+    required this.contained,
+    required this.cs,
+  });
+
+  static double _shapeR(int idx, double a) {
+    switch (idx % 7) {
+      case 0:
+        return 1.0 + 0.07 * math.cos(10 * a); // soft burst
+      case 1:
+        return 1.0 + 0.10 * math.cos(9 * a); // cookie 9
+      case 2:
+        return 1.0 + 0.09 * math.cos(5 * a); // pentagon
+      case 3:
+        final c = math.cos(a);
+        final s = math.sin(a) / 0.62;
+        return 1.0 / math.sqrt(c * c + s * s); // pill
+      case 4:
+        return 1.0 + 0.05 * math.cos(8 * a); // sunny
+      case 5:
+        return 1.0 + 0.13 * math.cos(4 * a); // cookie 4
+      default:
+        final c = math.cos(a);
+        final s = math.sin(a) / 0.78;
+        return 1.0 / math.sqrt(c * c + s * s); // oval
+    }
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final cx = size.width * 0.5;
+    final cy = size.height * 0.5;
+    if (contained) {
+      canvas.drawCircle(
+        Offset(cx, cy),
+        size.shortestSide * 0.5,
+        Paint()..color = cs.primaryContainer,
+      );
+    }
+
+    const period = 0.65;
+    final idx = (t / period).floor();
+    final raw = (t % period) / period;
+    // Exact mobile ease with expressive micro-overshoot
+    final e = 1.0 - (1.0 - raw) * (1.0 - raw) * (1.0 + 2.2 * raw);
+    final rot = t * 2.2 + idx * 0.6 + e * 0.8;
+    final baseR = size.shortestSide * (contained ? 0.30 : 0.40);
+
+    final path = Path();
+    const steps = 96;
+    for (int i = 0; i <= steps; i++) {
+      final ang = i * 2 * math.pi / steps;
+      final ra = _shapeR(idx, ang);
+      final rb = _shapeR(idx + 1, ang);
+      final r = baseR * (ra * (1.0 - e) + rb * e);
+      final x = cx + r * math.cos(ang + rot);
+      final y = cy + r * math.sin(ang + rot);
+      if (i == 0) {
+        path.moveTo(x, y);
+      } else {
+        path.lineTo(x, y);
+      }
+    }
+    path.close();
+    canvas.drawPath(
+      path,
+      Paint()..color = contained ? cs.onPrimaryContainer : cs.primary,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _M3LoadingPainter old) =>
+      old.t != t || old.contained != contained || old.cs != cs;
+}
+
 /// Mobile Soniva's rotating 9-lobe M3 Expressive `MorphBlob` (`Widgets2.kt`).
 class MorphBlob extends StatefulWidget {
   final Color colorA;
@@ -1764,77 +2023,129 @@ class _MorphBlobPainter extends CustomPainter {
       old.t != t || old.a != a || old.b != b;
 }
 
-/// Exact monochrome Soniva scalloped brand icon (ported from mobile `SonivaLogoPaths`).
+/// Exact mobile Soniva scalloped brand icon (`SonivaLogoPaths` 108x108 cubic Bezier geometry).
+/// Set `framed: false` (with `scallopColor: cs.primary, playColor: cs.onPrimary`) for the frameless accent-linked About mark!
 class SonivaLogo extends StatelessWidget {
   final double size;
   final bool darkBg;
-  const SonivaLogo({super.key, this.size = 22, this.darkBg = true});
+  final bool framed;
+  final Color? scallopColor;
+  final Color? playColor;
+
+  const SonivaLogo({
+    super.key,
+    this.size = 22,
+    this.darkBg = true,
+    this.framed = true,
+    this.scallopColor,
+    this.playColor,
+  });
 
   @override
   Widget build(BuildContext context) {
     return SizedBox(
       width: size,
       height: size,
-      child: CustomPaint(painter: _SonivaLogoPainter(darkBg: darkBg)),
+      child: CustomPaint(
+        painter: _SonivaLogoPainter(
+          darkBg: darkBg,
+          framed: framed,
+          scallopColor: scallopColor ?? const Color(0xFFD6D6DE),
+          playColor: playColor ?? const Color(0xFF0F0F12),
+        ),
+      ),
     );
   }
 }
 
 class _SonivaLogoPainter extends CustomPainter {
   final bool darkBg;
-  const _SonivaLogoPainter({required this.darkBg});
+  final bool framed;
+  final Color scallopColor;
+  final Color playColor;
+
+  const _SonivaLogoPainter({
+    required this.darkBg,
+    required this.framed,
+    required this.scallopColor,
+    required this.playColor,
+  });
+
+  static Path _buildScallopPath() => Path()
+    ..moveTo(54, 30)
+    ..cubicTo(57.5, 30, 59, 33.5, 62, 35)
+    ..cubicTo(65, 36.5, 69, 35, 71, 38)
+    ..cubicTo(73, 41, 71, 44.5, 72, 48)
+    ..cubicTo(73, 51.5, 77, 53.5, 77, 57)
+    ..cubicTo(77, 60.5, 73, 62, 71.5, 65)
+    ..cubicTo(70, 68, 71.5, 72, 68.5, 74)
+    ..cubicTo(65.5, 76, 62, 73.5, 58.5, 74)
+    ..cubicTo(55, 74.5, 53, 78, 49.5, 77.5)
+    ..cubicTo(46, 77, 45, 72.5, 42, 70.5)
+    ..cubicTo(39, 68.5, 35, 69, 33.5, 65.5)
+    ..cubicTo(32, 62, 35.5, 59.5, 35.5, 56)
+    ..cubicTo(35.5, 52.5, 31.5, 49.5, 33, 46)
+    ..cubicTo(34.5, 42.5, 38.5, 42.5, 40.5, 39.5)
+    ..cubicTo(42.5, 36.5, 42, 32.5, 45.5, 31)
+    ..cubicTo(49, 29.5, 50.5, 30, 54, 30)
+    ..close();
+
+  static Path _buildPlayPath() => Path()
+    ..moveTo(49, 44)
+    ..lineTo(49, 66)
+    ..cubicTo(49, 67.5, 50.5, 68.3, 52, 67.5)
+    ..lineTo(66.5, 56.6)
+    ..cubicTo(67.6, 55.8, 67.6, 54.2, 66.5, 53.4)
+    ..lineTo(52, 42.5)
+    ..cubicTo(50.5, 41.7, 49, 42.5, 49, 44)
+    ..close();
+
+  static final Path _scallop = _buildScallopPath();
+  static final Path _play = _buildPlayPath();
 
   @override
   void paint(Canvas canvas, Size size) {
-    final s = size.width / 72.0;
-    canvas.save();
-    canvas.scale(s, s);
-    final bgR = RRect.fromRectAndRadius(
-      const Rect.fromLTWH(0.8, 0.8, 70.4, 70.4),
-      const Radius.circular(16),
-    );
-    canvas.drawRRect(
-        bgR, Paint()..color = darkBg ? const Color(0xFF0F0F12) : const Color(0xFF18181D));
-    canvas.drawRRect(
-      bgR,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6
-        ..color = const Color(0xFF2C2C34),
-    );
+    final w = size.width;
+    final h = size.height;
+    final minDim = math.min(w, h);
 
-    // 10-lobe scalloped outer badge centered at (36, 36)
-    final scallop = Path();
-    const steps = 80;
-    for (int i = 0; i <= steps; i++) {
-      final a = i * 2 * math.pi / steps;
-      final r = 21.5 * (1.0 + 0.095 * math.cos(10 * a));
-      final x = 36 + r * math.cos(a);
-      final y = 36 + r * math.sin(a);
-      if (i == 0) {
-        scallop.moveTo(x, y);
-      } else {
-        scallop.lineTo(x, y);
-      }
+    if (framed) {
+      final s = minDim / 72.0;
+      canvas.save();
+      canvas.scale(s, s);
+      final bgR = RRect.fromRectAndRadius(
+        const Rect.fromLTWH(0.8, 0.8, 70.4, 70.4),
+        const Radius.circular(16),
+      );
+      canvas.drawRRect(
+          bgR, Paint()..color = darkBg ? const Color(0xFF0F0F12) : const Color(0xFF18181D));
+      canvas.drawRRect(
+        bgR,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6
+          ..color = const Color(0xFF2C2C34),
+      );
+      canvas.restore();
     }
-    scallop.close();
-    canvas.drawPath(scallop, Paint()..color = const Color(0xFFD6D6DE));
 
-    final play = Path()
-      ..moveTo(30.2, 26.2)
-      ..lineTo(30.2, 45.8)
-      ..quadraticBezierTo(30.2, 47.4, 31.8, 46.5)
-      ..lineTo(46.2, 37.2)
-      ..quadraticBezierTo(47.4, 36.0, 46.2, 34.8)
-      ..lineTo(31.8, 25.5)
-      ..quadraticBezierTo(30.2, 24.6, 30.2, 26.2)
-      ..close();
-    canvas.drawPath(play, Paint()..color = const Color(0xFF0F0F12));
+    // Exact mobile transform: center (54.5, 53.75), span 48 in 108x108 icon space!
+    final scale = minDim * (framed ? 0.72 : 0.94) / 48.0;
+    canvas.save();
+    canvas.translate(w * 0.5, h * 0.5);
+    canvas.scale(scale, scale);
+    canvas.translate(-54.5, -53.75);
+    canvas.drawPath(_scallop, Paint()..color = scallopColor);
+    canvas.drawPath(_play, Paint()..color = playColor);
     canvas.restore();
   }
 
   @override
-  bool shouldRepaint(covariant _SonivaLogoPainter old) => old.darkBg != darkBg;
+  bool shouldRepaint(covariant _SonivaLogoPainter old) =>
+      old.darkBg != darkBg ||
+      old.framed != framed ||
+      old.scallopColor != scallopColor ||
+      old.playColor != playColor;
 }
 
 /// Mobile Speed Dial trailing 5-pip random shuffle tile.
@@ -2066,7 +2377,7 @@ SeasonVisual? detectSeasonVisual(String title, bool dark) {
   return null;
 }
 
-/// Cached network artwork helper with smooth fade-in and Material placeholder.
+/// Cached network artwork helper with crisp fade + subtle scale-in animation on load!
 class SonivaArt extends StatelessWidget {
   final String url;
   final Map<String, String> headers;
@@ -2103,24 +2414,39 @@ class SonivaArt extends StatelessWidget {
     if (url.isEmpty) return fallback;
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
-      child: Image.network(
-        url,
-        headers: headers,
+      child: SizedBox(
         width: size,
         height: size,
-        fit: BoxFit.cover,
-        gaplessPlayback: true,
-        frameBuilder: (_, child, frame, sync) {
-          if (sync || frame != null) {
-            return AnimatedOpacity(
-              opacity: 1,
-              duration: const Duration(milliseconds: 220),
-              child: child,
-            );
-          }
-          return fallback;
-        },
-        errorBuilder: (_, _, _) => fallback,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            fallback,
+            Image.network(
+              url,
+              headers: headers,
+              width: size,
+              height: size,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              frameBuilder: (_, child, frame, sync) {
+                if (sync) return child;
+                final loaded = frame != null;
+                return AnimatedOpacity(
+                  opacity: loaded ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 240),
+                  curve: SonivaMotion.sharpEnter,
+                  child: AnimatedScale(
+                    scale: loaded ? 1.0 : 0.94,
+                    duration: const Duration(milliseconds: 260),
+                    curve: SonivaMotion.sharpEnter,
+                    child: child,
+                  ),
+                );
+              },
+              errorBuilder: (_, _, _) => const SizedBox.shrink(),
+            ),
+          ],
+        ),
       ),
     );
   }

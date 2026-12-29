@@ -12,7 +12,10 @@ import 'screens.dart';
 
 enum _PlayerPopup { output, bpm, quick }
 
-/// Pure helper matching mobile `JacketSwipeMath` (unit-tested).
+const double kDockHeight = 64.0;
+const double kDockBottomPad = 14.0;
+
+/// Pure helper matching mobile `JacketSwipeMath` while tapering fully to 0.0 off-screen (unit-tested).
 class JacketSwipePose {
   final double tx;
   final double rotRad;
@@ -22,36 +25,80 @@ class JacketSwipePose {
 
 JacketSwipePose computeJacketDragPose(double dx, double width) {
   final w = math.max(1.0, width);
+  final alpha = (1.0 - dx.abs() / (w * 1.15)).clamp(0.0, 1.0);
   return JacketSwipePose(
     dx * 0.85,
     (dx / 48.0) * (math.pi / 180.0),
-    1.0 - math.min(0.45, dx.abs() / (w * 1.1)),
+    alpha,
+  );
+}
+
+/// Shared dock layout metrics so PlayBar and Now Playing morph share the exact pixel coordinates.
+class DockMetrics {
+  final bool compact;
+  final bool ultra;
+  final bool showLabels;
+  final double gap;
+  final double tabSlotW;
+  final double tabW;
+  final double barW;
+  final double volW;
+  final double setW;
+  final Rect playbarRect;
+
+  const DockMetrics({
+    required this.compact,
+    required this.ultra,
+    required this.showLabels,
+    required this.gap,
+    required this.tabSlotW,
+    required this.tabW,
+    required this.barW,
+    required this.volW,
+    required this.setW,
+    required this.playbarRect,
+  });
+}
+
+DockMetrics computeDockMetrics(Size win, bool showLabelsPref) {
+  final compact = win.width < 920;
+  final ultra = win.width < 660;
+  final showLabels = showLabelsPref && !compact;
+  final gap = ultra ? 6.0 : 8.0;
+  final tabSlotW = showLabels ? 114.0 : 66.0;
+  final tabW = tabSlotW * 3.0 + 16.0;
+  final barW = ultra ? 214.0 : compact ? 276.0 : 368.0;
+  final volW = ultra ? 128.0 : 164.0;
+  const setW = kDockHeight;
+  final totalW = tabW + gap + barW + gap + volW + gap + setW;
+  final startX = math.max(10.0, (win.width - totalW) * 0.5);
+  final playbarRect = Rect.fromLTWH(
+    startX + tabW + gap,
+    math.max(0.0, win.height - kDockBottomPad - kDockHeight),
+    barW,
+    kDockHeight,
+  );
+  return DockMetrics(
+    compact: compact,
+    ultra: ultra,
+    showLabels: showLabels,
+    gap: gap,
+    tabSlotW: tabSlotW,
+    tabW: tabW,
+    barW: barW,
+    volW: volW,
+    setW: setW,
+    playbarRect: playbarRect,
   );
 }
 
 /// Computes exact PlayBar bounding box inside the bottom dock so the shared-element morph blooms directly out of it!
-Rect computePlaybarOriginRect(Size win, bool showLabelsPref) {
-  final compact = win.width < 880;
-  final ultra = win.width < 640;
-  final showLabels = showLabelsPref && !compact;
-  final gap = ultra ? 6.0 : 8.0;
-  final tabW = (showLabels ? 104.0 : 62.0) * 3.0 + 16.0;
-  final barW = ultra ? 192.0 : compact ? 246.0 : 332.0;
-  final volW = ultra ? 118.0 : 146.0;
-  const setW = 58.0;
-  final totalW = tabW + gap + barW + gap + volW + gap + setW;
-  final startX = math.max(10.0, (win.width - totalW) * 0.5);
-  return Rect.fromLTWH(
-    startX + tabW + gap,
-    math.max(0.0, win.height - 14.0 - 58.0),
-    barW,
-    58.0,
-  );
-}
+Rect computePlaybarOriginRect(Size win, bool showLabelsPref) =>
+    computeDockMetrics(win, showLabelsPref).playbarRect;
 
 /// Unified Continuous Shared-Element Morphing Full Now Playing Shell:
-/// Morphs continuously from `originRect` (PlayBar) -> full window (`0..1`),
-/// flying the SAME artwork smoothly from the bottom dock into the 50/50 Landscape or Portrait stage!
+/// Reuses the exact PlayBar parts (shell, jacket, title/artist, seekbar, prev/play/next buttons)
+/// flying them seamlessly into the full Now Playing stage, with frameless 3-tab replacement!
 class MorphNowPlayingOverlay extends StatefulWidget {
   final SonivaStore store;
   final SonivaScheme ps;
@@ -73,6 +120,7 @@ class MorphNowPlayingOverlay extends StatefulWidget {
 class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     with TickerProviderStateMixin {
   PlayerSubTab? _subTab;
+  PlayerSubTab? _prevSubTab;
   int _subDir = 1;
   _PlayerPopup? _popup;
   double? _scrubFrac;
@@ -80,7 +128,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   // Pause & scrub shrink spring (`0 = playing full size`, `1 = paused/scrubbing shrunk to 0.925`)
   late final AnimationController _pauseDimCtrl = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 280),
+    duration: const Duration(milliseconds: 240),
   );
 
   // Double-tap jacket seek visual indicator
@@ -89,7 +137,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   Timer? _seekHintTimer;
 
   // Auto-scroll controller for synced lyrics
-  final ScrollController _lyricsScroll = ScrollController();
+  final SmoothScrollController _lyricsScroll = SmoothScrollController();
   int _lastActiveLyricIdx = -1;
 
   @override
@@ -102,15 +150,20 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final want =
         (!widget.store.state.playing && widget.store.state.current != null) ||
             _scrubFrac != null;
-    if (want && _pauseDimCtrl.status != AnimationStatus.forward && _pauseDimCtrl.value < 1) {
+    if (want &&
+        _pauseDimCtrl.status != AnimationStatus.forward &&
+        _pauseDimCtrl.value < 1) {
       _pauseDimCtrl.forward();
-    } else if (!want && _pauseDimCtrl.status != AnimationStatus.reverse && _pauseDimCtrl.value > 0) {
+    } else if (!want &&
+        _pauseDimCtrl.status != AnimationStatus.reverse &&
+        _pauseDimCtrl.value > 0) {
       _pauseDimCtrl.reverse();
     }
   }
 
   void _toggleSubTab(PlayerSubTab tab) {
     setState(() {
+      _prevSubTab = _subTab;
       if (_subTab == tab) {
         _subTab = null;
       } else {
@@ -165,7 +218,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         );
         final full = Offset.zero & size;
         final rect = Rect.lerp(origin, full, p)!;
-        final radius = 29.0 * (1.0 - p);
+        final radius = (kDockHeight * 0.5) * (1.0 - p);
 
         final ps = widget.ps;
         final prefs = widget.store.state.prefs;
@@ -175,38 +228,93 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         final artUrl =
             cur != null ? widget.store.artUrl(cur.th, size: 512) : '';
         final portrait = size.height > size.width;
-        final contentAlpha = ((p - 0.25) / 0.55).clamp(0.0, 1.0);
+        final chromeAlpha = ((p - 0.30) / 0.52).clamp(0.0, 1.0);
         final pauseDim = _pauseDimCtrl.value;
+        final morphingParts = p > 0.004 && p < 0.985;
+        final showLiveControls = !morphingParts || _subTab != null;
+        final showLiveArt = !morphingParts || (portrait && _subTab != null);
 
-        // Compute shared-element artwork hero rect when morphing (`0 < p < 0.99`)
-        final miniArtRect = Rect.fromLTWH(
-          origin.left + 9,
-          origin.top + 9,
-          40,
-          40,
-        );
-        final availH = math.max(240.0, size.height - 220.0);
-        final double fullArtSize;
-        final Offset fullArtCenter;
+        // Compute exact shared-element start (PlayBar) and destination (Now Playing) rects!
+        const padH = 32.0;
+        const padTop = 46.0;
+        const padBot = 92.0;
+        const headerH = 54.0;
+        const stripH = 58.0;
+        final stageTop = padTop + headerH;
+        final stageW = math.max(240.0, size.width - padH * 2);
+        final stageH = math.max(260.0, size.height - padTop - padBot - headerH - stripH);
+
+        final double fullArtSz;
+        final Rect fullArtRect;
+        final Rect fullTitleRect;
+        final Rect fullSeekRect;
+        final Rect fullTransportRect;
+
         if (portrait) {
-          fullArtSize =
-              math.min(size.width - 72.0, math.max(170.0, size.height - 430.0))
-                  .clamp(170.0, 360.0);
-          fullArtCenter = Offset(size.width * 0.5, 110 + fullArtSize * 0.5);
-        } else if (_subTab == null) {
-          fullArtSize = math.min(size.width * 0.42, availH * 0.88).clamp(210.0, 460.0);
-          fullArtCenter = Offset(size.width * 0.25, 44 + (size.height - 150) * 0.5);
+          fullArtSz =
+              math.min(stageW - 20.0, math.max(200.0, stageH - 306.0))
+                  .clamp(200.0, 420.0);
+          final upperH = math.max(fullArtSz, stageH - 300.0);
+          fullArtRect = Rect.fromCenter(
+            center: Offset(size.width * 0.5, stageTop + upperH * 0.5),
+            width: fullArtSz,
+            height: fullArtSz,
+          );
+          final ctrlW = math.min(500.0, stageW);
+          final ctrlL = (size.width - ctrlW) * 0.5;
+          final ctrlTop = stageTop + upperH + 12.0;
+          fullTitleRect = Rect.fromLTWH(ctrlL, ctrlTop, ctrlW - 58, 60);
+          fullSeekRect = Rect.fromLTWH(ctrlL, ctrlTop + 108, ctrlW, 38);
+          fullTransportRect = Rect.fromCenter(
+            center: Offset(ctrlL + ctrlW * 0.5, ctrlTop + 216),
+            width: 236,
+            height: 82,
+          );
         } else {
-          fullArtSize = math.min(size.width * 0.24, availH * 0.46).clamp(156.0, 260.0);
-          fullArtCenter = Offset(size.width * 0.22, 120 + fullArtSize * 0.5);
+          final colW = (stageW - 36.0) * 0.5;
+          fullArtSz =
+              math.min(colW * 0.92, stageH * 0.92).clamp(240.0, 560.0);
+          fullArtRect = Rect.fromCenter(
+            center: Offset(padH + colW * 0.5, stageTop + stageH * 0.5),
+            width: fullArtSz,
+            height: fullArtSz,
+          );
+          final ctrlW = math.min(540.0, colW);
+          final ctrlL = padH + colW + 36.0 + (colW - ctrlW) * 0.5;
+          final ctrlTop = stageTop + (stageH - 278.0) * 0.5;
+          fullTitleRect = Rect.fromLTWH(ctrlL, ctrlTop, ctrlW - 58, 64);
+          fullSeekRect = Rect.fromLTWH(ctrlL, ctrlTop + 112, ctrlW, 38);
+          fullTransportRect = Rect.fromCenter(
+            center: Offset(ctrlL + ctrlW * 0.5, ctrlTop + 224),
+            width: 240,
+            height: 82,
+          );
         }
-        final fullArtRect = Rect.fromCenter(
-          center: fullArtCenter,
-          width: fullArtSize,
-          height: fullArtSize,
+
+        // Start rects inside PlayBar
+        final miniArtRect =
+            Rect.fromLTWH(origin.left + 10, origin.top + 10, 44, 44);
+        final miniTransportRect =
+            Rect.fromLTWH(origin.right - 122, origin.top + 11, 112, 42);
+        final miniTitleRect = Rect.fromLTWH(
+          origin.left + 64,
+          origin.top + 12,
+          math.max(40.0, origin.width - 190.0),
+          38,
         );
+        final miniSeekRect = Rect.fromLTWH(
+          origin.left + 26,
+          origin.bottom - 5.5,
+          math.max(40.0, origin.width - 52.0),
+          3.0,
+        );
+
         final morphArtRect = Rect.lerp(miniArtRect, fullArtRect, p)!;
-        final morphArtRad = lerpDouble(20.0, 28.0, p)!;
+        final morphArtRad = lerpDouble(22.0, 28.0, p)!;
+        final morphTitleRect = Rect.lerp(miniTitleRect, fullTitleRect, p)!;
+        final morphSeekRect = Rect.lerp(miniSeekRect, fullSeekRect, p)!;
+        final morphTransportRect =
+            Rect.lerp(miniTransportRect, fullTransportRect, p)!;
 
         return Stack(
           children: [
@@ -267,14 +375,14 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                         Positioned(
                           left: 0,
                           right: 0,
-                          bottom: 70,
+                          bottom: 76,
                           height: (size.height *
                                   (prefs.spectrumHeight / 100.0) *
                                   0.48)
-                              .clamp(90.0, 340.0),
+                              .clamp(96.0, 360.0),
                           child: IgnorePointer(
                             child: Opacity(
-                              opacity: contentAlpha,
+                              opacity: chromeAlpha,
                               child: AudioSpectrumView(
                                 tick: widget.store.tickNotifier,
                                 color: ps.primary,
@@ -285,24 +393,45 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                           ),
                         ),
 
-                      // 6) Foreground Now Playing Content
+                      // 6) Foreground Now Playing Stage
                       Opacity(
-                        opacity: contentAlpha,
+                        opacity: chromeAlpha,
                         child: Padding(
-                          padding: const EdgeInsets.fromLTRB(28, 44, 28, 84),
+                          padding: const EdgeInsets.fromLTRB(
+                              padH, padTop, padH, padBot),
                           child: Column(
                             children: [
-                              _buildTopHeader(ps, prefs),
+                              SizedBox(
+                                height: 42,
+                                child: _buildTopHeader(ps, prefs),
+                              ),
                               const SizedBox(height: 12),
                               Expanded(
                                 child: portrait
                                     ? _buildPortraitStage(
-                                        size, ps, pauseDim, p >= 0.96)
+                                        stageW,
+                                        stageH,
+                                        fullArtSz,
+                                        ps,
+                                        pauseDim,
+                                        showLiveArt,
+                                        showLiveControls,
+                                      )
                                     : _buildLandscapeStage(
-                                        size, ps, pauseDim, p >= 0.96),
+                                        fullArtSz,
+                                        ps,
+                                        pauseDim,
+                                        showLiveArt,
+                                        showLiveControls,
+                                      ),
                               ),
                               const SizedBox(height: 10),
-                              _buildStageStrip(ps, prefs.blur),
+                              SizedBox(
+                                height: 48,
+                                child: Center(
+                                  child: _buildStageStrip(ps, prefs.blur),
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -317,35 +446,190 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               ),
             ),
 
-            // Shared-element flying Jacket while morphing (`0.005 < p < 0.96`)!
-            if (p > 0.005 && p < 0.96 && !(portrait && _subTab != null))
-              Positioned.fromRect(
-                rect: morphArtRect,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(morphArtRad),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.34 * p),
-                          blurRadius: 28 * p,
-                          offset: Offset(0, 12 * p),
-                        ),
-                      ],
-                    ),
-                    child: SonivaArt(
-                      url: artUrl,
-                      headers: widget.store.authHeaders,
-                      size: morphArtRect.width,
-                      radius: morphArtRad,
-                      cs: ps,
-                    ),
-                  ),
-                ),
+            // Shared-element flying parts while morphing (`0.004 < p < 0.985`)!
+            if (morphingParts && !(portrait && _subTab != null))
+              _buildFlyingSharedParts(
+                p: p,
+                ps: ps,
+                cur: cur,
+                artUrl: artUrl,
+                artRect: morphArtRect,
+                artRad: morphArtRad,
+                titleRect: morphTitleRect,
+                seekRect: morphSeekRect,
+                transportRect: morphTransportRect,
+                showControlsMorph: _subTab == null,
               ),
           ],
         );
       },
+    );
+  }
+
+  /// Renders the exact shared parts (Jacket, Title/Artist, Seekbar, Prev/Play/Next) flying
+  /// seamlessly from PlayBar coordinates into Full Now Playing coordinates!
+  Widget _buildFlyingSharedParts({
+    required double p,
+    required SonivaScheme ps,
+    required Song? cur,
+    required String artUrl,
+    required Rect artRect,
+    required double artRad,
+    required Rect titleRect,
+    required Rect seekRect,
+    required Rect transportRect,
+    required bool showControlsMorph,
+  }) {
+    final tk = widget.store.tickNotifier.value;
+    final dur = math.max(1, widget.store.state.dur);
+    final prog = cur != null ? (tk.pos / dur).clamp(0.0, 1.0) : 0.0;
+    final titleSz = lerpDouble(14.0, 28.0, p)!;
+    final artistSz = lerpDouble(12.0, 16.0, p)!;
+    final sideBtnSz = lerpDouble(32.0, 56.0, p)!;
+    final sideIconSz = lerpDouble(19.0, 29.0, p)!;
+    final playSz = lerpDouble(40.0, 82.0, p)!;
+    final playIconSz = lerpDouble(22.0, 38.0, p)!;
+    final playRad = tk.playing ? playSz * 0.34 : playSz * 0.50;
+    final hasSong = cur != null;
+
+    return IgnorePointer(
+      child: Stack(
+        children: [
+          // 1) Shared Jacket
+          Positioned.fromRect(
+            rect: artRect,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(artRad),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.34 * p),
+                    blurRadius: 30 * p,
+                    offset: Offset(0, 12 * p),
+                  ),
+                ],
+              ),
+              child: SonivaArt(
+                url: artUrl,
+                headers: widget.store.authHeaders,
+                size: artRect.width,
+                radius: artRad,
+                cs: ps,
+              ),
+            ),
+          ),
+
+          if (showControlsMorph) ...[
+            // 2) Shared Title + Artist gliding & scaling seamlessly
+            Positioned.fromRect(
+              rect: titleRect,
+              child: ClipRect(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      cur?.t ?? '再生中の曲はありません',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: titleSz,
+                        fontWeight: FontWeight.w600,
+                        color: ps.onSurface,
+                        height: 1.15,
+                      ),
+                    ),
+                    SizedBox(height: lerpDouble(1.0, 4.0, p)!),
+                    Text(
+                      cur?.displayArtist ?? 'ホームや検索から曲を選んで再生',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: artistSz,
+                        color: ps.onSurfaceVariant,
+                        height: 1.15,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            // 3) Shared Seekbar morphing from 3px PlayBar line into full WavySeek track + vertical pill thumb
+            Positioned.fromRect(
+              rect: seekRect,
+              child: CustomPaint(
+                painter: _MorphSeekPainter(
+                  progress: prog,
+                  t: p,
+                  cs: ps,
+                ),
+              ),
+            ),
+
+            // 4) Shared Transport trio (Prev / Play / Next) scaling seamlessly into full controls
+            Positioned.fromRect(
+              rect: transportRect,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Container(
+                    width: sideBtnSz,
+                    height: sideBtnSz,
+                    decoration: BoxDecoration(
+                      color: ps.onSurface.withValues(alpha: 0.08 * p),
+                      borderRadius: BorderRadius.circular(sideBtnSz * 0.5),
+                    ),
+                    alignment: Alignment.center,
+                    child: Icon(
+                      Icons.skip_previous_rounded,
+                      size: sideIconSz,
+                      color: hasSong
+                          ? ps.onSurface
+                          : ps.onSurfaceVariant.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  Container(
+                    width: playSz,
+                    height: playSz,
+                    decoration: BoxDecoration(
+                      color: hasSong ? ps.primary : ps.surfaceHighest,
+                      borderRadius: BorderRadius.circular(playRad),
+                    ),
+                    alignment: Alignment.center,
+                    child: Icon(
+                      tk.playing
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                      size: playIconSz,
+                      color: hasSong ? ps.onPrimary : ps.onSurfaceVariant,
+                    ),
+                  ),
+                  Container(
+                    width: sideBtnSz,
+                    height: sideBtnSz,
+                    decoration: BoxDecoration(
+                      color: ps.onSurface.withValues(alpha: 0.08 * p),
+                      borderRadius: BorderRadius.circular(sideBtnSz * 0.5),
+                    ),
+                    alignment: Alignment.center,
+                    child: Icon(
+                      Icons.skip_next_rounded,
+                      size: sideIconSz,
+                      color: hasSong
+                          ? ps.onSurface
+                          : ps.onSurfaceVariant.withValues(alpha: 0.45),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -357,20 +641,21 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       children: [
         M3IconBtn(
           icon: Icons.keyboard_arrow_down_rounded,
-          size: 40,
-          iconSize: 26,
-          bg: ps.onSurface.withValues(alpha: 0.08),
+          size: 42,
+          iconSize: 28,
+          bg: ps.onSurface.withValues(alpha: 0.09),
           fg: ps.onSurface,
           onTap: widget.onCollapse,
         ),
         const Spacer(),
         Column(
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Text(
               '再生中',
               style: TextStyle(
                 fontFamily: kFontSans,
-                fontSize: 11,
+                fontSize: 11.5,
                 fontWeight: FontWeight.w600,
                 color: ps.onSurfaceVariant,
               ),
@@ -379,7 +664,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               sub,
               style: TextStyle(
                 fontFamily: kFontSans,
-                fontSize: 13.5,
+                fontSize: 14,
                 fontWeight: FontWeight.w600,
                 color: ps.onSurface,
               ),
@@ -391,11 +676,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           children: [
             M3IconBtn(
               icon: Icons.equalizer_rounded,
-              size: 38,
-              iconSize: 19,
+              size: 40,
+              iconSize: 20,
               bg: prefs.eqEnabled
                   ? ps.primaryContainer
-                  : ps.onSurface.withValues(alpha: 0.08),
+                  : ps.onSurface.withValues(alpha: 0.09),
               fg: prefs.eqEnabled ? ps.onPrimaryContainer : ps.onSurface,
               tooltip: 'イコライザー',
               onTap: () {
@@ -403,14 +688,14 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 widget.store.openEqFromPlayer();
               },
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 7),
             M3IconBtn(
               icon: Icons.speaker_rounded,
-              size: 38,
-              iconSize: 19,
+              size: 40,
+              iconSize: 20,
               bg: _popup == _PlayerPopup.output
                   ? ps.primaryContainer
-                  : ps.onSurface.withValues(alpha: 0.08),
+                  : ps.onSurface.withValues(alpha: 0.09),
               fg: _popup == _PlayerPopup.output
                   ? ps.onPrimaryContainer
                   : ps.onSurface,
@@ -418,14 +703,14 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               onTap: () => setState(() => _popup =
                   _popup == _PlayerPopup.output ? null : _PlayerPopup.output),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 7),
             M3IconBtn(
               icon: Icons.auto_awesome_rounded,
-              size: 38,
-              iconSize: 19,
+              size: 40,
+              iconSize: 20,
               bg: _popup == _PlayerPopup.quick
                   ? ps.primaryContainer
-                  : ps.onSurface.withValues(alpha: 0.08),
+                  : ps.onSurface.withValues(alpha: 0.09),
               fg: _popup == _PlayerPopup.quick
                   ? ps.onPrimaryContainer
                   : ps.onSurface,
@@ -439,170 +724,244 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     );
   }
 
+  /// Landscape: Left 50% ALWAYS keeps the big interactive Jacket;
+  /// Right 50% directly replaces Controls with frameless Queue / Lyrics / Related!
   Widget _buildLandscapeStage(
-      Size size, SonivaScheme ps, double pauseDim, bool showLiveArt) {
-    final availH = math.max(240.0, size.height - 220.0);
-    if (_subTab == null) {
-      final artSz =
-          math.min(size.width * 0.42, availH * 0.88).clamp(210.0, 460.0);
-      return Row(
-        children: [
-          Expanded(
-            child: Center(
-              child: Opacity(
-                opacity: showLiveArt ? 1.0 : 0.0,
-                child: _buildInteractiveJacket(artSz, ps, pauseDim),
-              ),
-            ),
-          ),
-          const SizedBox(width: 24),
-          Expanded(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 520),
-                child: _buildControls(ps, compact: false),
-              ),
-            ),
-          ),
-        ],
-      );
-    }
+    double artSz,
+    SonivaScheme ps,
+    double pauseDim,
+    bool showLiveArt,
+    bool showLiveControls,
+  ) {
+    final switchingBetweenTabs = _subTab != null && _prevSubTab != null;
 
-    final artSz =
-        math.min(size.width * 0.24, availH * 0.46).clamp(156.0, 260.0);
     return Row(
       children: [
         Expanded(
-          flex: 44,
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Opacity(
-                    opacity: showLiveArt ? 1.0 : 0.0,
-                    child: _buildInteractiveJacket(artSz, ps, pauseDim),
-                  ),
-                  const SizedBox(height: 16),
-                  _buildControls(ps, compact: true),
-                ],
-              ),
-            ),
+          child: Opacity(
+            opacity: showLiveArt ? 1.0 : 0.0,
+            child: _buildInteractiveJacket(artSz, ps, pauseDim),
           ),
         ),
-        const SizedBox(width: 20),
+        const SizedBox(width: 36),
         Expanded(
-          flex: 56,
-          child: _buildSubTabPanel(_subTab!, ps),
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 240),
+            switchInCurve: SonivaMotion.sharpEnter,
+            switchOutCurve: SonivaMotion.sharpExit,
+            transitionBuilder: (child, anim) {
+              final isIncoming = anim.status != AnimationStatus.reverse;
+              if (switchingBetweenTabs) {
+                return AnimatedBuilder(
+                  animation: anim,
+                  builder: (_, c) {
+                    final v = anim.value;
+                    final dx = isIncoming
+                        ? (1.0 - v) * 0.12 * _subDir
+                        : -(1.0 - v) * 0.06 * _subDir;
+                    return Opacity(
+                      opacity: (isIncoming ? v : v * v).clamp(0.0, 1.0),
+                      child: FractionalTranslation(
+                        translation: Offset(dx, 0),
+                        child: c,
+                      ),
+                    );
+                  },
+                  child: child,
+                );
+              }
+              return AnimatedBuilder(
+                animation: anim,
+                builder: (_, c) {
+                  final v = anim.value;
+                  final dy = isIncoming ? (1.0 - v) * 26.0 : -(1.0 - v) * 14.0;
+                  final sc = isIncoming ? (0.97 + 0.03 * v) : 1.0;
+                  return Opacity(
+                    opacity: (isIncoming ? v : v * v).clamp(0.0, 1.0),
+                    child: Transform.translate(
+                      offset: Offset(0, dy),
+                      child: Transform.scale(scale: sc, child: c),
+                    ),
+                  );
+                },
+                child: child,
+              );
+            },
+            child: _subTab == null
+                ? Center(
+                    key: const ValueKey('player_controls'),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 540),
+                      child: _buildControls(
+                        ps,
+                        showSharedParts: showLiveControls,
+                      ),
+                    ),
+                  )
+                : KeyedSubtree(
+                    key: ValueKey('player_sub_$_subTab'),
+                    child: _buildFramelessSubTab(_subTab!, ps),
+                  ),
+          ),
         ),
       ],
     );
   }
 
   Widget _buildPortraitStage(
-      Size size, SonivaScheme ps, double pauseDim, bool showLiveArt) {
-    if (_subTab != null) {
-      final cur = widget.store.state.current;
-      return Column(
-        children: [
-          Container(
-            height: 64,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            decoration: BoxDecoration(
-              color: ps.surfaceHigh.withValues(alpha: 0.72),
-              borderRadius: BorderRadius.circular(18),
-            ),
-            child: Row(
+    double stageW,
+    double stageH,
+    double artSz,
+    SonivaScheme ps,
+    double pauseDim,
+    bool showLiveArt,
+    bool showLiveControls,
+  ) {
+    final cur = widget.store.state.current;
+    final switchingBetweenTabs = _subTab != null && _prevSubTab != null;
+
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 240),
+      switchInCurve: SonivaMotion.sharpEnter,
+      switchOutCurve: SonivaMotion.sharpExit,
+      transitionBuilder: (child, anim) {
+        final isIncoming = anim.status != AnimationStatus.reverse;
+        return AnimatedBuilder(
+          animation: anim,
+          builder: (_, c) {
+            final v = anim.value;
+            final dy = isIncoming ? (1.0 - v) * 24.0 : -(1.0 - v) * 12.0;
+            return Opacity(
+              opacity: (isIncoming ? v : v * v).clamp(0.0, 1.0),
+              child: Transform.translate(offset: Offset(0, dy), child: c),
+            );
+          },
+          child: child,
+        );
+      },
+      child: _subTab != null
+          ? Column(
+              key: const ValueKey('portrait_sub'),
               children: [
-                Expanded(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => _toggleSubTab(_subTab!),
-                    child: Row(
-                      children: [
-                        SonivaArt(
-                          url: cur != null
-                              ? widget.store.artUrl(cur.th, size: 160)
-                              : '',
-                          headers: widget.store.authHeaders,
-                          size: 50,
-                          radius: 12,
-                          cs: ps,
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                // Frameless sleek mini track header (tap to return to controls)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => _toggleSubTab(_subTab!),
+                          child: Row(
                             children: [
-                              Text(
-                                cur?.t ?? '再生中の曲はありません',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: kFontSans,
-                                  fontSize: 14.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: ps.onSurface,
-                                ),
+                              SonivaArt(
+                                url: cur != null
+                                    ? widget.store.artUrl(cur.th, size: 160)
+                                    : '',
+                                headers: widget.store.authHeaders,
+                                size: 54,
+                                radius: 14,
+                                cs: ps,
                               ),
-                              Text(
-                                cur?.displayArtist ?? '',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: kFontSans,
-                                  fontSize: 12,
-                                  color: ps.onSurfaceVariant,
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      cur?.t ?? '再生中の曲はありません',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: kFontSans,
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w600,
+                                        color: ps.onSurface,
+                                      ),
+                                    ),
+                                    Text(
+                                      cur?.displayArtist ?? '',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: kFontSans,
+                                        fontSize: 13,
+                                        color: ps.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ],
                           ),
                         ),
-                      ],
+                      ),
+                      M3IconBtn(
+                        icon: widget.store.state.playing
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        size: 44,
+                        iconSize: 24,
+                        bg: ps.primary,
+                        fg: ps.onPrimary,
+                        radius: widget.store.state.playing ? 15 : 22,
+                        onTap: () => widget.store.postAction({'cmd': 'toggle'}),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 220),
+                    switchInCurve: SonivaMotion.sharpEnter,
+                    switchOutCurve: SonivaMotion.sharpExit,
+                    transitionBuilder: (child, anim) {
+                      final isIn = anim.status != AnimationStatus.reverse;
+                      return AnimatedBuilder(
+                        animation: anim,
+                        builder: (_, c) {
+                          final v = anim.value;
+                          final dx = switchingBetweenTabs
+                              ? (isIn
+                                  ? (1.0 - v) * 0.12 * _subDir
+                                  : -(1.0 - v) * 0.06 * _subDir)
+                              : 0.0;
+                          return Opacity(
+                            opacity: (isIn ? v : v * v).clamp(0.0, 1.0),
+                            child: FractionalTranslation(
+                              translation: Offset(dx, 0),
+                              child: c,
+                            ),
+                          );
+                        },
+                        child: child,
+                      );
+                    },
+                    child: KeyedSubtree(
+                      key: ValueKey('p_sub_$_subTab'),
+                      child: _buildFramelessSubTab(_subTab!, ps),
                     ),
                   ),
                 ),
-                M3IconBtn(
-                  icon: widget.store.state.playing
-                      ? Icons.pause_rounded
-                      : Icons.play_arrow_rounded,
-                  size: 40,
-                  iconSize: 22,
-                  bg: ps.primary,
-                  fg: ps.onPrimary,
-                  radius: widget.store.state.playing ? 14 : 20,
-                  onTap: () => widget.store.postAction({'cmd': 'toggle'}),
+              ],
+            )
+          : Column(
+              key: const ValueKey('portrait_main'),
+              children: [
+                Expanded(
+                  child: Opacity(
+                    opacity: showLiveArt ? 1.0 : 0.0,
+                    child: _buildInteractiveJacket(artSz, ps, pauseDim),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 500),
+                  child: _buildControls(ps, showSharedParts: showLiveControls),
                 ),
               ],
             ),
-          ),
-          const SizedBox(height: 12),
-          Expanded(child: _buildSubTabPanel(_subTab!, ps)),
-        ],
-      );
-    }
-
-    final artSz =
-        math.min(size.width - 72.0, math.max(170.0, size.height - 430.0))
-            .clamp(170.0, 360.0);
-    return Column(
-      children: [
-        Expanded(
-          child: Center(
-            child: Opacity(
-              opacity: showLiveArt ? 1.0 : 0.0,
-              child: _buildInteractiveJacket(artSz, ps, pauseDim),
-            ),
-          ),
-        ),
-        const SizedBox(height: 14),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 480),
-          child: _buildControls(ps, compact: false),
-        ),
-      ],
     );
   }
 
@@ -628,7 +987,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 BoxShadow(
                   color: Colors.black
                       .withValues(alpha: 0.36 * (1.0 - 0.3 * pauseDim)),
-                  blurRadius: 32,
+                  blurRadius: 34,
                   offset: const Offset(0, 14),
                 ),
               ],
@@ -641,6 +1000,14 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               cs: ps,
             ),
           ),
+          if (widget.store.state.state == 'LOADING')
+            Center(
+              child: M3LoadingIndicator(
+                size: 52,
+                contained: true,
+                cs: ps,
+              ),
+            ),
           if (_seekHintSide != 0)
             Align(
               alignment: _seekHintSide < 0
@@ -669,7 +1036,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                         _seekHint,
                         style: const TextStyle(
                           fontFamily: kFontMono,
-                          fontSize: 13,
+                          fontSize: 13.5,
                           fontWeight: FontWeight.w600,
                           color: Colors.white,
                         ),
@@ -684,7 +1051,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     );
   }
 
-  Widget _buildControls(SonivaScheme ps, {required bool compact}) {
+  Widget _buildControls(SonivaScheme ps, {required bool showSharedParts}) {
     final cur = widget.store.state.current;
     final prefs = widget.store.state.prefs;
     final isLiked =
@@ -705,7 +1072,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         final bpmEst =
             tk.liveBpmEst || (widget.store.state.bpm?.isEst ?? false);
 
-        final playSz = compact ? 60.0 : 74.0;
+        const playSz = 82.0;
         final playing = tk.playing;
         final repOne = widget.store.state.repeat == 'ONE';
         final repOn = widget.store.state.repeat != 'OFF' &&
@@ -719,30 +1086,33 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             Row(
               children: [
                 Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      DraggableMarquee(
-                        text: cur?.t ?? '再生中の曲はありません',
-                        style: TextStyle(
-                          fontFamily: kFontSans,
-                          fontSize: compact ? 20 : 26,
-                          fontWeight: FontWeight.w600,
-                          color: ps.onSurface,
+                  child: Opacity(
+                    opacity: showSharedParts ? 1.0 : 0.0,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        DraggableMarquee(
+                          text: cur?.t ?? '再生中の曲はありません',
+                          style: TextStyle(
+                            fontFamily: kFontSans,
+                            fontSize: 28,
+                            fontWeight: FontWeight.w600,
+                            color: ps.onSurface,
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        cur?.displayArtist ?? '曲を選んで再生',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontFamily: kFontSans,
-                          fontSize: compact ? 13.5 : 15.5,
-                          color: ps.onSurfaceVariant,
+                        const SizedBox(height: 4),
+                        Text(
+                          cur?.displayArtist ?? '曲を選んで再生',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: kFontSans,
+                            fontSize: 16,
+                            color: ps.onSurfaceVariant,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -750,11 +1120,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   icon: isLiked
                       ? Icons.favorite_rounded
                       : Icons.favorite_border_rounded,
-                  size: 44,
-                  iconSize: 23,
+                  size: 46,
+                  iconSize: 24,
                   bg: isLiked
                       ? ps.primaryContainer.withValues(alpha: 0.72)
-                      : ps.onSurface.withValues(alpha: 0.08),
+                      : ps.onSurface.withValues(alpha: 0.09),
                   fg: isLiked ? ps.primary : ps.onSurface,
                   onTap: cur == null
                       ? null
@@ -770,7 +1140,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 ),
               ],
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
 
             // Status Chips (Output + Source + Live 3D BPM Odometer!)
             Row(
@@ -780,7 +1150,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   onTap: () => setState(() => _popup = _PlayerPopup.output),
                   child: Container(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     decoration: BoxDecoration(
                       color: ps.secondaryContainer.withValues(alpha: 0.85),
                       borderRadius: BorderRadius.circular(99),
@@ -789,17 +1159,17 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(Icons.speaker_rounded,
-                            size: 14, color: ps.onSecondaryContainer),
-                        const SizedBox(width: 5),
+                            size: 15, color: ps.onSecondaryContainer),
+                        const SizedBox(width: 6),
                         ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 160),
+                          constraints: const BoxConstraints(maxWidth: 170),
                           child: Text(
                             outName,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontFamily: kFontSans,
-                              fontSize: 11.5,
+                              fontSize: 12,
                               fontWeight: FontWeight.w600,
                               color: ps.onSecondaryContainer,
                             ),
@@ -810,12 +1180,12 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   ),
                 ),
                 if (cur != null) ...[
-                  const SizedBox(width: 7),
+                  const SizedBox(width: 8),
                   Container(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
                     decoration: BoxDecoration(
-                      color: ps.onSurface.withValues(alpha: 0.09),
+                      color: ps.onSurface.withValues(alpha: 0.10),
                       borderRadius: BorderRadius.circular(99),
                     ),
                     child: Text(
@@ -828,7 +1198,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                   : 'YouTube Music',
                       style: TextStyle(
                         fontFamily: kFontSans,
-                        fontSize: 11.5,
+                        fontSize: 12,
                         fontWeight: FontWeight.w600,
                         color: ps.onSurfaceVariant,
                       ),
@@ -842,7 +1212,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     onTap: () => setState(() => _popup = _PlayerPopup.bpm),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 11, vertical: 4),
+                          horizontal: 12, vertical: 5),
                       decoration: BoxDecoration(
                         color: ps.surfaceHigh.withValues(alpha: 0.85),
                         borderRadius: BorderRadius.circular(99),
@@ -851,13 +1221,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.music_note_rounded,
-                              size: 14,
+                              size: 15,
                               color: bpmEst ? kAmberWarn : ps.primary),
                           const SizedBox(width: 4),
                           OdometerText(
                             value: bpmVal,
                             suffix: bpmEst ? ' BPM~' : ' BPM',
-                            fontSize: 12,
+                            fontSize: 12.5,
                             color: ps.onSurface,
                             suffixColor: ps.onSurfaceVariant,
                           ),
@@ -867,25 +1237,28 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   ),
               ],
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
 
-            // Material 3 Expressive Wavy Seekbar + Separated Waveform
-            WavySeekBar(
-              progress: prog,
-              buffered: tk.buf,
-              playing: playing,
-              showWaveform: prefs.seekWaveform,
-              waveformPos: prefs.seekWaveformPos,
-              peaks: widget.store.state.waveform,
-              cs: ps,
-              onDrag: (f) {
-                setState(() => _scrubFrac = f);
-                _syncPauseDim();
-              },
-              onSeek: (f) {
-                final ms = (f * dur).round();
-                widget.store.postAction({'cmd': 'seek', 'ms': ms});
-              },
+            // Mobile-Exact Wavy Seekbar + Separated Waveform
+            Opacity(
+              opacity: showSharedParts ? 1.0 : 0.0,
+              child: WavySeekBar(
+                progress: prog,
+                buffered: tk.buf,
+                playing: playing,
+                showWaveform: prefs.seekWaveform,
+                waveformPos: prefs.seekWaveformPos,
+                peaks: widget.store.state.waveform,
+                cs: ps,
+                onDrag: (f) {
+                  setState(() => _scrubFrac = f);
+                  _syncPauseDim();
+                },
+                onSeek: (f) {
+                  final ms = (f * dur).round();
+                  widget.store.postAction({'cmd': 'seek', 'ms': ms});
+                },
+              ),
             ),
             Row(
               children: [
@@ -893,7 +1266,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   fmtTimeMs(pos),
                   style: TextStyle(
                     fontFamily: kFontMono,
-                    fontSize: 12,
+                    fontSize: 12.5,
                     color: ps.onSurfaceVariant,
                   ),
                 ),
@@ -902,21 +1275,21 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   fmtTimeMs(widget.store.state.dur),
                   style: TextStyle(
                     fontFamily: kFontMono,
-                    fontSize: 12,
+                    fontSize: 12.5,
                     color: ps.onSurfaceVariant,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
 
             // Material Transport Controls (Squircle-Morphing Play Button!)
             Row(
               children: [
                 M3IconBtn(
                   icon: Icons.shuffle_rounded,
-                  size: 42,
-                  iconSize: 21,
+                  size: 46,
+                  iconSize: 22,
                   bg: widget.store.state.shuffle
                       ? ps.secondaryContainer
                       : Colors.transparent,
@@ -926,43 +1299,51 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   onTap: () => widget.store.postAction({'cmd': 'shuffle'}),
                 ),
                 const Spacer(),
-                M3IconBtn(
-                  icon: Icons.skip_previous_rounded,
-                  size: compact ? 46 : 54,
-                  iconSize: 28,
-                  bg: ps.onSurface.withValues(alpha: 0.08),
-                  fg: ps.onSurface,
-                  radius: 27,
-                  onTap: () => widget.store.postAction({'cmd': 'prev'}),
-                ),
-                SizedBox(width: compact ? 12 : 16),
-                M3IconBtn(
-                  icon: playing
-                      ? Icons.pause_rounded
-                      : Icons.play_arrow_rounded,
-                  size: playSz,
-                  iconSize: compact ? 30 : 36,
-                  bg: ps.primary,
-                  fg: ps.onPrimary,
-                  radius: playing ? playSz * 0.34 : playSz * 0.50,
-                  pressedRadius: playSz * 0.24,
-                  onTap: () => widget.store.postAction({'cmd': 'toggle'}),
-                ),
-                SizedBox(width: compact ? 12 : 16),
-                M3IconBtn(
-                  icon: Icons.skip_next_rounded,
-                  size: compact ? 46 : 54,
-                  iconSize: 28,
-                  bg: ps.onSurface.withValues(alpha: 0.08),
-                  fg: ps.onSurface,
-                  radius: 27,
-                  onTap: () => widget.store.postAction({'cmd': 'next'}),
+                Opacity(
+                  opacity: showSharedParts ? 1.0 : 0.0,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      M3IconBtn(
+                        icon: Icons.skip_previous_rounded,
+                        size: 56,
+                        iconSize: 29,
+                        bg: ps.onSurface.withValues(alpha: 0.09),
+                        fg: ps.onSurface,
+                        radius: 28,
+                        onTap: () => widget.store.postAction({'cmd': 'prev'}),
+                      ),
+                      const SizedBox(width: 18),
+                      M3IconBtn(
+                        icon: playing
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        size: playSz,
+                        iconSize: 38,
+                        bg: ps.primary,
+                        fg: ps.onPrimary,
+                        radius: playing ? playSz * 0.34 : playSz * 0.50,
+                        pressedRadius: playSz * 0.24,
+                        onTap: () => widget.store.postAction({'cmd': 'toggle'}),
+                      ),
+                      const SizedBox(width: 18),
+                      M3IconBtn(
+                        icon: Icons.skip_next_rounded,
+                        size: 56,
+                        iconSize: 29,
+                        bg: ps.onSurface.withValues(alpha: 0.09),
+                        fg: ps.onSurface,
+                        radius: 28,
+                        onTap: () => widget.store.postAction({'cmd': 'next'}),
+                      ),
+                    ],
+                  ),
                 ),
                 const Spacer(),
                 M3IconBtn(
                   icon: repOne ? Icons.repeat_one_rounded : Icons.repeat_rounded,
-                  size: 42,
-                  iconSize: 21,
+                  size: 46,
+                  iconSize: 22,
                   bg: repOn ? ps.secondaryContainer : Colors.transparent,
                   fg: repOn ? ps.onSecondaryContainer : ps.onSurfaceVariant,
                   onTap: () => widget.store.postAction({'cmd': 'repeat'}),
@@ -984,7 +1365,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   widget.store.state.error,
                   style: TextStyle(
                     fontFamily: kFontSans,
-                    fontSize: 12.5,
+                    fontSize: 13,
                     color: ps.error,
                   ),
                 ),
@@ -999,10 +1380,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   Widget _buildStageStrip(SonivaScheme ps, bool blur) {
     final sel = _subTab?.index;
     return FrostedGlass(
-      borderRadius: BorderRadius.circular(21),
+      borderRadius: BorderRadius.circular(24),
       tint: ps.surfaceHigh,
       blur: blur,
-      height: 44,
+      height: 48,
       child: LiquidTabBar(
         items: const [
           (
@@ -1022,9 +1403,9 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           ),
         ],
         selectedIndex: sel,
-        slotWidth: 106,
-        height: 44,
-        pillHeight: 34,
+        slotWidth: 118,
+        height: 48,
+        pillHeight: 36,
         pillColor: ps.secondaryContainer,
         activeFg: ps.onSecondaryContainer,
         inactiveFg: ps.onSurfaceVariant,
@@ -1033,38 +1414,26 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     );
   }
 
-  Widget _buildSubTabPanel(PlayerSubTab sub, SonivaScheme ps) {
-    final panelBg = ps.surfaceContainer.withValues(alpha: ps.dark ? 0.72 : 0.84);
-    return FrostedGlass(
-      borderRadius: BorderRadius.circular(28),
-      tint: panelBg,
-      blur: widget.store.state.prefs.blur,
-      padding: const EdgeInsets.all(16),
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 260),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
-        transitionBuilder: (child, anim) => FadeTransition(
-          opacity: anim,
-          child: SlideTransition(
-            position: Tween<Offset>(
-              begin: Offset(0.08 * _subDir, 0),
-              end: Offset.zero,
-            ).animate(anim),
-            child: child,
-          ),
-        ),
-        child: KeyedSubtree(
-          key: ValueKey(sub),
-          child: switch (sub) {
-            PlayerSubTab.queue => _buildQueuePanel(ps),
-            PlayerSubTab.lyrics => _buildLyricsPanel(ps),
-            PlayerSubTab.related => _buildRelatedPanel(ps),
-          },
-        ),
-      ),
-    );
+  /// Frameless 3-tab content: zero card box — renders directly over the blurred Now Playing backdrop
+  /// with soft top/bottom ShaderMask fade!
+  Widget _buildFramelessSubTab(PlayerSubTab sub, SonivaScheme ps) {
+    return switch (sub) {
+      PlayerSubTab.queue => _buildQueuePanel(ps),
+      PlayerSubTab.lyrics => _buildLyricsPanel(ps),
+      PlayerSubTab.related => _buildRelatedPanel(ps),
+    };
   }
+
+  Widget _fadeMaskVertical(Widget child) => ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (bounds) => const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          stops: [0.0, 0.05, 0.92, 1.0],
+          colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
+        ).createShader(bounds),
+        child: child,
+      );
 
   Widget _buildQueuePanel(SonivaScheme ps) {
     final q = widget.store.state.queue;
@@ -1072,35 +1441,42 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          '再生キュー (${q.length} 曲)',
-          style: TextStyle(
-            fontFamily: kFontSans,
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
-            color: ps.onSurface,
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Text(
+            '次に再生 (${q.length} 曲)',
+            style: TextStyle(
+              fontFamily: kFontSans,
+              fontSize: 18,
+              fontWeight: FontWeight.w600,
+              color: ps.onSurface,
+            ),
           ),
         ),
-        const SizedBox(height: 10),
         Expanded(
           child: q.isEmpty
               ? Center(
                   child: Text('再生キューは空です',
                       style: TextStyle(
-                          fontFamily: kFontSans, color: ps.onSurfaceVariant)),
+                          fontFamily: kFontSans,
+                          fontSize: 15,
+                          color: ps.onSurfaceVariant)),
                 )
-              : SmoothDesktopScroll(
-                  child: Column(
-                    children: [
-                      for (int i = 0; i < q.length; i++)
-                        _QueueRow(
-                          store: widget.store,
-                          song: q[i],
-                          index: i,
-                          active: i == curIdx,
-                          ps: ps,
-                        ),
-                    ],
+              : _fadeMaskVertical(
+                  SmoothDesktopScroll(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: Column(
+                      children: [
+                        for (int i = 0; i < q.length; i++)
+                          _QueueRow(
+                            store: widget.store,
+                            song: q[i],
+                            index: i,
+                            active: i == curIdx,
+                            ps: ps,
+                          ),
+                      ],
+                    ),
                   ),
                 ),
         ),
@@ -1108,7 +1484,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     );
   }
 
-  /// Lyrics Panel with Hidden Subeana Font Easter Egg (`lyrics.subeanaStyle == true` -> `GenZenGothic Kai` upright!)
+  /// Frameless Lyrics View with Hidden Subeana Font (`GenZenGothic Kai` upright!)
   Widget _buildLyricsPanel(SonivaScheme ps) {
     final prefs = widget.store.state.prefs;
     final center = prefs.lyricsCenterAlign;
@@ -1116,19 +1492,18 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final isSubeana = lyr?.subeanaStyle == true;
 
     final syncedSz = switch (prefs.lyricsFontSize) {
-      0 => 26.0,
-      1 => 32.0,
-      2 => 38.0,
-      _ => 44.0,
+      0 => 28.0,
+      1 => 34.0,
+      2 => 40.0,
+      _ => 46.0,
     };
     final plainSz = switch (prefs.lyricsFontSize) {
-      0 => 20.0,
-      1 => 24.0,
-      2 => 28.0,
-      _ => 32.0,
+      0 => 22.0,
+      1 => 26.0,
+      2 => 30.0,
+      _ => 34.0,
     };
 
-    // Exact Subeana font: `GenZenGothic Kai`, FontWeight.w400 (NEVER bold — kana/kanji ratio baked in TTF!)
     final lyricFont = isSubeana ? kFontSubeana : kFontSans;
     final syncedWeight = isSubeana ? FontWeight.w400 : FontWeight.w600;
 
@@ -1141,12 +1516,12 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               '歌詞',
               style: TextStyle(
                 fontFamily: kFontSans,
-                fontSize: 16,
+                fontSize: 18,
                 fontWeight: FontWeight.w600,
                 color: ps.onSurface,
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 10),
             if (isSubeana)
               Container(
                 padding:
@@ -1159,7 +1534,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   '全て歌詞の所為です。',
                   style: TextStyle(
                     fontFamily: kFontSubeana,
-                    fontSize: 12,
+                    fontSize: 12.5,
                     fontWeight: FontWeight.w400,
                     color: ps.onSurface,
                   ),
@@ -1167,16 +1542,16 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               )
             else if (lyr != null && lyr.formatLabel.isNotEmpty)
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                 decoration: BoxDecoration(
-                  color: ps.secondaryContainer,
+                  color: ps.secondaryContainer.withValues(alpha: 0.85),
                   borderRadius: BorderRadius.circular(99),
                 ),
                 child: Text(
                   lyr.formatLabel,
                   style: TextStyle(
                     fontFamily: kFontMono,
-                    fontSize: 11,
+                    fontSize: 11.5,
                     color: ps.onSecondaryContainer,
                   ),
                 ),
@@ -1184,9 +1559,9 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             const Spacer(),
             M3IconBtn(
               icon: Icons.folder_open_rounded,
-              size: 32,
-              iconSize: 16,
-              bg: ps.onSurface.withValues(alpha: 0.08),
+              size: 36,
+              iconSize: 18,
+              bg: ps.onSurface.withValues(alpha: 0.09),
               fg: ps.onSurface,
               tooltip: 'ローカル .lrc / .txt を読み込む',
               onTap: () async {
@@ -1207,9 +1582,9 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             const SizedBox(width: 6),
             M3IconBtn(
               icon: Icons.refresh_rounded,
-              size: 32,
-              iconSize: 16,
-              bg: ps.onSurface.withValues(alpha: 0.08),
+              size: 36,
+              iconSize: 18,
+              bg: ps.onSurface.withValues(alpha: 0.09),
               fg: ps.onSurface,
               tooltip: '歌詞を再取得',
               onTap: () => widget.store
@@ -1219,9 +1594,9 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               const SizedBox(width: 6),
               M3IconBtn(
                 icon: Icons.delete_outline_rounded,
-                size: 32,
-                iconSize: 16,
-                bg: ps.error.withValues(alpha: 0.14),
+                size: 36,
+                iconSize: 18,
+                bg: ps.error.withValues(alpha: 0.16),
                 fg: ps.error,
                 tooltip: 'ローカル歌詞を削除',
                 onTap: () {
@@ -1237,16 +1612,16 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             ],
           ],
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
         Expanded(
           child: lyr == null
               ? Center(
                   child: !widget.store.state.lyricsResolved
-                      ? Text('歌詞を検索中…',
-                          style: TextStyle(
-                              fontFamily: kFontSans,
-                              fontSize: 15,
-                              color: ps.onSurfaceVariant))
+                      ? M3LoadingIndicator(
+                          size: 48,
+                          contained: true,
+                          cs: ps,
+                        )
                       : Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -1254,7 +1629,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                               '歌詞が見つかりませんでした',
                               style: TextStyle(
                                 fontFamily: kFontSans,
-                                fontSize: 15,
+                                fontSize: 16,
                                 fontWeight: FontWeight.w600,
                                 color: ps.onSurfaceVariant,
                               ),
@@ -1301,109 +1676,113 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                               .clamp(0.0, _lyricsScroll.position.maxScrollExtent);
                           _lyricsScroll.animateTo(
                             estY,
-                            duration: const Duration(milliseconds: 420),
-                            curve: Curves.easeOutCubic,
+                            duration: const Duration(milliseconds: 360),
+                            curve: SonivaMotion.sharpEnter,
                           );
                         }
-                        return SmoothDesktopScroll(
-                          controller: _lyricsScroll,
-                          padding: const EdgeInsets.symmetric(
-                              vertical: 28, horizontal: 8),
+                        return _fadeMaskVertical(
+                          SmoothDesktopScroll(
+                            controller: _lyricsScroll,
+                            padding: const EdgeInsets.symmetric(
+                                vertical: 34, horizontal: 6),
+                            child: Column(
+                              crossAxisAlignment: center
+                                  ? CrossAxisAlignment.center
+                                  : CrossAxisAlignment.start,
+                              children: [
+                                for (int i = 0; i < lyr.lines.length; i++)
+                                  SpringPress(
+                                    scaleTo: 0.985,
+                                    onTap: () => widget.store.postAction(
+                                        {'cmd': 'seek', 'ms': lyr.lines[i].s}),
+                                    child: Padding(
+                                      padding:
+                                          const EdgeInsets.symmetric(vertical: 10),
+                                      child: SizedBox(
+                                        width: double.infinity,
+                                        child: AnimatedDefaultTextStyle(
+                                          duration:
+                                              const Duration(milliseconds: 240),
+                                          curve: SonivaMotion.sharpEnter,
+                                          textAlign: center
+                                              ? TextAlign.center
+                                              : TextAlign.left,
+                                          style: TextStyle(
+                                            fontFamily: lyricFont,
+                                            fontSize: i == activeIdx
+                                                ? syncedSz
+                                                : math.max(21.0, syncedSz * 0.84),
+                                            fontWeight: syncedWeight,
+                                            height: 1.32,
+                                            color: i == activeIdx
+                                                ? ps.onSurface
+                                                : ps.onSurface.withValues(
+                                                    alpha: i < activeIdx
+                                                        ? 0.34
+                                                        : 0.48),
+                                          ),
+                                          child: Text(
+                                            lyr.lines[i].t.trim().isEmpty
+                                                ? '♪'
+                                                : lyr.lines[i].t,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                if (lyr.footer.isNotEmpty) ...[
+                                  const SizedBox(height: 16),
+                                  Text(
+                                    lyr.footer,
+                                    style: TextStyle(
+                                      fontFamily: lyricFont,
+                                      fontSize: 12.5,
+                                      color: ps.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    )
+                  : _fadeMaskVertical(
+                      SmoothDesktopScroll(
+                        padding: const EdgeInsets.symmetric(
+                            vertical: 20, horizontal: 6),
+                        child: SizedBox(
+                          width: double.infinity,
                           child: Column(
                             crossAxisAlignment: center
                                 ? CrossAxisAlignment.center
                                 : CrossAxisAlignment.start,
                             children: [
-                              for (int i = 0; i < lyr.lines.length; i++)
-                                SpringPress(
-                                  scaleTo: 0.985,
-                                  onTap: () => widget.store.postAction(
-                                      {'cmd': 'seek', 'ms': lyr.lines[i].s}),
-                                  child: Padding(
-                                    padding:
-                                        const EdgeInsets.symmetric(vertical: 9),
-                                    child: SizedBox(
-                                      width: double.infinity,
-                                      child: AnimatedDefaultTextStyle(
-                                        duration:
-                                            const Duration(milliseconds: 260),
-                                        curve: Curves.easeOutCubic,
-                                        textAlign: center
-                                            ? TextAlign.center
-                                            : TextAlign.left,
-                                        style: TextStyle(
-                                          fontFamily: lyricFont,
-                                          fontSize: i == activeIdx
-                                              ? syncedSz
-                                              : math.max(20.0, syncedSz * 0.84),
-                                          fontWeight: syncedWeight,
-                                          height: 1.32,
-                                          color: i == activeIdx
-                                              ? ps.onSurface
-                                              : ps.onSurface.withValues(
-                                                  alpha: i < activeIdx
-                                                      ? 0.34
-                                                      : 0.48),
-                                        ),
-                                        child: Text(
-                                          lyr.lines[i].t.trim().isEmpty
-                                              ? '♪'
-                                              : lyr.lines[i].t,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
+                              Text(
+                                lyr.plainText,
+                                textAlign:
+                                    center ? TextAlign.center : TextAlign.left,
+                                style: TextStyle(
+                                  fontFamily: lyricFont,
+                                  fontSize: plainSz,
+                                  fontWeight: FontWeight.w400,
+                                  height: 1.5,
+                                  color: ps.onSurface,
                                 ),
+                              ),
                               if (lyr.footer.isNotEmpty) ...[
                                 const SizedBox(height: 16),
                                 Text(
                                   lyr.footer,
                                   style: TextStyle(
                                     fontFamily: lyricFont,
-                                    fontSize: 12,
+                                    fontSize: 12.5,
                                     color: ps.onSurfaceVariant,
                                   ),
                                 ),
                               ],
                             ],
                           ),
-                        );
-                      },
-                    )
-                  : SmoothDesktopScroll(
-                      padding: const EdgeInsets.symmetric(
-                          vertical: 14, horizontal: 8),
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: Column(
-                          crossAxisAlignment: center
-                              ? CrossAxisAlignment.center
-                              : CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              lyr.plainText,
-                              textAlign:
-                                  center ? TextAlign.center : TextAlign.left,
-                              style: TextStyle(
-                                fontFamily: lyricFont,
-                                fontSize: plainSz,
-                                fontWeight: FontWeight.w400,
-                                height: 1.5,
-                                color: ps.onSurface,
-                              ),
-                            ),
-                            if (lyr.footer.isNotEmpty) ...[
-                              const SizedBox(height: 16),
-                              Text(
-                                lyr.footer,
-                                style: TextStyle(
-                                  fontFamily: lyricFont,
-                                  fontSize: 12,
-                                  color: ps.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ],
                         ),
                       ),
                     ),
@@ -1415,77 +1794,86 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   Widget _buildRelatedPanel(SonivaScheme ps) {
     if (widget.store.relatedLoading) {
       return Center(
-        child: Text('関連トラックを読み込み中…',
-            style: TextStyle(fontFamily: kFontSans, color: ps.onSurfaceVariant)),
+        child: M3LoadingIndicator(
+          size: 48,
+          contained: true,
+          cs: ps,
+        ),
       );
     }
     if (widget.store.relatedShelves.isEmpty) {
       return Center(
         child: Text('関連コンテンツはありません',
-            style: TextStyle(fontFamily: kFontSans, color: ps.onSurfaceVariant)),
+            style: TextStyle(
+                fontFamily: kFontSans,
+                fontSize: 15,
+                color: ps.onSurfaceVariant)),
       );
     }
-    return SmoothDesktopScroll(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (final sh in widget.store.relatedShelves)
-            if (sh.items.isNotEmpty) ...[
-              Text(
-                sh.title,
-                style: TextStyle(
-                  fontFamily: kFontSans,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  color: ps.onSurface,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Builder(builder: (_) {
-                final sSongs = sh.items
-                    .map((e) => e.asSong)
-                    .whereType<Song>()
-                    .toList();
-                if (sh.isSongList || sh.listStyle) {
-                  return Column(
-                    children: [
-                      for (int i = 0; i < sSongs.length; i++)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 4),
-                          child: SongRowTile(
-                            store: widget.store,
-                            song: sSongs[i],
-                            queueSongs: sSongs,
-                            index: i,
-                            queueTitle: sh.title,
-                            cs: ps,
-                            compact: true,
-                          ),
-                        ),
-                    ],
-                  );
-                }
-                return SmoothDesktopScroll(
-                  axis: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      for (final it in sh.items) ...[
-                        MediaCardTile(
-                          store: widget.store,
-                          item: it,
-                          shelfSongs: sSongs,
-                          shelfTitle: sh.title,
-                          cs: ps,
-                        ),
-                        const SizedBox(width: 6),
-                      ],
-                    ],
+    return _fadeMaskVertical(
+      SmoothDesktopScroll(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final sh in widget.store.relatedShelves)
+              if (sh.items.isNotEmpty) ...[
+                Text(
+                  sh.title,
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    color: ps.onSurface,
                   ),
-                );
-              }),
-              const SizedBox(height: 16),
-            ],
-        ],
+                ),
+                const SizedBox(height: 8),
+                Builder(builder: (_) {
+                  final sSongs = sh.items
+                      .map((e) => e.asSong)
+                      .whereType<Song>()
+                      .toList();
+                  if (sh.isSongList || sh.listStyle) {
+                    return Column(
+                      children: [
+                        for (int i = 0; i < sSongs.length; i++)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: SongRowTile(
+                              store: widget.store,
+                              song: sSongs[i],
+                              queueSongs: sSongs,
+                              index: i,
+                              queueTitle: sh.title,
+                              cs: ps,
+                              compact: true,
+                            ),
+                          ),
+                      ],
+                    );
+                  }
+                  return SmoothDesktopScroll(
+                    axis: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final it in sh.items) ...[
+                          MediaCardTile(
+                            store: widget.store,
+                            item: it,
+                            shelfSongs: sSongs,
+                            shelfTitle: sh.title,
+                            cs: ps,
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                      ],
+                    ),
+                  );
+                }),
+                const SizedBox(height: 18),
+              ],
+          ],
+        ),
       ),
     );
   }
@@ -1533,7 +1921,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                               dev.isEmpty ? 'システム既定のオーディオ出力' : dev,
                               style: TextStyle(
                                 fontFamily: kFontSans,
-                                fontSize: 13.5,
+                                fontSize: 14,
                                 fontWeight: active
                                     ? FontWeight.w600
                                     : FontWeight.w400,
@@ -1545,7 +1933,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                           ),
                           if (active)
                             Icon(Icons.check_rounded,
-                                size: 17, color: ps.onPrimaryContainer),
+                                size: 18, color: ps.onPrimaryContainer),
                         ],
                       ),
                     ),
@@ -1569,7 +1957,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               child: OdometerText(
                 value: curBpm,
                 suffix: ' BPM',
-                fontSize: 32,
+                fontSize: 34,
                 color: ps.primary,
                 suffixColor: ps.onSurfaceVariant,
               ),
@@ -1580,19 +1968,21 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 Text('推移レンジ: ${b.rangeSummary}',
                     style: TextStyle(
                         fontFamily: kFontSans,
-                        fontSize: 13,
+                        fontSize: 13.5,
                         color: ps.onSurface)),
               if (b.key.isNotEmpty)
                 Text(
                   'キー: ${b.key}${b.camelot.isNotEmpty ? ' (${b.camelot})' : ''}',
                   style: TextStyle(
-                      fontFamily: kFontSans, fontSize: 13, color: ps.onSurface),
+                      fontFamily: kFontSans,
+                      fontSize: 13.5,
+                      color: ps.onSurface),
                 ),
               if (b.sourceLabel.isNotEmpty)
                 Text('解析ソース: ${b.sourceLabel}',
                     style: TextStyle(
                         fontFamily: kFontSans,
-                        fontSize: 12,
+                        fontSize: 12.5,
                         color: ps.onSurfaceVariant)),
               if (b.caution.isNotEmpty)
                 Padding(
@@ -1600,7 +1990,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   child: Text(b.caution,
                       style: const TextStyle(
                           fontFamily: kFontSans,
-                          fontSize: 12,
+                          fontSize: 12.5,
                           color: kAmberWarn)),
                 ),
             ],
@@ -1650,14 +2040,14 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         Center(
           child: TweenAnimationBuilder<double>(
             tween: Tween(begin: 0.90, end: 1.0),
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutBack,
+            duration: const Duration(milliseconds: 200),
+            curve: SonivaMotion.sharpEnter,
             builder: (_, sc, child) => Transform.scale(scale: sc, child: child),
             child: FrostedGlass(
               borderRadius: BorderRadius.circular(28),
               tint: ps.surfaceHigh,
               blur: prefs.blur,
-              width: 420,
+              width: 430,
               padding: const EdgeInsets.all(22),
               boxShadow: [
                 BoxShadow(
@@ -1677,14 +2067,14 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   Widget _popupHeader(IconData ic, String title, SonivaScheme ps) {
     return Row(
       children: [
-        Icon(ic, size: 20, color: ps.primary),
+        Icon(ic, size: 21, color: ps.primary),
         const SizedBox(width: 10),
         Expanded(
           child: Text(
             title,
             style: TextStyle(
               fontFamily: kFontSans,
-              fontSize: 17,
+              fontSize: 17.5,
               fontWeight: FontWeight.w600,
               color: ps.onSurface,
             ),
@@ -1692,8 +2082,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         ),
         M3IconBtn(
           icon: Icons.close_rounded,
-          size: 32,
-          iconSize: 18,
+          size: 34,
+          iconSize: 19,
           fg: ps.onSurfaceVariant,
           onTap: () => setState(() => _popup = null),
         ),
@@ -1712,7 +2102,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               label,
               style: TextStyle(
                 fontFamily: kFontSans,
-                fontSize: 14,
+                fontSize: 14.5,
                 fontWeight: FontWeight.w600,
                 color: ps.onSurface,
               ),
@@ -1723,6 +2113,68 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       ),
     );
   }
+}
+
+class _MorphSeekPainter extends CustomPainter {
+  final double progress;
+  final double t;
+  final SonivaScheme cs;
+
+  const _MorphSeekPainter({
+    required this.progress,
+    required this.t,
+    required this.cs,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final pad = 8.0 * t;
+    final left = pad;
+    final right = math.max(left + 4, size.width - pad);
+    final cy = size.height * 0.5;
+    final strokeW = lerpDouble(2.6, 4.2, t)!;
+    final thumbX = left + (right - left) * progress.clamp(0.0, 1.0);
+    final gap = 6.0 * t;
+
+    final trackPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeW
+      ..strokeCap = StrokeCap.round
+      ..color = Color.lerp(
+        cs.onSurface.withValues(alpha: 0.16),
+        cs.secondaryContainer.withValues(alpha: cs.dark ? 0.88 : 0.78),
+        t,
+      )!;
+    if (thumbX + gap < right) {
+      canvas.drawLine(Offset(thumbX + gap, cy), Offset(right, cy), trackPaint);
+    }
+    if (thumbX - gap > left) {
+      canvas.drawLine(
+        Offset(left, cy),
+        Offset(thumbX - gap, cy),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = strokeW
+          ..strokeCap = StrokeCap.round
+          ..color = cs.primary,
+      );
+    }
+    if (t > 0.15) {
+      final th = lerpDouble(4.0, 26.0, t)!;
+      final tw = lerpDouble(2.0, 4.0, t)!;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(center: Offset(thumbX, cy), width: tw, height: th),
+          Radius.circular(tw * 0.5),
+        ),
+        Paint()..color = cs.primary.withValues(alpha: t.clamp(0.0, 1.0)),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _MorphSeekPainter old) =>
+      old.progress != progress || old.t != t || old.cs != cs;
 }
 
 class _QueueRow extends StatelessWidget {
@@ -1743,7 +2195,7 @@ class _QueueRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.only(bottom: 5),
       child: Row(
         children: [
           Expanded(
@@ -1753,20 +2205,20 @@ class _QueueRow extends StatelessWidget {
                   store.postAction({'cmd': 'queue_jump', 'index': index}),
               child: Container(
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                 decoration: BoxDecoration(
                   color: active
                       ? ps.primaryContainer.withValues(alpha: 0.56)
                       : Colors.transparent,
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(16),
                 ),
                 child: Row(
                   children: [
                     SonivaArt(
                       url: store.artUrl(song.th, size: 140),
                       headers: store.authHeaders,
-                      size: 44,
-                      radius: 10,
+                      size: 48,
+                      radius: 12,
                       cs: ps,
                     ),
                     const SizedBox(width: 12),
@@ -1780,7 +2232,7 @@ class _QueueRow extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontFamily: kFontSans,
-                              fontSize: 14,
+                              fontSize: 15,
                               fontWeight: FontWeight.w600,
                               color: active ? ps.primary : ps.onSurface,
                             ),
@@ -1791,7 +2243,7 @@ class _QueueRow extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontFamily: kFontSans,
-                              fontSize: 12,
+                              fontSize: 12.5,
                               color: ps.onSurfaceVariant,
                             ),
                           ),
@@ -1803,7 +2255,7 @@ class _QueueRow extends StatelessWidget {
                         fmtTimeMs(song.d * 1000),
                         style: TextStyle(
                           fontFamily: kFontMono,
-                          fontSize: 11.5,
+                          fontSize: 12,
                           color: ps.onSurfaceVariant,
                         ),
                       ),
@@ -1814,8 +2266,8 @@ class _QueueRow extends StatelessWidget {
           ),
           M3IconBtn(
             icon: Icons.close_rounded,
-            size: 30,
-            iconSize: 16,
+            size: 32,
+            iconSize: 17,
             fg: ps.onSurfaceVariant,
             onTap: () =>
                 store.postAction({'cmd': 'queue_remove', 'index': index}),
@@ -1826,7 +2278,9 @@ class _QueueRow extends StatelessWidget {
   }
 }
 
-/// Mobile-parity 2-phase velocity-tracked Jacket Swipe Deck + Double-Tap Edge Seek!
+/// Mobile-parity 2-phase velocity-tracked Jacket Swipe Deck:
+/// - Travels COMPLETELY off-screen on commit (zero leftover sliver!).
+/// - Applies a smooth horizontal edge fade mask (especially fading out cleanly toward the right edge!).
 class _JacketSwipeDeck extends StatefulWidget {
   final double size;
   final double scale;
@@ -1853,19 +2307,21 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
   bool _dragging = false;
   int _pendingDir = 0;
 
-  void _onDragEnd(DragEndDetails d) {
+  void _onDragEnd(DragEndDetails d, double stageW) {
     _dragging = false;
     final dx = _txCtrl.value;
     final vx = d.primaryVelocity ?? 0;
-    final thresh = (widget.size * 0.25).clamp(64.0, 120.0);
-    final dir = (dx <= -thresh || vx < -460)
+    final thresh = (widget.size * 0.24).clamp(64.0, 120.0);
+    final dir = (dx <= -thresh || vx < -440)
         ? 1
-        : (dx >= thresh || vx > 460)
+        : (dx >= thresh || vx > 440)
             ? -1
             : 0;
     if (dir != 0) {
       _pendingDir = dir;
-      final outTarget = dir > 0 ? -widget.size * 1.45 : widget.size * 1.45;
+      // Push STRICTLY past the stage boundary so zero pixels remain visible!
+      final exitSpan = math.max(stageW, widget.size) * 1.45 + 80.0;
+      final outTarget = dir > 0 ? -exitSpan : exitSpan;
       _txCtrl
           .animateWith(
               SpringSimulation(SonivaMotion.spatialFast, dx, outTarget, vx))
@@ -1874,8 +2330,9 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
         final dCommit = _pendingDir;
         _pendingDir = 0;
         widget.onSwipeCommit(dCommit);
-        // Phase 2: Incoming jacket flies in cleanly from opposite side!
-        _txCtrl.value = dCommit > 0 ? widget.size * 0.65 : -widget.size * 0.65;
+        // Phase 2: Incoming jacket enters cleanly from opposite side!
+        _txCtrl.value =
+            dCommit > 0 ? widget.size * 0.85 : -widget.size * 0.85;
         _txCtrl.animateWith(
             SpringSimulation(SonivaMotion.spatialDefault, _txCtrl.value, 0, 0));
       });
@@ -1893,43 +2350,88 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
 
   @override
   Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: _dragging ? SystemMouseCursors.grabbing : SystemMouseCursors.grab,
-      child: GestureDetector(
-        onDoubleTapDown: (d) {
-          final rel = d.localPosition.dx / widget.size;
-          if (rel < 0.35) {
-            widget.onDoubleTapSide(-1);
-          } else if (rel > 0.65) {
-            widget.onDoubleTapSide(1);
-          }
-        },
-        onHorizontalDragStart: (_) {
-          _dragging = true;
-          _pendingDir = 0;
-          _txCtrl.stop();
-        },
-        onHorizontalDragUpdate: (d) {
-          _txCtrl.value += d.delta.dx;
-        },
-        onHorizontalDragEnd: _onDragEnd,
-        onHorizontalDragCancel: () {
-          _dragging = false;
-          _txCtrl.animateWith(
-              SpringSimulation(SonivaMotion.liquid, _txCtrl.value, 0, 0));
-        },
-        child: AnimatedBuilder(
+    return LayoutBuilder(
+      builder: (_, box) {
+        final stageW = math.max(widget.size + 40.0, box.maxWidth);
+        return AnimatedBuilder(
           animation: _txCtrl,
           builder: (_, child) {
-            final pose = computeJacketDragPose(_txCtrl.value, widget.size);
+            final txRaw = _txCtrl.value;
+            final pose = computeJacketDragPose(txRaw, widget.size);
             final dragScale = _dragging ? 0.94 : 1.0;
-            return Transform.translate(
-              offset: Offset(pose.tx, 0),
-              child: Transform.rotate(
-                angle: pose.rotRad,
-                child: Transform.scale(
-                  scale: widget.scale * dragScale,
-                  child: Opacity(opacity: pose.alpha, child: child),
+
+            Widget jacket = Center(
+              child: Transform.translate(
+                offset: Offset(pose.tx, 0),
+                child: Transform.rotate(
+                  angle: pose.rotRad,
+                  child: Transform.scale(
+                    scale: widget.scale * dragScale,
+                    child: Opacity(opacity: pose.alpha, child: child),
+                  ),
+                ),
+              ),
+            );
+
+            // Smooth horizontal fade mask whenever swiping right (or left) so the outgoing edge dissolves cleanly!
+            if (txRaw.abs() > 2.0) {
+              final swipingRight = txRaw > 0;
+              jacket = ShaderMask(
+                blendMode: BlendMode.dstIn,
+                shaderCallback: (bounds) => LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  stops: swipingRight
+                      ? const [0.0, 0.56, 0.88, 1.0]
+                      : const [0.0, 0.14, 0.42, 1.0],
+                  colors: swipingRight
+                      ? const [
+                          Colors.white,
+                          Colors.white,
+                          Color(0x40FFFFFF),
+                          Colors.transparent,
+                        ]
+                      : const [
+                          Colors.transparent,
+                          Color(0x40FFFFFF),
+                          Colors.white,
+                          Colors.white,
+                        ],
+                ).createShader(bounds),
+                child: jacket,
+              );
+            }
+
+            return ClipRect(
+              child: MouseRegion(
+                cursor: _dragging
+                    ? SystemMouseCursors.grabbing
+                    : SystemMouseCursors.grab,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onDoubleTapDown: (d) {
+                    final rel = d.localPosition.dx / stageW;
+                    if (rel < 0.38) {
+                      widget.onDoubleTapSide(-1);
+                    } else if (rel > 0.62) {
+                      widget.onDoubleTapSide(1);
+                    }
+                  },
+                  onHorizontalDragStart: (_) {
+                    _dragging = true;
+                    _pendingDir = 0;
+                    _txCtrl.stop();
+                  },
+                  onHorizontalDragUpdate: (d) {
+                    _txCtrl.value += d.delta.dx;
+                  },
+                  onHorizontalDragEnd: (d) => _onDragEnd(d, stageW),
+                  onHorizontalDragCancel: () {
+                    _dragging = false;
+                    _txCtrl.animateWith(SpringSimulation(
+                        SonivaMotion.liquid, _txCtrl.value, 0, 0));
+                  },
+                  child: SizedBox.expand(child: jacket),
                 ),
               ),
             );
@@ -1939,8 +2441,8 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
             height: widget.size,
             child: widget.child,
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }

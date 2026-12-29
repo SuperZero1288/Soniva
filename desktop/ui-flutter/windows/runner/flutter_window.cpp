@@ -142,6 +142,29 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Forward mouse Back/Forward side buttons (XBUTTON1/2) & browser keys directly to Dart.
+  if (message == WM_XBUTTONUP && window_channel_) {
+    const WORD btn = GET_XBUTTON_WPARAM(wparam);
+    if (btn == XBUTTON1) {
+      window_channel_->InvokeMethod("navBack", nullptr);
+      return TRUE;
+    }
+    if (btn == XBUTTON2) {
+      window_channel_->InvokeMethod("navForward", nullptr);
+      return TRUE;
+    }
+  } else if (message == WM_APPCOMMAND && window_channel_) {
+    const UINT cmd = GET_APPCOMMAND_LPARAM(lparam);
+    if (cmd == APPCOMMAND_BROWSER_BACKWARD) {
+      window_channel_->InvokeMethod("navBack", nullptr);
+      return TRUE;
+    }
+    if (cmd == APPCOMMAND_BROWSER_FORWARD) {
+      window_channel_->InvokeMethod("navForward", nullptr);
+      return TRUE;
+    }
+  }
+
   if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
