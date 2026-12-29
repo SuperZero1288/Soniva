@@ -34,6 +34,9 @@ class SonivaMotion {
 
   /// Silky Apple/mobile Player expand/collapse spring (critically damped, zero end snap!).
   static final SpringDescription playerExpand = _from(250, 0.98);
+  /// Silky Apple-style list disclosure springs (unhurried, velocity-continuous, zero snap!).
+  static final SpringDescription appleExpand = _from(115, 0.96);
+  static final SpringDescription appleCollapse = _from(140, 1.0);
   static final SpringDescription pauseShrink = _from(185, 0.92);
   static final SpringDescription spatialFast = _from(480, 0.94);
   static final SpringDescription spatialDefault = _from(290, 0.94);
@@ -1064,8 +1067,45 @@ class M3Switch extends StatelessWidget {
   }
 }
 
-/// Mobile Soniva's `Collapsible` (`Kit.kt`): spring height + fade + subtle upward glide!
-class CollapsibleSection extends StatelessWidget {
+/// Pure Apple-style disclosure choreography pose (unit-tested):
+/// Smoothly pairs continuous height reveal with delayed opacity bloom, gentle downward glide,
+/// subtle top-anchored depth scale, and micro optical unblur (ZERO Frame-0 vanish on close!).
+class CollapsiblePose {
+  final double heightFactor;
+  final double opacity;
+  final double offsetY;
+  final double scale;
+  final double blurSigma;
+
+  const CollapsiblePose({
+    required this.heightFactor,
+    required this.opacity,
+    required this.offsetY,
+    required this.scale,
+    required this.blurSigma,
+  });
+}
+
+CollapsiblePose computeCollapsiblePose(double pRaw) {
+  final p = pRaw.clamp(0.0, 1.0);
+  double smooth(double e0, double e1, double x) {
+    final t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+  }
+
+  return CollapsiblePose(
+    heightFactor: p,
+    opacity: smooth(0.12, 0.84, p),
+    offsetY: -16.0 * (1.0 - p),
+    scale: lerpDouble(0.972, 1.0, p)!,
+    blurSigma: 3.6 * (1.0 - smooth(0.0, 0.72, p)),
+  );
+}
+
+/// Unified Apple-style spring list disclosure (`SonivaMotion.appleExpand` / `appleCollapse`):
+/// Used across ALL accordions & expandable sections (Accounts, Search suggestions, DSEE, Waveform, Local, etc.).
+/// Preserves velocity on mid-flight reversal and keeps content mounted while collapsing!
+class CollapsibleSection extends StatefulWidget {
   final bool expanded;
   final Widget child;
 
@@ -1076,26 +1116,155 @@ class CollapsibleSection extends StatelessWidget {
   });
 
   @override
+  State<CollapsibleSection> createState() => _CollapsibleSectionState();
+}
+
+class _CollapsibleSectionState extends State<CollapsibleSection>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.expanded ? 1.0 : 0.0,
+  );
+  bool _settled = true;
+
+  @override
+  void didUpdateWidget(covariant CollapsibleSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.expanded != oldWidget.expanded) {
+      _settled = false;
+      final cur = _ctrl.value.clamp(0.0, 1.05);
+      final target = widget.expanded ? 1.0 : 0.0;
+      final v0 = _ctrl.velocity.clamp(-6.0, 6.0);
+      final desc =
+          widget.expanded ? SonivaMotion.appleExpand : SonivaMotion.appleCollapse;
+      _ctrl
+          .animateWith(SpringSimulation(desc, cur, target, v0))
+          .whenComplete(() {
+        if (!mounted) return;
+        final want = widget.expanded ? 1.0 : 0.0;
+        if ((_ctrl.value - want).abs() < 0.02) {
+          _ctrl.value = want;
+          setState(() => _settled = true);
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return AnimatedSize(
-      duration: const Duration(milliseconds: 280),
-      curve: Curves.easeOutCubic,
-      alignment: Alignment.topCenter,
-      child: expanded
-          ? TweenAnimationBuilder<double>(
-              tween: Tween(begin: 0, end: 1),
-              duration: const Duration(milliseconds: 240),
-              curve: Curves.easeOutCubic,
-              builder: (_, v, c) => Opacity(
-                opacity: v,
-                child: Transform.translate(
-                  offset: Offset(0, -(1 - v) * 8),
-                  child: c,
-                ),
+    return AnimatedBuilder(
+      animation: _ctrl,
+      child: widget.child,
+      builder: (_, child) {
+        final p = _ctrl.value;
+        if (!widget.expanded && p <= 0.003) {
+          return const SizedBox(width: double.infinity, height: 0);
+        }
+        if (widget.expanded && _settled && p >= 0.997) {
+          return child!;
+        }
+        final pose = computeCollapsiblePose(p);
+        Widget content = child!;
+        if (pose.blurSigma > 0.14) {
+          content = ImageFiltered(
+            imageFilter: ImageFilter.blur(
+              sigmaX: pose.blurSigma,
+              sigmaY: pose.blurSigma,
+              tileMode: TileMode.decal,
+            ),
+            child: content,
+          );
+        }
+        content = IgnorePointer(
+          ignoring: !widget.expanded,
+          child: Opacity(
+            opacity: pose.opacity,
+            child: Transform.translate(
+              offset: Offset(0, pose.offsetY),
+              child: Transform.scale(
+                scale: pose.scale,
+                alignment: Alignment.topCenter,
+                child: content,
               ),
-              child: child,
-            )
-          : const SizedBox(width: double.infinity, height: 0),
+            ),
+          ),
+        );
+        return ClipRect(
+          child: Align(
+            alignment: Alignment.topCenter,
+            heightFactor: pose.heightFactor,
+            child: content,
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Synchronized Apple-spring disclosure chevron matching `CollapsibleSection` 1:1!
+class CollapsibleChevron extends StatefulWidget {
+  final bool expanded;
+  final IconData icon;
+  final double size;
+  final Color color;
+  final double expandedTurns;
+
+  const CollapsibleChevron({
+    super.key,
+    required this.expanded,
+    this.icon = Icons.expand_more_rounded,
+    this.size = 24,
+    required this.color,
+    this.expandedTurns = 0.5,
+  });
+
+  @override
+  State<CollapsibleChevron> createState() => _CollapsibleChevronState();
+}
+
+class _CollapsibleChevronState extends State<CollapsibleChevron>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.expanded ? 1.0 : 0.0,
+  );
+
+  @override
+  void didUpdateWidget(covariant CollapsibleChevron oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.expanded != oldWidget.expanded) {
+      final desc =
+          widget.expanded ? SonivaMotion.appleExpand : SonivaMotion.appleCollapse;
+      _ctrl.animateWith(SpringSimulation(
+        desc,
+        _ctrl.value.clamp(0.0, 1.05),
+        widget.expanded ? 1.0 : 0.0,
+        _ctrl.velocity.clamp(-6.0, 6.0),
+      ));
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (_, child) => Transform.rotate(
+        angle: _ctrl.value * widget.expandedTurns * math.pi * 2.0,
+        child: child,
+      ),
+      child: Icon(widget.icon, size: widget.size, color: widget.color),
     );
   }
 }

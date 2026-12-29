@@ -374,4 +374,26 @@ void main() {
     expect(find.textContaining('222 BPM'), findsOneWidget);
     store.dispose();
   });
+
+  test('computeCollapsiblePose produces smooth Apple-style disclosure ramp without jumps', () {
+    final closed = computeCollapsiblePose(0.0);
+    expect(closed.heightFactor, 0.0);
+    expect(closed.opacity, 0.0);
+    expect(closed.offsetY, lessThan(0));
+    expect(closed.scale, lessThan(1.0));
+    expect(closed.blurSigma, greaterThan(0));
+
+    final mid = computeCollapsiblePose(0.5);
+    expect(mid.heightFactor, 0.5);
+    expect(mid.opacity, inInclusiveRange(0.4, 0.65));
+    expect(mid.offsetY, closeTo(-8.0, 0.1));
+    expect(mid.scale, inInclusiveRange(0.98, 0.995));
+
+    final open = computeCollapsiblePose(1.0);
+    expect(open.heightFactor, 1.0);
+    expect(open.opacity, 1.0);
+    expect(open.offsetY, 0.0);
+    expect(open.scale, 1.0);
+    expect(open.blurSigma, 0.0);
+  });
 }
