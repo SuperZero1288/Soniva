@@ -1893,20 +1893,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ),
           ),
           const SizedBox(height: 18),
-          AnimatedSwitcher(
-            duration: SonivaMotion.tabTransitionDur,
-            switchInCurve: Curves.linear,
-            switchOutCurve: Curves.linear,
-            layoutBuilder: (cur, prev) => Stack(
-              alignment: Alignment.topLeft,
-              children: [...prev, ?cur],
-            ),
-            transitionBuilder: (child, anim) =>
-                buildSonivaTabTransition(child, anim),
-            child: KeyedSubtree(
-              key: ValueKey(active),
-              child: _buildTabBody(active, store, cs),
-            ),
+          SonivaTransitionSwitcher(
+            pageKey: active,
+            forward: store.libraryDirection >= 0,
+            duration: const Duration(milliseconds: 280),
+            slidePx: 36.0,
+            maxBlur: 8.0,
+            child: _buildTabBody(active, store, cs),
           ),
         ],
       ),

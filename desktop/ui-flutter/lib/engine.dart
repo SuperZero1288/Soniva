@@ -419,73 +419,81 @@ class SonivaStore extends ChangeNotifier {
       if (name == 'tick') {
         tickNotifier.value = TickFrame.fromJson(j);
       } else if (name == 'state') {
-        final prevEqRaw = state.prefs.eqCustomBands;
-        final prevEqId = state.prefs.eqPreset;
-        final prevSongId = state.current?.v;
-        state = EngineState.fromJson(j);
-
-        // Sync initial overlay & window attributes cleanly
-        if (!_setupChecked && state.version.isNotEmpty) {
-          _setupChecked = true;
-          if (!state.prefs.setupDone) {
-            launchOverlay = LaunchOverlay.initialSetup;
-          } else if (state.prefs.lastAppVersion.isNotEmpty &&
-              state.prefs.lastAppVersion != state.version) {
-            launchOverlay = LaunchOverlay.updateComplete;
-          }
-          _syncEqBands();
-          if (state.prefs.autoUpdateCheck && state.update == null) {
-            unawaited(postAction({'cmd': 'check_update'}));
-          }
-        } else if (prevEqRaw != state.prefs.eqCustomBands ||
-            prevEqId != state.prefs.eqPreset) {
-          _syncEqBands();
-        }
-
-        if (state.update?.status == 'available' &&
-            !showUpdateDialog &&
-            launchOverlay == null) {
-          showUpdateDialog = true;
-        }
-
-        if (_lastWmManaged != state.prefs.desktopWmManaged) {
-          _lastWmManaged = state.prefs.desktopWmManaged;
-          unawaited(WindowBridge.setWmManaged(state.prefs.desktopWmManaged));
-        }
-        if (_lastDark != state.coreScheme.dark) {
-          _lastDark = state.coreScheme.dark;
-          unawaited(WindowBridge.setDark(state.coreScheme.dark));
-        }
-        final nextTitle =
-            state.current != null ? '${state.current!.t} — Soniva' : 'Soniva';
-        if (_lastTitle != nextTitle) {
-          _lastTitle = nextTitle;
-          unawaited(WindowBridge.setTitle(nextTitle));
-        }
-
-        // Trigger adaptive seed extraction when song changes
-        if (state.current != null &&
-            state.current!.v != prevSongId &&
-            state.current!.th.isNotEmpty) {
-          unawaited(_prefetchSeed(state.current!.th));
-        }
-
-        if (!state.prefs.localMediaEnabled && libraryTab == LibraryTab.local) {
-          libraryTab = LibraryTab.ytm;
-        }
-
-        tickNotifier.value = TickFrame(
-          pos: state.pos,
-          dur: state.dur,
-          buf: state.buf,
-          playing: state.playing,
-          liveBpm: state.bpm?.value ?? tickNotifier.value.liveBpm,
-          liveBpmEst: state.bpm?.isEst ?? tickNotifier.value.liveBpmEst,
-          spec: tickNotifier.value.spec,
-        );
-        notifyListeners();
+        _applyStateJson(j);
       }
     } catch (_) {}
+  }
+
+  void _applyStateJson(Map<String, dynamic> j) {
+    final prevEqRaw = state.prefs.eqCustomBands;
+    final prevEqId = state.prefs.eqPreset;
+    final prevSongId = state.current?.v;
+    state = EngineState.fromJson(j);
+
+    // Sync initial overlay & window attributes cleanly
+    if (!_setupChecked && state.version.isNotEmpty) {
+      _setupChecked = true;
+      if (!state.prefs.setupDone) {
+        launchOverlay = LaunchOverlay.initialSetup;
+      } else if (state.prefs.lastAppVersion.isNotEmpty &&
+          state.prefs.lastAppVersion != state.version) {
+        launchOverlay = LaunchOverlay.updateComplete;
+      }
+      _syncEqBands();
+      if (state.prefs.autoUpdateCheck && state.update == null) {
+        unawaited(postAction({'cmd': 'check_update'}));
+      }
+    } else if (prevEqRaw != state.prefs.eqCustomBands ||
+        prevEqId != state.prefs.eqPreset) {
+      _syncEqBands();
+    }
+
+    if (state.update?.status == 'available' &&
+        !showUpdateDialog &&
+        launchOverlay == null) {
+      showUpdateDialog = true;
+    }
+
+    if (_lastWmManaged != state.prefs.desktopWmManaged) {
+      _lastWmManaged = state.prefs.desktopWmManaged;
+      unawaited(WindowBridge.setWmManaged(state.prefs.desktopWmManaged));
+    }
+    if (_lastDark != state.coreScheme.dark) {
+      _lastDark = state.coreScheme.dark;
+      unawaited(WindowBridge.setDark(state.coreScheme.dark));
+    }
+    final nextTitle =
+        state.current != null ? '${state.current!.t} — Soniva' : 'Soniva';
+    if (_lastTitle != nextTitle) {
+      _lastTitle = nextTitle;
+      unawaited(WindowBridge.setTitle(nextTitle));
+    }
+
+    // Trigger adaptive seed extraction when song changes
+    final songChanged = state.current?.v != prevSongId;
+    if (songChanged && state.current != null && state.current!.th.isNotEmpty) {
+      unawaited(_prefetchSeed(state.current!.th));
+    }
+
+    if (!state.prefs.localMediaEnabled && libraryTab == LibraryTab.local) {
+      libraryTab = LibraryTab.ytm;
+    }
+
+    // Reset liveBpm on track switch so the previous song's BPM never freezes in the chip!
+    tickNotifier.value = TickFrame(
+      pos: state.pos,
+      dur: state.dur,
+      buf: state.buf,
+      playing: state.playing,
+      liveBpm: songChanged
+          ? state.bpm?.value
+          : (state.bpm?.value ?? tickNotifier.value.liveBpm),
+      liveBpmEst: songChanged
+          ? (state.bpm?.isEst ?? false)
+          : (state.bpm?.isEst ?? tickNotifier.value.liveBpmEst),
+      spec: tickNotifier.value.spec,
+    );
+    notifyListeners();
   }
 
   Future<void> _prefetchSeed(String url) async {
@@ -535,6 +543,9 @@ class SonivaStore extends ChangeNotifier {
       final resp = await req.close();
       final body = await resp.transform(utf8.decoder).join();
       final decoded = jsonDecode(body) as Map<String, dynamic>;
+      if (decoded['state'] is Map<String, dynamic>) {
+        _applyStateJson(decoded['state'] as Map<String, dynamic>);
+      }
       if (decoded['ok'] == false && decoded['error'] != null) {
         showSnack(decoded['error'].toString());
       } else if (snackOk != null) {

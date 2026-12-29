@@ -67,12 +67,12 @@ class Win32Window {
   static RECT MonitorWorkArea(HWND const window);
   static double DpiScale(HWND const window);
   HWND EnsureOwnerWindow();
+  void EnsureWmExemptLocked();
   void ApplyWmModeStyles(bool show_toggle);
 
   bool quit_on_close_ = false;
   bool wm_managed_ = false;
   bool custom_maximized_ = false;
-  bool detached_for_minimize_ = false;
   bool dark_mode_ = true;
   bool shown_once_ = false;
   bool has_saved_rect_ = false;

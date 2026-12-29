@@ -228,16 +228,46 @@ void Win32Window::StartWindowDrag() {
 
 void Win32Window::MinimizeWindow() {
   if (!window_handle_) return;
+  // Match MverseXR: NEVER detach GWLP_HWNDPARENT on minimize! Keeping the hidden
+  // WS_EX_TOOLWINDOW owner + WS_EX_APPWINDOW permanently attached prevents tiling WMs
+  // (GlazeWM, Komorebi, Astur, FancyWM) from capturing the window on restore.
   if (!wm_managed_) {
-    detached_for_minimize_ = true;
-    SetWindowLongPtrW(window_handle_, GWLP_HWNDPARENT, 0);
-    DWORD cur_ex = static_cast<DWORD>(
-        GetWindowLongPtrW(window_handle_, GWL_EXSTYLE));
-    DWORD next_ex = (cur_ex & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
-    SetWindowLongPtrW(window_handle_, GWL_EXSTYLE,
-                      static_cast<LONG_PTR>(next_ex));
+    EnsureWmExemptLocked();
   }
   ShowWindow(window_handle_, SW_MINIMIZE);
+}
+
+void Win32Window::EnsureWmExemptLocked() {
+  if (!window_handle_ || wm_managed_) return;
+  HWND owner = EnsureOwnerWindow();
+  bool changed = false;
+  if (owner) {
+    HWND cur_owner = GetWindow(window_handle_, GW_OWNER);
+    if (cur_owner != owner) {
+      SetWindowLongPtrW(window_handle_, GWLP_HWNDPARENT,
+                        reinterpret_cast<LONG_PTR>(owner));
+      changed = true;
+    }
+  }
+  DWORD cur_st =
+      static_cast<DWORD>(GetWindowLongPtrW(window_handle_, GWL_STYLE));
+  DWORD cur_ex =
+      static_cast<DWORD>(GetWindowLongPtrW(window_handle_, GWL_EXSTYLE));
+  DWORD want_st = 0;
+  DWORD want_ex = 0;
+  ComputeWmExemptStyles(cur_st, cur_ex, &want_st, &want_ex);
+  if (cur_st != want_st || cur_ex != want_ex) {
+    SetWindowLongPtrW(window_handle_, GWL_STYLE, static_cast<LONG_PTR>(want_st));
+    SetWindowLongPtrW(window_handle_, GWL_EXSTYLE,
+                      static_cast<LONG_PTR>(want_ex));
+    changed = true;
+  }
+  if (changed) {
+    SetWindowPos(window_handle_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+    ApplyDwm(window_handle_, dark_mode_, !custom_maximized_);
+  }
 }
 
 void Win32Window::ToggleMaximize() {
@@ -283,12 +313,10 @@ void Win32Window::ApplyWmModeStyles(bool show_toggle) {
     if (IsZoomed(window_handle_)) {
       ShowWindow(window_handle_, SW_RESTORE);
     }
-    if (!detached_for_minimize_) {
-      HWND owner = EnsureOwnerWindow();
-      if (owner) {
-        SetWindowLongPtrW(window_handle_, GWLP_HWNDPARENT,
-                          reinterpret_cast<LONG_PTR>(owner));
-      }
+    HWND owner = EnsureOwnerWindow();
+    if (owner) {
+      SetWindowLongPtrW(window_handle_, GWLP_HWNDPARENT,
+                        reinterpret_cast<LONG_PTR>(owner));
     }
     DWORD nst = 0;
     DWORD nex = 0;
@@ -471,11 +499,17 @@ Win32Window::MessageHandler(HWND hwnd,
       if (!wm_managed_) {
         WPARAM cmd = wparam & 0xFFF0;
         if (cmd == SC_MINIMIZE) {
-          detached_for_minimize_ = true;
-          SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+          EnsureWmExemptLocked();
         } else if (cmd == SC_MAXIMIZE) {
           return 0;
         }
+      }
+      break;
+    }
+
+    case WM_SHOWWINDOW: {
+      if (!wm_managed_ && wparam == TRUE) {
+        EnsureWmExemptLocked();
       }
       break;
     }
@@ -496,18 +530,8 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_SIZE: {
-      if (!wm_managed_) {
-        if (wparam == SIZE_RESTORED && detached_for_minimize_) {
-          detached_for_minimize_ = false;
-          HWND owner = EnsureOwnerWindow();
-          if (owner) {
-            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT,
-                              reinterpret_cast<LONG_PTR>(owner));
-            ApplyWmModeStyles(false);
-          }
-        } else if (wparam == SIZE_MINIMIZED) {
-          detached_for_minimize_ = true;
-        }
+      if (!wm_managed_ && wparam == SIZE_RESTORED) {
+        EnsureWmExemptLocked();
       }
       RECT rect = GetClientArea();
       if (child_content_ != nullptr) {
@@ -518,14 +542,8 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE: {
-      if (!wm_managed_ && LOWORD(wparam) != WA_INACTIVE && !IsIconic(hwnd) &&
-          detached_for_minimize_) {
-        detached_for_minimize_ = false;
-        HWND owner = EnsureOwnerWindow();
-        if (owner) {
-          SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT,
-                            reinterpret_cast<LONG_PTR>(owner));
-        }
+      if (!wm_managed_ && LOWORD(wparam) != WA_INACTIVE && !IsIconic(hwnd)) {
+        EnsureWmExemptLocked();
       }
       if (child_content_ != nullptr) {
         SetFocus(child_content_);

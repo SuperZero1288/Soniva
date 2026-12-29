@@ -221,22 +221,81 @@ void main() {
     await tester.pumpWidget(SonivaRootApp(injectedStore: store));
     await tester.pump(const Duration(milliseconds: 50));
 
-    // Tap PlayBar to expand into Now Playing
-    await tester.tap(find.text('Break The Silence').first);
+    // Tap PlayBar to expand into Now Playing (single-instance morph!)
+    await tester.tap(find.byKey(const Key('playbar_expand_area')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 700));
 
-    // 1-icon dock return button + all 3 mobile action buttons are present
-    expect(find.byTooltip('再生バーへ戻す'), findsOneWidget);
+    // 1-icon dock return button (without hover tooltip clutter!) + all 3 mobile action buttons
+    expect(find.byKey(const Key('dock_collapse_player')), findsOneWidget);
+    expect(find.bySemanticsLabel('再生バーへ戻す'), findsOneWidget);
+    expect(find.byTooltip('再生バーへ戻す'), findsNothing);
     expect(find.byTooltip('ログインすると高評価できます'), findsOneWidget);
     expect(find.byTooltip('セットリスト・キューに追加'), findsOneWidget);
     expect(find.byTooltip('リンクを共有'), findsOneWidget);
 
     // Tapping 1-icon dock return pill collapses smoothly back to PlayBar
-    await tester.tap(find.byTooltip('再生バーへ戻す'));
+    await tester.tap(find.byKey(const Key('dock_collapse_player')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 700));
-    expect(find.byTooltip('再生バーへ戻す'), findsNothing);
+    expect(find.byKey(const Key('dock_collapse_player')), findsNothing);
     store.dispose();
+  });
+
+  test('computeSonivaTransitionPose enforces zero overlap and exact forward/back blur-slide symmetry', () {
+    // Forward exit moves left, shrinks, blurs, fades out; incoming never overlaps
+    final fOutMid = computeSonivaTransitionPose(0.22, true);
+    expect(fOutMid.showingOutgoing, isTrue);
+    expect(fOutMid.tx, lessThan(0));
+    expect(fOutMid.scale, lessThan(1.0));
+    expect(fOutMid.blurSigma, greaterThan(0));
+    expect(fOutMid.opacity, inInclusiveRange(0.0, 1.0));
+
+    // Forward enter arrives from right, expands, unblurs, fades in
+    final fInMid = computeSonivaTransitionPose(0.65, true);
+    expect(fInMid.showingOutgoing, isFalse);
+    expect(fInMid.tx, greaterThan(0));
+    expect(fInMid.scale, inInclusiveRange(0.94, 1.0));
+    expect(fInMid.blurSigma, greaterThan(0));
+
+    // Back reverses direction: exit moves right, enter arrives from left
+    final bOutMid = computeSonivaTransitionPose(0.22, false);
+    expect(bOutMid.showingOutgoing, isTrue);
+    expect(bOutMid.tx, greaterThan(0));
+
+    final bInMid = computeSonivaTransitionPose(0.65, false);
+    expect(bInMid.showingOutgoing, isFalse);
+    expect(bInMid.tx, lessThan(0));
+
+    // Rest state has zero blur, zero offset, unit scale, full opacity
+    final rest = computeSonivaTransitionPose(1.0, true);
+    expect(rest.showingOutgoing, isFalse);
+    expect(rest.tx, 0.0);
+    expect(rest.scale, 1.0);
+    expect(rest.blurSigma, 0.0);
+    expect(rest.opacity, 1.0);
+  });
+
+  test('sanitizeOdometerTarget snaps fractional BPM to clean integer preventing half-digit freeze', () {
+    expect(sanitizeOdometerTarget(128.45), 128.0);
+    expect(sanitizeOdometerTarget(158.6), 159.0);
+    expect(sanitizeOdometerTarget(double.nan), 0.0);
+    expect(sanitizeOdometerTarget(-12.0), 0.0);
+  });
+
+  test('computePlayerStageLayout interpolates continuously without jumps across drawer open/close', () {
+    PlayerStageLayout? prev;
+    for (int i = 0; i <= 20; i++) {
+      final cur = computePlayerStageLayout(
+        size: const Size(1360, 840),
+        drawerP: i / 20.0,
+        showWaveform: false,
+      );
+      if (prev != null) {
+        expect((cur.seekRect.top - prev.seekRect.top).abs(), lessThan(22.0));
+        expect((cur.artRect.center.dx - prev.artRect.center.dx).abs(), lessThan(18.0));
+      }
+      prev = cur;
+    }
   });
 }

@@ -164,28 +164,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final cs = widget.cs;
     final page = store.settingsPage;
 
-    return AnimatedSwitcher(
-      duration: SonivaMotion.pageTransitionDur,
-      switchInCurve: Curves.linear,
-      switchOutCurve: Curves.linear,
-      layoutBuilder: (cur, prev) => Stack(
-        fit: StackFit.expand,
-        alignment: Alignment.topLeft,
-        children: [...prev, ?cur],
-      ),
-      transitionBuilder: (child, anim) => buildSonivaPageTransition(
-        child,
-        anim,
-        store.settingsDirection >= 0,
-      ),
-      child: KeyedSubtree(
-        key: ValueKey(page),
-        child: page == null
-            ? _buildScrollWrapper(cs, _buildHub(store, cs))
-            : page == SettingsPage.appearance
-                ? _buildAppearancePage(store, cs)
-                : _buildScrollWrapper(cs, _buildSubpage(page, store, cs)),
-      ),
+    return SonivaTransitionSwitcher(
+      pageKey: page ?? 'settings_hub',
+      forward: store.settingsDirection >= 0,
+      duration: const Duration(milliseconds: 300),
+      child: page == null
+          ? _buildScrollWrapper(cs, _buildHub(store, cs))
+          : page == SettingsPage.appearance
+              ? _buildAppearancePage(store, cs)
+              : _buildScrollWrapper(cs, _buildSubpage(page, store, cs)),
     );
   }
 
@@ -969,29 +956,64 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 runSpacing: 9,
                 children: [
                   for (final (_, argb) in kSeedPalette)
-                    SpringPress(
-                      scaleTo: 0.88,
-                      onTap: () {
-                        _setFocus(PreviewFocus.full);
-                        store.setPref('seed', argb);
-                      },
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 200),
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: Color(argb),
-                          shape: BoxShape.circle,
-                          border: prefs.seed == argb
-                              ? Border.all(color: cs.onSurface, width: 2.5)
-                              : null,
+                    Builder(builder: (_) {
+                      final sel = prefs.seed == argb;
+                      final swatch = Color(argb);
+                      return SpringPress(
+                        scaleTo: 0.86,
+                        onTap: () {
+                          _setFocus(PreviewFocus.full);
+                          store.setPref('seed', argb);
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 340),
+                          curve: Curves.easeOutCubic,
+                          width: 38,
+                          height: 38,
+                          padding: EdgeInsets.all(sel ? 3 : 0),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: sel
+                                  ? cs.onSurface
+                                  : Colors.transparent,
+                              width: sel ? 2.2 : 0.1,
+                            ),
+                            boxShadow: sel
+                                ? [
+                                    BoxShadow(
+                                      color: swatch.withValues(alpha: 0.45),
+                                      blurRadius: 12,
+                                      spreadRadius: 1,
+                                    ),
+                                  ]
+                                : const [],
+                          ),
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: swatch,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Center(
+                              child: AnimatedScale(
+                                scale: sel ? 1.0 : 0.0,
+                                duration: const Duration(milliseconds: 260),
+                                curve: Curves.easeOutBack,
+                                child: AnimatedOpacity(
+                                  opacity: sel ? 1.0 : 0.0,
+                                  duration: const Duration(milliseconds: 180),
+                                  child: const Icon(
+                                    Icons.check_rounded,
+                                    size: 18,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
-                        child: prefs.seed == argb
-                            ? const Icon(Icons.check_rounded,
-                                size: 18, color: Colors.white)
-                            : null,
-                      ),
-                    ),
+                      );
+                    }),
                 ],
               ),
             ],
@@ -2398,6 +2420,14 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       value: widget.store.state.prefs.desktopShowTabLabels ? 1.0 : 0.0);
   late final AnimationController _blurCtrl = AnimationController.unbounded(
       vsync: this, value: widget.store.state.prefs.blur ? 1.0 : 0.0);
+  late final AnimationController _catBgAccentCtrl =
+      AnimationController.unbounded(
+          vsync: this,
+          value: widget.store.state.prefs.homeCategoryBg == 1 ? 1.0 : 0.0);
+  late final AnimationController _catBgGrayCtrl =
+      AnimationController.unbounded(
+          vsync: this,
+          value: widget.store.state.prefs.homeCategoryBg == 2 ? 1.0 : 0.0);
   late final AnimationController _zoomCtrl =
       AnimationController.unbounded(vsync: this, value: 1.0);
   late final AnimationController _panXCtrl =
@@ -2497,6 +2527,12 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     if (p.blur != op.blur) {
       _spring(_blurCtrl, p.blur ? 1.0 : 0.0, SonivaMotion.spatialDefault);
     }
+    if (p.homeCategoryBg != op.homeCategoryBg) {
+      _spring(_catBgAccentCtrl, p.homeCategoryBg == 1 ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+      _spring(_catBgGrayCtrl, p.homeCategoryBg == 2 ? 1.0 : 0.0,
+          SonivaMotion.spatialDefault);
+    }
   }
 
   @override
@@ -2509,6 +2545,8 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     _specOnCtrl.dispose();
     _tabLblCtrl.dispose();
     _blurCtrl.dispose();
+    _catBgAccentCtrl.dispose();
+    _catBgGrayCtrl.dispose();
     _zoomCtrl.dispose();
     _panXCtrl.dispose();
     _panYCtrl.dispose();
@@ -2650,6 +2688,8 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                           _specOnCtrl,
                           _tabLblCtrl,
                           _blurCtrl,
+                          _catBgAccentCtrl,
+                          _catBgGrayCtrl,
                           _zoomCtrl,
                           _panXCtrl,
                           _panYCtrl,
@@ -2674,6 +2714,8 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                             specOnP: _specOnCtrl.value.clamp(0.0, 1.0),
                             tabLblP: _tabLblCtrl.value.clamp(0.0, 1.0),
                             blurP: _blurCtrl.value.clamp(0.0, 1.0),
+                            catAccentP: _catBgAccentCtrl.value.clamp(0.0, 1.0),
+                            catGrayP: _catBgGrayCtrl.value.clamp(0.0, 1.0),
                             zoom: _zoomCtrl.value.clamp(0.85, 2.6),
                             panX: _panXCtrl.value,
                             panY: _panYCtrl.value,
@@ -2710,6 +2752,8 @@ class _DualPreviewPainter extends CustomPainter {
   final double specOnP;
   final double tabLblP;
   final double blurP;
+  final double catAccentP;
+  final double catGrayP;
   final double zoom;
   final double panX;
   final double panY;
@@ -2732,6 +2776,8 @@ class _DualPreviewPainter extends CustomPainter {
     required this.specOnP,
     required this.tabLblP,
     required this.blurP,
+    required this.catAccentP,
+    required this.catGrayP,
     required this.zoom,
     required this.panX,
     required this.panY,
@@ -2776,13 +2822,14 @@ class _DualPreviewPainter extends CustomPainter {
         10.5 * u, cs.onSurface,
         bold: true);
 
-    // Speed Dial container box reflecting homeCategoryBg!
-    final cardBg = switch (prefs.homeCategoryBg) {
-      1 => Color.lerp(
-          cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.25 : 0.28)!,
-      2 => cs.surfaceLow,
-      _ => cs.surfaceContainer,
-    };
+    // Speed Dial container box smoothly blending homeCategoryBg (none / accent / gray)!
+    final accentCardBg = Color.lerp(
+        cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.25 : 0.28)!;
+    final cardBg = Color.lerp(
+      Color.lerp(cs.surfaceContainer, accentCardBg, catAccentP)!,
+      cs.surfaceLow,
+      catGrayP,
+    )!;
     final dockH = 18 * u;
     final boxTop = hr.top + 26 * u;
     final boxH = math.max(36.0, hr.height - dockH - 42 * u);
@@ -2832,19 +2879,21 @@ class _DualPreviewPainter extends CustomPainter {
     final mixTop = sdBox.bottom + 5 * u;
     final mixH = math.max(12.0, hr.bottom - dockH - 12 * u - mixTop);
     if (mixH > 10) {
-      final mixBg = switch (prefs.homeCategoryBg) {
-        1 => Color.lerp(
-            cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.22 : 0.25)!,
-        2 => cs.surfaceLow,
-        _ => cs.surface,
-      };
-      if (prefs.homeCategoryBg != 0) {
+      final mixBoxVis = (catAccentP + catGrayP).clamp(0.0, 1.0);
+      if (mixBoxVis > 0.01) {
+        final mixAccent = Color.lerp(
+            cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.22 : 0.25)!;
+        final mixCol = Color.lerp(
+          mixAccent,
+          cs.surfaceLow,
+          (catGrayP / math.max(0.01, mixBoxVis)).clamp(0.0, 1.0),
+        )!;
         canvas.drawRRect(
           RRect.fromRectAndRadius(
             Rect.fromLTWH(hr.left + 8 * u, mixTop, hr.width - 16 * u, mixH),
             Radius.circular(9 * u),
           ),
-          Paint()..color = mixBg,
+          Paint()..color = mixCol.withValues(alpha: mixCol.a * mixBoxVis),
         );
       }
       canvas.drawRRect(

@@ -32,8 +32,8 @@ class SonivaMotion {
   static const Duration pageTransitionDur = Duration(milliseconds: 260);
   static const Duration subTabTransitionDur = Duration(milliseconds: 240);
 
-  /// Silky Apple/mobile Player expand/collapse spring (critically damped, buttery 120–240Hz!).
-  static final SpringDescription playerExpand = _from(215, 0.96);
+  /// Silky Apple/mobile Player expand/collapse spring (critically damped, zero end snap!).
+  static final SpringDescription playerExpand = _from(250, 0.98);
   static final SpringDescription pauseShrink = _from(185, 0.92);
   static final SpringDescription spatialFast = _from(480, 0.94);
   static final SpringDescription spatialDefault = _from(290, 0.94);
@@ -49,85 +49,229 @@ class SonivaMotion {
 /// Pure split-phase non-overlapping transition math (unit-tested):
 /// Exit completes cleanly in [0 .. split], Enter begins strictly at [split .. 1].
 /// Outgoing and incoming widgets NEVER both have opacity > 0 on the same frame!
-const double kNonOverlapSplit = 0.34;
+const double kNonOverlapSplit = 0.44;
 
 double splitPhaseProgress(double animValue, bool isIncoming) {
   final v = animValue.clamp(0.0, 1.0);
   if (isIncoming) {
+    if (v >= 1.0) return 1.0;
     return ((v - kNonOverlapSplit) / (1.0 - kNonOverlapSplit)).clamp(0.0, 1.0);
   }
-  // For AnimatedSwitcher reverse, v runs 1.0 -> 0.0 as global t runs 0.0 -> 1.0.
-  // Exit occupies global t in [0.0 .. kNonOverlapSplit] <=> v in [1 - split .. 1.0].
+  if (v >= 1.0) return 1.0;
   return ((v - (1.0 - kNonOverlapSplit)) / kNonOverlapSplit).clamp(0.0, 1.0);
 }
 
-/// Non-overlapping mobile-inspired tab transition:
-/// Outgoing fades cleanly out first; then incoming lifts sharply from +18px with subtle scale!
-Widget buildSonivaTabTransition(Widget child, Animation<double> anim) {
-  final isIncoming = anim.status != AnimationStatus.reverse;
-  return AnimatedBuilder(
-    animation: anim,
-    builder: (_, c) {
-      final t = splitPhaseProgress(anim.value, isIncoming);
-      if (t <= 0.001) {
-        return IgnorePointer(child: Opacity(opacity: 0.0, child: c));
-      }
-      if (!isIncoming) {
-        final outE = SonivaMotion.sharpExit.transform(1.0 - t);
-        return IgnorePointer(
-          child: Opacity(
-            opacity: (1.0 - outE).clamp(0.0, 1.0),
-            child: Transform.translate(
-              offset: Offset(0, -outE * 8.0),
-              child: c,
-            ),
-          ),
-        );
-      }
-      final e = SonivaMotion.sharpEnter.transform(t);
-      return Opacity(
-        opacity: e.clamp(0.0, 1.0),
-        child: Transform.translate(
-          offset: Offset(0, (1.0 - e) * 18.0),
-          child: Transform.scale(scale: 0.986 + 0.014 * e, child: c),
-        ),
-      );
-    },
-    child: child,
+/// Pure single-frame pose for Soniva's universal non-overlapping transition (unit-tested):
+/// - Forward (`forward == true`):
+///   - Phase 1 (exit): current screen shrinks (`1.0 -> 0.94`), moves Left (`0 -> -slidePx`), blurs (`0 -> maxBlur`), fades out (`1 -> 0`).
+///   - Phase 2 (enter): next screen expands (`0.94 -> 1.0`), arrives from Right (`+slidePx -> 0`), unblurs (`maxBlur -> 0`), fades in (`0 -> 1`).
+/// - Back (`forward == false`): exact mirror reverse (exit Right while shrinking+blurring; enter from Left while expanding+unblurring).
+/// - Outgoing and incoming are NEVER simultaneously visible (`showingOutgoing` flips strictly at `kNonOverlapSplit`).
+class SonivaTransitionPose {
+  final bool showingOutgoing;
+  final double tx;
+  final double scale;
+  final double blurSigma;
+  final double opacity;
+
+  const SonivaTransitionPose({
+    required this.showingOutgoing,
+    required this.tx,
+    required this.scale,
+    required this.blurSigma,
+    required this.opacity,
+  });
+}
+
+SonivaTransitionPose computeSonivaTransitionPose(
+  double t,
+  bool forward, {
+  double slidePx = 44.0,
+  double maxBlur = 10.0,
+  double minScale = 0.94,
+}) {
+  final tc = t.clamp(0.0, 1.0);
+  final dir = forward ? 1.0 : -1.0;
+  if (tc < kNonOverlapSplit) {
+    final raw = (tc / kNonOverlapSplit).clamp(0.0, 1.0);
+    final u = SonivaMotion.sharpExit.transform(raw);
+    return SonivaTransitionPose(
+      showingOutgoing: true,
+      tx: -dir * slidePx * u,
+      scale: lerpDouble(1.0, minScale, u)!,
+      blurSigma: maxBlur * u,
+      opacity: (1.0 - u).clamp(0.0, 1.0),
+    );
+  }
+  final raw = ((tc - kNonOverlapSplit) / (1.0 - kNonOverlapSplit)).clamp(0.0, 1.0);
+  final u = SonivaMotion.sharpEnter.transform(raw);
+  return SonivaTransitionPose(
+    showingOutgoing: false,
+    tx: dir * slidePx * (1.0 - u),
+    scale: lerpDouble(minScale, 1.0, u)!,
+    blurSigma: maxBlur * (1.0 - u),
+    opacity: u.clamp(0.0, 1.0),
   );
 }
 
-/// Non-overlapping directional page push/pop transition (Browse, Settings sub-pages, 3-tabs):
-/// Outgoing exits cleanly BEFORE incoming enters — zero ghosted text overlap!
+/// Universal strictly non-overlapping directional shrink/expand + blur/unblur + fade switcher.
+/// Uses ONE AnimationController so outgoing & incoming NEVER overlap and BOTH always follow
+/// the CURRENT transition's direction (fixing `AnimatedSwitcher`'s stale-direction overlap bug!).
+class SonivaTransitionSwitcher extends StatefulWidget {
+  final Object pageKey;
+  final bool forward;
+  final Widget child;
+  final Duration duration;
+  final double slidePx;
+  final double maxBlur;
+  final double minScale;
+  final bool clip;
+
+  const SonivaTransitionSwitcher({
+    super.key,
+    required this.pageKey,
+    required this.forward,
+    required this.child,
+    this.duration = const Duration(milliseconds: 300),
+    this.slidePx = 44.0,
+    this.maxBlur = 10.0,
+    this.minScale = 0.94,
+    this.clip = true,
+  });
+
+  @override
+  State<SonivaTransitionSwitcher> createState() =>
+      _SonivaTransitionSwitcherState();
+}
+
+class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: widget.duration,
+    value: 1.0,
+  );
+  late Widget _current = widget.child;
+  Widget? _outgoing;
+  bool _forward = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _forward = widget.forward;
+    _ctrl.addStatusListener((s) {
+      if (s == AnimationStatus.completed && _outgoing != null) {
+        setState(() => _outgoing = null);
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant SonivaTransitionSwitcher oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.duration != oldWidget.duration) {
+      _ctrl.duration = widget.duration;
+    }
+    if (widget.pageKey != oldWidget.pageKey) {
+      // If still in exit phase, keep the currently exiting screen so we never double-flash;
+      // otherwise capture the currently visible screen as outgoing.
+      if (!_ctrl.isAnimating || _ctrl.value >= kNonOverlapSplit) {
+        _outgoing = _current;
+      }
+      _current = widget.child;
+      _forward = widget.forward;
+      _ctrl.forward(from: 0.0);
+    } else {
+      _current = widget.child;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (_, _) {
+        if (_outgoing == null || _ctrl.value >= 0.999) {
+          return _current;
+        }
+        final pose = computeSonivaTransitionPose(
+          _ctrl.value,
+          _forward,
+          slidePx: widget.slidePx,
+          maxBlur: widget.maxBlur,
+          minScale: widget.minScale,
+        );
+        final active = pose.showingOutgoing ? _outgoing! : _current;
+        Widget out = active;
+        if (pose.blurSigma > 0.12) {
+          out = ImageFiltered(
+            imageFilter: ImageFilter.blur(
+              sigmaX: pose.blurSigma,
+              sigmaY: pose.blurSigma,
+              tileMode: TileMode.decal,
+            ),
+            child: out,
+          );
+        }
+        out = Opacity(
+          opacity: pose.opacity,
+          child: Transform.translate(
+            offset: Offset(pose.tx, 0),
+            child: Transform.scale(
+              scale: pose.scale,
+              alignment: Alignment.center,
+              child: out,
+            ),
+          ),
+        );
+        if (pose.showingOutgoing) {
+          out = IgnorePointer(child: out);
+        }
+        return widget.clip ? ClipRect(child: out) : out;
+      },
+    );
+  }
+}
+
+/// Legacy helpers kept for test/caller compatibility.
+Widget buildSonivaTabTransition(Widget child, Animation<double> anim) =>
+    buildSonivaPageTransition(child, anim, true);
+
 Widget buildSonivaPageTransition(
     Widget child, Animation<double> anim, bool forward) {
-  final isIncoming = anim.status != AnimationStatus.reverse;
-  final dir = forward ? 1.0 : -1.0;
   return AnimatedBuilder(
     animation: anim,
     builder: (_, c) {
+      final isIncoming = anim.status != AnimationStatus.reverse;
       final t = splitPhaseProgress(anim.value, isIncoming);
       if (t <= 0.001) {
         return IgnorePointer(child: Opacity(opacity: 0.0, child: c));
       }
+      final dir = forward ? 1.0 : -1.0;
       if (!isIncoming) {
-        final outE = SonivaMotion.sharpExit.transform(1.0 - t);
+        final u = SonivaMotion.sharpExit.transform(1.0 - t);
         return IgnorePointer(
           child: Opacity(
-            opacity: (1.0 - outE).clamp(0.0, 1.0),
-            child: FractionalTranslation(
-              translation: Offset(-0.045 * dir * outE, 0),
-              child: c,
+            opacity: (1.0 - u).clamp(0.0, 1.0),
+            child: Transform.translate(
+              offset: Offset(-dir * 40.0 * u, 0),
+              child: Transform.scale(scale: lerpDouble(1.0, 0.94, u)!, child: c),
             ),
           ),
         );
       }
-      final e = SonivaMotion.sharpEnter.transform(t);
+      final u = SonivaMotion.sharpEnter.transform(t);
       return Opacity(
-        opacity: e.clamp(0.0, 1.0),
-        child: FractionalTranslation(
-          translation: Offset(0.085 * dir * (1.0 - e), 0),
-          child: c,
+        opacity: u.clamp(0.0, 1.0),
+        child: Transform.translate(
+          offset: Offset(dir * 40.0 * (1.0 - u), 0),
+          child: Transform.scale(scale: lerpDouble(0.94, 1.0, u)!, child: c),
         ),
       );
     },
@@ -623,17 +767,19 @@ class _M3IconBtnState extends State<M3IconBtn> {
         scaleTo: 0.89,
         onTap: widget.onTap,
         onPressedChanged: (p) => setState(() => _pressed = p),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
+        child: SizedBox(
           width: widget.size,
           height: widget.size,
-          decoration: BoxDecoration(
-            color: fill,
-            borderRadius: BorderRadius.circular(effRad),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            decoration: BoxDecoration(
+              color: fill,
+              borderRadius: BorderRadius.circular(effRad),
+            ),
+            alignment: Alignment.center,
+            child: Icon(widget.icon, size: widget.iconSize, color: widget.fg),
           ),
-          alignment: Alignment.center,
-          child: Icon(widget.icon, size: widget.iconSize, color: widget.fg),
         ),
       ),
     );
@@ -1241,22 +1387,45 @@ class OdometerText extends StatefulWidget {
   State<OdometerText> createState() => _OdometerTextState();
 }
 
+/// Snaps odometer drum target to a finite non-negative integer so fractional BPMs (e.g. 128.4)
+/// NEVER freeze halfway between two digits!
+double sanitizeOdometerTarget(double raw) =>
+    (!raw.isFinite || raw <= 0.0) ? 0.0 : raw.roundToDouble();
+
 class _OdometerTextState extends State<OdometerText>
     with SingleTickerProviderStateMixin {
+  late double _target = sanitizeOdometerTarget(widget.value);
   late final AnimationController _ctrl = AnimationController.unbounded(
     vsync: this,
-    value: widget.value,
+    value: _target,
   );
 
   @override
   void didUpdateWidget(covariant OdometerText oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if ((oldWidget.value - widget.value).abs() > 0.02) {
-      if ((widget.value - _ctrl.value).abs() > 80 || _ctrl.value < 1) {
-        _ctrl.value = widget.value;
+    final nextTarget = sanitizeOdometerTarget(widget.value);
+    if ((nextTarget - _target).abs() >= 0.5) {
+      _target = nextTarget;
+      final cur = _ctrl.value.isFinite ? _ctrl.value : 0.0;
+      if ((nextTarget - cur).abs() > 80 || cur < 1.0) {
+        _ctrl.stop();
+        _ctrl.value = nextTarget;
       } else {
-        _ctrl.animateWith(SpringSimulation(
-            SonivaMotion.liquidSoft, _ctrl.value, widget.value, _ctrl.velocity));
+        final v0 = _ctrl.velocity.isFinite
+            ? _ctrl.velocity.clamp(-240.0, 240.0)
+            : 0.0;
+        _ctrl
+            .animateWith(SpringSimulation(
+              SonivaMotion.liquidSoft,
+              cur,
+              nextTarget,
+              v0,
+            ))
+            .whenComplete(() {
+          if (mounted && (_ctrl.value - _target).abs() < 0.05) {
+            _ctrl.value = _target;
+          }
+        });
       }
     }
   }
@@ -1269,25 +1438,35 @@ class _OdometerTextState extends State<OdometerText>
 
   @override
   Widget build(BuildContext context) {
-    final cols = math.max(2, widget.value.round().toString().length);
-    final w = cols * widget.fontSize * 0.64 +
-        widget.suffix.length * widget.fontSize * 0.56 +
-        6;
-    return SizedBox(
-      width: w,
-      height: widget.fontSize * 1.45,
-      child: AnimatedBuilder(
-        animation: _ctrl,
-        builder: (_, _) => CustomPaint(
-          painter: _OdometerPainter(
-            value: _ctrl.value,
-            suffix: widget.suffix,
-            fontSize: widget.fontSize,
-            color: widget.color,
-            suffixColor: widget.suffixColor ?? widget.color.withValues(alpha: 0.8),
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (_, _) {
+        final curVal = _ctrl.value.isFinite ? _ctrl.value : _target;
+        final cols = math.max(
+          2,
+          math.max(
+            _target.round().toString().length,
+            curVal.clamp(0.0, 9999.0).round().toString().length,
           ),
-        ),
-      ),
+        );
+        final w = cols * widget.fontSize * 0.64 +
+            widget.suffix.length * widget.fontSize * 0.56 +
+            6;
+        return SizedBox(
+          width: w,
+          height: widget.fontSize * 1.45,
+          child: CustomPaint(
+            painter: _OdometerPainter(
+              value: curVal,
+              suffix: widget.suffix,
+              fontSize: widget.fontSize,
+              color: widget.color,
+              suffixColor:
+                  widget.suffixColor ?? widget.color.withValues(alpha: 0.8),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -1368,6 +1547,7 @@ class _OdometerPainter extends CustomPainter {
 }
 
 /// Mobile Soniva's `WavySeek` (`Widgets.kt`): animated sine wave + 6px thumb gap + separated loudness waveform!
+/// Supports continuous `expandP` (`0.0` = sleek 2.8px PlayBar progress hairline -> `1.0` = full interactive WavySeek)!
 class WavySeekBar extends StatefulWidget {
   final double progress;
   final double buffered;
@@ -1376,6 +1556,7 @@ class WavySeekBar extends StatefulWidget {
   final int waveformPos;
   final List<double>? peaks;
   final SonivaScheme cs;
+  final double expandP;
   final ValueChanged<double?> onDrag;
   final ValueChanged<double> onSeek;
 
@@ -1388,6 +1569,7 @@ class WavySeekBar extends StatefulWidget {
     required this.waveformPos,
     required this.peaks,
     required this.cs,
+    this.expandP = 1.0,
     required this.onDrag,
     required this.onSeek,
   });
@@ -1454,70 +1636,79 @@ class _WavySeekBarState extends State<WavySeekBar>
 
   @override
   Widget build(BuildContext context) {
-    final h = widget.showWaveform && (widget.peaks?.isNotEmpty ?? false)
+    final ep = widget.expandP.clamp(0.0, 1.0);
+    final interactive = ep > 0.65;
+    final fullH = widget.showWaveform && (widget.peaks?.isNotEmpty ?? false)
         ? 54.0
         : 38.0;
-    return LayoutBuilder(
-      builder: (_, box) => MouseRegion(
-        cursor: _dragging ? SystemMouseCursors.grabbing : SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapDown: (d) {
-            final f = _fracFor(d.localPosition, box.maxWidth);
-            _gliding = true;
-            _glideCtrl
-                .animateWith(SpringSimulation(
-                    SonivaMotion.spatialFast, _glideCtrl.value, f, 0))
-                .whenComplete(() {
+    final h = lerpDouble(4.0, fullH, ep)!;
+    return IgnorePointer(
+      ignoring: !interactive,
+      child: LayoutBuilder(
+        builder: (_, box) => MouseRegion(
+          cursor: _dragging
+              ? SystemMouseCursors.grabbing
+              : SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (d) {
+              final f = _fracFor(d.localPosition, box.maxWidth);
+              _gliding = true;
+              _glideCtrl
+                  .animateWith(SpringSimulation(
+                      SonivaMotion.spatialFast, _glideCtrl.value, f, 0))
+                  .whenComplete(() {
+                _gliding = false;
+              });
+              widget.onSeek(f);
+            },
+            onHorizontalDragStart: (d) {
               _gliding = false;
-            });
-            widget.onSeek(f);
-          },
-          onHorizontalDragStart: (d) {
-            _gliding = false;
-            _glideCtrl.stop();
-            setState(() {
-              _dragging = true;
-              _dragFrac = _fracFor(d.localPosition, box.maxWidth);
-            });
-            widget.onDrag(_dragFrac);
-          },
-          onHorizontalDragUpdate: (d) {
-            setState(() => _dragFrac = _fracFor(d.localPosition, box.maxWidth));
-            widget.onDrag(_dragFrac);
-          },
-          onHorizontalDragEnd: (_) {
-            final f = _dragFrac;
-            _glideCtrl.value = f;
-            setState(() => _dragging = false);
-            widget.onDrag(null);
-            widget.onSeek(f);
-          },
-          onHorizontalDragCancel: () {
-            setState(() => _dragging = false);
-            widget.onDrag(null);
-          },
-          child: SizedBox(
-            height: h,
-            width: double.infinity,
-            child: AnimatedBuilder(
-              animation: Listenable.merge([_waveCtrl, _ampCtrl, _glideCtrl]),
-              builder: (_, _) => CustomPaint(
-                painter: _WavySeekPainter(
-                  progress: _dragging
-                      ? _dragFrac
-                      : (_gliding ? _glideCtrl.value : widget.progress),
-                  buffered: widget.buffered,
-                  phase: _waveCtrl.value * math.pi * 2,
-                  amp: _dragging ? 0.0 : _ampCtrl.value,
-                  dragging: _dragging,
-                  hovered: _hovered,
-                  showWaveform: widget.showWaveform,
-                  waveformPos: widget.waveformPos,
-                  peaks: widget.peaks,
-                  cs: widget.cs,
+              _glideCtrl.stop();
+              setState(() {
+                _dragging = true;
+                _dragFrac = _fracFor(d.localPosition, box.maxWidth);
+              });
+              widget.onDrag(_dragFrac);
+            },
+            onHorizontalDragUpdate: (d) {
+              setState(() => _dragFrac = _fracFor(d.localPosition, box.maxWidth));
+              widget.onDrag(_dragFrac);
+            },
+            onHorizontalDragEnd: (_) {
+              final f = _dragFrac;
+              _glideCtrl.value = f;
+              setState(() => _dragging = false);
+              widget.onDrag(null);
+              widget.onSeek(f);
+            },
+            onHorizontalDragCancel: () {
+              setState(() => _dragging = false);
+              widget.onDrag(null);
+            },
+            child: SizedBox(
+              height: h,
+              width: double.infinity,
+              child: AnimatedBuilder(
+                animation: Listenable.merge([_waveCtrl, _ampCtrl, _glideCtrl]),
+                builder: (_, _) => CustomPaint(
+                  painter: _WavySeekPainter(
+                    progress: _dragging
+                        ? _dragFrac
+                        : (_gliding ? _glideCtrl.value : widget.progress),
+                    buffered: widget.buffered,
+                    phase: _waveCtrl.value * math.pi * 2,
+                    amp: _dragging ? 0.0 : _ampCtrl.value,
+                    expandP: ep,
+                    dragging: _dragging,
+                    hovered: _hovered,
+                    showWaveform: widget.showWaveform,
+                    waveformPos: widget.waveformPos,
+                    peaks: widget.peaks,
+                    cs: widget.cs,
+                  ),
                 ),
               ),
             ),
@@ -1533,6 +1724,7 @@ class _WavySeekPainter extends CustomPainter {
   final double buffered;
   final double phase;
   final double amp;
+  final double expandP;
   final bool dragging;
   final bool hovered;
   final bool showWaveform;
@@ -1545,6 +1737,7 @@ class _WavySeekPainter extends CustomPainter {
     required this.buffered,
     required this.phase,
     required this.amp,
+    required this.expandP,
     required this.dragging,
     required this.hovered,
     required this.showWaveform,
@@ -1555,17 +1748,22 @@ class _WavySeekPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    const pad = 8.0;
+    final ep = expandP.clamp(0.0, 1.0);
+    final pad = 8.0 * ep;
     final left = pad;
     final right = math.max(left + 8, size.width - pad);
     final span = right - left;
     final p = progress.clamp(0.0, 1.0);
     final thumbX = left + span * p;
 
-    if (showWaveform && peaks != null && peaks!.isNotEmpty) {
-      _paintWaveform(canvas, size, left, right, p);
-      final tw = dragging ? 2.2 : 4.0;
-      final th = math.max(16.0, size.height - 6.0);
+    // Smoothstep reveal of full-player details (thumb, wave, waveform bars) from PlayBar hairline!
+    final detailT = ((ep - 0.18) / 0.72).clamp(0.0, 1.0);
+    final detailSmooth = detailT * detailT * (3.0 - 2.0 * detailT);
+
+    if (showWaveform && peaks != null && peaks!.isNotEmpty && detailSmooth > 0.08) {
+      _paintWaveform(canvas, size, left, right, p, detailSmooth);
+      final tw = dragging ? 2.2 : lerpDouble(2.0, 4.0, detailSmooth)!;
+      final th = math.max(4.0, (size.height - 6.0) * detailSmooth);
       canvas.drawRRect(
         RRect.fromRectAndRadius(
           Rect.fromCenter(
@@ -1575,22 +1773,27 @@ class _WavySeekPainter extends CustomPainter {
           ),
           Radius.circular(tw * 0.5),
         ),
-        Paint()..color = cs.primary,
+        Paint()..color = cs.primary.withValues(alpha: detailSmooth),
       );
       return;
     }
 
     final cy = size.height * 0.5;
-    const gap = 6.0;
+    final strokeW = lerpDouble(2.6, 4.2, ep)!;
+    final gap = 6.0 * detailSmooth;
     final activeEnd = math.max(left, thumbX - gap);
     final inactiveStart = math.min(right, thumbX + gap);
 
-    // Exact mobile `Widgets.kt` `WavySeek`: secondaryContainer inactive track + 4.2px stroke!
+    final trackColor = Color.lerp(
+      cs.onSurface.withValues(alpha: 0.15),
+      cs.secondaryContainer.withValues(alpha: cs.dark ? 0.88 : 0.78),
+      ep,
+    )!;
     final trackPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 4.2
+      ..strokeWidth = strokeW
       ..strokeCap = StrokeCap.round
-      ..color = cs.secondaryContainer.withValues(alpha: cs.dark ? 0.88 : 0.78);
+      ..color = trackColor;
 
     if (inactiveStart < right) {
       canvas.drawLine(Offset(inactiveStart, cy), Offset(right, cy), trackPaint);
@@ -1601,22 +1804,22 @@ class _WavySeekPainter extends CustomPainter {
           Offset(bufX, cy),
           Paint()
             ..style = PaintingStyle.stroke
-            ..strokeWidth = 4.2
+            ..strokeWidth = strokeW
             ..strokeCap = StrokeCap.round
             ..color = cs.primary.withValues(alpha: 0.34),
         );
       }
     }
 
-    if (activeEnd > left + 1) {
+    if (activeEnd > left + 0.5) {
       final activePaint = Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 4.2
+        ..strokeWidth = strokeW
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round
         ..color = cs.primary;
-      final waveAmp = 3.2 * amp;
-      if (waveAmp > 0.1) {
+      final waveAmp = 3.2 * amp * detailSmooth;
+      if (waveAmp > 0.15) {
         final path = Path();
         final steps = ((activeEnd - left) / 2.2).ceil().clamp(6, 440);
         for (int i = 0; i <= steps; i++) {
@@ -1638,27 +1841,30 @@ class _WavySeekPainter extends CustomPainter {
       }
     }
 
-    // Mobile M3E end-stop dot
-    canvas.drawCircle(
-      Offset(right, cy),
-      2.2,
-      Paint()..color = cs.primary,
-    );
+    if (detailSmooth > 0.02) {
+      // Mobile M3E end-stop dot
+      canvas.drawCircle(
+        Offset(right, cy),
+        2.2 * detailSmooth,
+        Paint()..color = cs.primary.withValues(alpha: detailSmooth),
+      );
 
-    // Exact mobile M3E tall vertical pill thumb (4px -> 2.2px on drag)
-    final tw = dragging ? 2.2 : 4.0;
-    final th = dragging ? 30.0 : hovered ? 28.0 : 26.0;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromCenter(center: Offset(thumbX, cy), width: tw, height: th),
-        Radius.circular(tw * 0.5),
-      ),
-      Paint()..color = cs.primary,
-    );
+      // Exact mobile M3E tall vertical pill thumb (4px -> 2.2px on drag)
+      final tw = dragging ? 2.2 : lerpDouble(2.0, 4.0, detailSmooth)!;
+      final fullTh = dragging ? 30.0 : hovered ? 28.0 : 26.0;
+      final th = lerpDouble(3.0, fullTh, detailSmooth)!;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(center: Offset(thumbX, cy), width: tw, height: th),
+          Radius.circular(tw * 0.5),
+        ),
+        Paint()..color = cs.primary.withValues(alpha: detailSmooth),
+      );
+    }
   }
 
-  void _paintWaveform(
-      Canvas canvas, Size size, double left, double right, double p) {
+  void _paintWaveform(Canvas canvas, Size size, double left, double right,
+      double p, double vis) {
     final w = math.max(16.0, right - left);
     final cyFrac = switch (waveformPos) { 1 => 0.80, 2 => 0.20, _ => 0.59 };
     final cy = 2.0 + (size.height - 4.0) * cyFrac;
@@ -1667,8 +1873,8 @@ class _WavySeekPainter extends CustomPainter {
     final count = (w / step).floor().clamp(16, 180);
     final bw = (step * 0.60).clamp(2.0, 3.6);
     final r = Radius.circular(bw * 0.5);
-    final upAvail = math.max(2.0, cy - 3.0 - gap);
-    final dnAvail = math.max(2.0, size.height - 3.0 - cy - gap);
+    final upAvail = math.max(2.0, cy - 3.0 - gap) * vis;
+    final dnAvail = math.max(2.0, size.height - 3.0 - cy - gap) * vis;
 
     canvas.drawLine(
       Offset(left, cy),
@@ -2264,8 +2470,14 @@ class _DicePainter extends CustomPainter {
 class DraggableMarquee extends StatefulWidget {
   final String text;
   final TextStyle style;
+  final bool enabled;
 
-  const DraggableMarquee({super.key, required this.text, required this.style});
+  const DraggableMarquee({
+    super.key,
+    required this.text,
+    required this.style,
+    this.enabled = true,
+  });
 
   @override
   State<DraggableMarquee> createState() => _DraggableMarqueeState();
@@ -2285,12 +2497,22 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
   @override
   void initState() {
     super.initState();
-    _ticker = createTicker(_step)..start();
+    _ticker = createTicker(_step);
+    if (widget.enabled) _ticker.start();
   }
 
   @override
   void didUpdateWidget(covariant DraggableMarquee oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.enabled != oldWidget.enabled) {
+      if (widget.enabled) {
+        _last = Duration.zero;
+        if (!_ticker.isActive) _ticker.start();
+      } else {
+        if (_ticker.isActive) _ticker.stop();
+        _offset = 0;
+      }
+    }
     if (oldWidget.text != widget.text) {
       _offset = 0;
       _resumeAt = DateTime.now().add(const Duration(milliseconds: 1600));
@@ -2302,7 +2524,7 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
         ? 0.016
         : ((elapsed - _last).inMicroseconds / 1e6).clamp(0.001, 0.05);
     _last = elapsed;
-    if (_dragging || _textW <= _viewW + 2) return;
+    if (!widget.enabled || _dragging || _textW <= _viewW + 2) return;
     if (DateTime.now().isBefore(_resumeAt)) return;
     final loopSpan = _textW + _gap;
     setState(() {
@@ -2318,6 +2540,14 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
 
   @override
   Widget build(BuildContext context) {
+    if (!widget.enabled) {
+      return Text(
+        widget.text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: widget.style,
+      );
+    }
     return LayoutBuilder(
       builder: (_, box) {
         _viewW = box.maxWidth;
@@ -2439,21 +2669,26 @@ SeasonVisual? detectSeasonVisual(String title, bool dark) {
   return null;
 }
 
-/// Cached network artwork helper with crisp fade + subtle scale-in animation on load!
+/// Cached network artwork helper with optional `lowResUrl` for zero-flash instant transitions
+/// + crisp fade & subtle scale-in animation on first network arrival!
 class SonivaArt extends StatelessWidget {
   final String url;
+  final String lowResUrl;
   final Map<String, String> headers;
   final double size;
   final double radius;
   final SonivaScheme cs;
+  final bool animateLoad;
 
   const SonivaArt({
     super.key,
     required this.url,
+    this.lowResUrl = '',
     required this.headers,
     required this.size,
     required this.radius,
     required this.cs,
+    this.animateLoad = true,
   });
 
   @override
@@ -2473,7 +2708,7 @@ class SonivaArt extends StatelessWidget {
       ),
     );
 
-    if (url.isEmpty) return fallback;
+    if (url.isEmpty && lowResUrl.isEmpty) return fallback;
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
       child: SizedBox(
@@ -2483,30 +2718,41 @@ class SonivaArt extends StatelessWidget {
           fit: StackFit.expand,
           children: [
             fallback,
-            Image.network(
-              url,
-              headers: headers,
-              width: size,
-              height: size,
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
-              frameBuilder: (_, child, frame, sync) {
-                if (sync) return child;
-                final loaded = frame != null;
-                return AnimatedOpacity(
-                  opacity: loaded ? 1.0 : 0.0,
-                  duration: const Duration(milliseconds: 240),
-                  curve: SonivaMotion.sharpEnter,
-                  child: AnimatedScale(
-                    scale: loaded ? 1.0 : 0.94,
-                    duration: const Duration(milliseconds: 260),
+            if (lowResUrl.isNotEmpty && lowResUrl != url)
+              Image.network(
+                lowResUrl,
+                headers: headers,
+                width: size,
+                height: size,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              ),
+            if (url.isNotEmpty)
+              Image.network(
+                url,
+                headers: headers,
+                width: size,
+                height: size,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                frameBuilder: (_, child, frame, sync) {
+                  if (sync || !animateLoad) return child;
+                  final loaded = frame != null;
+                  return AnimatedOpacity(
+                    opacity: loaded ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 240),
                     curve: SonivaMotion.sharpEnter,
-                    child: child,
-                  ),
-                );
-              },
-              errorBuilder: (_, _, _) => const SizedBox.shrink(),
-            ),
+                    child: AnimatedScale(
+                      scale: loaded ? 1.0 : 0.94,
+                      duration: const Duration(milliseconds: 260),
+                      curve: SonivaMotion.sharpEnter,
+                      child: child,
+                    ),
+                  );
+                },
+                errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              ),
           ],
         ),
       ),

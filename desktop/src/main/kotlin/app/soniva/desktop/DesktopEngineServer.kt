@@ -611,10 +611,8 @@ class DesktopEngineServer(
                 val id = req.optInt("id", 0)
                 val bands = req.optString("bands", "")
                 if (bands.isNotEmpty() && id <= CustomEqStore.BASE_ID) {
-                    CustomEqStore.get(id)?.let {
-                        val updated = CustomEqStore.list().map { e -> if (e.id == id) e.copy(bandsRaw = bands) else e }
-                        Prefs.eqSavedCustomsJson = CustomEqStore.encodeJson(updated)
-                        Prefs.eqCustomBands = bands
+                    CustomEqStore.updateBands(id, bands)?.let { updated ->
+                        Prefs.eqCustomBands = updated.bandsRaw
                         res.put("effectDelayMs", Player.refreshAudioEffectsAndEstimateDelayMs())
                         DesktopBootstrap.flushPrefs()
                     }
@@ -622,11 +620,10 @@ class DesktopEngineServer(
             }
             "eq_delete_custom" -> {
                 val id = req.optInt("id", 0)
-                val remain = CustomEqStore.list().filterNot { it.id == id }
-                Prefs.eqSavedCustomsJson = CustomEqStore.encodeJson(remain)
-                if (Prefs.eqPreset == id) Prefs.eqPreset = 0
-                Player.refreshAudioEffects()
-                DesktopBootstrap.flushPrefs()
+                if (CustomEqStore.delete(id)) {
+                    Player.refreshAudioEffects()
+                    DesktopBootstrap.flushPrefs()
+                }
             }
             "auth_ytm_start" -> {
                 authYtmHandle?.cancel()
@@ -702,6 +699,14 @@ class DesktopEngineServer(
                 val id = req.optString("id").trim()
                 if (id.isNotEmpty()) {
                     SetlistStore.delete(id)
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "setlist_add_song" -> {
+                val id = req.optString("id").trim()
+                val songObj = req.optJSONObject("song")
+                if (id.isNotEmpty() && songObj != null) {
+                    SetlistStore.addSong(id, songFromJson(songObj))
                     DesktopBootstrap.flushPrefs()
                 }
             }

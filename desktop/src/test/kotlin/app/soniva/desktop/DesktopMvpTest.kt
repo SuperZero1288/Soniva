@@ -856,6 +856,33 @@ class DesktopMvpTest {
             assertTrue(actJson.optBoolean("ok"))
             assertEquals(2, actJson.getJSONObject("state").getJSONObject("prefs").getInt("app_theme"))
             assertEquals(4, actJson.getJSONObject("state").getJSONObject("prefs").getInt("speed_dial_rows"))
+
+            // Verify custom EQ create -> update -> delete immediately updates CustomEqStore memCache & state JSON!
+            fun postCmd(body: String): org.json.JSONObject {
+                val c = (java.net.URL("http://127.0.0.1:${srv.port}/api/action").openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("X-Soniva-Token", srv.token)
+                    setRequestProperty("Content-Type", "application/json")
+                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                }
+                assertEquals(200, c.responseCode)
+                return org.json.JSONObject(c.inputStream.bufferedReader().readText()).also { c.disconnect() }
+            }
+            val created = postCmd("""{"cmd":"eq_create_custom","name":"LiveDeleteTest","colorIdx":1,"bands":"3,2,1,0,0,0,0,1,2,3"}""")
+            val createdId = created.getInt("id")
+            val afterCreateArr = created.getJSONObject("state").getJSONArray("eqCustoms")
+            assertTrue((0 until afterCreateArr.length()).any { afterCreateArr.getJSONObject(it).getInt("id") == createdId })
+
+            val updated = postCmd("""{"cmd":"eq_update_custom","id":$createdId,"bands":"6,5,4,3,2,1,0,-1,-2,-3"}""")
+            assertTrue(updated.optBoolean("ok"))
+            assertEquals(6.0, CustomEqStore.get(createdId)?.let { EqPresets.parseBands(it.bandsRaw)[0].toDouble() } ?: -99.0, 0.05)
+
+            val deleted = postCmd("""{"cmd":"eq_delete_custom","id":$createdId}""")
+            assertTrue(deleted.optBoolean("ok"))
+            val afterDeleteArr = deleted.getJSONObject("state").getJSONArray("eqCustoms")
+            assertFalse((0 until afterDeleteArr.length()).any { afterDeleteArr.getJSONObject(it).getInt("id") == createdId })
+            assertEquals(null, CustomEqStore.get(createdId))
         } finally {
             srv.stop()
             dir.deleteRecursively()
