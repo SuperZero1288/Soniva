@@ -94,36 +94,42 @@ val prepareEngineLibs = tasks.register<Sync>("prepareEngineLibs") {
     into(layout.buildDirectory.dir("engine-libs"))
 }
 
-// Build native Rust + iced (wgpu / tiny-skia) frontend (Windows DX12, Linux Vulkan/Wayland/X11, macOS Metal)
-val buildRustUi = tasks.register<Exec>("buildRustUi") {
-    val uiDir = file("ui-rust")
+// Build native GPU Flutter Desktop frontend (Windows Direct3D/ANGLE, Linux GTK3/Wayland/X11, macOS Metal)
+val buildFlutterUi = tasks.register<Exec>("buildFlutterUi") {
+    val uiDir = file("ui-flutter")
     workingDir = uiDir
-    val cargoBin = sequenceOf(
-        File(System.getProperty("user.home"), ".cargo/bin/" + if (isWindowsHost) "cargo.exe" else "cargo"),
-        File(if (isWindowsHost) "cargo.exe" else "cargo"),
-    ).firstOrNull { it.isFile }?.absolutePath ?: if (isWindowsHost) "cargo.exe" else "cargo"
-    commandLine(cargoBin, "build", "--release")
+    val flutterBin = sequenceOf(
+        File("C:/src/flutter/bin/" + if (isWindowsHost) "flutter.bat" else "flutter"),
+        File(System.getProperty("user.home"), "flutter/bin/" + if (isWindowsHost) "flutter.bat" else "flutter"),
+        File(if (isWindowsHost) "flutter.bat" else "flutter"),
+    ).firstOrNull { it.isFile }?.absolutePath ?: if (isWindowsHost) "flutter.bat" else "flutter"
+    val target = when {
+        isWindowsHost -> "windows"
+        System.getProperty("os.name").lowercase().contains("mac") -> "macos"
+        else -> "linux"
+    }
+    commandLine(flutterBin, "build", target, "--release")
 }
 
-// Self-contained native app-image: Rust UI binary + minimal headless engine JARs + jlink headless JRE (no Compose/Skiko/MSI)
+// Self-contained native app-image: Flutter GPU UI bundle + minimal headless engine JARs + jlink headless JRE
 val packageAppImage = tasks.register("packageAppImage") {
-    dependsOn(prepareEngineLibs, buildRustUi)
+    dependsOn(prepareEngineLibs, buildFlutterUi)
     val javaHome = System.getProperty("java.home")
     val jlinkBin = File(javaHome, "bin/" + if (isWindowsHost) "jlink.exe" else "jlink").absolutePath
     val engineLibsDir = layout.buildDirectory.dir("engine-libs").get().asFile
-    val rustBin = file("ui-rust/target/release/" + if (isWindowsHost) "soniva-ui.exe" else "soniva-ui")
+    val flutterReleaseDir = file("ui-flutter/build/windows/x64/runner/Release")
     val appDir = layout.buildDirectory.dir("dist/app-image/Soniva").get().asFile
     doLast {
-        require(rustBin.isFile) { "Rust UI binary not found at ${rustBin.absolutePath}" }
+        require(flutterReleaseDir.isDirectory && File(flutterReleaseDir, "Soniva.exe").isFile) {
+            "Flutter Windows release bundle not found at ${flutterReleaseDir.absolutePath}"
+        }
         appDir.deleteRecursively()
         appDir.mkdirs()
 
-        // 1) Native GPU-accelerated Rust UI entry binary (instant launch, embedded icon)
-        val outExe = File(appDir, if (isWindowsHost) "Soniva.exe" else "soniva")
-        rustBin.copyTo(outExe, overwrite = true)
-        if (!isWindowsHost) outExe.setExecutable(true)
+        // 1) Native GPU Flutter Windows bundle (Soniva.exe + flutter_windows.dll + data/)
+        flutterReleaseDir.copyRecursively(appDir, overwrite = true)
 
-        // 2) Minimal headless JVM engine JARs (~4 MB instead of ~75 MB with Compose/Skiko)
+        // 2) Minimal headless JVM engine JARs (~4 MB)
         val outEngine = File(appDir, "engine").apply { mkdirs() }
         engineLibsDir.listFiles { f -> f.isFile && f.extension == "jar" }?.forEach { jar ->
             jar.copyTo(File(outEngine, jar.name), overwrite = true)

@@ -1,0 +1,2114 @@
+import 'dart:math' as math;
+import 'dart:ui';
+
+import 'package:flutter/material.dart';
+
+import 'engine.dart';
+import 'models.dart';
+import 'motion_kit.dart';
+
+const List<(String, String, int)> kSearchMoods = [
+  ('リラックス', 'chill relax', 0xFF4DB6AC),
+  ('ワークアウト', 'workout gym energy', 0xFFE57373),
+  ('フォーカス', 'focus study lo-fi', 0xFF7986CB),
+  ('通勤・ドライブ', 'drive night city pop', 0xFFFFB74D),
+  ('J-POP ヒッツ', 'j-pop top hits', 0xFFF06292),
+  ('エレクトロニック', 'electronic edm synth', 0xFF64B5F6),
+  ('アニメ・ゲーム', 'anime game ost', 0xFFBA68C8),
+  ('インディーズ', 'indie rock alternative', 0xFF81C784),
+  ('睡眠・アンビエント', 'sleep ambient piano', 0xFF90A4AE),
+];
+
+// ============================================================================
+// Shared Material 3 Expressive Filter Pill, Song Row & Media Card
+// ============================================================================
+
+class FilterPill extends StatefulWidget {
+  final String label;
+  final bool selected;
+  final SonivaScheme cs;
+  final bool blur;
+  final VoidCallback onTap;
+
+  const FilterPill({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.cs,
+    required this.blur,
+    required this.onTap,
+  });
+
+  @override
+  State<FilterPill> createState() => _FilterPillState();
+}
+
+class _FilterPillState extends State<FilterPill> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = widget.selected
+        ? widget.cs.secondaryContainer
+        : _hovered
+            ? widget.cs.surfaceHighest
+            : widget.cs.surfaceHigh;
+    final fg = widget.selected
+        ? widget.cs.onSecondaryContainer
+        : widget.cs.onSurfaceVariant;
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: SpringPress(
+        scaleTo: 0.94,
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(99),
+          ),
+          child: Text(
+            widget.label,
+            style: TextStyle(
+              fontFamily: kFontSans,
+              fontSize: 13,
+              fontWeight: widget.selected ? FontWeight.w600 : FontWeight.w400,
+              color: fg,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Widget sourceBadge(Song song, SonivaScheme cs) {
+  final lbl = song.sourceChip.isNotEmpty
+      ? song.sourceChip
+      : song.isLocal
+          ? 'LOCAL'
+          : song.isSoundCloud
+              ? 'SC'
+              : 'YTM';
+  final (bg, fg) = song.isSoundCloud
+      ? (cs.tertiaryContainer, cs.onTertiaryContainer)
+      : song.isLocal
+          ? (cs.secondaryContainer, cs.onSecondaryContainer)
+          : (cs.primaryContainer, cs.onPrimaryContainer);
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+    decoration: BoxDecoration(
+      color: bg.withValues(alpha: 0.85),
+      borderRadius: BorderRadius.circular(99),
+    ),
+    child: Text(
+      lbl,
+      style: TextStyle(
+        fontFamily: kFontSans,
+        fontSize: 10,
+        fontWeight: FontWeight.w600,
+        color: fg,
+      ),
+    ),
+  );
+}
+
+class SongRowTile extends StatefulWidget {
+  final SonivaStore store;
+  final Song song;
+  final List<Song> queueSongs;
+  final int index;
+  final String queueTitle;
+  final SonivaScheme cs;
+  final bool compact;
+
+  const SongRowTile({
+    super.key,
+    required this.store,
+    required this.song,
+    required this.queueSongs,
+    required this.index,
+    required this.queueTitle,
+    required this.cs,
+    this.compact = false,
+  });
+
+  @override
+  State<SongRowTile> createState() => _SongRowTileState();
+}
+
+class _SongRowTileState extends State<SongRowTile> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = widget.cs;
+    final isCur = widget.store.state.current?.v == widget.song.v;
+    final artSz = widget.compact ? 44.0 : 48.0;
+    final bg = isCur
+        ? cs.primaryContainer.withValues(alpha: cs.dark ? 0.45 : 0.55)
+        : _hovered
+            ? cs.onSurface.withValues(alpha: 0.06)
+            : Colors.transparent;
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Row(
+        children: [
+          Expanded(
+            child: SpringPress(
+              scaleTo: 0.985,
+              onTap: () => widget.store.playQueue(
+                widget.queueSongs,
+                widget.index,
+                widget.queueTitle,
+              ),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                padding: EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: widget.compact ? 6 : 8,
+                ),
+                decoration: BoxDecoration(
+                  color: bg,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Row(
+                  children: [
+                    SonivaArt(
+                      url: widget.store.artUrl(widget.song.th, size: 160),
+                      headers: widget.store.authHeaders,
+                      size: artSz,
+                      radius: 12,
+                      cs: cs,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            widget.song.t,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontFamily: kFontSans,
+                              fontSize: widget.compact ? 13.5 : 14.5,
+                              fontWeight: FontWeight.w600,
+                              color: isCur ? cs.primary : cs.onSurface,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            widget.song.displayArtist,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontFamily: kFontSans,
+                              fontSize: widget.compact ? 11.5 : 12.5,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (widget.store.state.prefs.showSourceChip) ...[
+                      const SizedBox(width: 8),
+                      sourceBadge(widget.song, cs),
+                    ],
+                    if (widget.song.d > 0) ...[
+                      const SizedBox(width: 10),
+                      Text(
+                        fmtTimeMs(widget.song.d * 1000),
+                        style: TextStyle(
+                          fontFamily: kFontMono,
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+          AnimatedOpacity(
+            duration: const Duration(milliseconds: 140),
+            opacity: _hovered || isCur ? 1.0 : 0.45,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                M3IconBtn(
+                  icon: Icons.queue_play_next_rounded,
+                  size: 32,
+                  iconSize: 17,
+                  fg: cs.onSurfaceVariant,
+                  tooltip: '次に再生',
+                  onTap: () => widget.store.postAction(
+                    {'cmd': 'queue_next', 'song': widget.song.toJson()},
+                    snackOk: '次に再生へ追加しました',
+                  ),
+                ),
+                M3IconBtn(
+                  icon: Icons.playlist_add_rounded,
+                  size: 32,
+                  iconSize: 17,
+                  fg: cs.onSurfaceVariant,
+                  tooltip: 'キューに追加',
+                  onTap: () => widget.store.postAction(
+                    {'cmd': 'queue_add', 'song': widget.song.toJson()},
+                    snackOk: 'キューの末尾に追加しました',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class MediaCardTile extends StatefulWidget {
+  final SonivaStore store;
+  final MediaItem item;
+  final List<Song> shelfSongs;
+  final String shelfTitle;
+  final SonivaScheme cs;
+
+  const MediaCardTile({
+    super.key,
+    required this.store,
+    required this.item,
+    required this.shelfSongs,
+    required this.shelfTitle,
+    required this.cs,
+  });
+
+  @override
+  State<MediaCardTile> createState() => _MediaCardTileState();
+}
+
+class _MediaCardTileState extends State<MediaCardTile> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final isArtist = widget.item.kind == 'artist';
+    const cardW = 172.0;
+    final cs = widget.cs;
+
+    void onTap() {
+      final song = widget.item.asSong;
+      if (song != null) {
+        final idx = widget.shelfSongs.indexWhere((s) => s.v == song.v);
+        if (idx >= 0) {
+          widget.store.playQueue(widget.shelfSongs, idx, widget.shelfTitle);
+        } else {
+          widget.store.postAction(
+              {'cmd': 'play_radio', 'song': song.toJson(), 'title': song.t});
+        }
+      } else if (widget.item.browseId.isNotEmpty) {
+        widget.store
+            .openBrowse(widget.item.browseId, params: widget.item.params);
+      }
+    }
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: SpringPress(
+        scaleTo: 0.95,
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color:
+                _hovered ? cs.onSurface.withValues(alpha: 0.06) : Colors.transparent,
+            borderRadius: BorderRadius.circular(24),
+          ),
+          child: SizedBox(
+            width: cardW,
+            child: Column(
+              crossAxisAlignment:
+                  isArtist ? CrossAxisAlignment.center : CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AnimatedScale(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  scale: _hovered ? 1.025 : 1.0,
+                  child: SonivaArt(
+                    url: widget.store.artUrl(widget.item.displayThumb, size: 260),
+                    headers: widget.store.authHeaders,
+                    size: cardW,
+                    radius: isArtist ? cardW * 0.5 : 20,
+                    cs: cs,
+                  ),
+                ),
+                const SizedBox(height: 9),
+                Text(
+                  widget.item.displayTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+                if (widget.item.displaySubtitle.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    widget.item.displaySubtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 12,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// 1) Home Screen
+// ============================================================================
+
+class HomeScreen extends StatelessWidget {
+  final SonivaStore store;
+  final SonivaScheme cs;
+
+  const HomeScreen({super.key, required this.store, required this.cs});
+
+  @override
+  Widget build(BuildContext context) {
+    final prefs = store.state.prefs;
+    final auth = store.state.auth;
+    final greeting = auth.ytmLoggedIn && auth.ytmName.isNotEmpty
+        ? 'おかえりなさい、${auth.ytmName}'
+        : 'こんにちは';
+
+    return SmoothDesktopScroll(
+      fadeSurface: cs.surface,
+      fadeStart: 22,
+      fadeEnd: 60,
+      padding: const EdgeInsets.fromLTRB(28, 10, 28, 108),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    greeting,
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 13,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Soniva',
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 30,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ],
+              ),
+              const Spacer(),
+              M3IconBtn(
+                icon: Icons.refresh_rounded,
+                bg: cs.surfaceHigh,
+                fg: cs.onSurface,
+                tooltip: 'ホームを更新',
+                onTap: () => store.refreshHome(),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+
+          // Mood Chips
+          if (store.home.chips.isNotEmpty) ...[
+            SmoothDesktopScroll(
+              axis: Axis.horizontal,
+              fadeSurface: cs.surface,
+              fadeStart: 16,
+              fadeEnd: 22,
+              child: Row(
+                children: [
+                  for (final c in store.home.chips) ...[
+                    FilterPill(
+                      label: c.title,
+                      selected: store.activeMood == c.params,
+                      cs: cs,
+                      blur: prefs.blur,
+                      onTap: () => store.selectMood(
+                        store.activeMood == c.params ? null : c.params,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 18),
+          ],
+
+          if (store.homeLoading &&
+              store.home.speedDial.isEmpty &&
+              store.home.shelves.isEmpty)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 64),
+                child: Column(
+                  children: [
+                    Icon(Icons.graphic_eq_rounded, size: 40, color: cs.primary),
+                    const SizedBox(height: 10),
+                    Text(
+                      'ホームを読み込み中…',
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+          // Speed Dial Card (1–4 dynamic rows expanding smoothly + 5-pip Dice)
+          if (store.home.speedDial.isNotEmpty) ...[
+            _SpeedDialCard(store: store, cs: cs),
+            const SizedBox(height: 22),
+          ],
+
+          // Shelves
+          for (int i = 0; i < store.home.shelves.length; i++)
+            if (store.home.shelves[i].items.isNotEmpty) ...[
+              _HomeShelfSection(
+                store: store,
+                shelfIdx: i,
+                shelf: store.home.shelves[i],
+                cs: cs,
+              ),
+              const SizedBox(height: 22),
+            ],
+        ],
+      ),
+    );
+  }
+}
+
+class _SpeedDialCard extends StatelessWidget {
+  final SonivaStore store;
+  final SonivaScheme cs;
+
+  const _SpeedDialCard({required this.store, required this.cs});
+
+  @override
+  Widget build(BuildContext context) {
+    final prefs = store.state.prefs;
+    final rowsCnt = prefs.speedDialRows.clamp(1, 4);
+    final tileSz = switch (rowsCnt) { 1 => 154.0, 2 => 126.0, 3 => 108.0, _ => 96.0 };
+    final mask = prefs.speedDialMask;
+    final cardBg = switch (prefs.homeCategoryBg) {
+      1 => Color.lerp(cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.22 : 0.26)!,
+      2 => cs.surfaceLow,
+      _ => cs.surfaceContainer,
+    };
+
+    void toggleBit(int bit) {
+      final next = mask ^ bit;
+      store.setPref('speed_dial_mask', next == 0 ? bit : next);
+    }
+
+    final sd = store.home.speedDial;
+    final totalSlots = sd.length + 1;
+    final colCount = (totalSlots + rowsCnt - 1) ~/ rowsCnt;
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeOutCubic,
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: cardBg,
+        borderRadius: BorderRadius.circular(28),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                'スピードダイヤル',
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+              const Spacer(),
+              FilterPill(
+                label: 'YT(M)',
+                selected: (mask & 1) != 0,
+                cs: cs,
+                blur: prefs.blur,
+                onTap: () => toggleBit(1),
+              ),
+              const SizedBox(width: 6),
+              FilterPill(
+                label: 'SC',
+                selected: (mask & 2) != 0,
+                cs: cs,
+                blur: prefs.blur,
+                onTap: () => toggleBit(2),
+              ),
+              if (prefs.localMediaEnabled) ...[
+                const SizedBox(width: 6),
+                FilterPill(
+                  label: 'ローカル',
+                  selected: (mask & 4) != 0,
+                  cs: cs,
+                  blur: prefs.blur,
+                  onTap: () => toggleBit(4),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 14),
+          SmoothDesktopScroll(
+            axis: Axis.horizontal,
+            fadeSurface: cardBg,
+            fadeStart: 14,
+            fadeEnd: 22,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (int c = 0; c < colCount; c++) ...[
+                  if (c > 0) const SizedBox(width: 10),
+                  Column(
+                    children: [
+                      for (int r = 0; r < rowsCnt; r++) ...[
+                        if (r > 0) const SizedBox(height: 10),
+                        _buildSlot(c * rowsCnt + r, sd, tileSz, rowsCnt),
+                      ],
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSlot(int idx, List<Song> sd, double tileSz, int rowsCnt) {
+    if (idx < sd.length) {
+      final song = sd[idx];
+      return SpringPress(
+        scaleTo: 0.93,
+        onTap: () => store.playQueue(sd, idx, 'スピードダイヤル'),
+        child: SizedBox(
+          width: tileSz,
+          height: tileSz,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              SonivaArt(
+                url: store.artUrl(song.th, size: 220),
+                headers: store.authHeaders,
+                size: tileSz,
+                radius: 14,
+                cs: cs,
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(14),
+                  gradient: const LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    stops: [0.38, 1.0],
+                    colors: [Colors.transparent, Color(0xC8000000)],
+                  ),
+                ),
+              ),
+              Align(
+                alignment: Alignment.bottomLeft,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 7),
+                  child: Text(
+                    song.t,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: rowsCnt >= 4 ? 11.5 : 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (idx == sd.length) {
+      return SpringPress(
+        scaleTo: 0.90,
+        onTap: () {
+          if (sd.isEmpty) return;
+          final rIdx = math.Random().nextInt(sd.length);
+          store.playQueue(sd, rIdx, 'スピードダイヤル');
+        },
+        child: SpeedDialDice(
+          bg: cs.primaryContainer,
+          pip: cs.onPrimaryContainer,
+          size: tileSz,
+        ),
+      );
+    }
+    return SizedBox(width: tileSz, height: tileSz);
+  }
+}
+
+class _HomeShelfSection extends StatelessWidget {
+  final SonivaStore store;
+  final int shelfIdx;
+  final Shelf shelf;
+  final SonivaScheme cs;
+
+  const _HomeShelfSection({
+    required this.store,
+    required this.shelfIdx,
+    required this.shelf,
+    required this.cs,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final season = detectSeasonVisual(shelf.title, cs.dark);
+    final bgMode = store.state.prefs.homeCategoryBg;
+    final shelfBg = season != null
+        ? season.bgStart
+        : switch (bgMode) {
+            1 => Color.lerp(
+                cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.20 : 0.24)!,
+            2 => cs.surfaceLow,
+            _ => cs.surface,
+          };
+    final useBox = season != null || bgMode != 0;
+    final shelfSongs = shelf.items
+        .map((e) => e.asSong)
+        .whereType<Song>()
+        .toList();
+
+    Widget titleBlock = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (shelf.strapline.isNotEmpty)
+          Text(
+            shelf.strapline,
+            style: TextStyle(
+              fontFamily: kFontSans,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: season?.accent ?? cs.primary,
+            ),
+          ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(
+                shelf.title,
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+            ),
+            if (season != null) ...[
+              const SizedBox(width: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                decoration: BoxDecoration(
+                  color: season.accent.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(99),
+                ),
+                child: Text(
+                  season.tag,
+                  style: TextStyle(
+                    fontFamily: kFontMono,
+                    fontSize: 10,
+                    color: season.accent,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ],
+    );
+
+    Widget body;
+    if ((shelf.isSongList || shelf.listStyle) && shelfSongs.isNotEmpty) {
+      body = LayoutBuilder(builder: (_, box) {
+        final cols = box.maxWidth >= 980 ? 3 : box.maxWidth >= 640 ? 2 : 1;
+        const rowsPerCol = 4;
+        final perPage = cols * rowsPerCol;
+        final totalPages = math.max(1, (shelfSongs.length + perPage - 1) ~/ perPage);
+        final curPage = (store.mixPages[shelfIdx] ?? 0).clamp(0, totalPages - 1);
+        final start = curPage * perPage;
+        final end = math.min(start + perPage, shelfSongs.length);
+
+        void stepPage(int delta) {
+          store.setMixPage(shelfIdx, (curPage + delta + totalPages) % totalPages);
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(child: titleBlock),
+                if (totalPages > 1) ...[
+                  M3IconBtn(
+                    icon: Icons.chevron_left_rounded,
+                    size: 34,
+                    iconSize: 20,
+                    bg: cs.surfaceHigh,
+                    fg: cs.onSurface,
+                    onTap: () => stepPage(-1),
+                  ),
+                  const SizedBox(width: 6),
+                  M3IconBtn(
+                    icon: Icons.chevron_right_rounded,
+                    size: 34,
+                    iconSize: 20,
+                    bg: cs.surfaceHigh,
+                    fg: cs.onSurface,
+                    onTap: () => stepPage(1),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 12),
+            GestureDetector(
+              onHorizontalDragEnd: totalPages > 1
+                  ? (d) {
+                      final vx = d.primaryVelocity ?? 0;
+                      if (vx < -220) stepPage(1);
+                      if (vx > 220) stepPage(-1);
+                    }
+                  : null,
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 280),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                transitionBuilder: (child, anim) => FadeTransition(
+                  opacity: anim,
+                  child: SlideTransition(
+                    position: Tween<Offset>(
+                      begin: const Offset(0.06, 0),
+                      end: Offset.zero,
+                    ).animate(anim),
+                    child: child,
+                  ),
+                ),
+                child: Row(
+                  key: ValueKey('mix_${shelfIdx}_$curPage'),
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (int c = 0; c < cols; c++) ...[
+                      if (c > 0) const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          children: [
+                            for (int r = 0; r < rowsPerCol; r++)
+                              if (start + c * rowsPerCol + r < end)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 4),
+                                  child: SongRowTile(
+                                    store: store,
+                                    song: shelfSongs[start + c * rowsPerCol + r],
+                                    queueSongs: shelfSongs,
+                                    index: start + c * rowsPerCol + r,
+                                    queueTitle: shelf.title,
+                                    cs: cs,
+                                    compact: true,
+                                  ),
+                                ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            if (totalPages > 1) ...[
+              const SizedBox(height: 10),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  for (int p = 0; p < totalPages; p++)
+                    GestureDetector(
+                      onTap: () => store.setMixPage(shelfIdx, p),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 240),
+                        curve: Curves.easeOutCubic,
+                        margin: const EdgeInsets.symmetric(horizontal: 3),
+                        width: p == curPage ? 22 : 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: p == curPage
+                              ? cs.primary
+                              : cs.onSurfaceVariant.withValues(alpha: 0.34),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        );
+      });
+    } else {
+      body = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          titleBlock,
+          const SizedBox(height: 12),
+          SmoothDesktopScroll(
+            axis: Axis.horizontal,
+            fadeSurface: shelfBg,
+            fadeStart: 16,
+            fadeEnd: 24,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final it in shelf.items) ...[
+                  MediaCardTile(
+                    store: store,
+                    item: it,
+                    shelfSongs: shelfSongs,
+                    shelfTitle: shelf.title,
+                    cs: cs,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (!useBox) return body;
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: season == null ? shelfBg : null,
+        gradient: season != null
+            ? LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [season.bgStart, season.bgEnd],
+              )
+            : null,
+        borderRadius: BorderRadius.circular(28),
+      ),
+      child: body,
+    );
+  }
+}
+
+// ============================================================================
+// 2) Browse Screen (Blurred 290px Hero + Songs + Related Shelves)
+// ============================================================================
+
+class BrowseScreen extends StatelessWidget {
+  final SonivaStore store;
+  final SonivaScheme cs;
+
+  const BrowseScreen({super.key, required this.store, required this.cs});
+
+  @override
+  Widget build(BuildContext context) {
+    final b = store.browse;
+    if (b == null) return const SizedBox.shrink();
+
+    final heroUrl = store.artUrl(b.thumb, size: 420);
+
+    return SmoothDesktopScroll(
+      fadeSurface: cs.surface,
+      fadeStart: 18,
+      fadeEnd: 60,
+      padding: const EdgeInsets.only(bottom: 108),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            height: 290,
+            width: double.infinity,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (heroUrl.isNotEmpty)
+                  ClipRect(
+                    child: ImageFiltered(
+                      imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                      child: Image.network(
+                        heroUrl,
+                        headers: store.authHeaders,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                      ),
+                    ),
+                  )
+                else
+                  ColoredBox(
+                    color: Color.lerp(cs.surface, cs.primaryContainer, 0.28)!,
+                  ),
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: const [0.0, 0.65, 1.0],
+                      colors: [
+                        cs.surface.withValues(alpha: 0.28),
+                        cs.surface.withValues(alpha: 0.78),
+                        cs.surface,
+                      ],
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(28, 12, 28, 20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      M3IconBtn(
+                        icon: Icons.arrow_back_rounded,
+                        bg: cs.surfaceHigh.withValues(alpha: 0.85),
+                        fg: cs.onSurface,
+                        onTap: store.closeBrowse,
+                      ),
+                      const Spacer(),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          SonivaArt(
+                            url: heroUrl,
+                            headers: store.authHeaders,
+                            size: 168,
+                            radius: b.isArtist ? 84 : 24,
+                            cs: cs,
+                          ),
+                          const SizedBox(width: 22),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  b.title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontFamily: kFontSans,
+                                    fontSize: 28,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onSurface,
+                                  ),
+                                ),
+                                if (b.subtitle.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    b.subtitle,
+                                    style: TextStyle(
+                                      fontFamily: kFontSans,
+                                      fontSize: 14,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                                if (b.secondSubtitle.isNotEmpty) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    b.secondSubtitle,
+                                    style: TextStyle(
+                                      fontFamily: kFontSans,
+                                      fontSize: 12.5,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                                if (b.songs.isNotEmpty) ...[
+                                  const SizedBox(height: 12),
+                                  Row(
+                                    children: [
+                                      M3PillButton(
+                                        label: '再生',
+                                        icon: Icons.play_arrow_rounded,
+                                        primary: true,
+                                        cs: cs,
+                                        onTap: () => store.playQueue(
+                                            b.songs, 0, b.title),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      M3PillButton(
+                                        label: 'シャッフル',
+                                        icon: Icons.shuffle_rounded,
+                                        tonal: true,
+                                        cs: cs,
+                                        onTap: () => store.playQueueShuffled(
+                                            b.songs, b.title),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 28),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (b.description.isNotEmpty) ...[
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainer,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      b.description,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 13,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                ],
+                for (int i = 0; i < b.songs.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: SongRowTile(
+                      store: store,
+                      song: b.songs[i],
+                      queueSongs: b.songs,
+                      index: i,
+                      queueTitle: b.title,
+                      cs: cs,
+                    ),
+                  ),
+                for (final sh in b.shelves)
+                  if (sh.items.isNotEmpty) ...[
+                    const SizedBox(height: 18),
+                    Text(
+                      sh.title,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 19,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    SmoothDesktopScroll(
+                      axis: Axis.horizontal,
+                      fadeSurface: cs.surface,
+                      child: Row(
+                        children: [
+                          for (final it in sh.items) ...[
+                            MediaCardTile(
+                              store: store,
+                              item: it,
+                              shelfSongs: sh.items
+                                  .map((e) => e.asSong)
+                                  .whereType<Song>()
+                                  .toList(),
+                              shelfTitle: sh.title,
+                              cs: cs,
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// 3) Search Screen
+// ============================================================================
+
+class SearchScreen extends StatefulWidget {
+  final SonivaStore store;
+  final SonivaScheme cs;
+
+  const SearchScreen({super.key, required this.store, required this.cs});
+
+  @override
+  State<SearchScreen> createState() => _SearchScreenState();
+}
+
+class _SearchScreenState extends State<SearchScreen> {
+  late final TextEditingController _ctrl =
+      TextEditingController(text: widget.store.searchQuery);
+
+  @override
+  void didUpdateWidget(covariant SearchScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_ctrl.text != widget.store.searchQuery) {
+      _ctrl.value = TextEditingValue(
+        text: widget.store.searchQuery,
+        selection: TextSelection.collapsed(offset: widget.store.searchQuery.length),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  bool _matchSong(Song s) => switch (widget.store.searchFilter) {
+        1 => !s.isSoundCloud && !s.isLocal,
+        2 => s.isSoundCloud,
+        3 => s.isLocal,
+        _ => true,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final cs = widget.cs;
+    final prefs = store.state.prefs;
+    final hasResults =
+        store.searchData.shelves.isNotEmpty || store.searchData.items.isNotEmpty;
+
+    return SmoothDesktopScroll(
+      fadeSurface: cs.surface,
+      fadeStart: 22,
+      fadeEnd: 60,
+      padding: const EdgeInsets.fromLTRB(28, 10, 28, 108),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '検索',
+            style: TextStyle(
+              fontFamily: kFontSans,
+              fontSize: 28,
+              fontWeight: FontWeight.w600,
+              color: cs.onSurface,
+            ),
+          ),
+          const SizedBox(height: 14),
+          FrostedGlass(
+            borderRadius: BorderRadius.circular(26),
+            tint: cs.surfaceHigh,
+            blur: prefs.blur,
+            height: 52,
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            child: Row(
+              children: [
+                Icon(Icons.search_rounded, size: 22, color: cs.primary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _ctrl,
+                    onChanged: store.updateSearchInput,
+                    onSubmitted: store.submitSearch,
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 15,
+                      color: cs.onSurface,
+                    ),
+                    decoration: InputDecoration(
+                      border: InputBorder.none,
+                      hintText: '曲・アーティスト・アルバムを検索…',
+                      hintStyle: TextStyle(
+                        fontFamily: kFontSans,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ),
+                if (store.searchQuery.isNotEmpty)
+                  M3IconBtn(
+                    icon: Icons.close_rounded,
+                    size: 34,
+                    iconSize: 18,
+                    fg: cs.onSurfaceVariant,
+                    onTap: store.clearSearch,
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+
+          // Live Autocomplete Dropdown
+          CollapsibleSection(
+            expanded: store.searchSuggestions.isNotEmpty &&
+                store.searchSubmittedQuery != store.searchQuery,
+            child: Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainer,
+                borderRadius: BorderRadius.circular(22),
+              ),
+              child: Column(
+                children: [
+                  for (final sug in store.searchSuggestions.take(6))
+                    SpringPress(
+                      scaleTo: 0.99,
+                      onTap: () => store.submitSearch(sug),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 9),
+                        child: Row(
+                          children: [
+                            Icon(Icons.search_rounded,
+                                size: 17, color: cs.onSurfaceVariant),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                sug,
+                                style: TextStyle(
+                                  fontFamily: kFontSans,
+                                  fontSize: 14,
+                                  color: cs.onSurface,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+
+          // Source Filter Pills
+          Row(
+            children: [
+              FilterPill(
+                label: 'すべて',
+                selected: store.searchFilter == 0,
+                cs: cs,
+                blur: prefs.blur,
+                onTap: () => store.setSearchFilter(0),
+              ),
+              const SizedBox(width: 8),
+              FilterPill(
+                label: 'YT Music',
+                selected: store.searchFilter == 1,
+                cs: cs,
+                blur: prefs.blur,
+                onTap: () => store.setSearchFilter(1),
+              ),
+              const SizedBox(width: 8),
+              FilterPill(
+                label: 'SoundCloud',
+                selected: store.searchFilter == 2,
+                cs: cs,
+                blur: prefs.blur,
+                onTap: () => store.setSearchFilter(2),
+              ),
+              if (prefs.localMediaEnabled) ...[
+                const SizedBox(width: 8),
+                FilterPill(
+                  label: 'ローカル',
+                  selected: store.searchFilter == 3,
+                  cs: cs,
+                  blur: prefs.blur,
+                  onTap: () => store.setSearchFilter(3),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 18),
+
+          if (store.searchLoading)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 48),
+                child: Text(
+                  '検索中…',
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 15,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            )
+          else if (!hasResults) ...[
+            if (store.recentSearches.isNotEmpty) ...[
+              Row(
+                children: [
+                  Text(
+                    '最近の検索',
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                  const Spacer(),
+                  M3PillButton(
+                    label: 'クリア',
+                    cs: cs,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    onTap: store.clearRecentSearches,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              SmoothDesktopScroll(
+                axis: Axis.horizontal,
+                fadeSurface: cs.surface,
+                child: Row(
+                  children: [
+                    for (final r in store.recentSearches) ...[
+                      FilterPill(
+                        label: r,
+                        selected: false,
+                        cs: cs,
+                        blur: prefs.blur,
+                        onTap: () => store.submitSearch(r),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 22),
+            ],
+            Text(
+              'ムードとジャンル',
+              style: TextStyle(
+                fontFamily: kFontSans,
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurface,
+              ),
+            ),
+            const SizedBox(height: 12),
+            LayoutBuilder(builder: (_, box) {
+              final cols = box.maxWidth >= 880 ? 3 : box.maxWidth >= 560 ? 2 : 1;
+              return Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: [
+                  for (final (label, query, hex) in kSearchMoods)
+                    SizedBox(
+                      width: (box.maxWidth - (cols - 1) * 10) / cols,
+                      height: 60,
+                      child: SpringPress(
+                        scaleTo: 0.96,
+                        onTap: () => store.submitSearch(query),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          decoration: BoxDecoration(
+                            color: cs.surfaceContainer,
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 6,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  color: Color(hex),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Text(
+                                  label,
+                                  style: TextStyle(
+                                    fontFamily: kFontSans,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onSurface,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            }),
+          ] else ...[
+            for (final sh in store.searchData.shelves) ...[
+              Builder(builder: (_) {
+                final filtered = sh.items.where((it) {
+                  final s = it.asSong;
+                  return s != null
+                      ? _matchSong(s)
+                      : (store.searchFilter == 0 || store.searchFilter == 1);
+                }).toList();
+                if (filtered.isEmpty) return const SizedBox.shrink();
+                final sSongs =
+                    filtered.map((e) => e.asSong).whereType<Song>().toList();
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        sh.title,
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      if (sh.isSongList || sh.listStyle)
+                        for (int i = 0; i < sSongs.length; i++)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: SongRowTile(
+                              store: store,
+                              song: sSongs[i],
+                              queueSongs: sSongs,
+                              index: i,
+                              queueTitle: sh.title,
+                              cs: cs,
+                            ),
+                          )
+                      else
+                        SmoothDesktopScroll(
+                          axis: Axis.horizontal,
+                          fadeSurface: cs.surface,
+                          child: Row(
+                            children: [
+                              for (final it in filtered) ...[
+                                MediaCardTile(
+                                  store: store,
+                                  item: it,
+                                  shelfSongs: sSongs,
+                                  shelfTitle: sh.title,
+                                  cs: cs,
+                                ),
+                                const SizedBox(width: 6),
+                              ],
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                );
+              }),
+            ],
+            Builder(builder: (_) {
+              final direct = store.searchData.items
+                  .map((e) => e.asSong)
+                  .whereType<Song>()
+                  .where(_matchSong)
+                  .toList();
+              if (direct.isEmpty) return const SizedBox.shrink();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '検索結果',
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  for (int i = 0; i < direct.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: SongRowTile(
+                        store: store,
+                        song: direct[i],
+                        queueSongs: direct,
+                        index: i,
+                        queueTitle: '検索結果',
+                        cs: cs,
+                      ),
+                    ),
+                ],
+              );
+            }),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// 4) Library Screen (`LiquidTabBar` Sub-Tabs + Directional Slide + Local Gating)
+// ============================================================================
+
+class LibraryScreen extends StatefulWidget {
+  final SonivaStore store;
+  final SonivaScheme cs;
+
+  const LibraryScreen({super.key, required this.store, required this.cs});
+
+  @override
+  State<LibraryScreen> createState() => _LibraryScreenState();
+}
+
+class _LibraryScreenState extends State<LibraryScreen> {
+  final TextEditingController _setlistCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _setlistCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final cs = widget.cs;
+    final localOn = store.state.prefs.localMediaEnabled;
+
+    final tabs = <(LibraryTab, String, IconData)>[
+      (LibraryTab.ytm, 'YT Music', Icons.play_circle_outline_rounded),
+      (LibraryTab.soundCloud, 'SoundCloud', Icons.cloud_outlined),
+      if (localOn) (LibraryTab.local, 'ローカル音楽', Icons.folder_outlined),
+      (LibraryTab.history, '再生履歴', Icons.history_rounded),
+      (LibraryTab.setlists, 'セットリスト', Icons.queue_music_rounded),
+    ];
+
+    final active = (!localOn && store.libraryTab == LibraryTab.local)
+        ? LibraryTab.ytm
+        : store.libraryTab;
+    final selIdx = tabs.indexWhere((t) => t.$1 == active).clamp(0, tabs.length - 1);
+
+    return SmoothDesktopScroll(
+      fadeSurface: cs.surface,
+      fadeStart: 22,
+      fadeEnd: 60,
+      padding: const EdgeInsets.fromLTRB(28, 10, 28, 108),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                'ライブラリ',
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 28,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+              const Spacer(),
+              M3IconBtn(
+                icon: Icons.refresh_rounded,
+                bg: cs.surfaceHigh,
+                fg: cs.onSurface,
+                onTap: store.refreshLibrary,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          SmoothDesktopScroll(
+            axis: Axis.horizontal,
+            fadeSurface: cs.surface,
+            child: Container(
+              decoration: BoxDecoration(
+                color: cs.surfaceContainer,
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: LiquidTabBar(
+                items: [
+                  for (final t in tabs)
+                    (label: t.$2, icon: t.$3, selectedIcon: t.$3),
+                ],
+                selectedIndex: selIdx,
+                slotWidth: 124,
+                height: 48,
+                pillHeight: 36,
+                pillColor: cs.secondaryContainer,
+                activeFg: cs.onSecondaryContainer,
+                inactiveFg: cs.onSurfaceVariant,
+                onSelect: (i) => store.selectLibraryTab(tabs[i].$1),
+              ),
+            ),
+          ),
+          const SizedBox(height: 18),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 280),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            transitionBuilder: (child, anim) {
+              final dx = 0.08 * store.libraryDirection;
+              return FadeTransition(
+                opacity: anim,
+                child: SlideTransition(
+                  position: Tween<Offset>(
+                    begin: Offset(dx, 0),
+                    end: Offset.zero,
+                  ).animate(anim),
+                  child: child,
+                ),
+              );
+            },
+            child: KeyedSubtree(
+              key: ValueKey(active),
+              child: _buildTabBody(active, store, cs),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTabBody(LibraryTab tab, SonivaStore store, SonivaScheme cs) {
+    final lib = store.library;
+    switch (tab) {
+      case LibraryTab.ytm:
+        if (!store.state.auth.ytmLoggedIn) {
+          return _emptyHint(
+            Icons.account_circle_outlined,
+            'YouTube Music にログインすると、プレイリストや高評価した曲が表示されます。',
+            cs,
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (lib.ytmPlaylists.isNotEmpty) ...[
+              Text(
+                'プレイリスト',
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 10),
+              SmoothDesktopScroll(
+                axis: Axis.horizontal,
+                fadeSurface: cs.surface,
+                child: Row(
+                  children: [
+                    for (final pl in lib.ytmPlaylists) ...[
+                      MediaCardTile(
+                        store: store,
+                        item: pl,
+                        shelfSongs: const [],
+                        shelfTitle: pl.displayTitle,
+                        cs: cs,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 18),
+            ],
+            if (lib.ytmLiked.isNotEmpty) ...[
+              Row(
+                children: [
+                  Text(
+                    '高く評価した音楽',
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                  const Spacer(),
+                  M3PillButton(
+                    label: 'すべて再生',
+                    icon: Icons.play_arrow_rounded,
+                    primary: true,
+                    cs: cs,
+                    onTap: () =>
+                        store.playQueue(lib.ytmLiked, 0, '高く評価した音楽'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              for (int i = 0; i < lib.ytmLiked.length; i++)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: SongRowTile(
+                    store: store,
+                    song: lib.ytmLiked[i],
+                    queueSongs: lib.ytmLiked,
+                    index: i,
+                    queueTitle: '高く評価した音楽',
+                    cs: cs,
+                  ),
+                ),
+            ],
+            if (lib.ytmPlaylists.isEmpty && lib.ytmLiked.isEmpty)
+              _emptyHint(Icons.library_music_outlined, 'ライブラリが空か、読み込み中です。', cs),
+          ],
+        );
+
+      case LibraryTab.soundCloud:
+        if (!store.state.auth.scLoggedIn) {
+          return _emptyHint(
+            Icons.cloud_outlined,
+            'SoundCloud に連携すると、いいねしたトラックが同期されます。',
+            cs,
+          );
+        }
+        if (lib.scLiked.isEmpty) {
+          return _emptyHint(
+              Icons.cloud_outlined, 'SoundCloud のいいねトラックがありません。', cs);
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Text(
+                  'SoundCloud いいね',
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+                const Spacer(),
+                M3PillButton(
+                  label: 'すべて再生',
+                  icon: Icons.play_arrow_rounded,
+                  primary: true,
+                  cs: cs,
+                  onTap: () => store.playQueue(lib.scLiked, 0, 'SoundCloud'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            for (int i = 0; i < lib.scLiked.length; i++)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: SongRowTile(
+                  store: store,
+                  song: lib.scLiked[i],
+                  queueSongs: lib.scLiked,
+                  index: i,
+                  queueTitle: 'SoundCloud',
+                  cs: cs,
+                ),
+              ),
+          ],
+        );
+
+      case LibraryTab.local:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                M3PillButton(
+                  label: 'フォルダを追加',
+                  icon: Icons.folder_open_rounded,
+                  primary: true,
+                  cs: cs,
+                  onTap: () async {
+                    final dir = await WindowBridge.pickFolder();
+                    if (dir != null && dir.isNotEmpty) {
+                      await store.postAction(
+                        {'cmd': 'local_add_dir', 'path': dir},
+                        snackOk: '監視フォルダを追加しました',
+                      );
+                      await store.refreshLibrary();
+                    }
+                  },
+                ),
+                const SizedBox(width: 10),
+                M3PillButton(
+                  label: '音声ファイルを開く',
+                  icon: Icons.audio_file_rounded,
+                  tonal: true,
+                  cs: cs,
+                  onTap: () async {
+                    final f = await WindowBridge.pickFile(
+                      title: '音声ファイルを開く',
+                      extensions: const ['flac', 'mp3', 'wav', 'ogg', 'm4a', 'opus'],
+                    );
+                    if (f != null && f.isNotEmpty) {
+                      await store.postAction({'cmd': 'local_open_file', 'path': f});
+                    }
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            if (lib.localSongs.isEmpty)
+              _emptyHint(
+                Icons.folder_outlined,
+                '監視フォルダを追加すると FLAC / MP3 / WAV / OGG が表示されます。',
+                cs,
+              )
+            else
+              for (int i = 0; i < lib.localSongs.length; i++)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: SongRowTile(
+                    store: store,
+                    song: lib.localSongs[i],
+                    queueSongs: lib.localSongs,
+                    index: i,
+                    queueTitle: 'ローカル音楽',
+                    cs: cs,
+                  ),
+                ),
+          ],
+        );
+
+      case LibraryTab.history:
+        if (lib.history.isEmpty) {
+          return _emptyHint(Icons.history_rounded, 'まだ再生履歴がありません。', cs);
+        }
+        return Column(
+          children: [
+            for (int i = 0; i < lib.history.length; i++)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: SongRowTile(
+                  store: store,
+                  song: lib.history[i],
+                  queueSongs: lib.history,
+                  index: i,
+                  queueTitle: '再生履歴',
+                  cs: cs,
+                ),
+              ),
+          ],
+        );
+
+      case LibraryTab.setlists:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceHigh,
+                      borderRadius: BorderRadius.circular(22),
+                    ),
+                    child: TextField(
+                      controller: _setlistCtrl,
+                      onSubmitted: (_) => _createSetlist(),
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 14,
+                        color: cs.onSurface,
+                      ),
+                      decoration: InputDecoration(
+                        border: InputBorder.none,
+                        hintText: '新しいセットリスト名…',
+                        hintStyle: TextStyle(
+                          fontFamily: kFontSans,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                M3PillButton(
+                  label: '作成',
+                  icon: Icons.add_rounded,
+                  primary: true,
+                  cs: cs,
+                  onTap: _createSetlist,
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            if (lib.setlists.isEmpty)
+              _emptyHint(Icons.queue_music_rounded, 'セットリストはまだありません。', cs)
+            else
+              for (final sl in lib.setlists)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainer,
+                    borderRadius: BorderRadius.circular(22),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 48,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: cs.primaryContainer,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Icon(Icons.queue_music_rounded,
+                            color: cs.onPrimaryContainer),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              sl.name,
+                              style: TextStyle(
+                                fontFamily: kFontSans,
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w600,
+                                color: cs.onSurface,
+                              ),
+                            ),
+                            Text(
+                              '${sl.count} 曲',
+                              style: TextStyle(
+                                fontFamily: kFontSans,
+                                fontSize: 12.5,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      M3PillButton(
+                        label: '再生',
+                        icon: Icons.play_arrow_rounded,
+                        primary: true,
+                        cs: cs,
+                        onTap: () => store.postAction(
+                            {'cmd': 'play_setlist', 'id': sl.id, 'index': 0}),
+                      ),
+                      const SizedBox(width: 6),
+                      M3IconBtn(
+                        icon: Icons.delete_outline_rounded,
+                        size: 36,
+                        fg: cs.error,
+                        onTap: () async {
+                          await store.postAction(
+                            {'cmd': 'setlist_delete', 'id': sl.id},
+                            snackOk: 'セットリストを削除しました',
+                          );
+                          await store.refreshLibrary();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+          ],
+        );
+    }
+  }
+
+  Future<void> _createSetlist() async {
+    final t = _setlistCtrl.text.trim();
+    if (t.isEmpty) return;
+    _setlistCtrl.clear();
+    await widget.store.postAction(
+      {'cmd': 'setlist_create', 'title': t},
+      snackOk: 'セットリストを作成しました',
+    );
+    await widget.store.refreshLibrary();
+  }
+
+  Widget _emptyHint(IconData ic, String msg, SonivaScheme cs) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 24),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainer,
+        borderRadius: BorderRadius.circular(24),
+      ),
+      child: Column(
+        children: [
+          Icon(ic, size: 36, color: cs.onSurfaceVariant.withValues(alpha: 0.7)),
+          const SizedBox(height: 10),
+          Text(
+            msg,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontFamily: kFontSans,
+              fontSize: 14,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

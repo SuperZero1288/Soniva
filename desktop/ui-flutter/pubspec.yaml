@@ -1,0 +1,36 @@
+name: soniva_ui
+description: "Soniva Desktop — Native GPU Flutter UI (Material 3 Expressive + Mobile Animations + Headless Audio Engine)"
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.11.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/images/supernova_wordmark.png
+  fonts:
+    - family: Geist
+      fonts:
+        - asset: assets/fonts/Geist-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Geist-SemiBold.ttf
+          weight: 600
+    - family: Geist Mono
+      fonts:
+        - asset: assets/fonts/GeistMono-Regular.ttf
+          weight: 400
+    - family: GenZenGothic Kai
+      fonts:
+        - asset: assets/fonts/GenZenGothicKai.ttf
+          weight: 400

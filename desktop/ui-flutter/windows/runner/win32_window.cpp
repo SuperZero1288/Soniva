@@ -1,0 +1,583 @@
+#include "win32_window.h"
+
+#include <dwmapi.h>
+#include <flutter_windows.h>
+#include <shobjidl.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "resource.h"
+
+namespace {
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+
+constexpr DWORD kDwmwcpDoNotRound = 1;
+constexpr DWORD kDwmwcpRound = 2;
+constexpr DWORD kDwmwaColorNone = 0xFFFFFFFE;
+
+constexpr const wchar_t kWindowClassName[] = L"SONIVA_FLUTTER_WIN32_WINDOW";
+static int g_active_window_count = 0;
+
+using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
+
+void EnableFullDpiSupportIfAvailable(HWND hwnd) {
+  HMODULE user32_module = LoadLibraryA("User32.dll");
+  if (!user32_module) return;
+  auto fn = reinterpret_cast<EnableNonClientDpiScaling*>(
+      GetProcAddress(user32_module, "EnableNonClientDpiScaling"));
+  if (fn != nullptr) fn(hwnd);
+  FreeLibrary(user32_module);
+}
+
+void ComputeWmExemptStyles(DWORD style, DWORD ex_style, DWORD* out_style,
+                           DWORD* out_ex) {
+  const DWORD clear_st =
+      WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME;
+  const DWORD add_st = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU |
+                       WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+  const DWORD clear_ex =
+      WS_EX_TOOLWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE |
+      WS_EX_DLGMODALFRAME;
+  *out_style = (style & ~clear_st) | add_st;
+  *out_ex = (ex_style & ~clear_ex) | WS_EX_APPWINDOW;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+  if (w.empty()) return {};
+  int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(),
+                                   static_cast<int>(w.size()), nullptr, 0,
+                                   nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string out(static_cast<size_t>(needed), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                      out.data(), needed, nullptr, nullptr);
+  return out;
+}
+
+}  // namespace
+
+class WindowClassRegistrar {
+ public:
+  static WindowClassRegistrar* GetInstance() {
+    if (!instance_) instance_ = new WindowClassRegistrar();
+    return instance_;
+  }
+  const wchar_t* GetWindowClass();
+  void UnregisterWindowClass();
+
+ private:
+  WindowClassRegistrar() = default;
+  static WindowClassRegistrar* instance_;
+  bool class_registered_ = false;
+};
+
+WindowClassRegistrar* WindowClassRegistrar::instance_ = nullptr;
+
+const wchar_t* WindowClassRegistrar::GetWindowClass() {
+  if (!class_registered_) {
+    WNDCLASS window_class{};
+    window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    window_class.lpszClassName = kWindowClassName;
+    window_class.style = CS_HREDRAW | CS_VREDRAW;
+    window_class.hInstance = GetModuleHandle(nullptr);
+    window_class.hIcon =
+        LoadIcon(window_class.hInstance, MAKEINTRESOURCE(IDI_APP_ICON));
+    window_class.lpfnWndProc = Win32Window::WndProc;
+    RegisterClass(&window_class);
+    class_registered_ = true;
+  }
+  return kWindowClassName;
+}
+
+void WindowClassRegistrar::UnregisterWindowClass() {
+  UnregisterClass(kWindowClassName, nullptr);
+  class_registered_ = false;
+}
+
+Win32Window::Win32Window() { ++g_active_window_count; }
+
+Win32Window::~Win32Window() {
+  --g_active_window_count;
+  Destroy();
+}
+
+HWND Win32Window::EnsureOwnerWindow() {
+  if (owner_handle_ != nullptr && IsWindow(owner_handle_)) {
+    return owner_handle_;
+  }
+  owner_handle_ = CreateWindowExW(
+      WS_EX_TOOLWINDOW, L"STATIC", L"__SonivaWmOwner", WS_POPUP, 0, 0, 0, 0,
+      nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+  return owner_handle_;
+}
+
+RECT Win32Window::MonitorWorkArea(HWND const window) {
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  HMONITOR mon =
+      MonitorFromWindow(window ? window : GetDesktopWindow(),
+                        MONITOR_DEFAULTTONEAREST);
+  if (mon && GetMonitorInfoW(mon, &mi)) {
+    return mi.rcWork;
+  }
+  RECT wa{};
+  if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+    return wa;
+  }
+  return RECT{0, 0, 1920, 1040};
+}
+
+double Win32Window::DpiScale(HWND const window) {
+  if (window) {
+    UINT dpi = FlutterDesktopGetDpiForHWND(window);
+    if (dpi >= 72) return static_cast<double>(dpi) / 96.0;
+  }
+  HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  UINT dpi = FlutterDesktopGetDpiForMonitor(mon);
+  return dpi >= 72 ? static_cast<double>(dpi) / 96.0 : 1.0;
+}
+
+void Win32Window::ApplyDwm(HWND const window, bool dark, bool rounded) {
+  if (!window) return;
+  BOOL d = dark ? TRUE : FALSE;
+  DWORD pref = rounded ? kDwmwcpRound : kDwmwcpDoNotRound;
+  DWORD border = kDwmwaColorNone;
+  DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &d, sizeof(d));
+  DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &pref,
+                        sizeof(pref));
+  DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, &border, sizeof(border));
+}
+
+bool Win32Window::Create(const std::wstring& title,
+                         const Point& origin,
+                         const Size& size) {
+  Destroy();
+
+  const wchar_t* window_class =
+      WindowClassRegistrar::GetInstance()->GetWindowClass();
+  const POINT target_point = {static_cast<LONG>(origin.x),
+                              static_cast<LONG>(origin.y)};
+  HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
+  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  double scale = dpi >= 72 ? static_cast<double>(dpi) / 96.0 : 1.0;
+
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  RECT wa{0, 0, 1920, 1040};
+  if (monitor && GetMonitorInfoW(monitor, &mi)) {
+    wa = mi.rcWork;
+  }
+
+  int pw = std::clamp(static_cast<int>(std::lround(size.width * scale)), 640,
+                      static_cast<int>(wa.right - wa.left));
+  int ph = std::clamp(static_cast<int>(std::lround(size.height * scale)), 540,
+                      static_cast<int>(wa.bottom - wa.top));
+  int cx = wa.left + std::max(0, static_cast<int>(wa.right - wa.left) - pw) / 2;
+  int cy = wa.top + std::max(0, static_cast<int>(wa.bottom - wa.top) - ph) / 2;
+
+  HWND owner = wm_managed_ ? nullptr : EnsureOwnerWindow();
+  DWORD st = 0;
+  DWORD ex = 0;
+  if (!wm_managed_) {
+    ComputeWmExemptStyles(0, 0, &st, &ex);
+  } else {
+    st = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+         WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+    ex = WS_EX_APPWINDOW;
+  }
+
+  HWND window = CreateWindowExW(ex, window_class, title.c_str(), st, cx, cy, pw,
+                                ph, owner, nullptr, GetModuleHandle(nullptr),
+                                this);
+  if (!window) {
+    return false;
+  }
+
+  ApplyDwm(window, dark_mode_, true);
+  SetWindowPos(window, nullptr, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                   SWP_FRAMECHANGED);
+
+  return OnCreate();
+}
+
+bool Win32Window::Show() {
+  if (!window_handle_) return false;
+  shown_once_ = true;
+  BOOL res = ShowWindow(window_handle_, SW_SHOW);
+  SetForegroundWindow(window_handle_);
+  return res != FALSE;
+}
+
+void Win32Window::StartWindowDrag() {
+  if (!window_handle_) return;
+  ReleaseCapture();
+  SendMessageW(window_handle_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+}
+
+void Win32Window::MinimizeWindow() {
+  if (!window_handle_) return;
+  if (!wm_managed_) {
+    detached_for_minimize_ = true;
+    SetWindowLongPtrW(window_handle_, GWLP_HWNDPARENT, 0);
+    DWORD cur_ex = static_cast<DWORD>(
+        GetWindowLongPtrW(window_handle_, GWL_EXSTYLE));
+    DWORD next_ex = (cur_ex & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+    SetWindowLongPtrW(window_handle_, GWL_EXSTYLE,
+                      static_cast<LONG_PTR>(next_ex));
+  }
+  ShowWindow(window_handle_, SW_MINIMIZE);
+}
+
+void Win32Window::ToggleMaximize() {
+  if (!window_handle_) return;
+  if (wm_managed_) {
+    ShowWindow(window_handle_,
+               IsZoomed(window_handle_) ? SW_RESTORE : SW_MAXIMIZE);
+    return;
+  }
+  custom_maximized_ = !custom_maximized_;
+  if (custom_maximized_) {
+    if (GetWindowRect(window_handle_, &saved_restore_rect_)) {
+      has_saved_rect_ = true;
+    }
+    RECT wa = MonitorWorkArea(window_handle_);
+    ApplyDwm(window_handle_, dark_mode_, false);
+    SetWindowPos(window_handle_, nullptr, wa.left, wa.top,
+                 std::max(640L, wa.right - wa.left),
+                 std::max(520L, wa.bottom - wa.top),
+                 SWP_NOZORDER | SWP_FRAMECHANGED);
+  } else {
+    ApplyDwm(window_handle_, dark_mode_, true);
+    if (has_saved_rect_) {
+      SetWindowPos(
+          window_handle_, nullptr, saved_restore_rect_.left,
+          saved_restore_rect_.top,
+          std::max(640L, saved_restore_rect_.right - saved_restore_rect_.left),
+          std::max(520L, saved_restore_rect_.bottom - saved_restore_rect_.top),
+          SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+  }
+}
+
+void Win32Window::ApplyWmModeStyles(bool show_toggle) {
+  if (!window_handle_) return;
+  if (show_toggle) {
+    ShowWindow(window_handle_, SW_HIDE);
+  }
+  DWORD cur_st = static_cast<DWORD>(GetWindowLongPtrW(window_handle_, GWL_STYLE));
+  DWORD cur_ex =
+      static_cast<DWORD>(GetWindowLongPtrW(window_handle_, GWL_EXSTYLE));
+  if (!wm_managed_) {
+    if (IsZoomed(window_handle_)) {
+      ShowWindow(window_handle_, SW_RESTORE);
+    }
+    if (!detached_for_minimize_) {
+      HWND owner = EnsureOwnerWindow();
+      if (owner) {
+        SetWindowLongPtrW(window_handle_, GWLP_HWNDPARENT,
+                          reinterpret_cast<LONG_PTR>(owner));
+      }
+    }
+    DWORD nst = 0;
+    DWORD nex = 0;
+    ComputeWmExemptStyles(cur_st, cur_ex, &nst, &nex);
+    SetWindowLongPtrW(window_handle_, GWL_STYLE, static_cast<LONG_PTR>(nst));
+    SetWindowLongPtrW(window_handle_, GWL_EXSTYLE, static_cast<LONG_PTR>(nex));
+  } else {
+    SetWindowLongPtrW(window_handle_, GWLP_HWNDPARENT, 0);
+    DWORD nst = (cur_st & ~WS_CAPTION) | WS_THICKFRAME | WS_MINIMIZEBOX |
+                WS_MAXIMIZEBOX | WS_SYSMENU;
+    DWORD nex = (cur_ex & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+    SetWindowLongPtrW(window_handle_, GWL_STYLE, static_cast<LONG_PTR>(nst));
+    SetWindowLongPtrW(window_handle_, GWL_EXSTYLE, static_cast<LONG_PTR>(nex));
+  }
+  ApplyDwm(window_handle_, dark_mode_, !custom_maximized_);
+  SetWindowPos(window_handle_, nullptr, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                   SWP_FRAMECHANGED);
+  if (show_toggle) {
+    ShowWindow(window_handle_, SW_SHOW);
+    SetForegroundWindow(window_handle_);
+  }
+}
+
+void Win32Window::SetWmManaged(bool managed) {
+  if (wm_managed_ == managed) return;
+  wm_managed_ = managed;
+  ApplyWmModeStyles(shown_once_);
+}
+
+void Win32Window::SetDarkTitle(bool dark) {
+  dark_mode_ = dark;
+  ApplyDwm(window_handle_, dark_mode_, !custom_maximized_);
+}
+
+void Win32Window::SetWindowTitle(const std::wstring& title) {
+  if (window_handle_) {
+    SetWindowTextW(window_handle_, title.c_str());
+  }
+}
+
+std::optional<std::string> Win32Window::PickFileOrFolder(
+    bool folder,
+    const std::wstring& dialog_title,
+    const std::vector<std::wstring>& extensions) {
+  IFileOpenDialog* dialog = nullptr;
+  HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+  if (FAILED(hr) || !dialog) return std::nullopt;
+
+  DWORD opts = 0;
+  if (SUCCEEDED(dialog->GetOptions(&opts))) {
+    opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+    if (folder) opts |= FOS_PICKFOLDERS;
+    dialog->SetOptions(opts);
+  }
+  if (!dialog_title.empty()) {
+    dialog->SetTitle(dialog_title.c_str());
+  }
+
+  std::wstring spec;
+  if (!folder && !extensions.empty()) {
+    for (size_t i = 0; i < extensions.size(); ++i) {
+      if (i > 0) spec += L";";
+      spec += L"*." + extensions[i];
+    }
+    COMDLG_FILTERSPEC filters[2] = {
+        {L"Supported Files", spec.c_str()},
+        {L"All Files", L"*.*"},
+    };
+    dialog->SetFileTypes(2, filters);
+  }
+
+  std::optional<std::string> result;
+  if (SUCCEEDED(dialog->Show(window_handle_))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+        result = WideToUtf8(std::wstring(path));
+        CoTaskMemFree(path);
+      }
+      item->Release();
+    }
+  }
+  dialog->Release();
+  return result;
+}
+
+// static
+LRESULT CALLBACK Win32Window::WndProc(HWND const window,
+                                      UINT const message,
+                                      WPARAM const wparam,
+                                      LPARAM const lparam) noexcept {
+  if (message == WM_NCCREATE) {
+    auto window_struct = reinterpret_cast<CREATESTRUCT*>(lparam);
+    SetWindowLongPtr(window, GWLP_USERDATA,
+                     reinterpret_cast<LONG_PTR>(window_struct->lpCreateParams));
+    auto that = static_cast<Win32Window*>(window_struct->lpCreateParams);
+    EnableFullDpiSupportIfAvailable(window);
+    that->window_handle_ = window;
+  } else if (Win32Window* that = GetThisFromHandle(window)) {
+    return that->MessageHandler(window, message, wparam, lparam);
+  }
+  return DefWindowProc(window, message, wparam, lparam);
+}
+
+LRESULT
+Win32Window::MessageHandler(HWND hwnd,
+                            UINT const message,
+                            WPARAM const wparam,
+                            LPARAM const lparam) noexcept {
+  switch (message) {
+    case WM_STYLECHANGING: {
+      if (!wm_managed_ && lparam != 0 &&
+          (static_cast<int>(wparam) == GWL_STYLE ||
+           static_cast<int>(wparam) == GWL_EXSTYLE)) {
+        auto* ss = reinterpret_cast<STYLESTRUCT*>(lparam);
+        DWORD nst = 0;
+        DWORD nex = 0;
+        if (static_cast<int>(wparam) == GWL_STYLE) {
+          ComputeWmExemptStyles(ss->styleNew, 0, &nst, &nex);
+          ss->styleNew = nst;
+        } else {
+          ComputeWmExemptStyles(0, ss->styleNew, &nst, &nex);
+          ss->styleNew = nex;
+        }
+      }
+      break;
+    }
+
+    case WM_GETMINMAXINFO: {
+      if (lparam != 0) {
+        double scale = DpiScale(hwnd);
+        RECT wa = MonitorWorkArea(hwnd);
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+        mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(460.0 * scale));
+        mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(560.0 * scale));
+        mmi->ptMaxPosition.x = wa.left;
+        mmi->ptMaxPosition.y = wa.top;
+        mmi->ptMaxSize.x = std::max(640L, wa.right - wa.left);
+        mmi->ptMaxSize.y = std::max(520L, wa.bottom - wa.top);
+        return 0;
+      }
+      break;
+    }
+
+    case WM_NCHITTEST: {
+      if (!wm_managed_ && !custom_maximized_) {
+        int x = GET_X_LPARAM(lparam);
+        int y = GET_Y_LPARAM(lparam);
+        RECT r{};
+        if (GetWindowRect(hwnd, &r)) {
+          double scale = DpiScale(hwnd);
+          int b = std::max(6, static_cast<int>(std::lround(7.0 * scale)));
+          int corner = std::max(11, static_cast<int>(std::lround(13.0 * scale)));
+          int btn_guard = static_cast<int>(std::lround(132.0 * scale));
+
+          bool on_l = x >= r.left && x < r.left + b;
+          bool on_r = x <= r.right && x > r.right - b;
+          bool on_t = y >= r.top && y < r.top + b;
+          bool on_b = y <= r.bottom && y > r.bottom - b;
+
+          if (x < r.left + corner && y < r.top + corner) return HTTOPLEFT;
+          if (x < r.left + corner && y > r.bottom - corner) return HTBOTTOMLEFT;
+          if (x > r.right - corner && y > r.bottom - corner) {
+            return HTBOTTOMRIGHT;
+          }
+          if (on_r && on_t) return HTTOPRIGHT;
+          if (on_l) return HTLEFT;
+          if (on_r) return HTRIGHT;
+          if (on_b) return HTBOTTOM;
+          if (on_t && x < r.right - btn_guard) return HTTOP;
+        }
+      }
+      break;
+    }
+
+    case WM_SYSCOMMAND: {
+      if (!wm_managed_) {
+        WPARAM cmd = wparam & 0xFFF0;
+        if (cmd == SC_MINIMIZE) {
+          detached_for_minimize_ = true;
+          SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+        } else if (cmd == SC_MAXIMIZE) {
+          return 0;
+        }
+      }
+      break;
+    }
+
+    case WM_DESTROY:
+      window_handle_ = nullptr;
+      Destroy();
+      if (quit_on_close_) {
+        PostQuitMessage(0);
+      }
+      return 0;
+
+    case WM_DPICHANGED: {
+      auto* nr = reinterpret_cast<RECT*>(lparam);
+      SetWindowPos(hwnd, nullptr, nr->left, nr->top, nr->right - nr->left,
+                   nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      return 0;
+    }
+
+    case WM_SIZE: {
+      if (!wm_managed_) {
+        if (wparam == SIZE_RESTORED && detached_for_minimize_) {
+          detached_for_minimize_ = false;
+          HWND owner = EnsureOwnerWindow();
+          if (owner) {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT,
+                              reinterpret_cast<LONG_PTR>(owner));
+            ApplyWmModeStyles(false);
+          }
+        } else if (wparam == SIZE_MINIMIZED) {
+          detached_for_minimize_ = true;
+        }
+      }
+      RECT rect = GetClientArea();
+      if (child_content_ != nullptr) {
+        MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
+                   rect.bottom - rect.top, TRUE);
+      }
+      return 0;
+    }
+
+    case WM_ACTIVATE: {
+      if (!wm_managed_ && LOWORD(wparam) != WA_INACTIVE && !IsIconic(hwnd) &&
+          detached_for_minimize_) {
+        detached_for_minimize_ = false;
+        HWND owner = EnsureOwnerWindow();
+        if (owner) {
+          SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT,
+                            reinterpret_cast<LONG_PTR>(owner));
+        }
+      }
+      if (child_content_ != nullptr) {
+        SetFocus(child_content_);
+      }
+      return 0;
+    }
+  }
+
+  return DefWindowProc(window_handle_, message, wparam, lparam);
+}
+
+void Win32Window::Destroy() {
+  OnDestroy();
+  if (window_handle_) {
+    DestroyWindow(window_handle_);
+    window_handle_ = nullptr;
+  }
+  if (owner_handle_) {
+    DestroyWindow(owner_handle_);
+    owner_handle_ = nullptr;
+  }
+  if (g_active_window_count == 0) {
+    WindowClassRegistrar::GetInstance()->UnregisterWindowClass();
+  }
+}
+
+Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
+  return reinterpret_cast<Win32Window*>(
+      GetWindowLongPtr(window, GWLP_USERDATA));
+}
+
+void Win32Window::SetChildContent(HWND content) {
+  child_content_ = content;
+  SetParent(content, window_handle_);
+  RECT frame = GetClientArea();
+  MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
+             frame.bottom - frame.top, true);
+  SetFocus(child_content_);
+}
+
+RECT Win32Window::GetClientArea() {
+  RECT frame{};
+  GetClientRect(window_handle_, &frame);
+  return frame;
+}
+
+HWND Win32Window::GetHandle() { return window_handle_; }
+
+void Win32Window::SetQuitOnClose(bool quit_on_close) {
+  quit_on_close_ = quit_on_close;
+}
+
+bool Win32Window::OnCreate() { return true; }
+
+void Win32Window::OnDestroy() {}

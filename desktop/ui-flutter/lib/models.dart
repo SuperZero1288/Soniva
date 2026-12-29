@@ -1,0 +1,1066 @@
+import 'dart:ui';
+
+Color argbColor(int argb) => Color(argb & 0xFFFFFFFF);
+
+String fmtTimeMs(int ms) {
+  final sec = (ms < 0 ? 0 : ms) ~/ 1000;
+  final h = sec ~/ 3600;
+  final m = (sec % 3600) ~/ 60;
+  final s = sec % 60;
+  final ss = s.toString().padLeft(2, '0');
+  if (h > 0) return '$h:${m.toString().padLeft(2, '0')}:$ss';
+  return '$m:$ss';
+}
+
+List<double>? parseEqBandsCsv(String raw) {
+  final parts = raw.split(',').map((s) => double.tryParse(s.trim())).toList();
+  if (parts.length == 10 && parts.every((v) => v != null)) {
+    return parts.map((v) => v!.clamp(-12.0, 12.0)).toList();
+  }
+  return null;
+}
+
+String formatEqBandsCsv(List<double> bands) =>
+    bands.take(10).map((b) => b.clamp(-12.0, 12.0).toStringAsFixed(1)).join(',');
+
+class RefItem {
+  final String n;
+  final String i;
+  const RefItem({this.n = '', this.i = ''});
+  factory RefItem.fromJson(Map<String, dynamic> j) =>
+      RefItem(n: (j['n'] ?? '').toString(), i: (j['i'] ?? '').toString());
+  Map<String, dynamic> toJson() => {'n': n, 'i': i};
+}
+
+class Song {
+  final String v;
+  final String t;
+  final int d;
+  final String th;
+  final List<RefItem> a;
+  final RefItem? al;
+  final bool e;
+  final bool vid;
+  final String artistText;
+  final String sourceChip;
+  final String playerChip;
+  final String extra;
+
+  const Song({
+    this.v = '',
+    this.t = '',
+    this.d = 0,
+    this.th = '',
+    this.a = const [],
+    this.al,
+    this.e = false,
+    this.vid = false,
+    this.artistText = '',
+    this.sourceChip = '',
+    this.playerChip = '',
+    this.extra = '',
+  });
+
+  factory Song.fromJson(Map<String, dynamic> j) => Song(
+        v: (j['v'] ?? '').toString(),
+        t: (j['t'] ?? '').toString(),
+        d: (j['d'] as num?)?.toInt() ?? 0,
+        th: (j['th'] ?? '').toString(),
+        a: (j['a'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(RefItem.fromJson)
+                .toList() ??
+            const [],
+        al: j['al'] is Map<String, dynamic>
+            ? RefItem.fromJson(j['al'] as Map<String, dynamic>)
+            : null,
+        e: j['e'] == true,
+        vid: j['vid'] == true,
+        artistText: (j['artistText'] ?? '').toString(),
+        sourceChip: (j['sourceChip'] ?? '').toString(),
+        playerChip: (j['playerChip'] ?? '').toString(),
+        extra: (j['extra'] ?? '').toString(),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'v': v,
+        't': t,
+        'd': d,
+        'th': th,
+        'a': a.map((x) => x.toJson()).toList(),
+        if (al != null) 'al': al!.toJson(),
+        'e': e,
+        'vid': vid,
+        'artistText': artistText,
+        'sourceChip': sourceChip,
+        'playerChip': playerChip,
+        'extra': extra,
+      };
+
+  String get displayArtist {
+    if (artistText.isNotEmpty) return artistText;
+    if (a.isNotEmpty) return a.map((r) => r.n).join('、');
+    return extra;
+  }
+
+  bool get isLocal => v.startsWith('local:');
+  bool get isSoundCloud => v.startsWith('sc:');
+}
+
+class MediaItem {
+  final String kind;
+  final String v;
+  final String t;
+  final int d;
+  final String th;
+  final List<RefItem> a;
+  final RefItem? al;
+  final bool e;
+  final bool vid;
+  final String artistText;
+  final String sourceChip;
+  final String playerChip;
+  final String extra;
+  final String browseId;
+  final String params;
+  final String title;
+  final String subtitle;
+  final String thumb;
+
+  const MediaItem({
+    this.kind = '',
+    this.v = '',
+    this.t = '',
+    this.d = 0,
+    this.th = '',
+    this.a = const [],
+    this.al,
+    this.e = false,
+    this.vid = false,
+    this.artistText = '',
+    this.sourceChip = '',
+    this.playerChip = '',
+    this.extra = '',
+    this.browseId = '',
+    this.params = '',
+    this.title = '',
+    this.subtitle = '',
+    this.thumb = '',
+  });
+
+  factory MediaItem.fromJson(Map<String, dynamic> j) => MediaItem(
+        kind: (j['kind'] ?? '').toString(),
+        v: (j['v'] ?? '').toString(),
+        t: (j['t'] ?? '').toString(),
+        d: (j['d'] as num?)?.toInt() ?? 0,
+        th: (j['th'] ?? '').toString(),
+        a: (j['a'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(RefItem.fromJson)
+                .toList() ??
+            const [],
+        al: j['al'] is Map<String, dynamic>
+            ? RefItem.fromJson(j['al'] as Map<String, dynamic>)
+            : null,
+        e: j['e'] == true,
+        vid: j['vid'] == true,
+        artistText: (j['artistText'] ?? '').toString(),
+        sourceChip: (j['sourceChip'] ?? '').toString(),
+        playerChip: (j['playerChip'] ?? '').toString(),
+        extra: (j['extra'] ?? '').toString(),
+        browseId: (j['browseId'] ?? '').toString(),
+        params: (j['params'] ?? '').toString(),
+        title: (j['title'] ?? '').toString(),
+        subtitle: (j['subtitle'] ?? '').toString(),
+        thumb: (j['thumb'] ?? '').toString(),
+      );
+
+  Song? get asSong => (kind == 'song' || v.isNotEmpty)
+      ? Song(
+          v: v,
+          t: t.isNotEmpty ? t : title,
+          d: d,
+          th: th.isNotEmpty ? th : thumb,
+          a: a,
+          al: al,
+          e: e,
+          vid: vid,
+          artistText: artistText,
+          sourceChip: sourceChip,
+          playerChip: playerChip,
+          extra: extra,
+        )
+      : null;
+
+  String get displayTitle => t.isNotEmpty ? t : title;
+  String get displaySubtitle => artistText.isNotEmpty ? artistText : subtitle;
+  String get displayThumb => th.isNotEmpty ? th : thumb;
+}
+
+class Shelf {
+  final String title;
+  final String strapline;
+  final bool isSongList;
+  final bool listStyle;
+  final List<MediaItem> items;
+
+  const Shelf({
+    this.title = '',
+    this.strapline = '',
+    this.isSongList = false,
+    this.listStyle = false,
+    this.items = const [],
+  });
+
+  factory Shelf.fromJson(Map<String, dynamic> j) => Shelf(
+        title: (j['title'] ?? '').toString(),
+        strapline: (j['strapline'] ?? '').toString(),
+        isSongList: j['isSongList'] == true,
+        listStyle: j['listStyle'] == true,
+        items: (j['items'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(MediaItem.fromJson)
+                .toList() ??
+            const [],
+      );
+}
+
+class MoodChip {
+  final String title;
+  final String params;
+  final String browseId;
+  const MoodChip({this.title = '', this.params = '', this.browseId = ''});
+  factory MoodChip.fromJson(Map<String, dynamic> j) => MoodChip(
+        title: (j['title'] ?? '').toString(),
+        params: (j['params'] ?? '').toString(),
+        browseId: (j['browseId'] ?? '').toString(),
+      );
+}
+
+class HomeData {
+  final List<MoodChip> chips;
+  final List<Song> speedDial;
+  final List<Shelf> shelves;
+  const HomeData({
+    this.chips = const [],
+    this.speedDial = const [],
+    this.shelves = const [],
+  });
+  factory HomeData.fromJson(Map<String, dynamic> j) => HomeData(
+        chips: (j['chips'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(MoodChip.fromJson)
+                .toList() ??
+            const [],
+        speedDial: (j['speedDial'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Song.fromJson)
+                .toList() ??
+            const [],
+        shelves: (j['shelves'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Shelf.fromJson)
+                .toList() ??
+            const [],
+      );
+}
+
+class SearchData {
+  final List<Shelf> shelves;
+  final List<MediaItem> items;
+  const SearchData({this.shelves = const [], this.items = const []});
+  factory SearchData.fromJson(Map<String, dynamic> j) => SearchData(
+        shelves: (j['shelves'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Shelf.fromJson)
+                .toList() ??
+            const [],
+        items: (j['items'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(MediaItem.fromJson)
+                .toList() ??
+            const [],
+      );
+}
+
+class BrowseData {
+  final String title;
+  final String subtitle;
+  final String secondSubtitle;
+  final String description;
+  final String thumb;
+  final bool isArtist;
+  final bool isAlbum;
+  final List<Song> songs;
+  final List<Shelf> shelves;
+
+  const BrowseData({
+    this.title = '',
+    this.subtitle = '',
+    this.secondSubtitle = '',
+    this.description = '',
+    this.thumb = '',
+    this.isArtist = false,
+    this.isAlbum = false,
+    this.songs = const [],
+    this.shelves = const [],
+  });
+
+  factory BrowseData.fromJson(Map<String, dynamic> j) => BrowseData(
+        title: (j['title'] ?? '').toString(),
+        subtitle: (j['subtitle'] ?? '').toString(),
+        secondSubtitle: (j['secondSubtitle'] ?? '').toString(),
+        description: (j['description'] ?? '').toString(),
+        thumb: (j['thumb'] ?? '').toString(),
+        isArtist: j['isArtist'] == true,
+        isAlbum: j['isAlbum'] == true,
+        songs: (j['songs'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Song.fromJson)
+                .toList() ??
+            const [],
+        shelves: (j['shelves'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Shelf.fromJson)
+                .toList() ??
+            const [],
+      );
+}
+
+class SetlistItem {
+  final String id;
+  final String name;
+  final int count;
+  final List<Song> songs;
+  const SetlistItem({
+    this.id = '',
+    this.name = '',
+    this.count = 0,
+    this.songs = const [],
+  });
+  factory SetlistItem.fromJson(Map<String, dynamic> j) => SetlistItem(
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        count: (j['count'] as num?)?.toInt() ?? 0,
+        songs: (j['songs'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Song.fromJson)
+                .toList() ??
+            const [],
+      );
+}
+
+class LibraryData {
+  final List<MediaItem> ytmPlaylists;
+  final List<Song> ytmLiked;
+  final List<Song> scLiked;
+  final List<Song> localSongs;
+  final List<Song> history;
+  final List<SetlistItem> setlists;
+
+  const LibraryData({
+    this.ytmPlaylists = const [],
+    this.ytmLiked = const [],
+    this.scLiked = const [],
+    this.localSongs = const [],
+    this.history = const [],
+    this.setlists = const [],
+  });
+
+  factory LibraryData.fromJson(Map<String, dynamic> j) => LibraryData(
+        ytmPlaylists: (j['ytmPlaylists'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(MediaItem.fromJson)
+                .toList() ??
+            const [],
+        ytmLiked: (j['ytmLiked'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Song.fromJson)
+                .toList() ??
+            const [],
+        scLiked: (j['scLiked'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Song.fromJson)
+                .toList() ??
+            const [],
+        localSongs: (j['localSongs'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Song.fromJson)
+                .toList() ??
+            const [],
+        history: (j['history'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Song.fromJson)
+                .toList() ??
+            const [],
+        setlists: (j['setlists'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(SetlistItem.fromJson)
+                .toList() ??
+            const [],
+      );
+}
+
+class BpmInfo {
+  final double value;
+  final bool isEst;
+  final bool isLiveAudio;
+  final bool hasTimeline;
+  final String rangeSummary;
+  final String key;
+  final String camelot;
+  final String sourceLabel;
+  final String caution;
+
+  const BpmInfo({
+    this.value = 0,
+    this.isEst = false,
+    this.isLiveAudio = false,
+    this.hasTimeline = false,
+    this.rangeSummary = '',
+    this.key = '',
+    this.camelot = '',
+    this.sourceLabel = '',
+    this.caution = '',
+  });
+
+  factory BpmInfo.fromJson(Map<String, dynamic> j) => BpmInfo(
+        value: (j['value'] as num?)?.toDouble() ?? 0,
+        isEst: j['isEst'] == true,
+        isLiveAudio: j['isLiveAudio'] == true,
+        hasTimeline: j['hasTimeline'] == true,
+        rangeSummary: (j['rangeSummary'] ?? '').toString(),
+        key: (j['key'] ?? '').toString(),
+        camelot: (j['camelot'] ?? '').toString(),
+        sourceLabel: (j['sourceLabel'] ?? '').toString(),
+        caution: (j['caution'] ?? '').toString(),
+      );
+}
+
+class LyricLine {
+  final int s;
+  final int e;
+  final String t;
+  const LyricLine({this.s = 0, this.e = 0, this.t = ''});
+  factory LyricLine.fromJson(Map<String, dynamic> j) => LyricLine(
+        s: (j['s'] as num?)?.toInt() ?? 0,
+        e: (j['e'] as num?)?.toInt() ?? 0,
+        t: (j['t'] ?? '').toString(),
+      );
+}
+
+class LyricsInfo {
+  final bool synced;
+  final String formatLabel;
+  final String plainText;
+  final String footer;
+  final bool subeanaStyle;
+  final List<LyricLine> lines;
+
+  const LyricsInfo({
+    this.synced = false,
+    this.formatLabel = '',
+    this.plainText = '',
+    this.footer = '',
+    this.subeanaStyle = false,
+    this.lines = const [],
+  });
+
+  factory LyricsInfo.fromJson(Map<String, dynamic> j) => LyricsInfo(
+        synced: j['synced'] == true,
+        formatLabel: (j['formatLabel'] ?? '').toString(),
+        plainText: (j['plainText'] ?? '').toString(),
+        footer: (j['footer'] ?? '').toString(),
+        subeanaStyle: j['subeanaStyle'] == true,
+        lines: (j['lines'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(LyricLine.fromJson)
+                .toList() ??
+            const [],
+      );
+}
+
+class EqPresetInfo {
+  final int id;
+  final String name;
+  final int color;
+  final int colorIdx;
+  final List<double> bands;
+  const EqPresetInfo({
+    this.id = 0,
+    this.name = '',
+    this.color = 0,
+    this.colorIdx = 0,
+    this.bands = const [],
+  });
+  factory EqPresetInfo.fromJson(Map<String, dynamic> j) => EqPresetInfo(
+        id: (j['id'] as num?)?.toInt() ?? 0,
+        name: (j['name'] ?? '').toString(),
+        color: (j['color'] as num?)?.toInt() ?? 0,
+        colorIdx: (j['colorIdx'] as num?)?.toInt() ?? 0,
+        bands: (j['bands'] as List?)
+                ?.map((e) => (e as num).toDouble())
+                .toList() ??
+            const [],
+      );
+}
+
+class SavedYtmAccount {
+  final String id;
+  final String name;
+  final String handle;
+  final String photo;
+  const SavedYtmAccount({
+    this.id = '',
+    this.name = '',
+    this.handle = '',
+    this.photo = '',
+  });
+  factory SavedYtmAccount.fromJson(Map<String, dynamic> j) => SavedYtmAccount(
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        handle: (j['handle'] ?? '').toString(),
+        photo: (j['photo'] ?? '').toString(),
+      );
+}
+
+class AuthInfo {
+  final bool ytmLoggedIn;
+  final String ytmName;
+  final String ytmHandle;
+  final String ytmPhoto;
+  final String ytmPendingCode;
+  final String ytmPendingUrl;
+  final String ytmError;
+  final List<SavedYtmAccount> ytmAccounts;
+  final bool scLoggedIn;
+  final String scName;
+  final String scAvatar;
+
+  const AuthInfo({
+    this.ytmLoggedIn = false,
+    this.ytmName = '',
+    this.ytmHandle = '',
+    this.ytmPhoto = '',
+    this.ytmPendingCode = '',
+    this.ytmPendingUrl = '',
+    this.ytmError = '',
+    this.ytmAccounts = const [],
+    this.scLoggedIn = false,
+    this.scName = '',
+    this.scAvatar = '',
+  });
+
+  factory AuthInfo.fromJson(Map<String, dynamic> j) => AuthInfo(
+        ytmLoggedIn: j['ytmLoggedIn'] == true,
+        ytmName: (j['ytmName'] ?? '').toString(),
+        ytmHandle: (j['ytmHandle'] ?? '').toString(),
+        ytmPhoto: (j['ytmPhoto'] ?? '').toString(),
+        ytmPendingCode: (j['ytmPendingCode'] ?? '').toString(),
+        ytmPendingUrl: (j['ytmPendingUrl'] ?? '').toString(),
+        ytmError: (j['ytmError'] ?? '').toString(),
+        ytmAccounts: (j['ytmAccounts'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(SavedYtmAccount.fromJson)
+                .toList() ??
+            const [],
+        scLoggedIn: j['scLoggedIn'] == true,
+        scName: (j['scName'] ?? '').toString(),
+        scAvatar: (j['scAvatar'] ?? '').toString(),
+      );
+}
+
+class DiscordInfo {
+  final String status;
+  final bool active;
+  const DiscordInfo({this.status = '', this.active = false});
+  factory DiscordInfo.fromJson(Map<String, dynamic> j) => DiscordInfo(
+        status: (j['status'] ?? '').toString(),
+        active: j['active'] == true,
+      );
+}
+
+class UpdateInfo {
+  final String status;
+  final String tag;
+  final String name;
+  final String notes;
+  final String htmlUrl;
+  final String assetUrl;
+  final String latest;
+  final String error;
+
+  const UpdateInfo({
+    this.status = '',
+    this.tag = '',
+    this.name = '',
+    this.notes = '',
+    this.htmlUrl = '',
+    this.assetUrl = '',
+    this.latest = '',
+    this.error = '',
+  });
+
+  factory UpdateInfo.fromJson(Map<String, dynamic> j) => UpdateInfo(
+        status: (j['status'] ?? '').toString(),
+        tag: (j['tag'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        notes: (j['notes'] ?? '').toString(),
+        htmlUrl: (j['htmlUrl'] ?? '').toString(),
+        assetUrl: (j['assetUrl'] ?? '').toString(),
+        latest: (j['latest'] ?? '').toString(),
+        error: (j['error'] ?? '').toString(),
+      );
+}
+
+class PrefsData {
+  final int appTheme;
+  final int themeMode;
+  final int seed;
+  final bool dynPlayer;
+  final bool blur;
+  final bool seekWaveform;
+  final int seekWaveformPos;
+  final bool spectrumEnabled;
+  final bool spectrumMotionBlur;
+  final int spectrumHeight;
+  final int spectrumOpacity;
+  final int homeCategoryBg;
+  final int speedDialRows;
+  final int speedDialMask;
+  final bool dseeEnabled;
+  final int dseeMode;
+  final bool eqEnabled;
+  final int eqPreset;
+  final String eqCustomBands;
+  final bool eqCurveMode;
+  final bool normalizeAudio;
+  final bool skipOutroSilence;
+  final int seekStepSec;
+  final bool localMediaEnabled;
+  final int serviceMode;
+  final int singleService;
+  final bool showSourceChip;
+  final bool lyricsCenterAlign;
+  final int lyricsFontSize;
+  final bool dcRpc;
+  final int dcActMode;
+  final String dcActName;
+  final bool dcShowArt;
+  final bool dcShowTitle;
+  final bool dcShowArtist;
+  final bool dcShowAlbum;
+  final bool dcShowTs;
+  final bool autoUpdateCheck;
+  final bool stopOnTaskKill;
+  final bool setupDone;
+  final String lastAppVersion;
+  final bool desktopShowTabLabels;
+  final bool desktopWmManaged;
+  final int desktopUiScaleIdx;
+
+  const PrefsData({
+    this.appTheme = 0,
+    this.themeMode = 2,
+    this.seed = 0xFF6750A4,
+    this.dynPlayer = true,
+    this.blur = true,
+    this.seekWaveform = false,
+    this.seekWaveformPos = 0,
+    this.spectrumEnabled = false,
+    this.spectrumMotionBlur = true,
+    this.spectrumHeight = 65,
+    this.spectrumOpacity = 45,
+    this.homeCategoryBg = 0,
+    this.speedDialRows = 2,
+    this.speedDialMask = 7,
+    this.dseeEnabled = false,
+    this.dseeMode = 0,
+    this.eqEnabled = false,
+    this.eqPreset = 0,
+    this.eqCustomBands = '',
+    this.eqCurveMode = false,
+    this.normalizeAudio = true,
+    this.skipOutroSilence = true,
+    this.seekStepSec = 5,
+    this.localMediaEnabled = false,
+    this.serviceMode = 1,
+    this.singleService = 0,
+    this.showSourceChip = true,
+    this.lyricsCenterAlign = false,
+    this.lyricsFontSize = 1,
+    this.dcRpc = true,
+    this.dcActMode = 0,
+    this.dcActName = '',
+    this.dcShowArt = true,
+    this.dcShowTitle = true,
+    this.dcShowArtist = true,
+    this.dcShowAlbum = true,
+    this.dcShowTs = true,
+    this.autoUpdateCheck = true,
+    this.stopOnTaskKill = true,
+    this.setupDone = false,
+    this.lastAppVersion = '',
+    this.desktopShowTabLabels = true,
+    this.desktopWmManaged = false,
+    this.desktopUiScaleIdx = 1,
+  });
+
+  factory PrefsData.fromJson(Map<String, dynamic> j) => PrefsData(
+        appTheme: (j['app_theme'] as num?)?.toInt() ?? 0,
+        themeMode: (j['theme_mode'] as num?)?.toInt() ?? 2,
+        seed: (j['seed'] as num?)?.toInt() ?? 0xFF6750A4,
+        dynPlayer: j['dyn_player'] != false,
+        blur: j['blur'] != false,
+        seekWaveform: j['seek_waveform'] == true,
+        seekWaveformPos: (j['seek_waveform_pos'] as num?)?.toInt() ?? 0,
+        spectrumEnabled: j['spectrum_enabled'] == true,
+        spectrumMotionBlur: j['spectrum_motion_blur'] != false,
+        spectrumHeight: (j['spectrum_height'] as num?)?.toInt() ?? 65,
+        spectrumOpacity: (j['spectrum_opacity'] as num?)?.toInt() ?? 45,
+        homeCategoryBg: (j['home_category_bg'] as num?)?.toInt() ?? 0,
+        speedDialRows: (j['speed_dial_rows'] as num?)?.toInt() ?? 2,
+        speedDialMask: (j['speed_dial_mask'] as num?)?.toInt() ?? 7,
+        dseeEnabled: j['dsee_enabled'] == true,
+        dseeMode: (j['dsee_mode'] as num?)?.toInt() ?? 0,
+        eqEnabled: j['eq_enabled'] == true,
+        eqPreset: (j['eq_preset'] as num?)?.toInt() ?? 0,
+        eqCustomBands: (j['eq_custom_bands'] ?? '').toString(),
+        eqCurveMode: j['eq_curve_mode'] == true,
+        normalizeAudio: j['normalize_audio'] != false,
+        skipOutroSilence: j['skip_outro_silence'] != false,
+        seekStepSec: (j['seek_step_sec'] as num?)?.toInt() ?? 5,
+        localMediaEnabled: j['local_media_enabled'] == true,
+        serviceMode: (j['service_mode'] as num?)?.toInt() ?? 1,
+        singleService: (j['single_service'] as num?)?.toInt() ?? 0,
+        showSourceChip: j['show_source_chip'] != false,
+        lyricsCenterAlign: j['lyrics_center_align'] == true,
+        lyricsFontSize: (j['lyrics_font_size'] as num?)?.toInt() ?? 1,
+        dcRpc: j['dc_rpc'] != false,
+        dcActMode: (j['dc_act_mode'] as num?)?.toInt() ?? 0,
+        dcActName: (j['dc_act_name'] ?? '').toString(),
+        dcShowArt: j['dc_show_art'] != false,
+        dcShowTitle: j['dc_show_title'] != false,
+        dcShowArtist: j['dc_show_artist'] != false,
+        dcShowAlbum: j['dc_show_album'] != false,
+        dcShowTs: j['dc_show_ts'] != false,
+        autoUpdateCheck: j['auto_update_check'] != false,
+        stopOnTaskKill: j['stop_on_task_kill'] != false,
+        setupDone: j['setup_done'] == true,
+        lastAppVersion: (j['last_app_version'] ?? '').toString(),
+        desktopShowTabLabels: j['desktop_show_tab_labels'] != false,
+        desktopWmManaged: j['desktop_wm_managed'] == true,
+        desktopUiScaleIdx: (j['desktop_ui_scale_idx'] as num?)?.toInt() ?? 1,
+      );
+}
+
+class SonivaScheme {
+  final bool dark;
+  final Color primary;
+  final Color onPrimary;
+  final Color primaryContainer;
+  final Color onPrimaryContainer;
+  final Color secondary;
+  final Color secondaryContainer;
+  final Color onSecondaryContainer;
+  final Color tertiary;
+  final Color tertiaryContainer;
+  final Color onTertiaryContainer;
+  final Color surface;
+  final Color surfaceLowest;
+  final Color surfaceLow;
+  final Color surfaceContainer;
+  final Color surfaceHigh;
+  final Color surfaceHighest;
+  final Color onSurface;
+  final Color onSurfaceVariant;
+  final Color outline;
+  final Color outlineVariant;
+  final Color error;
+  final Color onError;
+
+  const SonivaScheme({
+    this.dark = true,
+    this.primary = const Color(0xFFD0BCFF),
+    this.onPrimary = const Color(0xFF381E72),
+    this.primaryContainer = const Color(0xFF4F378B),
+    this.onPrimaryContainer = const Color(0xFFEADDFF),
+    this.secondary = const Color(0xFFCCC2DC),
+    this.secondaryContainer = const Color(0xFF4A4458),
+    this.onSecondaryContainer = const Color(0xFFE8DEF8),
+    this.tertiary = const Color(0xFFEFB8C8),
+    this.tertiaryContainer = const Color(0xFF633B48),
+    this.onTertiaryContainer = const Color(0xFFFFD8E4),
+    this.surface = const Color(0xFF141218),
+    this.surfaceLowest = const Color(0xFF0F0D13),
+    this.surfaceLow = const Color(0xFF1D1B20),
+    this.surfaceContainer = const Color(0xFF211F26),
+    this.surfaceHigh = const Color(0xFF2B2930),
+    this.surfaceHighest = const Color(0xFF36343B),
+    this.onSurface = const Color(0xFFE6E0E9),
+    this.onSurfaceVariant = const Color(0xFFCAC4D0),
+    this.outline = const Color(0xFF938F99),
+    this.outlineVariant = const Color(0xFF49454F),
+    this.error = const Color(0xFFF2B8B5),
+    this.onError = const Color(0xFF601410),
+  });
+
+  factory SonivaScheme.fromJson(Map<String, dynamic> j) => SonivaScheme(
+        dark: j['dark'] != false,
+        primary: argbColor((j['primary'] as num?)?.toInt() ?? 0xFFD0BCFF),
+        onPrimary: argbColor((j['onPrimary'] as num?)?.toInt() ?? 0xFF381E72),
+        primaryContainer:
+            argbColor((j['primaryContainer'] as num?)?.toInt() ?? 0xFF4F378B),
+        onPrimaryContainer: argbColor(
+            (j['onPrimaryContainer'] as num?)?.toInt() ?? 0xFFEADDFF),
+        secondary: argbColor((j['secondary'] as num?)?.toInt() ?? 0xFFCCC2DC),
+        secondaryContainer: argbColor(
+            (j['secondaryContainer'] as num?)?.toInt() ?? 0xFF4A4458),
+        onSecondaryContainer: argbColor(
+            (j['onSecondaryContainer'] as num?)?.toInt() ?? 0xFFE8DEF8),
+        tertiary: argbColor((j['tertiary'] as num?)?.toInt() ?? 0xFFEFB8C8),
+        tertiaryContainer: argbColor(
+            (j['tertiaryContainer'] as num?)?.toInt() ?? 0xFF633B48),
+        onTertiaryContainer: argbColor(
+            (j['onTertiaryContainer'] as num?)?.toInt() ?? 0xFFFFD8E4),
+        surface: argbColor((j['surface'] as num?)?.toInt() ?? 0xFF141218),
+        surfaceLowest: argbColor(
+            (j['surfaceContainerLowest'] as num?)?.toInt() ?? 0xFF0F0D13),
+        surfaceLow: argbColor(
+            (j['surfaceContainerLow'] as num?)?.toInt() ?? 0xFF1D1B20),
+        surfaceContainer: argbColor(
+            (j['surfaceContainer'] as num?)?.toInt() ?? 0xFF211F26),
+        surfaceHigh: argbColor(
+            (j['surfaceContainerHigh'] as num?)?.toInt() ?? 0xFF2B2930),
+        surfaceHighest: argbColor(
+            (j['surfaceContainerHighest'] as num?)?.toInt() ?? 0xFF36343B),
+        onSurface: argbColor((j['onSurface'] as num?)?.toInt() ?? 0xFFE6E0E9),
+        onSurfaceVariant:
+            argbColor((j['onSurfaceVariant'] as num?)?.toInt() ?? 0xFFCAC4D0),
+        outline: argbColor((j['outline'] as num?)?.toInt() ?? 0xFF938F99),
+        outlineVariant:
+            argbColor((j['outlineVariant'] as num?)?.toInt() ?? 0xFF49454F),
+        error: argbColor((j['error'] as num?)?.toInt() ?? 0xFFF2B8B5),
+        onError: argbColor((j['onError'] as num?)?.toInt() ?? 0xFF601410),
+      );
+
+  static SonivaScheme lerp(SonivaScheme a, SonivaScheme b, double t) {
+    final tc = t.clamp(0.0, 1.0);
+    return SonivaScheme(
+      dark: tc >= 0.5 ? b.dark : a.dark,
+      primary: Color.lerp(a.primary, b.primary, tc)!,
+      onPrimary: Color.lerp(a.onPrimary, b.onPrimary, tc)!,
+      primaryContainer: Color.lerp(a.primaryContainer, b.primaryContainer, tc)!,
+      onPrimaryContainer:
+          Color.lerp(a.onPrimaryContainer, b.onPrimaryContainer, tc)!,
+      secondary: Color.lerp(a.secondary, b.secondary, tc)!,
+      secondaryContainer:
+          Color.lerp(a.secondaryContainer, b.secondaryContainer, tc)!,
+      onSecondaryContainer:
+          Color.lerp(a.onSecondaryContainer, b.onSecondaryContainer, tc)!,
+      tertiary: Color.lerp(a.tertiary, b.tertiary, tc)!,
+      tertiaryContainer:
+          Color.lerp(a.tertiaryContainer, b.tertiaryContainer, tc)!,
+      onTertiaryContainer:
+          Color.lerp(a.onTertiaryContainer, b.onTertiaryContainer, tc)!,
+      surface: Color.lerp(a.surface, b.surface, tc)!,
+      surfaceLowest: Color.lerp(a.surfaceLowest, b.surfaceLowest, tc)!,
+      surfaceLow: Color.lerp(a.surfaceLow, b.surfaceLow, tc)!,
+      surfaceContainer: Color.lerp(a.surfaceContainer, b.surfaceContainer, tc)!,
+      surfaceHigh: Color.lerp(a.surfaceHigh, b.surfaceHigh, tc)!,
+      surfaceHighest: Color.lerp(a.surfaceHighest, b.surfaceHighest, tc)!,
+      onSurface: Color.lerp(a.onSurface, b.onSurface, tc)!,
+      onSurfaceVariant: Color.lerp(a.onSurfaceVariant, b.onSurfaceVariant, tc)!,
+      outline: Color.lerp(a.outline, b.outline, tc)!,
+      outlineVariant: Color.lerp(a.outlineVariant, b.outlineVariant, tc)!,
+      error: Color.lerp(a.error, b.error, tc)!,
+      onError: Color.lerp(a.onError, b.onError, tc)!,
+    );
+  }
+
+  Color dockFill({bool isPlaybar = false}) {
+    final mix = isPlaybar ? (dark ? 0.30 : 0.18) : (dark ? 0.22 : 0.14);
+    return Color.lerp(surfaceHigh, primaryContainer, mix)!;
+  }
+
+  bool approxEq(SonivaScheme o) =>
+      dark == o.dark &&
+      primary.toARGB32() == o.primary.toARGB32() &&
+      surface.toARGB32() == o.surface.toARGB32() &&
+      primaryContainer.toARGB32() == o.primaryContainer.toARGB32();
+}
+
+class EngineState {
+  final String version;
+  final String os;
+  final Song? current;
+  final String state;
+  final bool playing;
+  final int pos;
+  final int dur;
+  final double buf;
+  final bool shuffle;
+  final String repeat;
+  final String queueTitle;
+  final int queueIndex;
+  final List<Song> queue;
+  final List<String> likedIds;
+  final String relatedId;
+  final String error;
+  final double volume;
+  final String outputName;
+  final List<String> outputs;
+  final bool hasLocalLyrics;
+  final BpmInfo? bpm;
+  final bool lyricsResolved;
+  final LyricsInfo? lyrics;
+  final List<double>? waveform;
+  final PrefsData prefs;
+  final List<EqPresetInfo> eqBuiltins;
+  final List<EqPresetInfo> eqCustoms;
+  final AuthInfo auth;
+  final DiscordInfo discord;
+  final List<String> watchedDirs;
+  final SonivaScheme coreScheme;
+  final SonivaScheme playerScheme;
+  final UpdateInfo? update;
+
+  const EngineState({
+    this.version = '00.01.000-beta.1',
+    this.os = 'Desktop',
+    this.current,
+    this.state = 'IDLE',
+    this.playing = false,
+    this.pos = 0,
+    this.dur = 0,
+    this.buf = 0,
+    this.shuffle = false,
+    this.repeat = 'OFF',
+    this.queueTitle = '',
+    this.queueIndex = -1,
+    this.queue = const [],
+    this.likedIds = const [],
+    this.relatedId = '',
+    this.error = '',
+    this.volume = 1.0,
+    this.outputName = '',
+    this.outputs = const [],
+    this.hasLocalLyrics = false,
+    this.bpm,
+    this.lyricsResolved = false,
+    this.lyrics,
+    this.waveform,
+    this.prefs = const PrefsData(),
+    this.eqBuiltins = const [],
+    this.eqCustoms = const [],
+    this.auth = const AuthInfo(),
+    this.discord = const DiscordInfo(),
+    this.watchedDirs = const [],
+    this.coreScheme = const SonivaScheme(),
+    this.playerScheme = const SonivaScheme(),
+    this.update,
+  });
+
+  factory EngineState.fromJson(Map<String, dynamic> j) => EngineState(
+        version: (j['version'] ?? '00.01.000-beta.1').toString(),
+        os: (j['os'] ?? 'Desktop').toString(),
+        current: j['current'] is Map<String, dynamic>
+            ? Song.fromJson(j['current'] as Map<String, dynamic>)
+            : null,
+        state: (j['state'] ?? 'IDLE').toString(),
+        playing: j['playing'] == true,
+        pos: (j['pos'] as num?)?.toInt() ?? 0,
+        dur: (j['dur'] as num?)?.toInt() ?? 0,
+        buf: (j['buf'] as num?)?.toDouble() ?? 0,
+        shuffle: j['shuffle'] == true,
+        repeat: (j['repeat'] ?? 'OFF').toString(),
+        queueTitle: (j['queueTitle'] ?? '').toString(),
+        queueIndex: (j['queueIndex'] as num?)?.toInt() ?? -1,
+        queue: (j['queue'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Song.fromJson)
+                .toList() ??
+            const [],
+        likedIds: (j['likedIds'] as List?)?.map((e) => e.toString()).toList() ??
+            const [],
+        relatedId: (j['relatedId'] ?? '').toString(),
+        error: (j['error'] ?? '').toString(),
+        volume: (j['volume'] as num?)?.toDouble() ?? 1.0,
+        outputName: (j['outputName'] ?? '').toString(),
+        outputs: (j['outputs'] as List?)?.map((e) => e.toString()).toList() ??
+            const [],
+        hasLocalLyrics: j['hasLocalLyrics'] == true,
+        bpm: j['bpm'] is Map<String, dynamic>
+            ? BpmInfo.fromJson(j['bpm'] as Map<String, dynamic>)
+            : null,
+        lyricsResolved: j['lyricsResolved'] == true,
+        lyrics: j['lyrics'] is Map<String, dynamic>
+            ? LyricsInfo.fromJson(j['lyrics'] as Map<String, dynamic>)
+            : null,
+        waveform: (j['waveform'] as List?)
+            ?.map((e) => (e as num).toDouble())
+            .toList(),
+        prefs: j['prefs'] is Map<String, dynamic>
+            ? PrefsData.fromJson(j['prefs'] as Map<String, dynamic>)
+            : const PrefsData(),
+        eqBuiltins: (j['eqBuiltins'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(EqPresetInfo.fromJson)
+                .toList() ??
+            const [],
+        eqCustoms: (j['eqCustoms'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(EqPresetInfo.fromJson)
+                .toList() ??
+            const [],
+        auth: j['auth'] is Map<String, dynamic>
+            ? AuthInfo.fromJson(j['auth'] as Map<String, dynamic>)
+            : const AuthInfo(),
+        discord: j['discord'] is Map<String, dynamic>
+            ? DiscordInfo.fromJson(j['discord'] as Map<String, dynamic>)
+            : const DiscordInfo(),
+        watchedDirs:
+            (j['watchedDirs'] as List?)?.map((e) => e.toString()).toList() ??
+                const [],
+        coreScheme: j['coreScheme'] is Map<String, dynamic>
+            ? SonivaScheme.fromJson(j['coreScheme'] as Map<String, dynamic>)
+            : const SonivaScheme(),
+        playerScheme: j['playerScheme'] is Map<String, dynamic>
+            ? SonivaScheme.fromJson(j['playerScheme'] as Map<String, dynamic>)
+            : const SonivaScheme(),
+        update: j['update'] is Map<String, dynamic>
+            ? UpdateInfo.fromJson(j['update'] as Map<String, dynamic>)
+            : null,
+      );
+}
+
+class TickFrame {
+  final int pos;
+  final int dur;
+  final double buf;
+  final bool playing;
+  final double? liveBpm;
+  final bool liveBpmEst;
+  final List<double> spec;
+
+  const TickFrame({
+    this.pos = 0,
+    this.dur = 0,
+    this.buf = 0,
+    this.playing = false,
+    this.liveBpm,
+    this.liveBpmEst = false,
+    this.spec = const [],
+  });
+
+  factory TickFrame.fromJson(Map<String, dynamic> j) => TickFrame(
+        pos: (j['pos'] as num?)?.toInt() ?? 0,
+        dur: (j['dur'] as num?)?.toInt() ?? 0,
+        buf: (j['buf'] as num?)?.toDouble() ?? 0,
+        playing: j['playing'] == true,
+        liveBpm: (j['liveBpm'] as num?)?.toDouble(),
+        liveBpmEst: j['liveBpmEst'] == true,
+        spec: (j['spec'] as List?)?.map((e) => (e as num).toDouble()).toList() ??
+            const [],
+      );
+}

@@ -1,6 +1,6 @@
 # Maintainer: SuperZero1288
-# Arch Linux PKGBUILD for Soniva Desktop (Rust iced/wgpu UI + Headless JVM Audio/API Engine)
-# Optimized for Arch Linux + Hyprland (Wayland) + NVIDIA GPUs (zero WebKitGTK/GTK dependency).
+# Arch Linux PKGBUILD for Soniva Desktop (Flutter GPU UI + Headless JVM Audio/API Engine)
+# Optimized for Arch Linux + Hyprland (Wayland) + NVIDIA GPUs.
 pkgname=soniva-desktop
 pkgver=00.01.000.beta.1
 _rawver='00.01.000-beta.1'
@@ -12,27 +12,27 @@ license=('custom')
 depends=(
     'java-runtime-headless>=17'
     'ffmpeg'
-    'vulkan-icd-loader'
+    'gtk3'
+    'libepoxy'
     'wayland'
-    'libxkbcommon'
     'alsa-lib'
     'xdg-desktop-portal'
 )
 makedepends=(
-    'rust'
-    'cargo'
+    'flutter'
+    'clang'
+    'cmake'
+    'ninja'
+    'pkgconf'
     'jdk17-openjdk'
 )
 optdepends=(
-    'nvidia-utils: Vulkan hardware acceleration on NVIDIA GPUs (Hyprland/Wayland)'
-    'vulkan-radeon: Vulkan hardware acceleration on AMD GPUs'
-    'vulkan-intel: Vulkan hardware acceleration on Intel GPUs'
+    'nvidia-utils: GPU hardware acceleration on NVIDIA GPUs (Hyprland/Wayland)'
     'pipewire-alsa: Low-latency PipeWire audio routing on Arch/Hyprland'
     'xdg-desktop-portal-hyprland: Native file picker dialog under Hyprland'
 )
 options=('!lto')
 
-# Build directly from a local git checkout (`cd desktop/packaging/linux && makepkg -si`)
 _repo_root() {
     cd "$startdir/../../.." && pwd
 }
@@ -44,28 +44,28 @@ build() {
     cd "$root"
     ./gradlew :desktop:prepareEngineLibs --no-daemon --console=plain
 
-    cd "$root/desktop/ui-rust"
-    export CARGO_TARGET_DIR="$srcdir/target"
-    cargo build --release --locked 2>/dev/null || cargo build --release
+    cd "$root/desktop/ui-flutter"
+    flutter build linux --release
 }
 
 check() {
     local root
     root="$(_repo_root)"
-    cd "$root/desktop/ui-rust"
-    export CARGO_TARGET_DIR="$srcdir/target"
-    cargo test --release
+    cd "$root/desktop/ui-flutter"
+    flutter test
 }
 
 package() {
-    local root
+    local root fl_arch
     root="$(_repo_root)"
+    fl_arch="$([[ "$(uname -m)" == "aarch64" ]] && echo "arm64" || echo "x64")"
 
-    install -Dm755 "$srcdir/target/release/soniva-ui" "$pkgdir/usr/bin/soniva"
+    install -dm755 "$pkgdir/usr/lib/soniva/engine" "$pkgdir/usr/bin"
+    cp -a "$root/desktop/ui-flutter/build/linux/$fl_arch/release/bundle/." "$pkgdir/usr/lib/soniva/"
+    chmod +x "$pkgdir/usr/lib/soniva/soniva"
+    ln -sf /usr/lib/soniva/soniva "$pkgdir/usr/bin/soniva"
 
-    install -dm755 "$pkgdir/usr/lib/soniva/engine"
     install -Dm644 "$root/desktop/build/engine-libs/"*.jar "$pkgdir/usr/lib/soniva/engine/"
-
     install -Dm644 "$startdir/soniva.desktop" "$pkgdir/usr/share/applications/soniva.desktop"
     install -Dm644 "$startdir/app.soniva.desktop.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/app.soniva.desktop.svg"
     install -Dm644 "$startdir/hyprland-soniva.conf" "$pkgdir/usr/share/doc/soniva/hyprland-soniva.conf"

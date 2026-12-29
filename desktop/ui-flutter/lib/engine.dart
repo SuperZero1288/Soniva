@@ -1,0 +1,817 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import 'models.dart';
+
+/// Native Windows / Linux / macOS chrome, WM-exemption & file dialog bridge.
+class WindowBridge {
+  static const _ch = MethodChannel('soniva/window');
+
+  static Future<void> startDrag() async {
+    try {
+      await _ch.invokeMethod('startDrag');
+    } catch (_) {}
+  }
+
+  static Future<void> minimize() async {
+    try {
+      await _ch.invokeMethod('minimize');
+    } catch (_) {}
+  }
+
+  static Future<void> toggleMaximize() async {
+    try {
+      await _ch.invokeMethod('toggleMaximize');
+    } catch (_) {}
+  }
+
+  static Future<void> close() async {
+    try {
+      await _ch.invokeMethod('close');
+    } catch (_) {}
+  }
+
+  static Future<void> setWmManaged(bool managed) async {
+    try {
+      await _ch.invokeMethod('setWmManaged', managed);
+    } catch (_) {}
+  }
+
+  static Future<void> setDark(bool dark) async {
+    try {
+      await _ch.invokeMethod('setDark', dark);
+    } catch (_) {}
+  }
+
+  static Future<void> setTitle(String title) async {
+    try {
+      await _ch.invokeMethod('setTitle', title);
+    } catch (_) {}
+  }
+
+  static Future<String?> pickFolder({String title = 'フォルダを選択'}) async {
+    try {
+      return await _ch.invokeMethod<String>('pickFolder', {'title': title});
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<String?> pickFile({
+    String title = 'ファイルを選択',
+    List<String> extensions = const [],
+  }) async {
+    try {
+      return await _ch.invokeMethod<String>(
+        'pickFile',
+        {'title': title, 'extensions': extensions},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+enum DesktopTab { home, search, library, settings }
+
+enum LibraryTab { ytm, soundCloud, local, history, setlists }
+
+enum PlayerSubTab { queue, lyrics, related }
+
+enum SettingsPage { appearance, accounts, playback, equalizer, discord, about }
+
+enum LaunchOverlay { initialSetup, updateComplete }
+
+/// Central application store connected to the headless JVM audio/API engine over local HTTP + SSE.
+class SonivaStore extends ChangeNotifier {
+  SonivaStore() {
+    tickNotifier = ValueNotifier<TickFrame>(const TickFrame());
+  }
+
+  late final ValueNotifier<TickFrame> tickNotifier;
+
+  Process? _engineProc;
+  HttpClient? _http;
+  HttpClient? _sseHttp;
+  int port = 0;
+  String token = '';
+  bool connected = false;
+  bool _disposed = false;
+  String engineStatus = 'エンジン起動中…';
+
+  EngineState state = const EngineState();
+  DesktopTab activeTab = DesktopTab.home;
+  int tabDirection = 1;
+  LibraryTab libraryTab = LibraryTab.ytm;
+  int libraryDirection = 1;
+  SettingsPage? settingsPage;
+  int settingsDirection = 1;
+  LaunchOverlay? launchOverlay;
+  bool showUpdateDialog = false;
+  bool _setupChecked = false;
+  bool? _lastWmManaged;
+  bool? _lastDark;
+  String _lastTitle = '';
+
+  HomeData home = const HomeData();
+  bool homeLoading = true;
+  String? activeMood;
+  final Map<int, int> mixPages = {};
+
+  BrowseData? browse;
+  bool browseLoading = false;
+
+  String searchQuery = '';
+  String searchSubmittedQuery = '';
+  List<String> searchSuggestions = const [];
+  int searchFilter = 0;
+  SearchData searchData = const SearchData();
+  bool searchLoading = false;
+  final List<String> recentSearches = [];
+
+  LibraryData library = const LibraryData();
+
+  List<Shelf> relatedShelves = const [];
+  String relatedForId = '';
+  bool relatedLoading = false;
+
+  bool muted = false;
+  double preMuteVol = 1.0;
+
+  List<double> eqBands = List<double>.filled(10, 0.0);
+  int eqNewColorIdx = 0;
+
+  // Notification pill
+  String snackText = '';
+  bool snackVisible = false;
+  Timer? _snackTimer;
+
+  // SUPERNOVA Easter Egg overlay flag
+  bool supernovaOpen = false;
+  Offset? supernovaOrigin;
+
+  Map<String, String> get authHeaders =>
+      token.isEmpty ? const {} : {'X-Soniva-Token': token};
+
+  String artUrl(String rawUrl, {int size = 320, bool seed = false}) {
+    if (rawUrl.isEmpty || port == 0) return '';
+    final q = Uri.encodeQueryComponent(rawUrl);
+    return 'http://127.0.0.1:$port/api/art?url=$q&size=$size${seed ? '&seed=1' : ''}';
+  }
+
+  double get uiScale => switch (state.prefs.desktopUiScaleIdx) {
+        0 => 1.00,
+        2 => 1.24,
+        _ => 1.12,
+      };
+
+  Future<void> start() async {
+    _http = HttpClient()..idleTimeout = const Duration(seconds: 20);
+    _sseHttp = HttpClient()..idleTimeout = const Duration(hours: 2);
+    try {
+      await _spawnAndConnect();
+      unawaited(_runSseLoop());
+    } catch (e) {
+      engineStatus = 'エンジン起動失敗: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> _spawnAndConnect() async {
+    final envPort = int.tryParse(Platform.environment['SONIVA_ENGINE_PORT'] ?? '');
+    final envTok = Platform.environment['SONIVA_ENGINE_TOKEN'];
+    if (envPort != null && envTok != null && envTok.isNotEmpty) {
+      port = envPort;
+      token = envTok;
+      connected = true;
+      engineStatus = '';
+      notifyListeners();
+      unawaited(refreshHome());
+      unawaited(refreshLibrary());
+      return;
+    }
+
+    final runtime = _locateEngineRuntime();
+    if (runtime == null) {
+      throw StateError('Soniva headless engine JARs not found (run :desktop:prepareEngineLibs)');
+    }
+    final (javaBin, classpath) = runtime;
+    final proc = await Process.start(
+      javaBin,
+      [
+        '-Djava.awt.headless=true',
+        '-Xms48m',
+        '-Xmx256m',
+        '-XX:+UseG1GC',
+        '-cp',
+        classpath,
+        'app.soniva.desktop.EngineMainKt',
+        '--port',
+        '0',
+      ],
+      mode: ProcessStartMode.normal,
+    );
+    _engineProc = proc;
+
+    final readyComp = Completer<(int, String)>();
+    proc.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen((line) {
+      if (!readyComp.isCompleted && line.startsWith('SONIVA_ENGINE_READY ')) {
+        try {
+          final j = jsonDecode(line.substring('SONIVA_ENGINE_READY '.length))
+              as Map<String, dynamic>;
+          readyComp.complete(
+            ((j['port'] as num).toInt(), (j['token'] ?? '').toString()),
+          );
+        } catch (e) {
+          readyComp.completeError(e);
+        }
+      }
+    }, onDone: () {
+      if (!readyComp.isCompleted) {
+        readyComp.completeError('Soniva Engine exited before ready handshake');
+      }
+    });
+    proc.stderr.drain<void>();
+
+    final (p, t) = await readyComp.future.timeout(const Duration(seconds: 15));
+    port = p;
+    token = t;
+    connected = true;
+    engineStatus = '';
+    notifyListeners();
+    unawaited(refreshHome());
+    unawaited(refreshLibrary());
+  }
+
+  (String, String)? _locateEngineRuntime() {
+    final exeDir = File(Platform.resolvedExecutable).parent;
+    final sep = Platform.isWindows ? ';' : ':';
+    final javaName = Platform.isWindows ? 'java.exe' : 'java';
+
+    Directory? jarDir;
+    final envDir = Platform.environment['SONIVA_ENGINE_DIR'];
+    if (envDir != null && _hasJars(Directory(envDir))) {
+      jarDir = Directory(envDir);
+    }
+
+    final roots = <Directory>[
+      exeDir,
+      exeDir.parent,
+      exeDir.parent.parent,
+      exeDir.parent.parent.parent,
+      exeDir.parent.parent.parent.parent,
+      exeDir.parent.parent.parent.parent.parent,
+      Directory.current,
+      Directory('/usr/lib/soniva'),
+      Directory('/usr/local/lib/soniva'),
+    ];
+
+    const subs = [
+      'engine',
+      'lib/soniva/engine',
+      'Resources/engine',
+      'build/engine-libs',
+      'desktop/build/engine-libs',
+    ];
+
+    if (jarDir == null) {
+      for (final root in roots) {
+        for (final sub in subs) {
+          final cand = Directory('${root.path}${Platform.pathSeparator}$sub');
+          if (_hasJars(cand)) {
+            jarDir = cand;
+            break;
+          }
+        }
+        if (jarDir != null) break;
+      }
+    }
+    if (jarDir == null) return null;
+
+    final jars = jarDir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.toLowerCase().endsWith('.jar'))
+        .map((f) => f.path)
+        .toList();
+    if (jars.isEmpty) return null;
+
+    String javaBin = javaName;
+    final envJava = Platform.environment['SONIVA_JAVA_BIN'];
+    if (envJava != null && File(envJava).existsSync()) {
+      javaBin = envJava;
+    } else {
+      bool found = false;
+      for (final root in roots) {
+        for (final sub in [
+          'runtime/bin',
+          'Resources/runtime/bin',
+          'lib/soniva/runtime/bin',
+          'jre/bin',
+        ]) {
+          final cand =
+              File('${root.path}${Platform.pathSeparator}$sub${Platform.pathSeparator}$javaName');
+          if (cand.existsSync()) {
+            javaBin = cand.path;
+            found = true;
+            break;
+          }
+        }
+        if (found) break;
+      }
+      if (!found) {
+        final jh = Platform.environment['JAVA_HOME'];
+        if (jh != null) {
+          final cand = File('$jh${Platform.pathSeparator}bin${Platform.pathSeparator}$javaName');
+          if (cand.existsSync()) javaBin = cand.path;
+        }
+      }
+    }
+    return (javaBin, jars.join(sep));
+  }
+
+  bool _hasJars(Directory dir) {
+    if (!dir.existsSync()) return false;
+    try {
+      return dir
+          .listSync()
+          .whereType<File>()
+          .any((f) => f.path.toLowerCase().endsWith('.jar'));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _runSseLoop() async {
+    while (!_disposed) {
+      try {
+        final req = await _sseHttp!.getUrl(Uri.parse('http://127.0.0.1:$port/api/stream'));
+        req.headers.set('X-Soniva-Token', token);
+        req.headers.set('Accept', 'text/event-stream');
+        final resp = await req.close();
+        String evName = '';
+        final dataBuf = StringBuffer();
+        await for (final line
+            in resp.transform(utf8.decoder).transform(const LineSplitter())) {
+          if (_disposed) break;
+          if (line.startsWith('event:')) {
+            evName = line.substring(6).trim();
+          } else if (line.startsWith('data:')) {
+            if (dataBuf.isNotEmpty) dataBuf.write('\n');
+            dataBuf.write(line.substring(5).trim());
+          } else if (line.isEmpty && dataBuf.isNotEmpty) {
+            final payload = dataBuf.toString();
+            dataBuf.clear();
+            _handleSseEvent(evName, payload);
+            evName = '';
+          }
+        }
+      } catch (_) {
+        if (_disposed) break;
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      }
+    }
+  }
+
+  void _handleSseEvent(String name, String data) {
+    try {
+      final j = jsonDecode(data) as Map<String, dynamic>;
+      if (name == 'tick') {
+        tickNotifier.value = TickFrame.fromJson(j);
+      } else if (name == 'state') {
+        final prevEqRaw = state.prefs.eqCustomBands;
+        final prevEqId = state.prefs.eqPreset;
+        final prevSongId = state.current?.v;
+        state = EngineState.fromJson(j);
+
+        // Sync initial overlay & window attributes cleanly
+        if (!_setupChecked && state.version.isNotEmpty) {
+          _setupChecked = true;
+          if (!state.prefs.setupDone) {
+            launchOverlay = LaunchOverlay.initialSetup;
+          } else if (state.prefs.lastAppVersion.isNotEmpty &&
+              state.prefs.lastAppVersion != state.version) {
+            launchOverlay = LaunchOverlay.updateComplete;
+          }
+          _syncEqBands();
+          if (state.prefs.autoUpdateCheck && state.update == null) {
+            unawaited(postAction({'cmd': 'check_update'}));
+          }
+        } else if (prevEqRaw != state.prefs.eqCustomBands ||
+            prevEqId != state.prefs.eqPreset) {
+          _syncEqBands();
+        }
+
+        if (state.update?.status == 'available' &&
+            !showUpdateDialog &&
+            launchOverlay == null) {
+          showUpdateDialog = true;
+        }
+
+        if (_lastWmManaged != state.prefs.desktopWmManaged) {
+          _lastWmManaged = state.prefs.desktopWmManaged;
+          unawaited(WindowBridge.setWmManaged(state.prefs.desktopWmManaged));
+        }
+        if (_lastDark != state.coreScheme.dark) {
+          _lastDark = state.coreScheme.dark;
+          unawaited(WindowBridge.setDark(state.coreScheme.dark));
+        }
+        final nextTitle =
+            state.current != null ? '${state.current!.t} — Soniva' : 'Soniva';
+        if (_lastTitle != nextTitle) {
+          _lastTitle = nextTitle;
+          unawaited(WindowBridge.setTitle(nextTitle));
+        }
+
+        // Trigger adaptive seed extraction when song changes
+        if (state.current != null &&
+            state.current!.v != prevSongId &&
+            state.current!.th.isNotEmpty) {
+          unawaited(_prefetchSeed(state.current!.th));
+        }
+
+        if (!state.prefs.localMediaEnabled && libraryTab == LibraryTab.local) {
+          libraryTab = LibraryTab.ytm;
+        }
+
+        tickNotifier.value = TickFrame(
+          pos: state.pos,
+          dur: state.dur,
+          buf: state.buf,
+          playing: state.playing,
+          liveBpm: state.bpm?.value ?? tickNotifier.value.liveBpm,
+          liveBpmEst: state.bpm?.isEst ?? tickNotifier.value.liveBpmEst,
+          spec: tickNotifier.value.spec,
+        );
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _prefetchSeed(String url) async {
+    try {
+      final req = await _http!.getUrl(Uri.parse(artUrl(url, size: 320, seed: true)));
+      req.headers.set('X-Soniva-Token', token);
+      final resp = await req.close();
+      await resp.drain<void>();
+    } catch (_) {}
+  }
+
+  void _syncEqBands() {
+    final parsed = parseEqBandsCsv(state.prefs.eqCustomBands);
+    if (parsed != null) {
+      eqBands = parsed;
+      return;
+    }
+    final all = [...state.eqBuiltins, ...state.eqCustoms];
+    for (final p in all) {
+      if (p.id == state.prefs.eqPreset && p.bands.length >= 10) {
+        eqBands = List<double>.from(p.bands.take(10));
+        return;
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>> getJson(String path) async {
+    if (port == 0) return const {};
+    final req = await _http!.getUrl(Uri.parse('http://127.0.0.1:$port$path'));
+    req.headers.set('X-Soniva-Token', token);
+    final resp = await req.close();
+    final body = await resp.transform(utf8.decoder).join();
+    return jsonDecode(body) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> postAction(
+    Map<String, dynamic> payload, {
+    String? snackOk,
+  }) async {
+    if (port == 0) return const {};
+    try {
+      final req =
+          await _http!.postUrl(Uri.parse('http://127.0.0.1:$port/api/action'));
+      req.headers.set('X-Soniva-Token', token);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(payload));
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body) as Map<String, dynamic>;
+      if (decoded['ok'] == false && decoded['error'] != null) {
+        showSnack(decoded['error'].toString());
+      } else if (snackOk != null) {
+        showSnack(snackOk);
+      }
+      return decoded;
+    } catch (e) {
+      showSnack('通信エラー: $e');
+      return const {'ok': false};
+    }
+  }
+
+  void showSnack(String msg) {
+    if (msg.isEmpty) return;
+    snackText = msg;
+    snackVisible = true;
+    notifyListeners();
+    _snackTimer?.cancel();
+    _snackTimer = Timer(const Duration(milliseconds: 2400), () {
+      snackVisible = false;
+      notifyListeners();
+    });
+  }
+
+  // Navigation helpers
+  void selectTab(DesktopTab tab) {
+    if (activeTab == tab) {
+      if (tab == DesktopTab.settings && settingsPage != null) {
+        openSettingsPage(null);
+      }
+      if (browse != null) closeBrowse();
+      return;
+    }
+    tabDirection = tab.index > activeTab.index ? 1 : -1;
+    activeTab = tab;
+    browse = null;
+    notifyListeners();
+    if (tab == DesktopTab.library) unawaited(refreshLibrary());
+  }
+
+  void selectLibraryTab(LibraryTab tab) {
+    if (libraryTab == tab) return;
+    libraryDirection = tab.index > libraryTab.index ? 1 : -1;
+    libraryTab = tab;
+    notifyListeners();
+  }
+
+  void openSettingsPage(SettingsPage? page) {
+    settingsDirection = page != null ? 1 : -1;
+    settingsPage = page;
+    notifyListeners();
+  }
+
+  void openEqFromPlayer() {
+    activeTab = DesktopTab.settings;
+    settingsDirection = 1;
+    settingsPage = SettingsPage.equalizer;
+    notifyListeners();
+  }
+
+  // Content loaders
+  Future<void> refreshHome({String? mood}) async {
+    if (mood != null || activeMood == null) {
+      // keep activeMood unless explicitly changed via selectMood
+    }
+    homeLoading = true;
+    notifyListeners();
+    try {
+      final path = activeMood != null && activeMood!.isNotEmpty
+          ? '/api/home?mood=${Uri.encodeQueryComponent(activeMood!)}'
+          : '/api/home';
+      home = HomeData.fromJson(await getJson(path));
+    } catch (e) {
+      showSnack('ホーム取得エラー: $e');
+    }
+    homeLoading = false;
+    notifyListeners();
+  }
+
+  Future<void> selectMood(String? params) async {
+    activeMood = params;
+    await refreshHome();
+  }
+
+  void setMixPage(int shelfIdx, int page) {
+    mixPages[shelfIdx] = page;
+    notifyListeners();
+  }
+
+  Future<void> openBrowse(String id, {String params = ''}) async {
+    browseLoading = true;
+    browse = const BrowseData(title: '読み込み中…');
+    notifyListeners();
+    try {
+      var p = '/api/browse?id=${Uri.encodeQueryComponent(id)}';
+      if (params.isNotEmpty) {
+        p += '&params=${Uri.encodeQueryComponent(params)}';
+      }
+      browse = BrowseData.fromJson(await getJson(p));
+    } catch (e) {
+      browse = null;
+      showSnack('詳細取得エラー: $e');
+    }
+    browseLoading = false;
+    notifyListeners();
+  }
+
+  void closeBrowse() {
+    browse = null;
+    notifyListeners();
+  }
+
+  Future<void> updateSearchInput(String q) async {
+    searchQuery = q;
+    if (q.trim().isEmpty) {
+      searchSuggestions = const [];
+      notifyListeners();
+      return;
+    }
+    notifyListeners();
+    try {
+      final j = await getJson('/api/suggest?q=${Uri.encodeQueryComponent(q)}');
+      if (searchQuery == q) {
+        searchSuggestions = (j['suggestions'] as List?)
+                ?.map((e) => e.toString())
+                .toList() ??
+            const [];
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> submitSearch(String raw) async {
+    final q = raw.trim();
+    if (q.isEmpty) return;
+    searchQuery = q;
+    searchSubmittedQuery = q;
+    searchSuggestions = const [];
+    recentSearches.remove(q);
+    recentSearches.insert(0, q);
+    if (recentSearches.length > 10) recentSearches.removeLast();
+    searchLoading = true;
+    notifyListeners();
+    try {
+      searchData = SearchData.fromJson(
+        await getJson('/api/search?q=${Uri.encodeQueryComponent(q)}'),
+      );
+    } catch (e) {
+      showSnack('検索エラー: $e');
+    }
+    searchLoading = false;
+    notifyListeners();
+  }
+
+  void clearSearch() {
+    searchQuery = '';
+    searchSubmittedQuery = '';
+    searchSuggestions = const [];
+    searchData = const SearchData();
+    notifyListeners();
+  }
+
+  void setSearchFilter(int f) {
+    searchFilter = f;
+    notifyListeners();
+  }
+
+  void clearRecentSearches() {
+    recentSearches.clear();
+    notifyListeners();
+  }
+
+  Future<void> refreshLibrary() async {
+    try {
+      library = LibraryData.fromJson(await getJson('/api/library'));
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> loadRelatedForCurrent() async {
+    final id = state.relatedId.isNotEmpty
+        ? state.relatedId
+        : (state.current?.v ?? '');
+    if (id.isEmpty || id == relatedForId) return;
+    relatedForId = id;
+    relatedLoading = true;
+    notifyListeners();
+    try {
+      final j = await getJson('/api/related?id=${Uri.encodeQueryComponent(id)}');
+      if (relatedForId == id) {
+        relatedShelves = (j['shelves'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(Shelf.fromJson)
+                .toList() ??
+            const [];
+      }
+    } catch (_) {}
+    relatedLoading = false;
+    notifyListeners();
+  }
+
+  // Playback & Prefs shortcuts
+  Future<void> playQueue(List<Song> songs, int index, String title) =>
+      postAction({
+        'cmd': 'play_queue',
+        'songs': songs.map((s) => s.toJson()).toList(),
+        'index': index,
+        'title': title,
+      });
+
+  Future<void> playQueueShuffled(List<Song> songs, String title) async {
+    if (songs.isEmpty) return;
+    await playQueue(songs, 0, title);
+    if (!state.shuffle) await postAction({'cmd': 'shuffle'});
+  }
+
+  Future<void> setVolume(double v) async {
+    final nv = v.clamp(0.0, 1.0);
+    muted = nv <= 0.001;
+    if (nv > 0.01) preMuteVol = nv;
+    notifyListeners();
+    await postAction({'cmd': 'volume', 'value': nv});
+  }
+
+  Future<void> toggleMute() async {
+    if (muted) {
+      muted = false;
+      await setVolume(preMuteVol.clamp(0.1, 1.0));
+    } else {
+      if (state.volume > 0.01) preMuteVol = state.volume;
+      muted = true;
+      notifyListeners();
+      await postAction({'cmd': 'volume', 'value': 0.0});
+    }
+  }
+
+  Future<void> setPref(String key, Object value) async {
+    if (key == 'desktop_wm_managed' && value is bool) {
+      _lastWmManaged = value;
+      unawaited(WindowBridge.setWmManaged(value));
+    }
+    await postAction({
+      'cmd': 'set_prefs',
+      'prefs': {key: value},
+    });
+    if (key == 'local_media_enabled' || key == 'speed_dial_mask') {
+      unawaited(refreshHome());
+      unawaited(refreshLibrary());
+    }
+  }
+
+  void setEqBand(int band, double db) {
+    if (band < 0 || band >= 10) return;
+    eqBands[band] = db.clamp(-12.0, 12.0);
+    notifyListeners();
+    final csv = formatEqBandsCsv(eqBands);
+    if (state.prefs.eqPreset <= -100) {
+      unawaited(postAction({
+        'cmd': 'eq_update_custom',
+        'id': state.prefs.eqPreset,
+        'bands': csv,
+      }));
+    } else {
+      unawaited(postAction({
+        'cmd': 'set_prefs',
+        'prefs': {
+          'eq_enabled': true,
+          'eq_preset': -1,
+          'eq_custom_bands': csv,
+        },
+      }));
+    }
+  }
+
+  void launchSupernova(Offset origin) {
+    supernovaOrigin = origin;
+    supernovaOpen = true;
+    notifyListeners();
+  }
+
+  void closeSupernova({bool goHome = false}) {
+    supernovaOpen = false;
+    if (goHome) {
+      activeTab = DesktopTab.home;
+      settingsPage = null;
+      browse = null;
+    }
+    notifyListeners();
+  }
+
+  Future<void> shutdownAndClose() async {
+    try {
+      await postAction({'cmd': 'shutdown'}).timeout(const Duration(milliseconds: 500));
+    } catch (_) {}
+    try {
+      _engineProc?.kill();
+    } catch (_) {}
+    await WindowBridge.close();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _snackTimer?.cancel();
+    tickNotifier.dispose();
+    _http?.close(force: true);
+    _sseHttp?.close(force: true);
+    try {
+      _engineProc?.kill();
+    } catch (_) {}
+    super.dispose();
+  }
+}
