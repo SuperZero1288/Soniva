@@ -2731,10 +2731,12 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
   final Map<String, ui.Image> _sdImages = {};
   final Map<String, (ImageStream, ImageStreamListener)> _sdStreams = {};
 
+  // Organic tapered mobile WaveformMath.fallbackEnvelope-style preview waveform
   static const List<double> _sampleWave = [
-    0.26, 0.42, 0.58, 0.49, 0.72, 0.88, 0.64, 0.52, 0.76, 0.94, 0.82, 0.60,
-    0.45, 0.68, 0.86, 0.92, 0.70, 0.55, 0.78, 0.84, 0.62, 0.48, 0.74, 0.89,
-    0.76, 0.58, 0.42, 0.66, 0.82, 0.68, 0.50, 0.34,
+    0.16, 0.28, 0.44, 0.56, 0.72, 0.64, 0.84, 0.92, 0.76, 0.88, 0.96, 0.80,
+    0.66, 0.78, 0.94, 0.86, 0.72, 0.58, 0.68, 0.82, 0.90, 0.74, 0.62, 0.76,
+    0.88, 0.95, 0.82, 0.68, 0.78, 0.86, 0.72, 0.60, 0.74, 0.88, 0.92, 0.78,
+    0.66, 0.80, 0.86, 0.70, 0.58, 0.64, 0.52, 0.42, 0.30, 0.20,
   ];
 
   @override
@@ -3419,7 +3421,8 @@ class _DualPreviewPainter extends CustomPainter {
     final dockH = (16.5 * u * lerpDouble(1.0, scaleF, 0.35)!).clamp(11.0, 26.0);
     final dockY = frame.bottom - dockH - 6.0 * u;
     final gap = 3.2 * u;
-    final tabW = (playerMode ? 48.0 : lerpDouble(34.0, 62.0, tabLblP)!) * u;
+    // Synchronize tab bar width & labels identically across BOTH Home and Now Playing previews!
+    final tabW = lerpDouble(34.0, 66.0, tabLblP)! * u;
     final playW = playerMode ? dockH : math.min(frame.width * 0.30, 74.0 * u);
     final volW = 30.0 * u;
     final setW = dockH;
@@ -3468,7 +3471,7 @@ class _DualPreviewPainter extends CustomPainter {
       }
     }
 
-    // 1) Tab Bar Pill
+    // 1) Tab Bar Pill (synchronized across BOTH Home & Now Playing windows!)
     final tabR = Rect.fromLTWH(sx, dockY, tw, dockH);
     drawGlassPill(tabR, fillCol);
     final slotW = (tw - 4 * u) / 3.0;
@@ -3488,18 +3491,29 @@ class _DualPreviewPainter extends CustomPainter {
       final fg = (!playerMode && i == 0)
           ? s.onSecondaryContainer
           : s.onSurfaceVariant;
-      final showLbl = !playerMode && tabLblP > 0.18 && slotW > 13 * u;
-      final iconX = showLbl ? cx - slotW * 0.24 : cx;
+      final lblVis = tabLblP.clamp(0.0, 1.0);
+      final showLbl = lblVis > 0.04 && slotW > 11 * u;
+      final iconX = lerpDouble(cx, cx - slotW * 0.24, lblVis)!;
       canvas.drawCircle(Offset(iconX, cy), 2.1 * u, Paint()..color = fg);
       if (showLbl) {
+        final blurSig = 2.6 * u * (1.0 - lblVis);
+        if (blurSig > 0.08) {
+          canvas.saveLayer(
+            Rect.fromLTWH(
+                iconX - 2 * u, tabR.top - 4 * u, slotW + 4 * u, dockH + 8 * u),
+            Paint()
+              ..imageFilter = ImageFilter.blur(sigmaX: blurSig, sigmaY: blurSig),
+          );
+        }
         _drawText(
           canvas,
           tabNames[i],
           Offset(iconX + 3.4 * u, cy - 2.6 * u),
           4.1 * u * (uiScaleP / 1.15).clamp(0.85, 1.15),
-          fg.withValues(alpha: tabLblP),
-          bold: i == 0,
+          fg.withValues(alpha: Curves.easeOutCubic.transform(lblVis)),
+          bold: !playerMode && i == 0,
         );
+        if (blurSig > 0.08) canvas.restore();
       }
     }
 
@@ -4019,106 +4033,114 @@ class _DualPreviewPainter extends CustomPainter {
       cx += cw + 3.5 * u;
     }
 
-    // Real-time animated Seekbar: WavySeek <-> Separated Waveform (EXACT :core WaveformPos 0/1/2!)
+    // Exact mobile SeekWaveformRenderer + WavySeek baseline (100% identical to real WavySeekBar!)
     // 0 = UPPER (上側のみ), 1 = LOWER (下側のみ), 2 = BOTH (両方)
-    final sy = chipY + 18 * u;
-    const prog = 0.48;
+    final seekBoxH = lerpDouble(16.0, 26.0, waveOnP)! * u;
+    final seekTop = chipY + 11 * u;
+    final seekBot = seekTop + seekBoxH;
+    final wUpper = (1.0 - wavePosP).clamp(0.0, 1.0);
+    final wLower = (1.0 - (wavePosP - 1.0).abs()).clamp(0.0, 1.0);
+    final wBoth = (wavePosP - 1.0).clamp(0.0, 1.0);
+    final upWeight = (wUpper + wBoth).clamp(0.0, 1.0);
+    final dnWeight = (wLower + wBoth).clamp(0.0, 1.0);
+    final cyFrac =
+        (wUpper * 0.80 + wLower * 0.20 + wBoth * 0.59).clamp(0.20, 0.80);
+    final sy = lerpDouble(
+      seekTop + seekBoxH * 0.5,
+      seekTop + seekBoxH * cyFrac,
+      waveOnP,
+    )!;
+    const prog = 0.42;
     final thumbX = ctrlL + ctrlW * prog;
-    if (waveOnP < 0.99) {
-      final alpha = 1.0 - waveOnP;
+    final wfUnit = math.max(0.42, 0.52 * u);
+
+    if (waveOnP > 0.01) {
+      drawMobileSeekWaveform(
+        canvas: canvas,
+        left: ctrlL,
+        right: ctrlL + ctrlW,
+        top: seekTop + 1.0 * u,
+        bottom: seekBot - 1.0 * u,
+        cy: sy,
+        progress: prog,
+        buffered: 0.92,
+        peaks: sampleWave,
+        upWeight: upWeight,
+        downWeight: dnWeight,
+        bothWeight: wBoth,
+        vis: waveOnP,
+        activeColor: ps.primary,
+        inactiveColor: ps.secondaryContainer,
+        unitPx: wfUnit,
+      );
+    }
+
+    // Mobile baseline stroke through `sy` (morphs 2.4px wavy -> 1.3px sleek colored line through waveform!)
+    final baseStroke = lerpDouble(2.4, 1.3, waveOnP)! * u;
+    final thumbGap = 3.2 * u * (1.0 - 0.55 * waveOnP);
+    final inactiveStart = math.min(ctrlL + ctrlW, thumbX + thumbGap);
+    if (inactiveStart < ctrlL + ctrlW) {
       canvas.drawLine(
-        Offset(thumbX + 3.5 * u, sy),
+        Offset(inactiveStart, sy),
         Offset(ctrlL + ctrlW, sy),
         Paint()
-          ..strokeWidth = 2.4 * u
+          ..strokeWidth = baseStroke
           ..strokeCap = StrokeCap.round
-          ..color = ps.secondaryContainer.withValues(alpha: 0.85 * alpha),
-      );
-      final wavePath = Path();
-      final actEnd = math.max(ctrlL, thumbX - 3.5 * u);
-      const steps = 28;
-      for (int i = 0; i <= steps; i++) {
-        final f = i / steps;
-        final x = ctrlL + (actEnd - ctrlL) * f;
-        final env = math.min(f * 5, (1 - f) * 5).clamp(0.0, 1.0);
-        final y = sy + math.sin(f * math.pi * 6 - timeSec * 4.2) * 2.0 * u * env;
-        if (i == 0) {
-          wavePath.moveTo(x, y);
-        } else {
-          wavePath.lineTo(x, y);
-        }
-      }
-      canvas.drawPath(
-        wavePath,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.4 * u
-          ..strokeCap = StrokeCap.round
-          ..color = ps.primary.withValues(alpha: alpha),
+          ..color = ps.secondaryContainer.withValues(alpha: 0.85),
       );
     }
-    if (waveOnP > 0.01) {
-      // Smoothly interpolate UPPER(0) / LOWER(1) / BOTH(2) weights!
-      final wUpper = (1.0 - wavePosP).clamp(0.0, 1.0);
-      final wLower = (1.0 - (wavePosP - 1.0).abs()).clamp(0.0, 1.0);
-      final wBoth = (wavePosP - 1.0).clamp(0.0, 1.0);
-      final upScale = (wUpper + wBoth).clamp(0.0, 1.0);
-      final dnScale = (wLower + wBoth * 0.62).clamp(0.0, 1.0);
-      final baseShift = (wUpper * 4.2 - wLower * 4.2 + wBoth * 1.2) * u;
-      final baseY = sy + baseShift;
-      final barHMax = 11.5 * u * waveOnP;
-      final count = sampleWave.length;
-      final step = ctrlW / count;
-      final bw = math.max(1.2, step * 0.58);
-
-      canvas.drawLine(
-        Offset(ctrlL, baseY),
-        Offset(ctrlL + ctrlW, baseY),
-        Paint()
-          ..strokeWidth = 1.0 * u
-          ..color = ps.onSurface.withValues(alpha: 0.16 * waveOnP),
-      );
-      for (int i = 0; i < count; i++) {
-        final f = (i + 0.5) / count;
-        final x = ctrlL + f * ctrlW - bw * 0.5;
-        final a = sampleWave[i];
-        final col = (f <= prog ? ps.primary : ps.onSurface.withValues(alpha: 0.28))
-            .withValues(alpha: waveOnP);
-        if (upScale > 0.02) {
-          final bh = math.max(1.4, a * barHMax * upScale);
-          canvas.drawRRect(
-            RRect.fromRectAndRadius(
-                Rect.fromLTWH(x, baseY - 1.1 * u - bh, bw, bh),
-                Radius.circular(bw * 0.5)),
-            Paint()..color = col,
-          );
+    final actEnd = math.max(ctrlL, thumbX - thumbGap);
+    if (actEnd > ctrlL + 0.5) {
+      final waveAmp = 2.0 * u * (1.0 - 0.85 * waveOnP);
+      if (waveAmp > 0.12) {
+        final wavePath = Path();
+        const steps = 28;
+        for (int i = 0; i <= steps; i++) {
+          final f = i / steps;
+          final x = ctrlL + (actEnd - ctrlL) * f;
+          final env = math.min(f * 5, (1 - f) * 5).clamp(0.0, 1.0);
+          final y = sy + math.sin(f * math.pi * 6 - timeSec * 4.2) * waveAmp * env;
+          if (i == 0) {
+            wavePath.moveTo(x, y);
+          } else {
+            wavePath.lineTo(x, y);
+          }
         }
-        if (dnScale > 0.02) {
-          final bh = math.max(1.4, a * barHMax * dnScale);
-          canvas.drawRRect(
-            RRect.fromRectAndRadius(
-                Rect.fromLTWH(x, baseY + 1.1 * u, bw, bh),
-                Radius.circular(bw * 0.5)),
-            Paint()
-              ..color = wBoth > 0.5 ? col.withValues(alpha: col.a * 0.6) : col,
-          );
-        }
+        canvas.drawPath(
+          wavePath,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = baseStroke
+            ..strokeCap = StrokeCap.round
+            ..color = ps.primary,
+        );
+      } else {
+        canvas.drawLine(
+          Offset(ctrlL, sy),
+          Offset(actEnd, sy),
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = baseStroke
+            ..strokeCap = StrokeCap.round
+            ..color = ps.primary,
+        );
       }
     }
-    // Tall M3E vertical pill thumb
+    // Tall M3E vertical pill thumb spanning full waveform cleanly
+    final thumbCy = lerpDouble(sy, seekTop + seekBoxH * 0.5, waveOnP)!;
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromCenter(
-            center: Offset(thumbX, sy),
-            width: 2.3 * u,
-            height: lerpDouble(12.0, 17.5, waveOnP)! * u),
+            center: Offset(thumbX, thumbCy),
+            width: 2.2 * u,
+            height: lerpDouble(12.0 * u, seekBoxH - 2.0 * u, waveOnP)!),
         Radius.circular(1.2 * u),
       ),
       Paint()..color = ps.primary,
     );
 
     // Transport Controls (Shuffle / Prev / Play / Next / Repeat)
-    final cy = sy + 20 * u;
+    final cy = seekBot + 16 * u;
     final cxMid = ctrlL + ctrlW * 0.5;
     canvas.drawRRect(
       RRect.fromRectAndRadius(

@@ -1041,14 +1041,19 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         final wantUltra = size.width < 660;
         final wantLbl = prefs.desktopShowTabLabels && !wantCompact;
         void syncDockSpring(
-            AnimationController ctrl, bool? prev, bool next, void Function(bool) setPrev) {
+            AnimationController ctrl,
+            bool? prev,
+            bool next,
+            void Function(bool) setPrev, {
+            SpringDescription? spec,
+          }) {
           if (prev == null) {
             setPrev(next);
             ctrl.value = next ? 1.0 : 0.0;
           } else if (prev != next) {
             setPrev(next);
             ctrl.animateWith(SpringSimulation(
-              SonivaMotion.liquid,
+              spec ?? SonivaMotion.liquid,
               ctrl.value,
               next ? 1.0 : 0.0,
               ctrl.velocity,
@@ -1056,7 +1061,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           }
         }
 
-        syncDockSpring(_dockLblCtrl, _lastDockLbl, wantLbl, (v) => _lastDockLbl = v);
+        syncDockSpring(_dockLblCtrl, _lastDockLbl, wantLbl, (v) => _lastDockLbl = v,
+            spec: SonivaMotion.liquidSoft);
         syncDockSpring(
             _dockCompactCtrl, _lastDockCompact, wantCompact, (v) => _lastDockCompact = v);
         syncDockSpring(_dockUltraCtrl, _lastDockUltra, wantUltra, (v) => _lastDockUltra = v);

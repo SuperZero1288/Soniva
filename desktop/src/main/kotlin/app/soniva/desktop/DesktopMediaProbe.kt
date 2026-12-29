@@ -136,11 +136,28 @@ object DesktopMediaProbe {
         if (!file.isFile || file.length() < 1024L) return null
         val pcm = decodeMonoPcm16(file, sampleRate = 8000, startSec = 0.0, maxDurationSec = 600.0) ?: return null
         if (pcm.size < bins * 8) return null
+        return computeWaveformBinsFromPcm(pcm, bins = bins, sampleRate = 8000)
+    }
+
+    /**
+     * Matches mobile `Api16WaveformExtractor`'s ~46ms local RMS sampling window at each bin center
+     * so loud mastered tracks keep crisp rhythmic dynamics instead of flattening over multi-second bins.
+     */
+    internal fun computeWaveformBinsFromPcm(
+        pcm: ShortArray,
+        bins: Int = WaveformMath.BINS,
+        sampleRate: Int = 8000,
+    ): FloatArray {
         val raw = FloatArray(bins)
         val step = pcm.size.toDouble() / bins
+        val maxHalfWin = ((sampleRate * 0.024).toInt()).coerceAtLeast(32) // ~48ms total window (~mobile 46ms)
         for (i in 0 until bins) {
-            val s0 = (i * step).toInt().coerceIn(0, pcm.lastIndex)
-            val s1 = (((i + 1) * step).toInt()).coerceIn(s0 + 1, pcm.size)
+            val b0 = (i * step).toInt().coerceIn(0, pcm.lastIndex)
+            val b1 = (((i + 1) * step).toInt()).coerceIn(b0 + 1, pcm.size)
+            val mid = (b0 + b1) / 2
+            val half = min(maxHalfWin, ((b1 - b0) / 2).coerceAtLeast(1))
+            val s0 = (mid - half).coerceIn(b0, b1 - 1)
+            val s1 = (mid + half).coerceIn(s0 + 1, b1)
             var sumSq = 0.0
             for (k in s0 until s1) {
                 val v = pcm[k] / 32768.0

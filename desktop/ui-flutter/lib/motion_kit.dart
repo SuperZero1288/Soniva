@@ -1624,7 +1624,9 @@ class _LiquidTabCell extends StatelessWidget {
   Widget build(BuildContext context) {
     final fg = selected ? activeFg : inactiveFg;
     final r = labelReveal.clamp(0.0, 1.0);
-    final textAlpha = ((r - 0.16) / 0.84).clamp(0.0, 1.0);
+    final textAlpha = Curves.easeOutCubic.transform(r).clamp(0.0, 1.0);
+    final blurSigma = 5.5 * (1.0 - r);
+    final textScale = lerpDouble(0.86, 1.0, r)!;
     return SpringPress(
       scaleTo: 0.90,
       onTap: onTap,
@@ -1645,16 +1647,23 @@ class _LiquidTabCell extends StatelessWidget {
               ),
               if (r > 0.005)
                 Flexible(
-                  child: ClipRect(
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: r,
-                      child: Opacity(
-                        opacity: textAlpha,
-                        child: Transform.translate(
-                          offset: Offset(-6.0 * (1.0 - r), 0),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: r,
+                    child: Opacity(
+                      opacity: textAlpha,
+                      child: Transform.scale(
+                        scale: textScale,
+                        alignment: Alignment.centerLeft,
+                        child: ImageFiltered(
+                          enabled: blurSigma > 0.08,
+                          imageFilter: ImageFilter.blur(
+                            sigmaX: blurSigma,
+                            sigmaY: blurSigma,
+                            tileMode: TileMode.decal,
+                          ),
                           child: Padding(
-                            padding: const EdgeInsets.only(left: 6),
+                            padding: const EdgeInsets.fromLTRB(6, 5, 4, 5),
                             child: Text(
                               label,
                               softWrap: false,
@@ -1918,6 +1927,120 @@ class WavySeekBar extends StatefulWidget {
   State<WavySeekBar> createState() => _WavySeekBarState();
 }
 
+/// Exact mobile `SeekWaveformRenderer.targetBaselineFrac` (`Widgets.kt:605`, unit-tested):
+/// `0 = UPPER (上側のみ -> 0.80)`, `1 = LOWER (下側のみ -> 0.20)`, `2 = BOTH (両方 -> 0.59)`.
+double targetWaveformBaselineFrac(int pos) => switch (pos) {
+      0 => 0.80,
+      1 => 0.20,
+      _ => 0.59,
+    };
+
+/// Shared exact port of mobile `SeekWaveformRenderer.draw` (`Widgets.kt:611-730`) +
+/// `WavySeek.onDraw` colored baseline track — used by BOTH real `WavySeekBar` AND Appearance Live Preview!
+void drawMobileSeekWaveform({
+  required Canvas canvas,
+  required double left,
+  required double right,
+  required double top,
+  required double bottom,
+  required double cy,
+  required double progress,
+  required double buffered,
+  required List<double> peaks,
+  required double upWeight,
+  required double downWeight,
+  required double bothWeight,
+  required double vis,
+  required Color activeColor,
+  required Color inactiveColor,
+  required double unitPx,
+  double dragFrac = 0.0,
+}) {
+  if (vis <= 0.01 || peaks.isEmpty) return;
+  final w = right - left;
+  if (w <= 4.0) return;
+
+  final pitch = math.max(1.5, 5.2 * unitPx);
+  final count = (w / pitch).round().clamp(18, 128);
+  final step = w / count;
+  final barW = math.max(1.0 * unitPx, step * 0.62);
+  final cornerR = Radius.circular(barW * 0.50);
+  final gap = 2.1 * unitPx;
+
+  final upAvail = math.max(1.5 * unitPx, cy - top - gap - 0.8 * unitPx);
+  final downAvail = math.max(1.5 * unitPx, bottom - cy - gap - 0.8 * unitPx);
+  final minBarH = 1.6 * unitPx;
+
+  final unplayedBase = inactiveColor.withValues(alpha: 0.24);
+  final bufferedBase = Color.lerp(unplayedBase, activeColor, 0.28)!;
+  final lowerAlphaScale = lerpDouble(1.0, 0.56, bothWeight.clamp(0.0, 1.0))!;
+  final pLen = peaks.length;
+  final paint = Paint()..style = PaintingStyle.fill;
+
+  for (int i = 0; i < count; i++) {
+    final f = (i + 0.5) / count;
+    final fPos = f * (pLen - 1);
+    final lo = fPos.floor().clamp(0, pLen - 1);
+    final hi = math.min(lo + 1, pLen - 1);
+    final frac = fPos - lo;
+    final amp = (peaks[lo] + (peaks[hi] - peaks[lo]) * frac).clamp(0.06, 1.0);
+    final dragBoost = dragFrac > 0.01
+        ? (() {
+            final dist = (f - progress).abs();
+            return dist < 0.07
+                ? 1.0 + 0.14 * dragFrac * (1.0 - dist / 0.07)
+                : 1.0;
+          })()
+        : 1.0;
+    final playedMix = ((progress - (f - 0.5 / count)) * count).clamp(0.0, 1.0);
+    final Color colBase;
+    if (playedMix >= 0.99) {
+      colBase = activeColor;
+    } else if (playedMix <= 0.01) {
+      colBase = f <= buffered ? bufferedBase : unplayedBase;
+    } else {
+      colBase = Color.lerp(
+          f <= buffered ? bufferedBase : unplayedBase, activeColor, playedMix)!;
+    }
+    final baseA = (colBase.a * vis).clamp(0.0, 1.0);
+
+    final bxL = left + i * step + (step - barW) * 0.5;
+    if (upWeight > 0.01) {
+      final bh = math.min(
+        upAvail,
+        math.max(minBarH, upAvail * amp * dragBoost) * upWeight * vis,
+      );
+      if (bh > 0.5) {
+        paint.color = colBase.withValues(alpha: (baseA * upWeight).clamp(0.0, 1.0));
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(bxL, cy - gap - bh, barW, bh),
+            cornerR,
+          ),
+          paint,
+        );
+      }
+    }
+    if (downWeight > 0.01) {
+      final bh = math.min(
+        downAvail,
+        math.max(minBarH, downAvail * amp * dragBoost) * downWeight * vis,
+      );
+      if (bh > 0.5) {
+        paint.color = colBase.withValues(
+            alpha: (baseA * downWeight * lowerAlphaScale).clamp(0.0, 1.0));
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(bxL, cy + gap, barW, bh),
+            cornerR,
+          ),
+          paint,
+        );
+      }
+    }
+  }
+}
+
 class _WavySeekBarState extends State<WavySeekBar>
     with TickerProviderStateMixin {
   late final AnimationController _waveCtrl = AnimationController(
@@ -1933,6 +2056,33 @@ class _WavySeekBarState extends State<WavySeekBar>
     vsync: this,
     value: widget.progress,
   );
+  late final AnimationController _waveOnCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.showWaveform ? 1.0 : 0.0,
+  );
+  late final AnimationController _waveUpCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.waveformPos != 1 ? 1.0 : 0.0,
+  );
+  late final AnimationController _waveDnCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.waveformPos != 0 ? 1.0 : 0.0,
+  );
+  late final AnimationController _waveBothCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.waveformPos == 2 ? 1.0 : 0.0,
+  );
+  late final AnimationController _waveCyCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.showWaveform
+        ? targetWaveformBaselineFrac(widget.waveformPos)
+        : 0.50,
+  );
+  late final AnimationController _dragBoostCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 160),
+    value: 0.0,
+  );
   bool _dragging = false;
   bool _hovered = false;
   bool _gliding = false;
@@ -1942,6 +2092,23 @@ class _WavySeekBarState extends State<WavySeekBar>
   void initState() {
     super.initState();
     if (widget.playing) _waveCtrl.repeat();
+  }
+
+  void _springTo(AnimationController c, double target) {
+    c.animateWith(
+        SpringSimulation(SonivaMotion.spatialDefault, c.value, target, c.velocity));
+  }
+
+  void _syncWaveSprings() {
+    final pos = widget.waveformPos;
+    _springTo(_waveOnCtrl, widget.showWaveform ? 1.0 : 0.0);
+    _springTo(_waveUpCtrl, pos != 1 ? 1.0 : 0.0);
+    _springTo(_waveDnCtrl, pos != 0 ? 1.0 : 0.0);
+    _springTo(_waveBothCtrl, pos == 2 ? 1.0 : 0.0);
+    _springTo(
+      _waveCyCtrl,
+      widget.showWaveform ? targetWaveformBaselineFrac(pos) : 0.50,
+    );
   }
 
   @override
@@ -1957,6 +2124,10 @@ class _WavySeekBarState extends State<WavySeekBar>
         });
       }
     }
+    if (widget.showWaveform != oldWidget.showWaveform ||
+        widget.waveformPos != oldWidget.waveformPos) {
+      _syncWaveSprings();
+    }
     if (!_dragging && !_gliding) {
       _glideCtrl.value = widget.progress;
     }
@@ -1967,6 +2138,12 @@ class _WavySeekBarState extends State<WavySeekBar>
     _waveCtrl.dispose();
     _ampCtrl.dispose();
     _glideCtrl.dispose();
+    _waveOnCtrl.dispose();
+    _waveUpCtrl.dispose();
+    _waveDnCtrl.dispose();
+    _waveBothCtrl.dispose();
+    _waveCyCtrl.dispose();
+    _dragBoostCtrl.dispose();
     super.dispose();
   }
 
@@ -2007,6 +2184,7 @@ class _WavySeekBarState extends State<WavySeekBar>
             onHorizontalDragStart: (d) {
               _gliding = false;
               _glideCtrl.stop();
+              _dragBoostCtrl.forward();
               setState(() {
                 _dragging = true;
                 _dragFrac = _fracFor(d.localPosition, box.maxWidth);
@@ -2020,11 +2198,13 @@ class _WavySeekBarState extends State<WavySeekBar>
             onHorizontalDragEnd: (_) {
               final f = _dragFrac;
               _glideCtrl.value = f;
+              _dragBoostCtrl.reverse();
               setState(() => _dragging = false);
               widget.onDrag(null);
               widget.onSeek(f);
             },
             onHorizontalDragCancel: () {
+              _dragBoostCtrl.reverse();
               setState(() => _dragging = false);
               widget.onDrag(null);
             },
@@ -2032,7 +2212,17 @@ class _WavySeekBarState extends State<WavySeekBar>
               height: h,
               width: double.infinity,
               child: AnimatedBuilder(
-                animation: Listenable.merge([_waveCtrl, _ampCtrl, _glideCtrl]),
+                animation: Listenable.merge([
+                  _waveCtrl,
+                  _ampCtrl,
+                  _glideCtrl,
+                  _waveOnCtrl,
+                  _waveUpCtrl,
+                  _waveDnCtrl,
+                  _waveBothCtrl,
+                  _waveCyCtrl,
+                  _dragBoostCtrl,
+                ]),
                 builder: (_, _) => CustomPaint(
                   painter: _WavySeekPainter(
                     progress: _dragging
@@ -2043,9 +2233,13 @@ class _WavySeekBarState extends State<WavySeekBar>
                     amp: _dragging ? 0.0 : _ampCtrl.value,
                     expandP: ep,
                     dragging: _dragging,
+                    dragBoost: _dragBoostCtrl.value,
                     hovered: _hovered,
-                    showWaveform: widget.showWaveform,
-                    waveformPos: widget.waveformPos,
+                    waveOn: _waveOnCtrl.value.clamp(0.0, 1.0),
+                    waveUp: _waveUpCtrl.value.clamp(0.0, 1.0),
+                    waveDown: _waveDnCtrl.value.clamp(0.0, 1.0),
+                    waveBoth: _waveBothCtrl.value.clamp(0.0, 1.0),
+                    waveCyFrac: _waveCyCtrl.value.clamp(0.18, 0.82),
                     peaks: widget.peaks,
                     cs: widget.cs,
                   ),
@@ -2066,9 +2260,13 @@ class _WavySeekPainter extends CustomPainter {
   final double amp;
   final double expandP;
   final bool dragging;
+  final double dragBoost;
   final bool hovered;
-  final bool showWaveform;
-  final int waveformPos;
+  final double waveOn;
+  final double waveUp;
+  final double waveDown;
+  final double waveBoth;
+  final double waveCyFrac;
   final List<double>? peaks;
   final SonivaScheme cs;
 
@@ -2079,9 +2277,13 @@ class _WavySeekPainter extends CustomPainter {
     required this.amp,
     required this.expandP,
     required this.dragging,
+    required this.dragBoost,
     required this.hovered,
-    required this.showWaveform,
-    required this.waveformPos,
+    required this.waveOn,
+    required this.waveUp,
+    required this.waveDown,
+    required this.waveBoth,
+    required this.waveCyFrac,
     required this.peaks,
     required this.cs,
   });
@@ -2096,31 +2298,39 @@ class _WavySeekPainter extends CustomPainter {
     final p = progress.clamp(0.0, 1.0);
     final thumbX = left + span * p;
 
-    // Smoothstep reveal of full-player details (thumb, wave, waveform bars) from PlayBar hairline!
     final detailT = ((ep - 0.18) / 0.72).clamp(0.0, 1.0);
     final detailSmooth = detailT * detailT * (3.0 - 2.0 * detailT);
+    final hasPeaks = peaks != null && peaks!.isNotEmpty;
+    final waveVis = hasPeaks ? (waveOn * detailSmooth).clamp(0.0, 1.0) : 0.0;
+    final cy = lerpDouble(size.height * 0.5, size.height * waveCyFrac, waveVis)!;
 
-    if (showWaveform && peaks != null && peaks!.isNotEmpty && detailSmooth > 0.08) {
-      _paintWaveform(canvas, size, left, right, p, detailSmooth);
-      final tw = dragging ? 2.2 : lerpDouble(2.0, 4.0, detailSmooth)!;
-      final th = math.max(4.0, (size.height - 6.0) * detailSmooth);
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          Rect.fromCenter(
-            center: Offset(thumbX, size.height * 0.5),
-            width: tw,
-            height: th,
-          ),
-          Radius.circular(tw * 0.5),
-        ),
-        Paint()..color = cs.primary.withValues(alpha: detailSmooth),
+    // 0) Exact mobile loudness waveform bars around baseline `cy`!
+    if (waveVis > 0.01) {
+      drawMobileSeekWaveform(
+        canvas: canvas,
+        left: left,
+        right: right,
+        top: 2.0,
+        bottom: size.height - 2.0,
+        cy: cy,
+        progress: p,
+        buffered: buffered.clamp(0.0, 1.0),
+        peaks: peaks!,
+        upWeight: waveUp,
+        downWeight: waveDown,
+        bothWeight: waveBoth,
+        vis: waveVis,
+        activeColor: cs.primary,
+        inactiveColor: cs.secondaryContainer,
+        unitPx: 1.0,
+        dragFrac: dragBoost,
       );
-      return;
     }
 
-    final cy = size.height * 0.5;
-    final strokeW = lerpDouble(2.6, 4.2, ep)!;
-    final gap = 6.0 * detailSmooth;
+    // 1) Exact mobile baseline track (morphs 4.0px wavy -> 2.2px sleek straight line through waveform!)
+    final fullStroke = lerpDouble(4.0, 2.2, waveVis)!;
+    final strokeW = lerpDouble(2.6, fullStroke, ep)!;
+    final gap = 6.0 * detailSmooth * (1.0 - 0.55 * waveVis);
     final activeEnd = math.max(left, thumbX - gap);
     final inactiveStart = math.min(right, thumbX + gap);
 
@@ -2146,7 +2356,7 @@ class _WavySeekPainter extends CustomPainter {
             ..style = PaintingStyle.stroke
             ..strokeWidth = strokeW
             ..strokeCap = StrokeCap.round
-            ..color = cs.primary.withValues(alpha: 0.34),
+            ..color = cs.primary.withValues(alpha: 0.36),
         );
       }
     }
@@ -2158,7 +2368,8 @@ class _WavySeekPainter extends CustomPainter {
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round
         ..color = cs.primary;
-      final waveAmp = 3.2 * amp * detailSmooth;
+      // Material wave smoothly flattens out into the sleek baseline when waveform is ON (mobile parity!)
+      final waveAmp = 3.2 * amp * detailSmooth * (1.0 - 0.85 * waveVis);
       if (waveAmp > 0.15) {
         final path = Path();
         final steps = ((activeEnd - left) / 2.2).ceil().clamp(6, 440);
@@ -2182,75 +2393,29 @@ class _WavySeekPainter extends CustomPainter {
     }
 
     if (detailSmooth > 0.02) {
-      // Mobile M3E end-stop dot
-      canvas.drawCircle(
-        Offset(right, cy),
-        2.2 * detailSmooth,
-        Paint()..color = cs.primary.withValues(alpha: detailSmooth),
-      );
+      // Mobile M3E end-stop dot (fades gently when waveform active)
+      if (waveVis < 0.95) {
+        canvas.drawCircle(
+          Offset(right, cy),
+          2.2 * detailSmooth,
+          Paint()
+            ..color = cs.primary.withValues(alpha: detailSmooth * (1.0 - waveVis)),
+        );
+      }
 
-      // Exact mobile M3E tall vertical pill thumb (4px -> 2.2px on drag)
+      // Exact mobile tall vertical pill thumb spanning waveform cleanly when active!
       final tw = dragging ? 2.2 : lerpDouble(2.0, 4.0, detailSmooth)!;
-      final fullTh = dragging ? 30.0 : hovered ? 28.0 : 26.0;
-      final th = lerpDouble(3.0, fullTh, detailSmooth)!;
+      final stdTh = dragging ? 30.0 : hovered ? 28.0 : 26.0;
+      final wfTh = math.max(stdTh, size.height - 6.0);
+      final th = lerpDouble(3.0, lerpDouble(stdTh, wfTh, waveVis)!, detailSmooth)!;
+      final thumbCy = lerpDouble(cy, size.height * 0.5, waveVis)!;
       canvas.drawRRect(
         RRect.fromRectAndRadius(
-          Rect.fromCenter(center: Offset(thumbX, cy), width: tw, height: th),
+          Rect.fromCenter(center: Offset(thumbX, thumbCy), width: tw, height: th),
           Radius.circular(tw * 0.5),
         ),
         Paint()..color = cs.primary.withValues(alpha: detailSmooth),
       );
-    }
-  }
-
-  void _paintWaveform(Canvas canvas, Size size, double left, double right,
-      double p, double vis) {
-    final w = math.max(16.0, right - left);
-    // Exact :core Policies.kt WaveformPos: 0 = UPPER (上側のみ), 1 = LOWER (下側のみ), 2 = BOTH (両方)
-    final cyFrac = switch (waveformPos) { 0 => 0.80, 1 => 0.20, _ => 0.59 };
-    final cy = 2.0 + (size.height - 4.0) * cyFrac;
-    const gap = 2.1;
-    const step = 5.0;
-    final count = (w / step).floor().clamp(16, 180);
-    final bw = (step * 0.60).clamp(2.0, 3.6);
-    final r = Radius.circular(bw * 0.5);
-    final upAvail = math.max(2.0, cy - 3.0 - gap) * vis;
-    final dnAvail = math.max(2.0, size.height - 3.0 - cy - gap) * vis;
-
-    canvas.drawLine(
-      Offset(left, cy),
-      Offset(right, cy),
-      Paint()
-        ..strokeWidth = 1.6
-        ..color = cs.onSurface.withValues(alpha: 0.16),
-    );
-
-    final unplayed = cs.onSurface.withValues(alpha: 0.24);
-    final bufCol = Color.lerp(unplayed, cs.primary, 0.28)!;
-    final paint = Paint();
-
-    for (int i = 0; i < count; i++) {
-      final f = (i + 0.5) / count;
-      final x = left + f * w - bw * 0.5;
-      final pi = (f * peaks!.length).floor().clamp(0, peaks!.length - 1);
-      final a = peaks![pi].clamp(0.06, 1.0);
-      final col = f <= p ? cs.primary : f <= buffered ? bufCol : unplayed;
-
-      if (waveformPos != 1) {
-        final bh = math.max(2.0, a * upAvail);
-        paint.color = col;
-        canvas.drawRRect(
-            RRect.fromRectAndRadius(Rect.fromLTWH(x, cy - gap - bh, bw, bh), r),
-            paint);
-      }
-      if (waveformPos != 0) {
-        final sc = waveformPos == 2 ? 0.56 : 1.0;
-        final bh = math.max(2.0, a * dnAvail * sc);
-        paint.color = waveformPos == 2 ? col.withValues(alpha: col.a * 0.55) : col;
-        canvas.drawRRect(
-            RRect.fromRectAndRadius(Rect.fromLTWH(x, cy + gap, bw, bh), r),
-            paint);
-      }
     }
   }
 

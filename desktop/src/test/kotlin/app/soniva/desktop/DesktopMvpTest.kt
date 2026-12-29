@@ -245,6 +245,20 @@ class DesktopMvpTest {
             assertTrue(wave[10] > 0.8f)
             assertTrue(wave[60] <= 0.10f)
 
+            // Verify mobile-parity ~48ms local RMS window preserves beat valleys inside a 180s track!
+            val sr = 8000
+            val pcm = ShortArray(sr * 180) { idx ->
+                val binIdx = (idx.toLong() * 64 / (sr * 180)).toInt()
+                val inBin = idx - ((binIdx.toLong() * sr * 180) / 64).toInt()
+                val binMid = (sr * 180 / 64) / 2
+                // Make odd bins quiet specifically at their center (~48ms window) while loud elsewhere
+                val quietCenter = (binIdx % 2 == 1) && abs(inBin - binMid) < 300
+                if (quietCenter) 150 else 20000
+            }
+            val dynBins = DesktopMediaProbe.computeWaveformBinsFromPcm(pcm, bins = 64, sampleRate = sr)
+            assertTrue("Even bins should remain loud, got ${dynBins[10]}", dynBins[10] > 0.85f)
+            assertTrue("Odd bins should capture local ~48ms dynamic dip, got ${dynBins[11]}", dynBins[11] < 0.25f)
+
             val trimMs = DesktopMediaProbe.analyzeOutroSilence(wav, 28_000L)
             assertNotNull(trimMs)
             assertTrue("Expected trim near 22-23s, got $trimMs", trimMs!! in 21_500L..23_800L)

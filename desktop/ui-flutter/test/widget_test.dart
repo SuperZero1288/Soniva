@@ -851,6 +851,47 @@ void main() {
     expect((nextCenterY - scrollRect.center.dy).abs(), lessThan(24.0));
     store.dispose();
   });
+
+  test('targetWaveformBaselineFrac matches exact mobile SeekWaveformRenderer values', () {
+    expect(targetWaveformBaselineFrac(0), closeTo(0.80, 0.001)); // 上側のみ
+    expect(targetWaveformBaselineFrac(1), closeTo(0.20, 0.001)); // 下側のみ
+    expect(targetWaveformBaselineFrac(2), closeTo(0.59, 0.001)); // 両方
+  });
+
+  testWidgets('WavySeekBar renders mobile waveform cleanly across Upper/Lower/Both positions',
+      (tester) async {
+    int pos = 2;
+    late StateSetter setLocal;
+    final cs = const EngineState().coreScheme;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Center(
+          child: SizedBox(
+            width: 360,
+            child: StatefulBuilder(builder: (_, setState) {
+              setLocal = setState;
+              return WavySeekBar(
+                progress: 0.42,
+                buffered: 0.85,
+                playing: true,
+                showWaveform: true,
+                waveformPos: pos,
+                peaks: List.generate(48, (i) => 0.2 + 0.7 * ((i % 7) / 6.0)),
+                cs: cs,
+                onDrag: (_) {},
+                onSeek: (_) {},
+              );
+            }),
+          ),
+        ),
+      ),
+    ));
+    for (final next in const [0, 1, 2]) {
+      setLocal(() => pos = next);
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(find.byType(WavySeekBar), findsOneWidget);
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {
