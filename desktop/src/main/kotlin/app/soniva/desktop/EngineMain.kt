@@ -8,11 +8,11 @@ import java.util.concurrent.CountDownLatch
 import kotlin.system.exitProcess
 
 /**
- * Pure headless JVM entry point for the Rust `iced` (`wgpu`) frontend:
+ * Pure headless JVM entry point for the native GPU Flutter Desktop UI:
  *  - Zero Compose / Skiko / AWT / Swing classes loaded (runs cleanly with `-Djava.awt.headless=true` on
- *    Arch Linux + Hyprland + NVIDIA, Windows, and macOS).
- *  - Emits `SONIVA_ENGINE_READY {"port":<P>,"token":"<T>"}` to stdout as soon as the loopback HTTP/SSE
- *    IPC server is live so the native Rust UI connects within milliseconds while Player restores in background.
+ *    Windows, macOS, and Arch Linux + Hyprland + NVIDIA).
+ *  - Emits `SONIVA_ENGINE_READY {"port":<P>,"token":"<T>"}` to stdout immediately once the loopback HTTP/SSE
+ *    IPC server is live while services & playback queue restore asynchronously off the critical path.
  */
 fun main(args: Array<String>) {
     System.setProperty("java.awt.headless", "true")
@@ -33,14 +33,15 @@ fun main(args: Array<String>) {
         i++
     }
 
-    DesktopBootstrap.init(headless = true, asyncServices = false)
+    // Bind HTTP server ASAP (init heavy stores asynchronously off the cold-start critical path!)
+    DesktopBootstrap.init(headless = true, asyncServices = true)
     val done = CountDownLatch(1)
     val server = DesktopEngineServer(requestedPort = requestedPort, token = token)
     server.start(onShutdownRequested = {
         done.countDown()
     })
 
-    // Signal readiness to parent Rust UI process immediately (single-line JSON handshake on stdout)
+    // Signal readiness to parent Flutter UI process immediately (single-line JSON handshake on stdout)
     val ready = JSONObject()
         .put("port", server.port)
         .put("token", server.token)
@@ -48,12 +49,16 @@ fun main(args: Array<String>) {
     println("SONIVA_ENGINE_READY $ready")
     System.out.flush()
 
-    // Restore last queue & sync likes off the startup critical path
+    // Warm up remaining stores, restore last queue & sync likes safely on the actor off the startup path
     SonivaRuntime.io.execute {
-        try {
-            Player.restore()
-            if (Prefs.loggedIn) Player.syncLikedIds()
-        } catch (_: Throwable) { }
+        DesktopBootstrap.awaitServicesReady(5000L)
+        try { DesktopLocalLibrary.hydratePathIndexAsync() } catch (_: Throwable) { }
+        SonivaRuntime.ui {
+            try {
+                Player.restore()
+                if (Prefs.loggedIn) Player.syncLikedIds()
+            } catch (_: Throwable) { }
+        }
     }
 
     // Monitor parent stdin EOF so headless engine exits automatically if the UI process closes or crashes
@@ -67,12 +72,7 @@ fun main(args: Array<String>) {
 
     done.await()
     server.stop()
-    if (Prefs.stopOnTaskKill) {
-        try { Player.stop() } catch (_: Throwable) { }
-    }
-    try { DesktopDiscordIpc.disconnect() } catch (_: Throwable) { }
-    try { DesktopMasterMixer.shared.shutdown() } catch (_: Throwable) { }
-    try { DesktopBootstrap.flushPrefs() } catch (_: Throwable) { }
+    DesktopBootstrap.shutdownOnce()
     // Terminate immediately so non-daemon OkHttp / IO pool threads never keep java.exe alive after UI exit
     exitProcess(0)
 }

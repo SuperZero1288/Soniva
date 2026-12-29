@@ -2,6 +2,8 @@ import Cocoa
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
+  private var windowChannel: FlutterMethodChannel?
+
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     self.contentViewController = flutterViewController
@@ -19,12 +21,13 @@ class MainFlutterWindow: NSWindow {
       name: "soniva/window",
       binaryMessenger: flutterViewController.engine.binaryMessenger
     )
+    self.windowChannel = channel
     channel.setMethodCallHandler { [weak self] call, result in
       guard let win = self else { result(nil); return }
       switch call.method {
       case "startDrag":
-        if let event = NSApp.currentEvent { win.performDrag(with: event) }
         result(nil)
+        if let event = NSApp.currentEvent { win.performDrag(with: event) }
       case "minimize":
         win.miniaturize(nil)
         result(nil)
@@ -37,7 +40,12 @@ class MainFlutterWindow: NSWindow {
       case "setTitle":
         if let t = call.arguments as? String { win.title = t }
         result(nil)
-      case "setWmManaged", "setDark":
+      case "setDark":
+        if let dark = call.arguments as? Bool {
+          win.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        }
+        result(nil)
+      case "setWmManaged":
         result(nil)
       case "pickFolder", "pickFile":
         let panel = NSOpenPanel()
@@ -45,6 +53,12 @@ class MainFlutterWindow: NSWindow {
         panel.canChooseDirectories = isFolder
         panel.canChooseFiles = !isFolder
         panel.allowsMultipleSelection = false
+        if let args = call.arguments as? [String: Any] {
+          if let t = args["title"] as? String { panel.title = t }
+          if !isFolder, let exts = args["extensions"] as? [String], !exts.isEmpty {
+            panel.allowedFileTypes = exts
+          }
+        }
         panel.beginSheetModal(for: win) { resp in
           result(resp == .OK ? panel.url?.path : nil)
         }

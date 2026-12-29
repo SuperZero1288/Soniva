@@ -106,7 +106,7 @@ const wchar_t* WindowClassRegistrar::GetWindowClass() {
     WNDCLASS window_class{};
     window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
     window_class.lpszClassName = kWindowClassName;
-    window_class.style = CS_HREDRAW | CS_VREDRAW;
+    window_class.style = 0;
     window_class.hInstance = GetModuleHandle(nullptr);
     window_class.hIcon =
         LoadIcon(window_class.hInstance, MAKEINTRESOURCE(IDI_APP_ICON));
@@ -239,8 +239,10 @@ bool Win32Window::Show() {
 
 void Win32Window::StartWindowDrag() {
   if (!window_handle_) return;
+  if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) return;
   ReleaseCapture();
-  SendMessageW(window_handle_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+  // Post asynchronously so the Flutter MethodChannel handler returns BEFORE Windows enters its modal drag loop!
+  PostMessageW(window_handle_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
 }
 
 void Win32Window::MinimizeWindow() {
@@ -255,7 +257,8 @@ void Win32Window::MinimizeWindow() {
 }
 
 void Win32Window::EnsureWmExemptLocked() {
-  if (!window_handle_ || wm_managed_) return;
+  if (!window_handle_ || wm_managed_ || in_wm_lock_) return;
+  in_wm_lock_ = true;
   HWND owner = EnsureOwnerWindow();
   bool changed = false;
   if (owner) {
@@ -285,6 +288,25 @@ void Win32Window::EnsureWmExemptLocked() {
                      SWP_FRAMECHANGED);
     ApplyDwm(window_handle_, dark_mode_, !custom_maximized_);
   }
+  in_wm_lock_ = false;
+}
+
+void Win32Window::FlushPendingResize(HWND hwnd) {
+  if (!has_pending_resize_ || !hwnd) return;
+  has_pending_resize_ = false;
+  RECT cur{};
+  if (GetWindowRect(hwnd, &cur) &&
+      cur.left == pending_resize_rect_.left &&
+      cur.top == pending_resize_rect_.top &&
+      cur.right == pending_resize_rect_.right &&
+      cur.bottom == pending_resize_rect_.bottom) {
+    return;
+  }
+  SetWindowPos(hwnd, nullptr, pending_resize_rect_.left,
+               pending_resize_rect_.top,
+               pending_resize_rect_.right - pending_resize_rect_.left,
+               pending_resize_rect_.bottom - pending_resize_rect_.top,
+               SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void Win32Window::ToggleMaximize() {
@@ -491,10 +513,14 @@ Win32Window::MessageHandler(HWND hwnd,
     case WM_NCLBUTTONDOWN: {
       if (!wm_managed_ && IsResizeHitCode(wparam)) {
         resizing_ = true;
+        has_pending_resize_ = false;
         resize_hit_ = wparam;
         GetCursorPos(&resize_start_pt_);
         GetWindowRect(hwnd, &resize_start_rect_);
+        pending_resize_rect_ = resize_start_rect_;
         SetCapture(hwnd);
+        // Coalesce 500-1000Hz mouse moves to ~80-120Hz timer flushes to prevent ANGLE swapchain ANRs!
+        SetTimer(hwnd, 101, 10, nullptr);
         return 0;
       }
       break;
@@ -535,17 +561,28 @@ Win32Window::MessageHandler(HWND hwnd,
             nb = std::max(resize_start_rect_.top + min_h,
                           resize_start_rect_.bottom + dy);
           }
-          SetWindowPos(hwnd, nullptr, nl, nt, nr - nl, nb - nt,
-                       SWP_NOZORDER | SWP_NOACTIVATE);
+          pending_resize_rect_ = RECT{nl, nt, nr, nb};
+          has_pending_resize_ = true;
         }
         return 0;
       }
       break;
     }
 
+    case WM_TIMER: {
+      if (wparam == 101 && resizing_) {
+        FlushPendingResize(hwnd);
+        return 0;
+      }
+      break;
+    }
+
     case WM_LBUTTONUP:
+    case WM_CANCELMODE:
     case WM_CAPTURECHANGED: {
       if (resizing_) {
+        KillTimer(hwnd, 101);
+        FlushPendingResize(hwnd);
         resizing_ = false;
         resize_hit_ = HTNOWHERE;
         if (GetCapture() == hwnd) {
@@ -597,17 +634,19 @@ Win32Window::MessageHandler(HWND hwnd,
       RECT rect = GetClientArea();
       if (child_content_ != nullptr) {
         MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
-                   rect.bottom - rect.top, TRUE);
+                   rect.bottom - rect.top, FALSE);
       }
       return 0;
     }
 
     case WM_ACTIVATE: {
-      if (!wm_managed_ && LOWORD(wparam) != WA_INACTIVE && !IsIconic(hwnd)) {
-        EnsureWmExemptLocked();
-      }
-      if (child_content_ != nullptr) {
-        SetFocus(child_content_);
+      if (LOWORD(wparam) != WA_INACTIVE) {
+        if (!wm_managed_ && !IsIconic(hwnd)) {
+          EnsureWmExemptLocked();
+        }
+        if (child_content_ != nullptr) {
+          SetFocus(child_content_);
+        }
       }
       return 0;
     }

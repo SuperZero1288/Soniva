@@ -27,18 +27,32 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/** Discovers available OS audio output devices (Windows / macOS / Linux) via JDK Sound API. */
+/** Discovers available OS audio output devices (Windows / macOS / Linux) via JDK Sound API with 5s cache. */
 object DesktopAudioOutputs {
     val DEFAULT_FORMAT = AudioFormat(48000f, 16, 2, true, false)
+    private const val CACHE_TTL_MS = 5_000L
+    @Volatile private var cachedNames: List<String> = emptyList()
+    @Volatile private var cachedAtMs: Long = 0L
 
-    fun listOutputNames(): List<String> {
+    fun invalidateCache() {
+        cachedAtMs = 0L
+    }
+
+    fun listOutputNames(forceRefresh: Boolean = false): List<String> {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && cachedAtMs > 0L && (now - cachedAtMs) < CACHE_TTL_MS) {
+            return cachedNames
+        }
         val info = DataLine.Info(SourceDataLine::class.java, DEFAULT_FORMAT)
-        return AudioSystem.getMixerInfo().mapNotNull { mi ->
+        val fresh = AudioSystem.getMixerInfo().mapNotNull { mi ->
             try {
                 val m = AudioSystem.getMixer(mi)
                 if (m.isLineSupported(info)) mi.name else null
             } catch (_: Throwable) { null }
         }.distinct()
+        cachedNames = fresh
+        cachedAtMs = now
+        return fresh
     }
 
     internal fun openLine(format: AudioFormat, preferredName: String?, bufferBytes: Int): SourceDataLine {
@@ -340,6 +354,8 @@ class DesktopMasterMixer(
 
     private fun mixLoop() {
         var sink: PcmAudioSink? = null
+        var sinkPaused = false
+        var zeroWriteStreak = 0
         val chain = MasterAudioChain(MASTER_SR)
         val mixFloat = FloatArray(BLOCK_FRAMES * CHANNELS)
         val deckScratch = FloatArray(BLOCK_FRAMES * CHANNELS)
@@ -347,129 +363,182 @@ class DesktopMasterMixer(
         val outBytes = ByteArray(BLOCK_FRAMES * CHANNELS * 2)
         var idleSinceMs = 0L
 
+        fun resetSinkQuietly() {
+            try { sink?.close() } catch (_: Throwable) { }
+            sink = null
+            sinkPaused = false
+            zeroWriteStreak = 0
+            queuedFrames = 0L
+        }
+
         try {
             while (!shutdownRequested) {
-                if (rebuildSink) {
-                    rebuildSink = false
-                    try { sink?.close() } catch (_: Throwable) { }
-                    sink = null
-                    decks.forEach { it.notifyRouteChanged() }
-                }
-
-                // Snapshot playing decks
-                var anyPlaying = false
-                var anyRenderable = false
-                for (d in decks) {
-                    if (d.isMixActive()) {
-                        anyPlaying = true
-                        if (d.hasRenderableFramesOrEof()) anyRenderable = true
+                try {
+                    if (rebuildSink) {
+                        rebuildSink = false
+                        DesktopAudioOutputs.invalidateCache()
+                        resetSinkQuietly()
+                        decks.forEach { it.notifyRouteChanged() }
                     }
-                }
 
-                if (!anyPlaying) {
-                    if (sink != null) {
-                        val now = System.currentTimeMillis()
-                        if (idleSinceMs == 0L) {
-                            idleSinceMs = now
-                            try { sink.pause(); sink.flush() } catch (_: Throwable) { }
-                            queuedFrames = 0L
-                        } else if (now - idleSinceMs > 1500L) {
-                            // Release OS audio device after 1.5s of silence so Bluetooth / OS sleep works cleanly
-                            try { sink.close() } catch (_: Throwable) { }
-                            sink = null
-                            chain.reset()
-                            queuedFrames = 0L
+                    // Snapshot playing decks
+                    var anyPlaying = false
+                    var anyRenderable = false
+                    for (d in decks) {
+                        if (d.isMixActive()) {
+                            anyPlaying = true
+                            if (d.hasRenderableFramesOrEof()) anyRenderable = true
                         }
                     }
-                    synchronized(lock) {
-                        if (!shutdownRequested) {
-                            try { lock.wait(if (sink != null) 250L else 1000L) } catch (_: InterruptedException) { }
+
+                    if (!anyPlaying) {
+                        if (sink != null) {
+                            val now = System.currentTimeMillis()
+                            if (idleSinceMs == 0L) {
+                                idleSinceMs = now
+                                sinkPaused = true
+                                try { sink?.pause(); sink?.flush() } catch (_: Throwable) { }
+                                queuedFrames = 0L
+                            } else if (now - idleSinceMs > 1500L) {
+                                // Release OS audio device after 1.5s of silence so Bluetooth / OS sleep works cleanly
+                                resetSinkQuietly()
+                                chain.reset()
+                            }
+                        }
+                        synchronized(lock) {
+                            if (!shutdownRequested && !decks.any { it.isMixActive() }) {
+                                try {
+                                    // Sleep indefinitely with 0% CPU once OS audio device has been released!
+                                    if (sink != null) lock.wait(250L) else lock.wait()
+                                } catch (_: InterruptedException) { }
+                            }
+                        }
+                        continue
+                    }
+                    idleSinceMs = 0L
+
+                    if (!anyRenderable) {
+                        synchronized(lock) {
+                            if (!shutdownRequested) {
+                                try { lock.wait(5L) } catch (_: InterruptedException) { }
+                            }
+                        }
+                        continue
+                    }
+
+                    val activeSink = sink ?: try {
+                        openSink().also {
+                            it.start()
+                            sink = it
+                            sinkPaused = false
+                            zeroWriteStreak = 0
+                        }
+                    } catch (t: Throwable) {
+                        SonivaRuntime.logW("DesktopMasterMixer", "Failed to open audio output", t)
+                        DesktopAudioOutputs.invalidateCache()
+                        if (!preferredOutputName.isNullOrBlank()) {
+                            // Auto-fallback to OS default output if preferred Bluetooth/USB DAC disappeared!
+                            preferredOutputName = null
+                            continue
+                        }
+                        decks.forEach { d -> if (d.isMixActive()) d.failFromMixer() }
+                        synchronized(lock) {
+                            try { lock.wait(250L) } catch (_: InterruptedException) { }
+                        }
+                        continue
+                    }
+                    if (sinkPaused) {
+                        try { activeSink.start() } catch (_: Throwable) { }
+                        sinkPaused = false
+                    }
+
+                    mixFloat.fill(0f)
+                    var maxFramesRendered = 0
+                    val sinkQ = activeSink.queuedFrames.toLong()
+                    queuedFrames = sinkQ
+
+                    for (d in decks) {
+                        if (!d.isMixActive()) continue
+                        val n = d.renderBlock(deckScratch, BLOCK_FRAMES, MASTER_SR, sinkQ)
+                        if (n > 0) {
+                            val samples = n * CHANNELS
+                            for (i in 0 until samples) mixFloat[i] += deckScratch[i]
+                            if (n > maxFramesRendered) maxFramesRendered = n
                         }
                     }
-                    continue
-                }
-                idleSinceMs = 0L
 
-                if (!anyRenderable) {
-                    synchronized(lock) {
-                        if (!shutdownRequested) {
-                            try { lock.wait(5L) } catch (_: InterruptedException) { }
+                    if (maxFramesRendered <= 0) {
+                        synchronized(lock) {
+                            if (!shutdownRequested) {
+                                try { lock.wait(4L) } catch (_: InterruptedException) { }
+                            }
                         }
+                        continue
                     }
-                    continue
-                }
+                    val sampleCount = maxFramesRendered * CHANNELS
 
-                val activeSink = sink ?: try {
-                    openSink().also {
-                        it.start()
-                        sink = it
+                    chain.processFloatInPlace(
+                        outFloat = mixFloat,
+                        sampleCount = sampleCount,
+                        channels = CHANNELS,
+                        eqEnabled = Prefs.rtEqEnabled,
+                        eqPresetId = Prefs.rtEqPreset,
+                        eqCustomRaw = Prefs.rtEqCustomBands,
+                        dseeEnabled = Prefs.rtDseeEnabled,
+                        dseeMode = Prefs.rtDseeMode,
+                        gainL = 1f,
+                        gainR = 1f,
+                    )
+                    chain.quantizeWithDither(mixFloat, outShorts, 0, sampleCount)
+
+                    var ob = 0
+                    for (i in 0 until sampleCount) {
+                        val s = outShorts[i].toInt()
+                        outBytes[ob] = (s and 0xFF).toByte()
+                        outBytes[ob + 1] = ((s ushr 8) and 0xFF).toByte()
+                        ob += 2
+                    }
+
+                    val writtenBytes = activeSink.writePcm16LE(outBytes, 0, sampleCount * 2)
+                    if (writtenBytes > 0) {
+                        zeroWriteStreak = 0
+                        val qFrames = activeSink.queuedFrames.toLong()
+                        queuedFrames = qFrames
+                        val writtenSamples = writtenBytes ushr 1
+                        DesktopRealtimeBpmTracker.pushInterleaved(mixFloat, writtenSamples, CHANNELS, MASTER_SR)
+                        if (SpectrumTap.shouldCapture()) {
+                            SpectrumTap.pushInterleaved(mixFloat, writtenSamples, CHANNELS, MASTER_SR, qFrames)
+                        }
+                    } else {
+                        zeroWriteStreak++
+                        if (zeroWriteStreak >= 8) {
+                            // Line stopped/disconnected (Bluetooth/USB hotplug) -> reopen cleanly!
+                            SonivaRuntime.logW("DesktopMasterMixer", "Audio output stalled (zero-write); reopening default sink")
+                            DesktopAudioOutputs.invalidateCache()
+                            resetSinkQuietly()
+                            decks.forEach { it.notifyRouteChanged() }
+                        }
+                        synchronized(lock) {
+                            if (!shutdownRequested) {
+                                try { lock.wait(15L) } catch (_: InterruptedException) { }
+                            }
+                        }
                     }
                 } catch (t: Throwable) {
-                    SonivaRuntime.logW("DesktopMasterMixer", "Failed to open audio output", t)
-                    decks.forEach { d -> if (d.isMixActive()) d.failFromMixer() }
+                    // Never allow an audio device disconnect / PipeWire reset exception to kill the singleton mixer!
+                    SonivaRuntime.logW("DesktopMasterMixer", "Audio output error; recovering sink", t)
+                    DesktopAudioOutputs.invalidateCache()
+                    resetSinkQuietly()
+                    decks.forEach { it.notifyRouteChanged() }
                     synchronized(lock) {
-                        try { lock.wait(250L) } catch (_: InterruptedException) { }
-                    }
-                    continue
-                }
-                if (idleSinceMs == 0L) {
-                    try { activeSink.start() } catch (_: Throwable) { }
-                }
-
-                mixFloat.fill(0f)
-                var maxFramesRendered = 0
-                val sinkQ = activeSink.queuedFrames.toLong()
-                queuedFrames = sinkQ
-
-                for (d in decks) {
-                    if (!d.isMixActive()) continue
-                    val n = d.renderBlock(deckScratch, BLOCK_FRAMES, MASTER_SR, sinkQ)
-                    if (n > 0) {
-                        val samples = n * CHANNELS
-                        for (i in 0 until samples) mixFloat[i] += deckScratch[i]
-                        if (n > maxFramesRendered) maxFramesRendered = n
-                    }
-                }
-
-                if (maxFramesRendered <= 0) continue
-                val sampleCount = maxFramesRendered * CHANNELS
-
-                chain.processFloatInPlace(
-                    outFloat = mixFloat,
-                    sampleCount = sampleCount,
-                    channels = CHANNELS,
-                    eqEnabled = Prefs.rtEqEnabled,
-                    eqPresetId = Prefs.rtEqPreset,
-                    eqCustomRaw = Prefs.rtEqCustomBands,
-                    dseeEnabled = Prefs.rtDseeEnabled,
-                    dseeMode = Prefs.rtDseeMode,
-                    gainL = 1f,
-                    gainR = 1f,
-                )
-                chain.quantizeWithDither(mixFloat, outShorts, 0, sampleCount)
-
-                var ob = 0
-                for (i in 0 until sampleCount) {
-                    val s = outShorts[i].toInt()
-                    outBytes[ob] = (s and 0xFF).toByte()
-                    outBytes[ob + 1] = ((s ushr 8) and 0xFF).toByte()
-                    ob += 2
-                }
-
-                val writtenBytes = activeSink.writePcm16LE(outBytes, 0, sampleCount * 2)
-                if (writtenBytes > 0) {
-                    val qFrames = activeSink.queuedFrames.toLong()
-                    queuedFrames = qFrames
-                    val writtenSamples = writtenBytes ushr 1
-                    DesktopRealtimeBpmTracker.pushInterleaved(mixFloat, writtenSamples, CHANNELS, MASTER_SR)
-                    if (SpectrumTap.shouldCapture()) {
-                        SpectrumTap.pushInterleaved(mixFloat, writtenSamples, CHANNELS, MASTER_SR, qFrames)
+                        if (!shutdownRequested) {
+                            try { lock.wait(150L) } catch (_: InterruptedException) { }
+                        }
                     }
                 }
             }
         } finally {
-            try { sink?.close() } catch (_: Throwable) { }
-            queuedFrames = 0L
+            resetSinkQuietly()
         }
     }
 }
@@ -793,7 +862,9 @@ class JvmPcmDseeDeck(
 
     internal fun hasRenderableFramesOrEof(): Boolean = synchronized(ringLock) {
         val avail = ringWrite - ringRead
-        val need = if (srcSampleRate == DesktopMasterMixer.MASTER_SR && abs(currentSpeed - 1f) < 1e-4f) 2L else (WindowedSincResampler.HALF_TAPS + 2).toLong()
+        val step = (srcSampleRate.toDouble() / DesktopMasterMixer.MASTER_SR.toDouble()) * currentSpeed.toDouble()
+        val unitPassthrough = abs(step - 1.0) <= 1e-6 && resampFrac <= 1e-5
+        val need = if (unitPassthrough) 1L else (WindowedSincResampler.HALF_TAPS + 1).toLong()
         avail >= need || streamEof
     }
 
@@ -994,8 +1065,9 @@ class JvmPcmDseeDeck(
         }
         val proc = ProcessBuilder(cmd).start()
         activeProcess = proc
+        // Drain stderr completely to EOF so ffmpeg never deadlocks on a full OS stderr pipe buffer!
         Thread({
-            try { proc.errorStream.bufferedReader().useLines { lines -> lines.take(8).forEach { } } } catch (_: Throwable) { }
+            try { proc.errorStream.bufferedReader().useLines { lines -> lines.forEach { } } } catch (_: Throwable) { }
         }, "soniva-ffmpeg-err").apply { isDaemon = true }.start()
 
         val bis = BufferedInputStream(proc.inputStream, 65536)
@@ -1019,10 +1091,15 @@ class JvmPcmDseeDeck(
         } else target
         val proc = ProcessBuilder(winDec, resolvedTarget, startMs.coerceAtLeast(0L).toString()).start()
         activeProcess = proc
-        val errLines = ArrayList<String>(4)
-        Thread({
-            try { proc.errorStream.bufferedReader().useLines { ls -> ls.take(4).forEach { errLines.add(it) } } } catch (_: Throwable) { }
-        }, "soniva-winmf-err").apply { isDaemon = true }.start()
+        val errLines = java.util.Collections.synchronizedList(ArrayList<String>(4))
+        val errThread = Thread({
+            try {
+                proc.errorStream.bufferedReader().useLines { ls ->
+                    ls.forEach { line -> if (errLines.size < 4) errLines.add(line) }
+                }
+            } catch (_: Throwable) { }
+        }, "soniva-winmf-err").apply { isDaemon = true }
+        errThread.start()
 
         val bis = BufferedInputStream(proc.inputStream, 65536)
         val hdr = ByteArray(12)
@@ -1038,7 +1115,8 @@ class JvmPcmDseeDeck(
         if (!isFloat && !isPcm16) {
             try { bis.close() } catch (_: Throwable) { }
             try { proc.destroyForcibly() } catch (_: Throwable) { }
-            val detail = errLines.joinToString(" ").ifBlank { "音声デコードに失敗しました" }
+            try { errThread.join(250) } catch (_: Throwable) { }
+            val detail = synchronized(errLines) { errLines.joinToString(" ") }.ifBlank { "音声デコードに失敗しました" }
             throw IOException(detail)
         }
         val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)

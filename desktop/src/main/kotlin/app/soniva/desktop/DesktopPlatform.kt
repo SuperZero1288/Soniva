@@ -15,17 +15,18 @@ import app.soniva.net.LyricsResult
 import app.soniva.player.CustomEqStore
 import app.soniva.player.Player
 import app.soniva.player.WaveformProvider
-import app.soniva.ui.Ticker
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import javax.swing.SwingUtilities
-import javax.swing.Timer
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Cross-platform OS-standard config/data & cache directories (Windows / macOS / Linux). */
 object DesktopPaths {
@@ -66,7 +67,7 @@ object DesktopPaths {
 }
 
 /**
- * Typed JSON file-backed [PrefStore] for Desktop with atomic writes and owner-only (0600) POSIX permissions.
+ * Typed JSON file-backed [PrefStore] for Desktop with atomic replace writes and owner-only (0600) POSIX permissions.
  * Keeps keys separated by type (s/i/l/f/b) so types round-trip faithfully like Android SharedPreferences.
  */
 class FilePrefStore(private val file: File) : PrefStore {
@@ -126,9 +127,15 @@ class FilePrefStore(private val file: File) : PrefStore {
                 } catch (_: UnsupportedOperationException) {
                     // Windows ACLs already scope %APPDATA% to the current user account
                 } catch (_: Throwable) { }
-                if (!tmp.renameTo(file)) {
-                    file.writeText(root.toString(), Charsets.UTF_8)
-                    tmp.delete()
+                try {
+                    Files.move(
+                        tmp.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
                 }
             } catch (t: Throwable) {
                 System.err.println("[FilePrefStore] failed to save ${file.path}: ${t.message}")
@@ -156,17 +163,43 @@ class FilePrefStore(private val file: File) : PrefStore {
     }
 }
 
+/**
+ * Pure headless single-thread actor bridge:
+ *  - Serializes ALL `:core` `SonivaRuntime.ui { ... }` callbacks onto one dedicated `soniva-engine-actor` thread,
+ *    preserving `:core` `Player`'s single-thread invariant (zero CMEs, zero audio-mixer stalls, zero Swing/AWT classloads!).
+ */
 class DesktopPlatformBridge(
     override val filesDir: File,
     override val cacheDir: File,
-    private val headless: Boolean = false,
+    @Suppress("UNUSED_PARAMETER") private val headless: Boolean = true,
 ) : PlatformBridge {
+    @Volatile private var actorThread: Thread? = null
+    private val actor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "soniva-engine-actor").apply {
+            isDaemon = true
+            actorThread = this
+        }
+    }
+
     override val deviceInfo: String
         get() = "${System.getProperty("os.name", "Desktop")} ${System.getProperty("os.version", "")}; ${System.getProperty("os.arch", "")}".trim()
 
     override fun runOnUi(r: () -> Unit) {
-        if (headless || SwingUtilities.isEventDispatchThread()) r()
-        else SwingUtilities.invokeLater(r)
+        if (Thread.currentThread() === actorThread) {
+            r()
+        } else {
+            actor.execute {
+                try { r() } catch (t: Throwable) {
+                    System.err.println("[EngineActor] unhandled UI callback error: ${t.message}")
+                }
+            }
+        }
+    }
+
+    /** Synchronously executes [block] on the single engine actor thread (re-entrant safe). */
+    fun <T> callOnActorSync(block: () -> T): T {
+        if (Thread.currentThread() === actorThread) return block()
+        return actor.submit<T> { block() }.get(10, TimeUnit.SECONDS)
     }
 
     override fun log(level: Char, tag: String, msg: String, t: Throwable?) {
@@ -185,58 +218,33 @@ class DesktopPlatformBridge(
         DiscordPlaybackSnapshot(Player.current, Player.state, Player.position, Player.duration)
 }
 
-object DesktopTicker {
-    @Volatile private var pending: (() -> Unit)? = null
-    private val timer = Timer(16) {
-        val r = pending
-        pending = null
-        if (r != null) r()
-    }.apply { isRepeats = false }
-
-    fun install(headless: Boolean) {
-        if (headless) return
-        Ticker.frameScheduler = { step ->
-            pending = step
-            if (SwingUtilities.isEventDispatchThread()) {
-                timer.restart()
-            } else {
-                SwingUtilities.invokeLater { timer.restart() }
-            }
-        }
-    }
-}
-
 object DesktopBootstrap {
     @Volatile private var initialized = false
     @Volatile private var servicesReady = false
-    private val servicesLatch = java.util.concurrent.CountDownLatch(1)
+    private val servicesLatch = CountDownLatch(1)
+    private val shutdownRan = AtomicBoolean(false)
     private var prefStore: FilePrefStore? = null
 
     /** Applies PC-specific dark monochrome Graphite + dynamic artwork accent + highest stream quality defaults. */
     fun ensureDesktopThemeDefaults(store: PrefStore) {
-        if (!store.contains("app_theme")) {
-            store.putInt("app_theme", AppTheme.GRAPHITE)
+        if (!store.contains("app_theme")) store.putInt("app_theme", AppTheme.GRAPHITE)
+        if (!store.contains("theme_mode")) store.putInt("theme_mode", 2) // Dark
+        if (!store.contains("seed")) store.putInt("seed", 0xFF6750A4.toInt()) // Soniva signature purple fallback accent
+        if (!store.contains("dyn_player")) store.putBoolean("dyn_player", true)
+        // Only mutate when actually different so we never trigger an unnecessary prefs.json flush on every boot!
+        if (!store.contains("low_quality") || store.getBoolean("low_quality", false)) {
+            store.putBoolean("low_quality", false)
         }
-        if (!store.contains("theme_mode")) {
-            store.putInt("theme_mode", 2) // Dark
+        if (!store.contains("stream_mode") || store.getInt("stream_mode", 1) != 1) {
+            store.putInt("stream_mode", 1)
         }
-        if (!store.contains("seed")) {
-            store.putInt("seed", 0xFF6750A4.toInt()) // Soniva signature purple fallback accent
-        }
-        if (!store.contains("dyn_player")) {
-            // Default to artwork-based dynamic accent color (falls back to signature purple when no track art is active)
-            store.putBoolean("dyn_player", true)
-        }
-        // PC edition always enforces highest stream quality & direct high-bitrate Opus/AAC stream mode
-        store.putBoolean("low_quality", false)
-        store.putInt("stream_mode", 1)
     }
 
     /** Restores persisted master volume across restarts (defaults to 1.0 when unset). */
     fun restoreSavedVolume(store: PrefStore) {
         if (store.contains(DesktopEngineServer.KEY_MASTER_VOLUME)) {
             Player.setMasterVolume(
-                store.getFloat(DesktopEngineServer.KEY_MASTER_VOLUME, 1.0f).coerceIn(0f, 1f)
+                store.getFloat(DesktopEngineServer.KEY_MASTER_VOLUME, 1.0f).coerceIn(0f, 1f),
             )
         }
     }
@@ -245,7 +253,7 @@ object DesktopBootstrap {
     fun init(
         filesDir: File = DesktopPaths.filesDir(),
         cacheDir: File = DesktopPaths.cacheDir(),
-        headless: Boolean = false,
+        headless: Boolean = true,
         asyncServices: Boolean = false,
         onMonochromeChanged: ((Boolean) -> Unit)? = null,
     ) {
@@ -257,7 +265,6 @@ object DesktopBootstrap {
         ensureDesktopThemeDefaults(store)
         prefStore = store
         SonivaRuntime.init(DesktopPlatformBridge(filesDir, cacheDir, headless), store)
-        DesktopTicker.install(headless)
         Player.installHost(DesktopPlayerHost(DesktopMasterMixer.shared, onMonochromeChanged))
         restoreSavedVolume(store)
 
@@ -269,27 +276,29 @@ object DesktopBootstrap {
                 WaveformProvider.init(filesDir)
                 SetlistStore.init(filesDir)
                 Http.init(cacheDir)
-                if (!headless) DesktopWinWmControl.warmUpAsync()
             } finally {
                 servicesReady = true
                 servicesLatch.countDown()
             }
         }
 
-        if (asyncServices && !headless) {
+        if (asyncServices) {
             SonivaRuntime.io.execute(initServices)
         } else {
             initServices.run()
         }
 
-        Runtime.getRuntime().addShutdownHook(Thread {
-            try { Player.stop() } catch (_: Throwable) { }
-            try { DesktopDiscordIpc.disconnect() } catch (_: Throwable) { }
-            try { DesktopMasterMixer.shared.shutdown() } catch (_: Throwable) { }
-            try { DesktopWinWmControl.shutdown() } catch (_: Throwable) { }
-            try { store.flushSync() } catch (_: Throwable) { }
-        })
+        Runtime.getRuntime().addShutdownHook(Thread({ shutdownOnce() }, "soniva-shutdown-hook"))
         initialized = true
+    }
+
+    /** Idempotent graceful engine teardown (prevents double-execution between EngineMain and JVM shutdown hook). */
+    fun shutdownOnce() {
+        if (!shutdownRan.compareAndSet(false, true)) return
+        try { Player.stop() } catch (_: Throwable) { }
+        try { DesktopDiscordIpc.disconnect() } catch (_: Throwable) { }
+        try { DesktopMasterMixer.shared.shutdown() } catch (_: Throwable) { }
+        try { prefStore?.flushSync() } catch (_: Throwable) { }
     }
 
     fun awaitServicesReady(timeoutMs: Long = 5000L) {
@@ -298,99 +307,4 @@ object DesktopBootstrap {
     }
 
     fun flushPrefs() { prefStore?.flushSync() }
-}
-
-/** Pure bitmask helper mirroring D:\MverseXR's tiling-WM exemption style flags (unit-tested on JVM). */
-object DesktopWinWmStyleMath {
-    const val WS_CAPTION = 0x00C00000
-    const val WS_BORDER = 0x00800000
-    const val WS_DLGFRAME = 0x00400000
-    const val WS_THICKFRAME = 0x00040000
-    const val WS_MAXIMIZEBOX = 0x00010000
-    const val WS_MINIMIZEBOX = 0x00020000
-    const val WS_SYSMENU = 0x00080000
-    const val WS_CLIPCHILDREN = 0x02000000
-    const val WS_CLIPSIBLINGS = 0x04000000
-    const val WS_POPUP = 0x80000000.toInt()
-
-    const val WS_EX_DLGMODALFRAME = 0x00000001
-    const val WS_EX_TOOLWINDOW = 0x00000080
-    const val WS_EX_WINDOWEDGE = 0x00000100
-    const val WS_EX_CLIENTEDGE = 0x00000200
-    const val WS_EX_APPWINDOW = 0x00040000
-
-    fun computeWmExemptStyles(style: Int, exStyle: Int): Pair<Int, Int> {
-        val clearStyle = WS_CAPTION or WS_THICKFRAME or WS_MAXIMIZEBOX or WS_BORDER or WS_DLGFRAME
-        val addStyle = WS_POPUP or WS_MINIMIZEBOX or WS_SYSMENU or WS_CLIPCHILDREN or WS_CLIPSIBLINGS
-        val clearEx = WS_EX_TOOLWINDOW or WS_EX_WINDOWEDGE or WS_EX_CLIENTEDGE or WS_EX_DLGMODALFRAME
-        val nextStyle = (style and clearStyle.inv()) or addStyle
-        val nextEx = (exStyle and clearEx.inv()) or WS_EX_APPWINDOW
-        return nextStyle to nextEx
-    }
-}
-
-/**
- * Fast one-shot Windows native HWND configurator (`soniva-win-wm.exe`):
- *  - Attaches an IN-PROCESS hidden AWT owner HWND (same Win32 message-pump thread as ComposeWindow!)
- *    when `wmManaged == false` so GlazeWM / komorebi / FancyZones skip Soniva 100% with ZERO
- *    cross-process `SendMessage` / `AttachThreadInput` deadlock on Minimize or Restore!
- *  - Never spawns a polling daemon and never touches `WS_EX_LAYERED` on Skiko's Direct3D 12 swapchain.
- */
-object DesktopWinWmControl {
-    @Volatile private var extracted: String? = null
-
-    val isWindows: Boolean
-        get() = System.getProperty("os.name", "").lowercase().contains("win")
-
-    fun warmUpAsync() {
-        if (!isWindows || extracted != null) return
-        SonivaRuntime.io.execute { helperPath() }
-    }
-
-    private fun helperPath(): String? {
-        if (!isWindows) return null
-        extracted?.let { if (File(it).isFile) return it }
-        val res = DesktopWinWmControl::class.java.classLoader.getResourceAsStream("bin/soniva-win-wm.exe") ?: return null
-        return try {
-            val out = File(SonivaRuntime.cacheDir, "bin/soniva-win-wm.exe")
-            out.parentFile?.mkdirs()
-            val bytes = res.use { it.readBytes() }
-            if (!out.isFile || out.length() != bytes.size.toLong()) out.writeBytes(bytes)
-            extracted = out.absolutePath
-            extracted
-        } catch (_: Throwable) { null }
-    }
-
-    fun applyAsync(
-        hwnd: Long,
-        wmManaged: Boolean,
-        logicalW: Int = 1360,
-        logicalH: Int = 840,
-        maximized: Boolean = false,
-        recenter: Boolean = false,
-        ownerTitle: String = "",
-    ) {
-        if (!isWindows || hwnd == 0L) return
-        SonivaRuntime.io.execute {
-            val exe = helperPath() ?: return@execute
-            try {
-                val cmd = buildList {
-                    add(exe)
-                    add(hwnd.toString())
-                    add(if (wmManaged) "1" else "0")
-                    add(logicalW.toString())
-                    add(logicalH.toString())
-                    add(if (maximized) "1" else "0")
-                    add(if (recenter) "1" else "0")
-                    if (ownerTitle.isNotBlank()) add(ownerTitle)
-                }
-                val p = ProcessBuilder(cmd).start()
-                p.waitFor(2, TimeUnit.SECONDS)
-            } catch (_: Throwable) { }
-        }
-    }
-
-    fun shutdown() {
-        // One-shot helper exits immediately after applying HWND styles; nothing persistent to tear down.
-    }
 }

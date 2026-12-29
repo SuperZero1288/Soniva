@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
@@ -2717,18 +2720,20 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
   late int _sdFromRows;
   late int _sdToRows;
 
-  // Live preview Audio Spectrum smoothed bands + 3-frame motion-blur trails
-  List<double> _specLive = List.filled(48, 0.0);
-  List<double> _specT1 = List.filled(48, 0.0);
-  List<double> _specT2 = List.filled(48, 0.0);
-  List<double> _specT3 = List.filled(48, 0.0);
+  // Zero-allocation Float64List ring buffers for live preview Audio Spectrum
+  Float64List _specLive = Float64List(48);
+  Float64List _specT1 = Float64List(48);
+  Float64List _specT2 = Float64List(48);
+  Float64List _specT3 = Float64List(48);
+  final ValueNotifier<int> _frameN = ValueNotifier<int>(0);
 
-  // Real playing artwork & Speed Dial thumbnails (mobile PlayerThemePreviewView.refreshTrack parity!)
+  // Cloned ImageInfo ownership + pre-baked blurred backdrop image (ZERO live saveLayer blur/frame & zero UAF!)
   String _loadedArtUrl = '';
-  ui.Image? _artImage;
+  ImageInfo? _artInfo;
+  ui.Image? _artBlurred;
   ImageStream? _artStream;
   ImageStreamListener? _artListener;
-  final Map<String, ui.Image> _sdImages = {};
+  final Map<String, ImageInfo> _sdInfos = {};
   final Map<String, (ImageStream, ImageStreamListener)> _sdStreams = {};
 
   // Organic tapered mobile WaveformMath.fallbackEnvelope-style preview waveform
@@ -2738,6 +2743,49 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     0.88, 0.95, 0.82, 0.68, 0.78, 0.86, 0.72, 0.60, 0.74, 0.88, 0.92, 0.78,
     0.66, 0.80, 0.86, 0.70, 0.58, 0.64, 0.52, 0.42, 0.30, 0.20,
   ];
+
+  bool _needsPreviewTicker() {
+    final p = widget.store.state.prefs;
+    // Animate only when Audio Spectrum is visible OR wavy seekbar is visible (waveform OFF)
+    return p.spectrumEnabled ||
+        _specOnCtrl.value > 0.01 ||
+        !p.seekWaveform ||
+        _waveOnCtrl.value < 0.99;
+  }
+
+  void _syncPreviewTicker() {
+    final want = _needsPreviewTicker();
+    if (want && !_ticker.isActive) {
+      _lastTick = Duration.zero;
+      _ticker.start();
+    } else if (!want && _ticker.isActive) {
+      _ticker.stop();
+      _lastTick = Duration.zero;
+    }
+  }
+
+  Future<void> _bakeBlurredArt(ui.Image src, String urlAtStart) async {
+    try {
+      const dim = 96;
+      final rec = ui.PictureRecorder();
+      final c = Canvas(rec, const Rect.fromLTWH(0, 0, 96, 96));
+      final paint = Paint()
+        ..filterQuality = FilterQuality.medium
+        ..imageFilter = ImageFilter.blur(sigmaX: 10, sigmaY: 10);
+      final srcR = Rect.fromLTWH(0, 0, src.width.toDouble(), src.height.toDouble());
+      c.drawImageRect(src, srcR, const Rect.fromLTWH(0, 0, 96, 96), paint);
+      final pic = rec.endRecording();
+      final img = await pic.toImage(dim, dim);
+      pic.dispose();
+      if (!mounted || _loadedArtUrl != urlAtStart) {
+        img.dispose();
+        return;
+      }
+      _artBlurred?.dispose();
+      _artBlurred = img;
+      _frameN.value = (_frameN.value + 1) & 0x7FFFFFFF;
+    } catch (_) {}
+  }
 
   @override
   void initState() {
@@ -2755,42 +2803,56 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
           : ((elapsed - _lastTick).inMicroseconds / 1e6).clamp(0.001, 0.04);
       _lastTick = elapsed;
       _animTime += dt;
-      _stepPreviewSpectrum(dt);
-      if (mounted) setState(() {});
-    })
-      ..start();
+      if (widget.store.state.prefs.spectrumEnabled || _specOnCtrl.value > 0.01) {
+        _stepPreviewSpectrum(dt);
+      }
+      _frameN.value = (_frameN.value + 1) & 0x7FFFFFFF;
+      _syncPreviewTicker();
+    });
+    _syncPreviewTicker();
   }
 
   void _stepPreviewSpectrum(double dt) {
     final p = widget.store.state.prefs;
     final count = p.spectrumDensity.clamp(16, 96);
     if (_specLive.length != count) {
-      List<double> resize(List<double> src) => List.generate(count, (i) {
-            if (src.isEmpty) return 0.0;
-            final idx =
-                ((i / math.max(1, count - 1)) * (src.length - 1)).round();
-            return src[idx.clamp(0, src.length - 1)];
-          });
+      Float64List resize(Float64List src) {
+        final out = Float64List(count);
+        if (src.isEmpty) return out;
+        for (int i = 0; i < count; i++) {
+          final idx =
+              ((i / math.max(1, count - 1)) * (src.length - 1)).round();
+          out[i] = src[idx.clamp(0, src.length - 1)];
+        }
+        return out;
+      }
+
       _specLive = resize(_specLive);
       _specT1 = resize(_specT1);
       _specT2 = resize(_specT2);
       _specT3 = resize(_specT3);
     }
-    _specT3 = List.of(_specT2);
-    _specT2 = List.of(_specT1);
-    _specT1 = List.of(_specLive);
+    if (p.spectrumMotionBlur) {
+      final recycled = _specT3;
+      _specT3 = _specT2;
+      _specT2 = _specT1;
+      _specT1 = recycled;
+      _specT1.setAll(0, _specLive);
+    }
 
     final tk = widget.store.tickNotifier.value;
-    final List<double> target;
+    final sm = (p.spectrumSmoothPct / 100.0).clamp(0.0, 1.0);
+    final omega = lerpDouble(34.0, 5.5, sm)!;
+    final k = 1.0 - math.exp(-omega * dt);
+
     if (tk.playing && tk.spec.isNotEmpty) {
-      // Live PCM FFT bands resampled cleanly to configured preview density
-      target = List.generate(count, (i) {
+      for (int i = 0; i < count; i++) {
         final idx =
             ((i / math.max(1, count - 1)) * (tk.spec.length - 1)).round();
-        return tk.spec[idx.clamp(0, tk.spec.length - 1)].clamp(0.0, 1.0);
-      });
+        final tgt = tk.spec[idx.clamp(0, tk.spec.length - 1)].clamp(0.0, 1.0);
+        _specLive[i] += (tgt - _specLive[i]) * k;
+      }
     } else {
-      // Mobile SpectrumMath.syntheticLogBands-inspired bass->treble curve arranged by spectrumLayout!
       final raw = List.generate(count, (i) {
         final f = i / math.max(1, count - 1);
         final bassWeight = 1.0 - 0.32 * f;
@@ -2801,20 +2863,16 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
             bassWeight;
         return v.clamp(0.06, 0.96);
       });
-      target = arrangeSpectrumBands(raw, p.spectrumLayout);
-    }
-
-    final sm = (p.spectrumSmoothPct / 100.0).clamp(0.0, 1.0);
-    final omega = lerpDouble(34.0, 5.5, sm)!;
-    final k = 1.0 - math.exp(-omega * dt);
-    for (int i = 0; i < count; i++) {
-      _specLive[i] += (target[i] - _specLive[i]) * k;
+      final target = arrangeSpectrumBands(raw, p.spectrumLayout);
+      for (int i = 0; i < count; i++) {
+        _specLive[i] += (target[i] - _specLive[i]) * k;
+      }
     }
   }
 
   void _syncArtworkStreams() {
     final cur = widget.store.state.current;
-    final nextArt = cur != null ? widget.store.artUrl(cur.th, size: 320) : '';
+    final nextArt = cur != null ? widget.store.artUrl(cur.th, size: 256) : '';
     if (nextArt != _loadedArtUrl) {
       if (_artStream != null && _artListener != null) {
         _artStream!.removeListener(_artListener!);
@@ -2823,17 +2881,25 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       _artListener = null;
       _loadedArtUrl = nextArt;
       if (nextArt.isEmpty) {
-        _artImage = null;
+        _artInfo?.dispose();
+        _artInfo = null;
+        _artBlurred?.dispose();
+        _artBlurred = null;
       } else {
-        final provider =
-            NetworkImage(nextArt, headers: widget.store.authHeaders);
+        final provider = ResizeImage(
+          NetworkImage(nextArt, headers: widget.store.authHeaders),
+          width: 256,
+        );
         final stream = provider.resolve(const ImageConfiguration());
         late final ImageStreamListener listener;
         listener = ImageStreamListener(
           (info, _) {
-            if (mounted && _loadedArtUrl == nextArt) {
-              setState(() => _artImage = info.image);
-            }
+            if (!mounted || _loadedArtUrl != nextArt) return;
+            final cloned = info.clone();
+            _artInfo?.dispose();
+            _artInfo = cloned;
+            _frameN.value = (_frameN.value + 1) & 0x7FFFFFFF;
+            unawaited(_bakeBlurredArt(cloned.image, nextArt));
           },
           onError: (_, _) {},
         );
@@ -2843,21 +2909,36 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       }
     }
 
-    // Load up to 6 real Speed Dial thumbnails for authentic Home preview
+    // Load up to 6 real Speed Dial thumbnails and prune stale entries to prevent memory leaks!
+    final activeUrls = <String>{};
     for (final song in widget.store.home.speedDial.take(6)) {
-      final url = widget.store.artUrl(song.th, size: 160);
-      if (url.isEmpty || _sdStreams.containsKey(url)) continue;
-      final provider = NetworkImage(url, headers: widget.store.authHeaders);
+      final url = widget.store.artUrl(song.th, size: 128);
+      if (url.isEmpty) continue;
+      activeUrls.add(url);
+      if (_sdStreams.containsKey(url)) continue;
+      final provider = ResizeImage(
+        NetworkImage(url, headers: widget.store.authHeaders),
+        width: 128,
+      );
       final stream = provider.resolve(const ImageConfiguration());
       late final ImageStreamListener listener;
       listener = ImageStreamListener(
         (info, _) {
-          if (mounted) setState(() => _sdImages[url] = info.image);
+          if (!mounted || !_sdStreams.containsKey(url)) return;
+          final cloned = info.clone();
+          _sdInfos[url]?.dispose();
+          _sdInfos[url] = cloned;
+          _frameN.value = (_frameN.value + 1) & 0x7FFFFFFF;
         },
         onError: (_, _) {},
       );
       _sdStreams[url] = (stream, listener);
       stream.addListener(listener);
+    }
+    for (final stale in _sdStreams.keys.where((k) => !activeUrls.contains(k)).toList()) {
+      final pair = _sdStreams.remove(stale);
+      pair?.$1.removeListener(pair.$2);
+      _sdInfos.remove(stale)?.dispose();
     }
   }
 
@@ -2910,6 +2991,8 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
           SonivaMotion.spatialDefault);
     }
     _lastPrefs = p;
+    _syncPreviewTicker();
+    _frameN.value = (_frameN.value + 1) & 0x7FFFFFFF;
   }
 
   void _spring(AnimationController c, double target, SpringDescription desc) {
@@ -2965,11 +3048,18 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     if (_artStream != null && _artListener != null) {
       _artStream!.removeListener(_artListener!);
     }
+    _artInfo?.dispose();
+    _artBlurred?.dispose();
     for (final entry in _sdStreams.values) {
       entry.$1.removeListener(entry.$2);
     }
     _sdStreams.clear();
+    for (final info in _sdInfos.values) {
+      info.dispose();
+    }
+    _sdInfos.clear();
     _ticker.dispose();
+    _frameN.dispose();
     _landCtrl.dispose();
     _rowsCtrl.dispose();
     _sdMorphCtrl.dispose();
@@ -3193,7 +3283,7 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                           _panYCtrl,
                           _homeFocusCtrl,
                           _playerFocusCtrl,
-                          widget.store.tickNotifier,
+                          _frameN,
                         ]),
                         builder: (_, _) {
                           final dynP = _dynArtCtrl.value.clamp(0.0, 1.0);
@@ -3202,47 +3292,51 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                           final realWf = widget.store.state.waveform;
                           final sdThumbImgs = [
                             for (final s in widget.store.home.speedDial.take(6))
-                              _sdImages[widget.store.artUrl(s.th, size: 160)],
+                              _sdInfos[widget.store.artUrl(s.th, size: 128)]
+                                  ?.image,
                           ];
-                          return CustomPaint(
-                            key: const Key('appearance_live_preview_paint'),
-                            size: sz,
-                            painter: _DualPreviewPainter(
-                              cs: effCs,
-                              ps: effPs,
-                              prefs: prefs,
-                              title: widget.store.state.current?.t ?? '新宝島',
-                              artist:
-                                  widget.store.state.current?.displayArtist ??
-                                      'サカナクション',
-                              artImage: _artImage,
-                              sdThumbImages: sdThumbImgs,
-                              landP: _landCtrl.value.clamp(0.0, 1.0),
-                              rowsP: _rowsCtrl.value.clamp(1.0, 4.0),
-                              sdFromRows: _sdFromRows,
-                              sdToRows: _sdToRows,
-                              sdMorphP: _sdMorphCtrl.value.clamp(0.0, 1.0),
-                              waveOnP: _waveOnCtrl.value.clamp(0.0, 1.0),
-                              wavePosP: _wavePosCtrl.value.clamp(0.0, 2.0),
-                              specOnP: _specOnCtrl.value.clamp(0.0, 1.0),
-                              tabLblP: _tabLblCtrl.value.clamp(0.0, 1.0),
-                              blurP: _blurCtrl.value.clamp(0.0, 1.0),
-                              uiScaleP: _uiScaleCtrl.value.clamp(0.85, 1.40),
-                              catAccentP: _catBgAccentCtrl.value.clamp(0.0, 1.0),
-                              catGrayP: _catBgGrayCtrl.value.clamp(0.0, 1.0),
-                              zoom: _zoomCtrl.value.clamp(0.85, 2.6),
-                              panX: _panXCtrl.value,
-                              panY: _panYCtrl.value,
-                              homeDim: _playerFocusCtrl.value.clamp(0.0, 1.0),
-                              playerDim: _homeFocusCtrl.value.clamp(0.0, 1.0),
-                              timeSec: _animTime,
-                              specLive: _specLive,
-                              specT1: _specT1,
-                              specT2: _specT2,
-                              specT3: _specT3,
-                              sampleWave: (realWf != null && realWf.isNotEmpty)
-                                  ? realWf
-                                  : _sampleWave,
+                          return RepaintBoundary(
+                            child: CustomPaint(
+                              key: const Key('appearance_live_preview_paint'),
+                              size: sz,
+                              painter: _DualPreviewPainter(
+                                cs: effCs,
+                                ps: effPs,
+                                prefs: prefs,
+                                title: widget.store.state.current?.t ?? '新宝島',
+                                artist:
+                                    widget.store.state.current?.displayArtist ??
+                                        'サカナクション',
+                                artImage: _artInfo?.image,
+                                artBlurred: _artBlurred,
+                                sdThumbImages: sdThumbImgs,
+                                landP: _landCtrl.value.clamp(0.0, 1.0),
+                                rowsP: _rowsCtrl.value.clamp(1.0, 4.0),
+                                sdFromRows: _sdFromRows,
+                                sdToRows: _sdToRows,
+                                sdMorphP: _sdMorphCtrl.value.clamp(0.0, 1.0),
+                                waveOnP: _waveOnCtrl.value.clamp(0.0, 1.0),
+                                wavePosP: _wavePosCtrl.value.clamp(0.0, 2.0),
+                                specOnP: _specOnCtrl.value.clamp(0.0, 1.0),
+                                tabLblP: _tabLblCtrl.value.clamp(0.0, 1.0),
+                                blurP: _blurCtrl.value.clamp(0.0, 1.0),
+                                uiScaleP: _uiScaleCtrl.value.clamp(0.85, 1.40),
+                                catAccentP: _catBgAccentCtrl.value.clamp(0.0, 1.0),
+                                catGrayP: _catBgGrayCtrl.value.clamp(0.0, 1.0),
+                                zoom: _zoomCtrl.value.clamp(0.85, 2.6),
+                                panX: _panXCtrl.value,
+                                panY: _panYCtrl.value,
+                                homeDim: _playerFocusCtrl.value.clamp(0.0, 1.0),
+                                playerDim: _homeFocusCtrl.value.clamp(0.0, 1.0),
+                                timeSec: _animTime,
+                                specLive: _specLive,
+                                specT1: _specT1,
+                                specT2: _specT2,
+                                specT3: _specT3,
+                                sampleWave: (realWf != null && realWf.isNotEmpty)
+                                    ? realWf
+                                    : _sampleWave,
+                              ),
                             ),
                           );
                         },
@@ -3266,6 +3360,7 @@ class _DualPreviewPainter extends CustomPainter {
   final String title;
   final String artist;
   final ui.Image? artImage;
+  final ui.Image? artBlurred;
   final List<ui.Image?> sdThumbImages;
   final double landP;
   final double rowsP;
@@ -3299,6 +3394,7 @@ class _DualPreviewPainter extends CustomPainter {
     required this.title,
     required this.artist,
     required this.artImage,
+    required this.artBlurred,
     required this.sdThumbImages,
     required this.landP,
     required this.rowsP,
@@ -3863,17 +3959,13 @@ class _DualPreviewPainter extends CustomPainter {
     final frameR = RRect.fromRectAndRadius(pr, Radius.circular(14 * u));
     canvas.clipRRect(frameR);
 
-    // Rich atmospheric Now Playing backdrop (real blurred playing artwork when available!)
+    // Rich atmospheric Now Playing backdrop (uses pre-baked blurred image -> ZERO GPU saveLayer blur/frame!)
     final baseBg =
         Color.lerp(ps.surface, ps.primaryContainer, ps.dark ? 0.16 : 0.14)!;
     canvas.drawRect(pr, Paint()..color = baseBg);
-    if (artImage != null) {
-      canvas.saveLayer(
-        pr,
-        Paint()..imageFilter = ImageFilter.blur(sigmaX: 11 * u, sigmaY: 11 * u),
-      );
-      _drawImageCover(canvas, artImage!, pr, Radius.zero, 1.0);
-      canvas.restore();
+    final bgImg = artBlurred ?? artImage;
+    if (bgImg != null) {
+      _drawImageCover(canvas, bgImg, pr, Radius.zero, 1.0);
       canvas.drawRect(
         pr,
         Paint()
@@ -4187,6 +4279,7 @@ class _DualPreviewPainter extends CustomPainter {
       textDirection: TextDirection.ltr,
     )..layout(maxWidth: 180);
     tp.paint(c, pos);
+    tp.dispose();
   }
 
   @override
@@ -4309,6 +4402,7 @@ class _GraphicEqPainter extends CustomPainter {
         textDirection: TextDirection.ltr,
       )..layout();
       tp.paint(canvas, Offset(padL - tp.width - 6, y - tp.height * 0.5));
+      tp.dispose();
     }
 
     final pts = <Offset>[];
@@ -4364,7 +4458,11 @@ class _GraphicEqPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _GraphicEqPainter old) => true;
+  bool shouldRepaint(covariant _GraphicEqPainter old) =>
+      old.enabled != enabled ||
+      old.cs.primary != cs.primary ||
+      old.cs.onSurface != cs.onSurface ||
+      !listEquals(old.bands, bands);
 }
 
 class _EqMiniCurvePainter extends CustomPainter {
@@ -4407,7 +4505,7 @@ class _EqMiniCurvePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _EqMiniCurvePainter old) =>
-      old.color != color || old.bands != bands;
+      old.color != color || old.zero != zero || !listEquals(old.bands, bands);
 }
 
 /// Shared Mobile-Ported Audio Spectrum Customization Section (`SettingsScreen.buildSpectrumSettingsSection`):

@@ -18,7 +18,7 @@ cd "$ROOT_DIR"
 
 echo "==> [2/4] Building native Flutter Linux desktop UI..."
 cd "$UI_DIR"
-flutter build linux --release
+flutter build linux --release --tree-shake-icons --split-debug-info=build/debug-symbols
 
 echo "==> [3/4] Staging Linux bundle into $STAGE_DIR..."
 rm -rf "$STAGE_DIR"
@@ -34,12 +34,16 @@ cp "$SCRIPT_DIR/app.soniva.desktop.svg" "$STAGE_DIR/share/icons/hicolor/scalable
 if [[ "${BUNDLE_JRE:-1}" == "1" ]] && command -v jlink >/dev/null 2>&1; then
     echo "==> [3.5/4] Creating minimal headless jlink runtime..."
     jlink \
-        --add-modules java.base,java.logging,java.desktop,java.net.http,jdk.httpserver,jdk.crypto.ec,java.management \
+        --add-modules java.base,java.logging,java.desktop,jdk.httpserver,jdk.crypto.ec \
         --strip-debug \
         --no-header-files \
         --no-man-pages \
-        --compress=zip-6 \
+        --compress=zip-9 \
         --output "$STAGE_DIR/runtime"
+    rm -f "$STAGE_DIR/runtime/lib/jrt-fs.jar" \
+          "$STAGE_DIR/runtime/bin/keytool" \
+          "$STAGE_DIR/runtime/bin/jwebserver" \
+          "$STAGE_DIR/runtime/lib/libsplashscreen.so"
 fi
 
 echo "==> [4/4] Archiving $OUT_TAR..."

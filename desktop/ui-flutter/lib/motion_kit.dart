@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
@@ -538,7 +539,7 @@ class _SmoothDesktopScrollState extends State<SmoothDesktopScroll> {
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
-      child: RepaintBoundary(child: widget.child),
+      child: widget.child,
     );
 
     if (widget.axis == Axis.vertical) {
@@ -806,11 +807,11 @@ class _FrostedGlassState extends State<FrostedGlass>
           child: child,
         );
 
-        // Keep BackdropFilter permanently in the tree via `enabled:` so toggling Material Blur
-        // NEVER remounts descendant state (LiquidTabBar, sliders, etc.)!
+        // Keep BackdropFilter.grouped permanently in the tree via `enabled:` so toggling Material Blur
+        // NEVER remounts descendant state, and dock pills inside BackdropGroup share ONE GPU readback!
         final clipped = ClipRRect(
           borderRadius: widget.borderRadius,
-          child: BackdropFilter(
+          child: BackdropFilter.grouped(
             enabled: curSigma > 0.06,
             filter: buildSmoothBlurFilter(
               curSigma,
@@ -1801,17 +1802,19 @@ class _OdometerTextState extends State<OdometerText>
         final w = cols * widget.fontSize * 0.64 +
             widget.suffix.length * widget.fontSize * 0.56 +
             6;
-        return SizedBox(
-          width: w,
-          height: widget.fontSize * 1.45,
-          child: CustomPaint(
-            painter: _OdometerPainter(
-              value: curVal,
-              suffix: widget.suffix,
-              fontSize: widget.fontSize,
-              color: widget.color,
-              suffixColor:
-                  widget.suffixColor ?? widget.color.withValues(alpha: 0.8),
+        return RepaintBoundary(
+          child: SizedBox(
+            width: w,
+            height: widget.fontSize * 1.45,
+            child: CustomPaint(
+              painter: _OdometerPainter(
+                value: curVal,
+                suffix: widget.suffix,
+                fontSize: widget.fontSize,
+                color: widget.color,
+                suffixColor:
+                    widget.suffixColor ?? widget.color.withValues(alpha: 0.8),
+              ),
             ),
           ),
         );
@@ -1858,6 +1861,7 @@ class _OdometerPainter extends CustomPainter {
         textDirection: TextDirection.ltr,
       )..layout();
       tp.paint(canvas, Offset(cx - tp.width * 0.5, y - tp.height * 0.5));
+      tp.dispose();
     }
 
     for (final c in cols) {
@@ -1887,6 +1891,7 @@ class _OdometerPainter extends CustomPainter {
         textDirection: TextDirection.ltr,
       )..layout();
       tp.paint(canvas, Offset(x + 2, cy - tp.height * 0.5));
+      tp.dispose();
     }
   }
 
@@ -2088,10 +2093,37 @@ class _WavySeekBarState extends State<WavySeekBar>
   bool _gliding = false;
   double _dragFrac = 0;
 
+  bool get _needsWaveTick =>
+      widget.playing &&
+      widget.expandP > 0.18 &&
+      !(widget.showWaveform && (widget.peaks?.isNotEmpty ?? false));
+
+  void _syncWaveTick() {
+    if (_needsWaveTick) {
+      if (!_waveCtrl.isAnimating) _waveCtrl.repeat();
+      if (_ampCtrl.status != AnimationStatus.completed &&
+          _ampCtrl.status != AnimationStatus.forward) {
+        _ampCtrl.forward();
+      }
+    } else {
+      if (widget.expandP <= 0.18 ||
+          (widget.showWaveform && (widget.peaks?.isNotEmpty ?? false))) {
+        if (_waveCtrl.isAnimating) _waveCtrl.stop();
+        _ampCtrl.value = widget.playing ? 1.0 : 0.0;
+      } else {
+        _ampCtrl.reverse().whenComplete(() {
+          if (mounted && !_needsWaveTick && _waveCtrl.isAnimating) {
+            _waveCtrl.stop();
+          }
+        });
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
-    if (widget.playing) _waveCtrl.repeat();
+    _syncWaveTick();
   }
 
   void _springTo(AnimationController c, double target) {
@@ -2114,15 +2146,10 @@ class _WavySeekBarState extends State<WavySeekBar>
   @override
   void didUpdateWidget(covariant WavySeekBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.playing != oldWidget.playing) {
-      if (widget.playing) {
-        _waveCtrl.repeat();
-        _ampCtrl.forward();
-      } else {
-        _ampCtrl.reverse().whenComplete(() {
-          if (mounted && !widget.playing) _waveCtrl.stop();
-        });
-      }
+    final oldWaveVisible =
+        oldWidget.playing && oldWidget.expandP > 0.18 && !(oldWidget.showWaveform && (oldWidget.peaks?.isNotEmpty ?? false));
+    if (oldWaveVisible != _needsWaveTick || widget.playing != oldWidget.playing) {
+      _syncWaveTick();
     }
     if (widget.showWaveform != oldWidget.showWaveform ||
         widget.waveformPos != oldWidget.waveformPos) {
@@ -2208,40 +2235,42 @@ class _WavySeekBarState extends State<WavySeekBar>
               setState(() => _dragging = false);
               widget.onDrag(null);
             },
-            child: SizedBox(
-              height: h,
-              width: double.infinity,
-              child: AnimatedBuilder(
-                animation: Listenable.merge([
-                  _waveCtrl,
-                  _ampCtrl,
-                  _glideCtrl,
-                  _waveOnCtrl,
-                  _waveUpCtrl,
-                  _waveDnCtrl,
-                  _waveBothCtrl,
-                  _waveCyCtrl,
-                  _dragBoostCtrl,
-                ]),
-                builder: (_, _) => CustomPaint(
-                  painter: _WavySeekPainter(
-                    progress: _dragging
-                        ? _dragFrac
-                        : (_gliding ? _glideCtrl.value : widget.progress),
-                    buffered: widget.buffered,
-                    phase: _waveCtrl.value * math.pi * 2,
-                    amp: _dragging ? 0.0 : _ampCtrl.value,
-                    expandP: ep,
-                    dragging: _dragging,
-                    dragBoost: _dragBoostCtrl.value,
-                    hovered: _hovered,
-                    waveOn: _waveOnCtrl.value.clamp(0.0, 1.0),
-                    waveUp: _waveUpCtrl.value.clamp(0.0, 1.0),
-                    waveDown: _waveDnCtrl.value.clamp(0.0, 1.0),
-                    waveBoth: _waveBothCtrl.value.clamp(0.0, 1.0),
-                    waveCyFrac: _waveCyCtrl.value.clamp(0.18, 0.82),
-                    peaks: widget.peaks,
-                    cs: widget.cs,
+            child: RepaintBoundary(
+              child: SizedBox(
+                height: h,
+                width: double.infinity,
+                child: AnimatedBuilder(
+                  animation: Listenable.merge([
+                    _waveCtrl,
+                    _ampCtrl,
+                    _glideCtrl,
+                    _waveOnCtrl,
+                    _waveUpCtrl,
+                    _waveDnCtrl,
+                    _waveBothCtrl,
+                    _waveCyCtrl,
+                    _dragBoostCtrl,
+                  ]),
+                  builder: (_, _) => CustomPaint(
+                    painter: _WavySeekPainter(
+                      progress: _dragging
+                          ? _dragFrac
+                          : (_gliding ? _glideCtrl.value : widget.progress),
+                      buffered: widget.buffered,
+                      phase: _waveCtrl.value * math.pi * 2,
+                      amp: _dragging ? 0.0 : _ampCtrl.value,
+                      expandP: ep,
+                      dragging: _dragging,
+                      dragBoost: _dragBoostCtrl.value,
+                      hovered: _hovered,
+                      waveOn: _waveOnCtrl.value.clamp(0.0, 1.0),
+                      waveUp: _waveUpCtrl.value.clamp(0.0, 1.0),
+                      waveDown: _waveDnCtrl.value.clamp(0.0, 1.0),
+                      waveBoth: _waveBothCtrl.value.clamp(0.0, 1.0),
+                      waveCyFrac: _waveCyCtrl.value.clamp(0.18, 0.82),
+                      peaks: widget.peaks,
+                      cs: widget.cs,
+                    ),
                   ),
                 ),
               ),
@@ -2420,7 +2449,24 @@ class _WavySeekPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _WavySeekPainter old) => true;
+  bool shouldRepaint(covariant _WavySeekPainter old) =>
+      (old.progress - progress).abs() > 0.0004 ||
+      (old.buffered - buffered).abs() > 0.001 ||
+      (old.phase - phase).abs() > 0.004 ||
+      (old.amp - amp).abs() > 0.004 ||
+      (old.expandP - expandP).abs() > 0.001 ||
+      old.dragging != dragging ||
+      (old.dragBoost - dragBoost).abs() > 0.004 ||
+      old.hovered != hovered ||
+      (old.waveOn - waveOn).abs() > 0.002 ||
+      (old.waveUp - waveUp).abs() > 0.002 ||
+      (old.waveDown - waveDown).abs() > 0.002 ||
+      (old.waveBoth - waveBoth).abs() > 0.002 ||
+      (old.waveCyFrac - waveCyFrac).abs() > 0.002 ||
+      !identical(old.peaks, peaks) ||
+      old.cs.primary != cs.primary ||
+      old.cs.secondaryContainer != cs.secondaryContainer ||
+      old.cs.onSurface != cs.onSurface;
 }
 
 /// M3 Expressive smooth spring-gliding Volume Slider matching `WavySeekBar`'s feel:
@@ -2715,30 +2761,53 @@ class AudioSpectrumView extends StatefulWidget {
 class _AudioSpectrumViewState extends State<AudioSpectrumView>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
-  List<double> _live = List.filled(48, 0);
-  List<double> _t1 = List.filled(48, 0);
-  List<double> _t2 = List.filled(48, 0);
-  List<double> _t3 = List.filled(48, 0);
+  final ValueNotifier<int> _frameN = ValueNotifier<int>(0);
+  // Zero-allocation 4-slot Float64List ring buffer (rotates references instead of List.of() at 120Hz!)
+  Float64List _live = Float64List(48);
+  Float64List _t1 = Float64List(48);
+  Float64List _t2 = Float64List(48);
+  Float64List _t3 = Float64List(48);
   Duration _last = Duration.zero;
 
   @override
   void initState() {
     super.initState();
-    _ticker = createTicker(_step)..start();
+    _ticker = createTicker(_step);
+    widget.tick.addListener(_onTickWake);
+    if (widget.tick.value.playing) _ticker.start();
   }
 
-  static List<double> _resample(List<double> src, int nextLen) {
-    if (src.isEmpty || nextLen <= 0) return List.filled(nextLen, 0.0);
+  @override
+  void didUpdateWidget(covariant AudioSpectrumView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.tick != widget.tick) {
+      oldWidget.tick.removeListener(_onTickWake);
+      widget.tick.addListener(_onTickWake);
+    }
+    _onTickWake();
+  }
+
+  void _onTickWake() {
+    if (widget.tick.value.playing && !_ticker.isActive) {
+      _last = Duration.zero;
+      _ticker.start();
+    }
+  }
+
+  static Float64List _resample(Float64List src, int nextLen) {
+    if (src.isEmpty || nextLen <= 0) return Float64List(math.max(0, nextLen));
     if (src.length == nextLen) return src;
+    final out = Float64List(nextLen);
     final maxOld = math.max(1, src.length - 1).toDouble();
     final maxNew = math.max(1, nextLen - 1).toDouble();
-    return List.generate(nextLen, (i) {
+    for (int i = 0; i < nextLen; i++) {
       final pos = (i / maxNew) * maxOld;
       final lo = pos.floor().clamp(0, src.length - 1);
       final hi = math.min(src.length - 1, lo + 1);
       final f = pos - lo;
-      return src[lo] + (src[hi] - src[lo]) * f;
-    });
+      out[i] = src[lo] + (src[hi] - src[lo]) * f;
+    }
+    return out;
   }
 
   void _step(Duration elapsed) {
@@ -2748,72 +2817,84 @@ class _AudioSpectrumViewState extends State<AudioSpectrumView>
     _last = elapsed;
     final tk = widget.tick.value;
     final target = tk.spec;
-    if (target.isEmpty) return;
-    if (_live.length != target.length) {
-      _live = _resample(_live, target.length);
-      _t1 = _resample(_t1, target.length);
-      _t2 = _resample(_t2, target.length);
-      _t3 = _resample(_t3, target.length);
+    final n = target.isNotEmpty ? target.length : _live.length;
+    if (_live.length != n) {
+      _live = _resample(_live, n);
+      _t1 = _resample(_t1, n);
+      _t2 = _resample(_t2, n);
+      _t3 = _resample(_t3, n);
     }
-    _t3 = List.of(_t2);
-    _t2 = List.of(_t1);
-    _t1 = List.of(_live);
-    // Smoothness 0% = crisp & snappy (omega=34) .. 100% = velvety slow (omega=5.5)
+    if (widget.motionBlur) {
+      final recycled = _t3;
+      _t3 = _t2;
+      _t2 = _t1;
+      _t1 = recycled;
+      _t1.setAll(0, _live);
+    }
     final sm = (widget.smoothPct / 100.0).clamp(0.0, 1.0);
     final omega = lerpDouble(34.0, 5.5, sm)!;
     final k = 1.0 - math.exp(-omega * dt);
     bool any = false;
-    for (int i = 0; i < _live.length; i++) {
-      final tgt = tk.playing ? target[i] : 0.0;
-      _live[i] += (tgt - _live[i]) * k;
-      if (_live[i] > 0.003) any = true;
+    for (int i = 0; i < n; i++) {
+      final tgt = (tk.playing && i < target.length) ? target[i] : 0.0;
+      final next = _live[i] + (tgt - _live[i]) * k;
+      _live[i] = next < 0.001 ? 0.0 : next;
+      if (_live[i] > 0.002 || (widget.motionBlur && _t3[i] > 0.002)) any = true;
     }
-    if (any || tk.playing) setState(() {});
+    _frameN.value = (_frameN.value + 1) & 0x7FFFFFFF;
+    // Sleep ticker completely once paused & trails have settled to 0!
+    if (!tk.playing && !any && _ticker.isActive) {
+      _ticker.stop();
+      _last = Duration.zero;
+    }
   }
 
   @override
   void dispose() {
+    widget.tick.removeListener(_onTickWake);
     _ticker.dispose();
+    _frameN.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(
-      painter: _SpectrumPainter(
-        live: _live,
-        t1: _t1,
-        t2: _t2,
-        t3: _t3,
-        color: widget.color,
-        motionBlur: widget.motionBlur,
-        opacity: (widget.opacityPct / 100.0).clamp(0.15, 1.0),
-        barWidthRatio: (1.0 - widget.gapPct.clamp(10, 85) / 100.0).clamp(0.15, 0.90),
+    return RepaintBoundary(
+      child: CustomPaint(
+        painter: _SpectrumPainter(
+          repaint: _frameN,
+          getBuffers: () => (_live, _t1, _t2, _t3),
+          color: widget.color,
+          motionBlur: widget.motionBlur,
+          opacity: (widget.opacityPct / 100.0).clamp(0.15, 1.0),
+          barWidthRatio:
+              (1.0 - widget.gapPct.clamp(10, 85) / 100.0).clamp(0.15, 0.90),
+        ),
       ),
     );
   }
 }
 
 class _SpectrumPainter extends CustomPainter {
-  final List<double> live, t1, t2, t3;
+  final (Float64List, Float64List, Float64List, Float64List) Function()
+      getBuffers;
   final Color color;
   final bool motionBlur;
   final double opacity;
   final double barWidthRatio;
 
   const _SpectrumPainter({
-    required this.live,
-    required this.t1,
-    required this.t2,
-    required this.t3,
+    required Listenable repaint,
+    required this.getBuffers,
     required this.color,
     required this.motionBlur,
     required this.opacity,
     required this.barWidthRatio,
-  });
+  }) : super(repaint: repaint);
 
   @override
   void paint(Canvas canvas, Size size) {
+    final (live, t1, t2, t3) = getBuffers();
     if (live.isEmpty || size.width < 20) return;
     final n = live.length;
     final step = size.width / n;
@@ -2822,10 +2903,12 @@ class _SpectrumPainter extends CustomPainter {
     final maxH = size.height * 0.94;
     final paint = Paint();
 
-    void pass(List<double> vals, double a) {
+    void pass(Float64List vals, double a) {
       paint.color = color.withValues(alpha: (a * opacity).clamp(0.0, 1.0));
       for (int i = 0; i < vals.length; i++) {
-        final bh = math.max(2.0, vals[i].clamp(0.0, 1.0) * maxH);
+        final v = vals[i];
+        if (v <= 0.001) continue;
+        final bh = math.max(2.0, v.clamp(0.0, 1.0) * maxH);
         final x = i * step + (step - bw) * 0.5;
         canvas.drawRRect(
           RRect.fromRectAndCorners(
@@ -2847,7 +2930,11 @@ class _SpectrumPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _SpectrumPainter old) => true;
+  bool shouldRepaint(covariant _SpectrumPainter old) =>
+      old.color != color ||
+      old.motionBlur != motionBlur ||
+      old.opacity != opacity ||
+      old.barWidthRatio != barWidthRatio;
 }
 
 /// Exact mobile `LoadingIndicator` (`Widgets.kt`): M3 Expressive 7-shape continuous rotating morph!
@@ -2870,7 +2957,7 @@ class M3LoadingIndicator extends StatefulWidget {
 class _M3LoadingIndicatorState extends State<M3LoadingIndicator>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
-  double _t = 0.0;
+  final ValueNotifier<double> _tN = ValueNotifier<double>(0.0);
   Duration _last = Duration.zero;
 
   @override
@@ -2881,7 +2968,7 @@ class _M3LoadingIndicatorState extends State<M3LoadingIndicator>
           ? 0.016
           : ((d - _last).inMicroseconds / 1e6).clamp(0.001, 0.05);
       _last = d;
-      if (mounted) setState(() => _t += dt);
+      _tN.value += dt;
     })
       ..start();
   }
@@ -2889,19 +2976,22 @@ class _M3LoadingIndicatorState extends State<M3LoadingIndicator>
   @override
   void dispose() {
     _ticker.dispose();
+    _tN.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: widget.size,
-      height: widget.size,
-      child: CustomPaint(
-        painter: _M3LoadingPainter(
-          t: _t,
-          contained: widget.contained,
-          cs: widget.cs,
+    return RepaintBoundary(
+      child: SizedBox(
+        width: widget.size,
+        height: widget.size,
+        child: CustomPaint(
+          painter: _M3LoadingPainter(
+            tN: _tN,
+            contained: widget.contained,
+            cs: widget.cs,
+          ),
         ),
       ),
     );
@@ -2909,15 +2999,15 @@ class _M3LoadingIndicatorState extends State<M3LoadingIndicator>
 }
 
 class _M3LoadingPainter extends CustomPainter {
-  final double t;
+  final ValueNotifier<double> tN;
   final bool contained;
   final SonivaScheme cs;
 
   const _M3LoadingPainter({
-    required this.t,
+    required this.tN,
     required this.contained,
     required this.cs,
-  });
+  }) : super(repaint: tN);
 
   static double _shapeR(int idx, double a) {
     switch (idx % 7) {
@@ -2944,6 +3034,7 @@ class _M3LoadingPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final t = tN.value;
     final cx = size.width * 0.5;
     final cy = size.height * 0.5;
     if (contained) {
@@ -2963,7 +3054,7 @@ class _M3LoadingPainter extends CustomPainter {
     final baseR = size.shortestSide * (contained ? 0.30 : 0.40);
 
     final path = Path();
-    const steps = 96;
+    const steps = 64;
     for (int i = 0; i <= steps; i++) {
       final ang = i * 2 * math.pi / steps;
       final ra = _shapeR(idx, ang);
@@ -2986,7 +3077,9 @@ class _M3LoadingPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _M3LoadingPainter old) =>
-      old.t != t || old.contained != contained || old.cs != cs;
+      old.contained != contained ||
+      old.cs.primary != cs.primary ||
+      old.cs.primaryContainer != cs.primaryContainer;
 }
 
 /// Mobile Soniva & Windows Installer's rotating scalloped M3 Expressive `MorphBlob`.
@@ -3015,7 +3108,7 @@ class MorphBlob extends StatefulWidget {
 class _MorphBlobState extends State<MorphBlob>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
-  double _t = 0;
+  final ValueNotifier<double> _tN = ValueNotifier<double>(0.0);
   Duration _last = Duration.zero;
 
   @override
@@ -3026,7 +3119,7 @@ class _MorphBlobState extends State<MorphBlob>
           ? 0.016
           : ((d - _last).inMicroseconds / 1e6).clamp(0.001, 0.05);
       _last = d;
-      setState(() => _t += dt);
+      _tN.value += dt;
     })
       ..start();
   }
@@ -3034,45 +3127,50 @@ class _MorphBlobState extends State<MorphBlob>
   @override
   void dispose() {
     _ticker.dispose();
+    _tN.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: widget.size,
-      height: widget.size,
-      child: CustomPaint(
-        painter: _MorphBlobPainter(
-          _t,
-          widget.colorA,
-          widget.colorB,
-          widget.rimColor,
-          widget.lobes,
+    return RepaintBoundary(
+      child: SizedBox(
+        width: widget.size,
+        height: widget.size,
+        child: CustomPaint(
+          painter: _MorphBlobPainter(
+            _tN,
+            widget.colorA,
+            widget.colorB,
+            widget.rimColor,
+            widget.lobes,
+          ),
+          child: Center(child: widget.child),
         ),
-        child: Center(child: widget.child),
       ),
     );
   }
 }
 
 class _MorphBlobPainter extends CustomPainter {
-  final double t;
+  final ValueNotifier<double> tN;
   final Color a;
   final Color b;
   final Color? rim;
   final int lobes;
-  const _MorphBlobPainter(this.t, this.a, this.b, this.rim, this.lobes);
+  const _MorphBlobPainter(this.tN, this.a, this.b, this.rim, this.lobes)
+      : super(repaint: tN);
 
   @override
   void paint(Canvas canvas, Size size) {
+    final t = tN.value;
     final cx = size.width * 0.5;
     final cy = size.height * 0.5;
     final base = math.min(size.width, size.height) * 0.43;
     final rot = t * 0.24;
     final w2 = 0.082 * (0.85 + 0.15 * math.sin(t * 0.9));
     final path = Path();
-    const steps = 96;
+    const steps = 64;
     for (int i = 0; i <= steps; i++) {
       final ang = i * 2 * math.pi / steps;
       final r = base *
@@ -3108,11 +3206,7 @@ class _MorphBlobPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _MorphBlobPainter old) =>
-      old.t != t ||
-      old.a != a ||
-      old.b != b ||
-      old.rim != rim ||
-      old.lobes != lobes;
+      old.a != a || old.b != b || old.rim != rim || old.lobes != lobes;
 }
 
 /// Smoothly animates responsive multi-column card grids on window resize:
@@ -3464,7 +3558,10 @@ class DraggableMarquee extends StatefulWidget {
 class _DraggableMarqueeState extends State<DraggableMarquee>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
-  double _offset = 0;
+  final ValueNotifier<double> _offN = ValueNotifier<double>(0.0);
+  TextPainter? _tp;
+  String _tpText = '';
+  TextStyle? _tpStyle;
   double _textW = 0;
   double _viewW = 0;
   bool _dragging = false;
@@ -3476,24 +3573,45 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
   void initState() {
     super.initState();
     _ticker = createTicker(_step);
-    if (widget.enabled) _ticker.start();
+  }
+
+  TextPainter _ensurePainter(TextScaler scaler) {
+    if (_tp == null || _tpText != widget.text || _tpStyle != widget.style) {
+      _tp?.dispose();
+      _tpText = widget.text;
+      _tpStyle = widget.style;
+      _tp = TextPainter(
+        text: TextSpan(text: widget.text, style: widget.style),
+        maxLines: 1,
+        textDirection: TextDirection.ltr,
+        textScaler: scaler,
+      )..layout();
+      _textW = _tp!.width;
+    }
+    return _tp!;
+  }
+
+  void _syncTicker(bool needsScroll) {
+    final want = widget.enabled && needsScroll;
+    if (want && !_ticker.isActive) {
+      _last = Duration.zero;
+      _ticker.start();
+    } else if (!want && _ticker.isActive) {
+      _ticker.stop();
+      _last = Duration.zero;
+    }
   }
 
   @override
   void didUpdateWidget(covariant DraggableMarquee oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.enabled != oldWidget.enabled) {
-      if (widget.enabled) {
-        _last = Duration.zero;
-        if (!_ticker.isActive) _ticker.start();
-      } else {
-        if (_ticker.isActive) _ticker.stop();
-        _offset = 0;
-      }
-    }
     if (oldWidget.text != widget.text) {
-      _offset = 0;
+      _offN.value = 0;
       _resumeAt = DateTime.now().add(const Duration(milliseconds: 1600));
+    }
+    if (!widget.enabled && _ticker.isActive) {
+      _ticker.stop();
+      _offN.value = 0;
     }
   }
 
@@ -3505,20 +3623,21 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
     if (!widget.enabled || _dragging || _textW <= _viewW + 2) return;
     if (DateTime.now().isBefore(_resumeAt)) return;
     final loopSpan = _textW + _gap;
-    setState(() {
-      _offset = (_offset + 34.0 * dt) % loopSpan;
-    });
+    _offN.value = (_offN.value + 34.0 * dt) % loopSpan;
   }
 
   @override
   void dispose() {
     _ticker.dispose();
+    _offN.dispose();
+    _tp?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     if (!widget.enabled) {
+      _syncTicker(false);
       return Text(
         widget.text,
         maxLines: 1,
@@ -3526,16 +3645,13 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
         style: widget.style,
       );
     }
+    final scaler = MediaQuery.textScalerOf(context);
+    final tp = _ensurePainter(scaler);
     return LayoutBuilder(
       builder: (_, box) {
         _viewW = box.maxWidth;
-        final tp = TextPainter(
-          text: TextSpan(text: widget.text, style: widget.style),
-          maxLines: 1,
-          textDirection: TextDirection.ltr,
-        )..layout();
-        _textW = tp.width;
         final needsScroll = _textW > _viewW + 2;
+        _syncTicker(needsScroll);
         if (!needsScroll) {
           return Text(widget.text,
               maxLines: 1, overflow: TextOverflow.clip, style: widget.style);
@@ -3547,11 +3663,9 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
           child: GestureDetector(
             onHorizontalDragStart: (_) => setState(() => _dragging = true),
             onHorizontalDragUpdate: (d) {
-              setState(() {
-                var v = (_offset - d.delta.dx) % loopSpan;
-                if (v < 0) v += loopSpan;
-                _offset = v;
-              });
+              var v = (_offN.value - d.delta.dx) % loopSpan;
+              if (v < 0) v += loopSpan;
+              _offN.value = v;
             },
             onHorizontalDragEnd: (_) {
               setState(() {
@@ -3560,15 +3674,17 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
                     DateTime.now().add(const Duration(milliseconds: 3500));
               });
             },
-            child: ClipRect(
-              child: SizedBox(
-                width: _viewW,
-                height: tp.height,
-                child: CustomPaint(
-                  painter: _MarqueePainter(
-                    tp: tp,
-                    offset: _offset,
-                    loopSpan: loopSpan,
+            child: RepaintBoundary(
+              child: ClipRect(
+                child: SizedBox(
+                  width: _viewW,
+                  height: tp.height,
+                  child: CustomPaint(
+                    painter: _MarqueePainter(
+                      tp: tp,
+                      offN: _offN,
+                      loopSpan: loopSpan,
+                    ),
                   ),
                 ),
               ),
@@ -3582,23 +3698,24 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
 
 class _MarqueePainter extends CustomPainter {
   final TextPainter tp;
-  final double offset;
+  final ValueNotifier<double> offN;
   final double loopSpan;
   const _MarqueePainter({
     required this.tp,
-    required this.offset,
+    required this.offN,
     required this.loopSpan,
-  });
+  }) : super(repaint: offN);
 
   @override
   void paint(Canvas canvas, Size size) {
+    final offset = offN.value;
     tp.paint(canvas, Offset(-offset, 0));
     tp.paint(canvas, Offset(loopSpan - offset, 0));
   }
 
   @override
   bool shouldRepaint(covariant _MarqueePainter old) =>
-      old.offset != offset || old.loopSpan != loopSpan;
+      !identical(old.tp, tp) || old.loopSpan != loopSpan;
 }
 
 /// Seasonal Home shelf visual style matching `:core` `SeasonStyle`.
@@ -3687,6 +3804,9 @@ class SonivaArt extends StatelessWidget {
     );
 
     if (url.isEmpty && lowResUrl.isEmpty) return fallback;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final cachePx = (size * dpr).round().clamp(48, 768);
+    final lowCachePx = (cachePx ~/ 2).clamp(32, 256);
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
       child: SizedBox(
@@ -3702,6 +3822,7 @@ class SonivaArt extends StatelessWidget {
                 headers: headers,
                 width: size,
                 height: size,
+                cacheWidth: lowCachePx,
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
                 errorBuilder: (_, _, _) => const SizedBox.shrink(),
@@ -3712,6 +3833,7 @@ class SonivaArt extends StatelessWidget {
                 headers: headers,
                 width: size,
                 height: size,
+                cacheWidth: cachePx,
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
                 frameBuilder: (_, child, frame, sync) {

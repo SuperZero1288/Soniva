@@ -1,6 +1,7 @@
 package app.soniva.desktop
 
 import app.soniva.Prefs
+import app.soniva.SonivaRuntime
 import app.soniva.model.Ref
 import app.soniva.model.Song
 import app.soniva.net.Http
@@ -14,20 +15,29 @@ import org.json.JSONArray
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /**
  * Desktop local audio library manager:
  *  - Watches user-added folders + individually opened audio files (persisted in PrefStore)
- *  - Probes ID3/FLAC/MP4 tags via [DesktopMediaProbe] and resolves sidecar `.lrc` lyrics
- *  - Resolves `localart://` artwork (embedded -> folder image -> strict title+artist YTM match)
+ *  - Safe symlink-cycle-free bounded walk (`MAX_DEPTH = 8`) & instant filename-first scan (never freezes
+ *    `/api/home` or `/api/library` with 1,000 synchronous `ffprobe` spawns — enriches tags in background!)
+ *  - Hydrates `fileById` on startup so local tracks in History play immediately before opening Library.
  */
 object DesktopLocalLibrary {
     private const val KEY_DIRS = "desktop_local_dirs"
     private const val KEY_FILES = "desktop_local_files"
+    private const val MAX_DEPTH = 8
+    private const val MAX_TRACKS_PER_DIR = 1000
+    private const val MAX_ONLINE_ART_CACHE = 512
 
     private val fileById = ConcurrentHashMap<String, File>()
     private val onlineArtUrlCache = ConcurrentHashMap<String, String>()
     private val songCache = ConcurrentHashMap<String, Song>()
+    private val probedIds = ConcurrentHashMap.newKeySet<String>()
+    private val metaExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "soniva-local-meta").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1 }
+    }
 
     fun watchedDirectories(): List<File> = readPaths(KEY_DIRS).map(::File).filter { it.isDirectory }
 
@@ -42,13 +52,75 @@ object DesktopLocalLibrary {
     }
 
     fun removeDirectory(dir: File) {
-        val p = dir.canonicalPath
+        val p = try { dir.canonicalPath } catch (_: Throwable) { dir.absolutePath }
+        val prefix = if (p.endsWith(File.separatorChar)) p else p + File.separatorChar
         val next = readPaths(KEY_DIRS).filterNot { it == p }
         writePaths(KEY_DIRS, next)
+        val removedIds = fileById.entries
+            .filter { (_, f) -> f.path == p || f.path.startsWith(prefix) }
+            .map { it.key }
+        for (id in removedIds) {
+            fileById.remove(id)
+            songCache.remove(id)
+            probedIds.remove(id)
+        }
     }
 
-    fun registerFile(file: File, persist: Boolean = true): Song {
-        val abs = file.canonicalFile
+    /** Fast non-blocking path hydration on engine startup so local History items resolve immediately. */
+    fun hydratePathIndexAsync() {
+        if (!Prefs.localMediaEnabled) return
+        metaExec.execute {
+            try {
+                for (p in readPaths(KEY_FILES)) {
+                    val f = File(p)
+                    if (f.isFile && LocalTrackMeta.AUDIO_EXT_RE.containsMatchIn(f.name)) {
+                        indexFast(f)
+                    }
+                }
+                for (dir in watchedDirectories()) {
+                    walkAudioSafe(dir).forEach(::indexFast)
+                }
+            } catch (_: Throwable) { }
+        }
+    }
+
+    private fun indexFast(file: File): Song {
+        val abs = try { file.canonicalFile } catch (_: Throwable) { file.absoluteFile }
+        val id = "${LocalTrackMeta.PREFIX}file:${md5(abs.path).take(20)}"
+        fileById[id] = abs
+        return songCache.computeIfAbsent(id) {
+            val clean = LocalTrackMeta.parseMetadata(null, null, null, abs.name)
+            Song(
+                videoId = id,
+                title = clean.title,
+                artists = if (clean.artist.isNotEmpty()) listOf(Ref(clean.artist, null)) else emptyList(),
+                album = if (clean.album.isNotEmpty()) Ref(clean.album, null) else null,
+                durationSec = 0,
+                thumb = LocalTrackMeta.buildArtThumbUrl(id, clean.title, clean.artist),
+            )
+        }
+    }
+
+    private fun scheduleBackgroundProbe(id: String, abs: File) {
+        if (!probedIds.add(id)) return
+        metaExec.execute {
+            try {
+                if (!abs.isFile) return@execute
+                val meta = DesktopMediaProbe.probeMetadata(abs)
+                songCache[id] = Song(
+                    videoId = id,
+                    title = meta.title,
+                    artists = if (meta.artist.isNotEmpty()) listOf(Ref(meta.artist, null)) else emptyList(),
+                    album = if (meta.album.isNotEmpty()) Ref(meta.album, null) else null,
+                    durationSec = meta.durationSec,
+                    thumb = LocalTrackMeta.buildArtThumbUrl(id, meta.title, meta.artist),
+                )
+            } catch (_: Throwable) { }
+        }
+    }
+
+    fun registerFile(file: File, persist: Boolean = true, probeNow: Boolean = true): Song {
+        val abs = try { file.canonicalFile } catch (_: Throwable) { file.absoluteFile }
         val id = "${LocalTrackMeta.PREFIX}file:${md5(abs.path).take(20)}"
         fileById[id] = abs
         if (persist) {
@@ -58,7 +130,13 @@ object DesktopLocalLibrary {
                 writePaths(KEY_FILES, cur.take(200))
             }
         }
+        if (!probeNow) {
+            val song = indexFast(abs)
+            scheduleBackgroundProbe(id, abs)
+            return song
+        }
         return songCache.computeIfAbsent(id) {
+            probedIds.add(id)
             val meta = DesktopMediaProbe.probeMetadata(abs)
             Song(
                 videoId = id,
@@ -71,25 +149,40 @@ object DesktopLocalLibrary {
         }
     }
 
+    private fun walkAudioSafe(root: File): List<File> {
+        val out = ArrayList<File>()
+        val visitedDirs = HashSet<String>()
+        fun dfs(dir: File, depth: Int) {
+            if (depth > MAX_DEPTH || out.size >= MAX_TRACKS_PER_DIR) return
+            val canon = try { dir.canonicalPath } catch (_: Throwable) { return }
+            if (!visitedDirs.add(canon)) return // symlink cycle protection
+            val children = dir.listFiles() ?: return
+            children.sortBy { it.name.lowercase() }
+            for (c in children) {
+                if (out.size >= MAX_TRACKS_PER_DIR) break
+                if (c.isDirectory) dfs(c, depth + 1)
+                else if (c.isFile && LocalTrackMeta.AUDIO_EXT_RE.containsMatchIn(c.name)) out.add(c)
+            }
+        }
+        dfs(root, 0)
+        return out
+    }
+
     fun scanAll(): List<Song> {
         val out = ArrayList<Song>()
         val seen = HashSet<String>()
         for (p in readPaths(KEY_FILES)) {
             val f = File(p)
             if (f.isFile && LocalTrackMeta.AUDIO_EXT_RE.containsMatchIn(f.name)) {
-                val s = registerFile(f, persist = false)
+                val s = registerFile(f, persist = false, probeNow = false)
                 if (seen.add(s.videoId)) out.add(s)
             }
         }
         for (dir in watchedDirectories()) {
-            dir.walkTopDown()
-                .filter { it.isFile && LocalTrackMeta.AUDIO_EXT_RE.containsMatchIn(it.name) }
-                .sortedBy { it.name.lowercase() }
-                .take(1000)
-                .forEach { f ->
-                    val s = registerFile(f, persist = false)
-                    if (seen.add(s.videoId)) out.add(s)
-                }
+            for (f in walkAudioSafe(dir)) {
+                val s = registerFile(f, persist = false, probeNow = false)
+                if (seen.add(s.videoId)) out.add(s)
+            }
         }
         return out
     }
@@ -97,12 +190,7 @@ object DesktopLocalLibrary {
     fun scanDirectory(dir: File): List<Song> {
         if (!dir.isDirectory) return emptyList()
         addDirectory(dir)
-        return dir.walkTopDown()
-            .filter { it.isFile && LocalTrackMeta.AUDIO_EXT_RE.containsMatchIn(it.name) }
-            .sortedBy { it.name.lowercase() }
-            .take(1000)
-            .map { registerFile(it, persist = false) }
-            .toList()
+        return walkAudioSafe(dir).map { registerFile(it, persist = false, probeNow = false) }
     }
 
     fun resolveFile(videoId: String): File? = fileById[videoId]?.takeIf { it.isFile && it.canRead() }
@@ -117,6 +205,7 @@ object DesktopLocalLibrary {
             ?: parent.listFiles()?.firstOrNull { it.isFile && it.name.equals("$stem.lrc", ignoreCase = true) && it.canRead() }
             ?: return null
         return try {
+            if (lrc.length() > 2L * 1024 * 1024) return null
             val text = LocalLyricsStore.decodeBytes(lrc.readBytes()) ?: return null
             LocalLyricsStore.parseToResult(text)
         } catch (_: Throwable) { null }
@@ -145,6 +234,7 @@ object DesktopLocalLibrary {
                 .filter { !it.thumb.isNullOrBlank() && LocalTrackMeta.isTitleArtistMatch(it.title, it.artistText, title, artist) }
             val best = songs.firstOrNull { !it.isVideo } ?: songs.firstOrNull()
             val url = best?.thumb?.let { ImageUrls.sized(it, 544) }.orEmpty()
+            if (onlineArtUrlCache.size >= MAX_ONLINE_ART_CACHE) onlineArtUrlCache.clear()
             onlineArtUrlCache[vid] = url
             url.ifEmpty { null }
         } catch (_: Throwable) { null }

@@ -158,6 +158,17 @@ internal static class SonivaWinDecoder {
     [MTAThread]
     public static int Main(string[] args) {
         if (args.Length < 1) return 2;
+        // Watch parent stdin EOF so decoder exits immediately instead of leaking as an orphan if java.exe crashes!
+        var watch = new System.Threading.Thread(() => {
+            try {
+                using (var stdin = Console.OpenStandardInput()) {
+                    var b = new byte[16];
+                    while (stdin.Read(b, 0, b.Length) > 0) { }
+                }
+            } catch { }
+            Environment.Exit(0);
+        }) { IsBackground = true };
+        watch.Start();
         string target = args[0];
         long startMs = 0;
         if (args.Length >= 2) long.TryParse(args[1], out startMs);

@@ -1154,14 +1154,18 @@ class BrowseScreen extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 if (heroUrl.isNotEmpty)
-                  ClipRect(
-                    child: ImageFiltered(
-                      imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
-                      child: Image.network(
-                        heroUrl,
-                        headers: store.authHeaders,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  RepaintBoundary(
+                    child: ClipRect(
+                      child: ImageFiltered(
+                        imageFilter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                        child: Image.network(
+                          heroUrl,
+                          headers: store.authHeaders,
+                          cacheWidth: 160,
+                          filterQuality: FilterQuality.medium,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                        ),
                       ),
                     ),
                   )

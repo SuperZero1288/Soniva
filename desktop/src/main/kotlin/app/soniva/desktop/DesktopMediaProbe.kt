@@ -43,21 +43,69 @@ object DesktopMediaProbe {
         return null
     }
 
+    /**
+     * Runs a short-lived probe subprocess with discarded stderr (zero stderr pipe deadlock!),
+     * bounded stdout cap, and hard `destroyForcibly()` enforcement when [timeoutMs] expires.
+     */
+    internal fun runBoundedProcess(cmd: List<String>, timeoutMs: Long, maxBytes: Int): ByteArray? {
+        val proc = try {
+            ProcessBuilder(cmd)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+        } catch (_: Throwable) {
+            return null
+        }
+        val out = ByteArrayOutputStream()
+        val reader = Thread({
+            try {
+                val buf = ByteArray(8192)
+                var total = 0
+                proc.inputStream.use { ins ->
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        if (total < maxBytes) {
+                            val keep = min(n, maxBytes - total)
+                            out.write(buf, 0, keep)
+                            total += keep
+                        }
+                    }
+                }
+            } catch (_: Throwable) { }
+        }, "soniva-probe-read").apply { isDaemon = true }
+        reader.start()
+        return try {
+            val finished = proc.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                proc.waitFor(250, java.util.concurrent.TimeUnit.MILLISECONDS)
+                reader.join(250)
+                return null
+            }
+            reader.join(500)
+            out.toByteArray()
+        } catch (_: Throwable) {
+            try { proc.destroyForcibly() } catch (_: Throwable) { }
+            null
+        }
+    }
+
     fun probeMetadata(file: File): ProbedMeta {
         var rawTitle: String? = null
         var rawArtist: String? = null
         var rawAlbum: String? = null
         var durSec = 0
 
-        // 1) Try ffprobe JSON tags if available
+        // 1) Try ffprobe JSON tags if available (hard 4s timeout, discarded stderr)
         val probe = findFfprobe()
         if (probe != null) {
             try {
-                val p = ProcessBuilder(
-                    probe, "-v", "quiet", "-print_format", "json", "-show_format", file.absolutePath
-                ).start()
-                val out = p.inputStream.readBytes().toString(Charsets.UTF_8)
-                p.waitFor(4, java.util.concurrent.TimeUnit.SECONDS)
+                val bytes = runBoundedProcess(
+                    listOf(probe, "-v", "quiet", "-print_format", "json", "-show_format", file.absolutePath),
+                    timeoutMs = 4_000L,
+                    maxBytes = 256 * 1024,
+                )
+                val out = bytes?.toString(Charsets.UTF_8).orEmpty()
                 if (out.startsWith("{")) {
                     val fmt = JSONObject(out).optJSONObject("format")
                     if (fmt != null) {
@@ -106,19 +154,19 @@ object DesktopMediaProbe {
     }
 
     fun extractEmbeddedArt(file: File): ByteArray? {
-        // 1) Embedded artwork stream via FFmpeg
+        // 1) Embedded artwork stream via FFmpeg (hard 4s timeout, max 8 MB, discarded stderr)
         val ff = FfmpegLocator.find()
         if (ff != null) {
-            try {
-                val p = ProcessBuilder(
+            val bytes = runBoundedProcess(
+                listOf(
                     ff, "-hide_banner", "-loglevel", "error",
                     "-i", file.absolutePath,
-                    "-an", "-vcodec", "mjpeg", "-frames:v", "1", "-f", "image2pipe", "pipe:1"
-                ).start()
-                val bytes = p.inputStream.readBytes()
-                p.waitFor(4, java.util.concurrent.TimeUnit.SECONDS)
-                if (bytes.size > 256) return bytes
-            } catch (_: Throwable) { }
+                    "-an", "-vcodec", "mjpeg", "-frames:v", "1", "-f", "image2pipe", "pipe:1",
+                ),
+                timeoutMs = 4_000L,
+                maxBytes = 8 * 1024 * 1024,
+            )
+            if (bytes != null && bytes.size > 256) return bytes
         }
         // 2) Sibling album art image in same directory
         val dir = file.parentFile ?: return null
@@ -242,9 +290,8 @@ object DesktopMediaProbe {
                 add("-vn"); add("-f"); add("s16le"); add("-acodec"); add("pcm_s16le")
                 add("-ar"); add(sampleRate.toString()); add("-ac"); add("1"); add("pipe:1")
             }
-            val p = ProcessBuilder(cmd).start()
-            val bytes = p.inputStream.readBytes()
-            p.waitFor(8, java.util.concurrent.TimeUnit.SECONDS)
+            val maxBytes = ((maxDurationSec * sampleRate).toInt() * 2 + 65536).coerceIn(65536, 16 * 1024 * 1024)
+            val bytes = runBoundedProcess(cmd, timeoutMs = 8_000L, maxBytes = maxBytes) ?: return null
             if (bytes.size < 64) return null
             val n = bytes.size ushr 1
             ShortArray(n) { i ->
@@ -265,7 +312,9 @@ object DesktopMediaProbe {
     ): ShortArray? {
         val startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L)
         val proc = try {
-            ProcessBuilder(winDec, file.absolutePath, startMs.toString()).start()
+            ProcessBuilder(winDec, file.absolutePath, startMs.toString())
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
         } catch (_: Throwable) { return null }
         return try {
             val bis = BufferedInputStream(proc.inputStream, 32768)
@@ -338,7 +387,9 @@ object DesktopMediaProbe {
             null
         } finally {
             try { proc.inputStream.close() } catch (_: Throwable) { }
+            try { proc.outputStream.close() } catch (_: Throwable) { }
             try { proc.destroyForcibly() } catch (_: Throwable) { }
+            try { proc.waitFor(250, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: Throwable) { }
         }
     }
 
@@ -349,45 +400,46 @@ object DesktopMediaProbe {
                 val srcSr = base.sampleRate.takeIf { it > 0f }?.toInt() ?: 44100
                 val ch = base.channels.coerceIn(1, 2)
                 val pcmFmt = AudioFormat(AudioFormat.Encoding.PCM_SIGNED, srcSr.toFloat(), 16, ch, ch * 2, srcSr.toFloat(), false)
-                val ais = AudioSystem.getAudioInputStream(pcmFmt, raw)
-                val skipBytes = ((startSec * srcSr).toLong() * ch * 2L).coerceAtLeast(0L)
-                var left = skipBytes
-                val tmp = ByteArray(8192)
-                while (left > 0L) {
-                    val n = ais.read(tmp, 0, min(left, tmp.size.toLong()).toInt())
-                    if (n < 0) break
-                    left -= n
-                }
-                val maxSrcFrames = (maxDurationSec * srcSr).toLong().coerceAtLeast(1L)
-                val step = (srcSr.toDouble() / targetSr).coerceAtLeast(1.0)
-                val out = ByteArrayOutputStream()
-                var srcFrameIdx = 0L
-                var nextSampleAt = 0.0
-                val buf = ByteArray(8192)
-                while (srcFrameIdx < maxSrcFrames) {
-                    val n = ais.read(buf)
-                    if (n <= 0) break
-                    val frameBytes = ch * 2
-                    val frames = n / frameBytes
-                    for (f in 0 until frames) {
-                        if (srcFrameIdx.toDouble() >= nextSampleAt) {
-                            val off = f * frameBytes
-                            val sL = ((buf[off + 1].toInt() shl 8) or (buf[off].toInt() and 0xFF)).toShort().toInt()
-                            val mono = if (ch >= 2) {
-                                val sR = ((buf[off + 3].toInt() shl 8) or (buf[off + 2].toInt() and 0xFF)).toShort().toInt()
-                                (sL + sR) / 2
-                            } else sL
-                            out.write(mono and 0xFF)
-                            out.write((mono ushr 8) and 0xFF)
-                            nextSampleAt += step
-                        }
-                        srcFrameIdx++
-                        if (srcFrameIdx >= maxSrcFrames) break
+                AudioSystem.getAudioInputStream(pcmFmt, raw).use { ais ->
+                    val skipBytes = ((startSec * srcSr).toLong() * ch * 2L).coerceAtLeast(0L)
+                    var left = skipBytes
+                    val tmp = ByteArray(8192)
+                    while (left > 0L) {
+                        val n = ais.read(tmp, 0, min(left, tmp.size.toLong()).toInt())
+                        if (n < 0) break
+                        left -= n
                     }
+                    val maxSrcFrames = (maxDurationSec * srcSr).toLong().coerceAtLeast(1L)
+                    val step = (srcSr.toDouble() / targetSr).coerceAtLeast(1.0)
+                    val out = ByteArrayOutputStream()
+                    var srcFrameIdx = 0L
+                    var nextSampleAt = 0.0
+                    val buf = ByteArray(8192)
+                    while (srcFrameIdx < maxSrcFrames) {
+                        val n = ais.read(buf)
+                        if (n <= 0) break
+                        val frameBytes = ch * 2
+                        val frames = n / frameBytes
+                        for (f in 0 until frames) {
+                            if (srcFrameIdx.toDouble() >= nextSampleAt) {
+                                val off = f * frameBytes
+                                val sL = ((buf[off + 1].toInt() shl 8) or (buf[off].toInt() and 0xFF)).toShort().toInt()
+                                val mono = if (ch >= 2) {
+                                    val sR = ((buf[off + 3].toInt() shl 8) or (buf[off + 2].toInt() and 0xFF)).toShort().toInt()
+                                    (sL + sR) / 2
+                                } else sL
+                                out.write(mono and 0xFF)
+                                out.write((mono ushr 8) and 0xFF)
+                                nextSampleAt += step
+                            }
+                            srcFrameIdx++
+                            if (srcFrameIdx >= maxSrcFrames) break
+                        }
+                    }
+                    val rawOut = out.toByteArray()
+                    val n = rawOut.size ushr 1
+                    ShortArray(n) { i -> ((rawOut[i * 2 + 1].toInt() shl 8) or (rawOut[i * 2].toInt() and 0xFF)).toShort() }
                 }
-                val rawOut = out.toByteArray()
-                val n = rawOut.size ushr 1
-                ShortArray(n) { i -> ((rawOut[i * 2 + 1].toInt() shl 8) or (rawOut[i * 2].toInt() and 0xFF)).toShort() }
             }
         } catch (_: Throwable) { null }
     }
@@ -427,9 +479,11 @@ object DesktopRealtimeBpmTracker {
     private var lpState = 0f
     private var prevEnv = 0f
     private var smoothBpm = 0f
+    private val resetEpoch = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Synchronized
     fun reset() {
+        resetEpoch.incrementAndGet()
         ring.fill(0f)
         recentRaw.fill(0f)
         recentCount = 0
@@ -445,9 +499,10 @@ object DesktopRealtimeBpmTracker {
         lastEstimatedBpm = null
     }
 
-    /** Called on the audio mixer thread after DSP processing; strictly zero allocations. */
+    /** Called on the audio mixer thread after DSP processing; strictly zero allocations & reset-epoch safe. */
     fun pushInterleaved(interleaved: FloatArray, sampleCount: Int, channels: Int, sr: Int) {
         if (sampleCount <= 0 || channels <= 0 || sr <= 0) return
+        val epoch = resetEpoch.get()
         if (sampleRate != sr) sampleRate = sr
         // 1-pole low-pass around ~180 Hz to emphasize kick/bass rhythmic transients
         val lpAlpha = (1130f / sr.toFloat()).coerceIn(0.01f, 0.25f)
@@ -460,6 +515,7 @@ object DesktopRealtimeBpmTracker {
         var pEnv = prevEnv
 
         for (f in 0 until frames) {
+            if (resetEpoch.get() != epoch) return
             val mono = if (channels >= 2) {
                 (interleaved[idx] + interleaved[idx + 1]) * 0.5f
             } else {
@@ -484,6 +540,7 @@ object DesktopRealtimeBpmTracker {
                 bSum = 0.0
             }
         }
+        if (resetEpoch.get() != epoch) return
         hopAccFrames = accF
         fullSqSum = fSum
         bassSqSum = bSum

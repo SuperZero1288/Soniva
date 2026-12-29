@@ -225,7 +225,32 @@ namespace SonivaInstaller {
         public const string PayloadResource = "SonivaPayload.zip";
         public const string VersionResource = "SonivaVersion.txt";
         public const string UninstallRegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Soniva";
-        private static readonly byte[] TrailerMagic = Encoding.ASCII.GetBytes("SNVAPAY2");
+        private static readonly byte[] TrailerMagicZip = Encoding.ASCII.GetBytes("SNVAPAY2");
+        private static readonly byte[] TrailerMagicCab = Encoding.ASCII.GetBytes("SNVAPAY3");
+        private static string _deferredDeleteDir;
+
+        private static bool MagicEquals(byte[] actual, byte[] expected) {
+            if (actual == null || actual.Length != expected.Length) return false;
+            for (int i = 0; i < expected.Length; i++) if (actual[i] != expected[i]) return false;
+            return true;
+        }
+
+        private static bool TryReadTrailer(FileStream fs, out long off, out long len, out bool isCab) {
+            off = 0; len = 0; isCab = false;
+            if (fs.Length <= 32) return false;
+            fs.Seek(-24, SeekOrigin.End);
+            var br = new BinaryReader(fs, Encoding.ASCII, true);
+            long o = br.ReadInt64();
+            long l = br.ReadInt64();
+            byte[] magic = br.ReadBytes(8);
+            bool cab = MagicEquals(magic, TrailerMagicCab);
+            bool zip = !cab && MagicEquals(magic, TrailerMagicZip);
+            if ((cab || zip) && o >= 0 && l > 64 && o + l + 24 <= fs.Length) {
+                off = o; len = l; isCab = cab;
+                return true;
+            }
+            return false;
+        }
 
         private sealed class SliceReadStream : Stream {
             private readonly Stream inner;
@@ -277,22 +302,17 @@ namespace SonivaInstaller {
             }
         }
 
-        private static Stream OpenPayloadStreamOrNull() {
+        private static Stream OpenPayloadStreamOrNull(out bool isCab) {
+            isCab = false;
             try {
                 string selfExe = Assembly.GetExecutingAssembly().Location;
                 if (!string.IsNullOrEmpty(selfExe) && File.Exists(selfExe)) {
                     var fs = new FileStream(selfExe, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    if (fs.Length > 32) {
-                        fs.Seek(-24, SeekOrigin.End);
-                        var br = new BinaryReader(fs, Encoding.ASCII, true);
-                        long zipOff = br.ReadInt64();
-                        long zipLen = br.ReadInt64();
-                        byte[] magic = br.ReadBytes(8);
-                        bool match = magic.Length == 8;
-                        for (int i = 0; match && i < 8; i++) if (magic[i] != TrailerMagic[i]) match = false;
-                        if (match && zipOff >= 0 && zipLen > 64 && zipOff + zipLen + 24 <= fs.Length) {
-                            return new SliceReadStream(fs, zipOff, zipLen);
-                        }
+                    long payOff, payLen;
+                    bool cab;
+                    if (TryReadTrailer(fs, out payOff, out payLen, out cab)) {
+                        isCab = cab;
+                        return new SliceReadStream(fs, payOff, payLen);
                     }
                     fs.Dispose();
                 }
@@ -324,7 +344,8 @@ namespace SonivaInstaller {
         }
 
         public static bool HasPayload() {
-            using (var s = OpenPayloadStreamOrNull()) {
+            bool isCab;
+            using (var s = OpenPayloadStreamOrNull(out isCab)) {
                 return s != null && s.Length > 0;
             }
         }
@@ -346,6 +367,11 @@ namespace SonivaInstaller {
         public static void StopRunningSoniva(Action<string> report) {
             report("起動中の Soniva を終了しています…");
             int myPid = Process.GetCurrentProcess().Id;
+            string installPrefix = IOPath.GetFullPath(InstallDir);
+            if (!installPrefix.EndsWith(IOPath.DirectorySeparatorChar.ToString()))
+                installPrefix += IOPath.DirectorySeparatorChar;
+
+            // 1) Ask Soniva UI windows to close cleanly first (which stops the headless JVM engine gracefully)
             foreach (var p in Process.GetProcessesByName("Soniva")) {
                 if (p.Id == myPid) continue;
                 try {
@@ -353,6 +379,26 @@ namespace SonivaInstaller {
                     if (!p.WaitForExit(3000)) p.Kill();
                     p.WaitForExit(2000);
                 } catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+
+            // 2) Ensure bundled JVM engine / decoders running from InstallDir release all file locks before swap!
+            string[] childNames = new[] { "java", "javaw", "soniva-win-dec", "ffmpeg" };
+            foreach (var procName in childNames) {
+                foreach (var p in Process.GetProcessesByName(procName)) {
+                    if (p.Id == myPid) continue;
+                    try {
+                        string exePath = null;
+                        try { exePath = p.MainModule != null ? p.MainModule.FileName : null; } catch { }
+                        if (exePath != null && exePath.StartsWith(installPrefix, StringComparison.OrdinalIgnoreCase)) {
+                            if (!p.WaitForExit(1200)) {
+                                p.Kill();
+                                p.WaitForExit(2000);
+                            }
+                        }
+                    } catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
             }
             Thread.Sleep(250);
         }
@@ -376,34 +422,64 @@ namespace SonivaInstaller {
             string stageDir = IOPath.Combine(parent, AppName + ".staging_" + Guid.NewGuid().ToString("N").Substring(0, 8));
             string backupDir = IOPath.Combine(parent, AppName + ".backup_" + Guid.NewGuid().ToString("N").Substring(0, 8));
 
+            string tempCab = null;
+            string tempZip = null;
             try {
-                progress(20, "パッケージを展開しています…");
-                using (var resStream = OpenPayloadStreamOrNull()) {
+                progress(18, "パッケージを展開しています…");
+                bool isCab;
+                using (var resStream = OpenPayloadStreamOrNull(out isCab)) {
                     if (resStream == null) throw new InvalidOperationException("インストーラーにアプリ本体が含まれていません。");
-                    using (var zip = new ZipArchive(resStream, ZipArchiveMode.Read)) {
-                        int total = Math.Max(1, zip.Entries.Count);
-                        int done = 0;
-                        string stageRoot = IOPath.GetFullPath(stageDir);
-                        if (!stageRoot.EndsWith(IOPath.DirectorySeparatorChar.ToString())) stageRoot += IOPath.DirectorySeparatorChar;
-                        foreach (var entry in zip.Entries) {
-                            string rel = entry.FullName.Replace('/', IOPath.DirectorySeparatorChar);
-                            if (rel.StartsWith(AppName + IOPath.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) {
-                                rel = rel.Substring(AppName.Length + 1);
-                            }
-                            if (string.IsNullOrEmpty(rel)) { done++; continue; }
-                            string dest = IOPath.GetFullPath(IOPath.Combine(stageDir, rel));
-                            if (!dest.StartsWith(stageRoot, StringComparison.OrdinalIgnoreCase)) continue;
-                            if (string.IsNullOrEmpty(entry.Name) || entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\")) {
-                                Directory.CreateDirectory(dest);
-                            } else {
-                                Directory.CreateDirectory(IOPath.GetDirectoryName(dest));
-                                entry.ExtractToFile(dest, true);
-                            }
-                            done++;
-                            if (done % 10 == 0 || done == total) {
-                                progress(20 + (done * 60) / total, "パッケージを展開しています (" + done + " / " + total + ")…");
+                    Stream zipStreamToRead = resStream;
+                    if (isCab) {
+                        string tmpRoot = IOPath.Combine(IOPath.GetTempPath(), "soniva_setup_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                        Directory.CreateDirectory(tmpRoot);
+                        tempCab = IOPath.Combine(tmpRoot, "payload.cab");
+                        tempZip = IOPath.Combine(tmpRoot, "payload.zip");
+                        using (var cfs = File.Create(tempCab)) {
+                            resStream.CopyTo(cfs, 262144);
+                        }
+                        progress(24, "高圧縮パッケージを解凍しています…");
+                        string expandExe = IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "expand.exe");
+                        var psi = new ProcessStartInfo(expandExe, "\"" + tempCab + "\" \"" + tempZip + "\"") {
+                            CreateNoWindow = true,
+                            UseShellExecute = false,
+                            WindowStyle = ProcessWindowStyle.Hidden,
+                        };
+                        using (var ep = Process.Start(psi)) {
+                            if (ep == null || !ep.WaitForExit(120000) || ep.ExitCode != 0 || !File.Exists(tempZip)) {
+                                throw new InvalidOperationException("圧縮パッケージの展開に失敗しました (expand exit=" + (ep != null ? ep.ExitCode.ToString() : "null") + ")。");
                             }
                         }
+                        zipStreamToRead = File.OpenRead(tempZip);
+                    }
+                    try {
+                        using (var zip = new ZipArchive(zipStreamToRead, ZipArchiveMode.Read)) {
+                            int total = Math.Max(1, zip.Entries.Count);
+                            int done = 0;
+                            string stageRoot = IOPath.GetFullPath(stageDir);
+                            if (!stageRoot.EndsWith(IOPath.DirectorySeparatorChar.ToString())) stageRoot += IOPath.DirectorySeparatorChar;
+                            foreach (var entry in zip.Entries) {
+                                string rel = entry.FullName.Replace('/', IOPath.DirectorySeparatorChar);
+                                if (rel.StartsWith(AppName + IOPath.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) {
+                                    rel = rel.Substring(AppName.Length + 1);
+                                }
+                                if (string.IsNullOrEmpty(rel)) { done++; continue; }
+                                string dest = IOPath.GetFullPath(IOPath.Combine(stageDir, rel));
+                                if (!dest.StartsWith(stageRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                                if (string.IsNullOrEmpty(entry.Name) || entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\")) {
+                                    Directory.CreateDirectory(dest);
+                                } else {
+                                    Directory.CreateDirectory(IOPath.GetDirectoryName(dest));
+                                    entry.ExtractToFile(dest, true);
+                                }
+                                done++;
+                                if (done % 10 == 0 || done == total) {
+                                    progress(26 + (done * 54) / total, "パッケージを展開しています (" + done + " / " + total + ")…");
+                                }
+                            }
+                        }
+                    } finally {
+                        if (!ReferenceEquals(zipStreamToRead, resStream)) zipStreamToRead.Dispose();
                     }
                 }
 
@@ -436,6 +512,10 @@ namespace SonivaInstaller {
                 if (relaunch) LaunchInstalledApp();
             } finally {
                 if (Directory.Exists(stageDir)) { try { Directory.Delete(stageDir, true); } catch { } }
+                if (tempCab != null) {
+                    string tmpParent = IOPath.GetDirectoryName(tempCab);
+                    if (Directory.Exists(tmpParent)) { try { Directory.Delete(tmpParent, true); } catch { } }
+                }
             }
         }
 
@@ -469,11 +549,21 @@ namespace SonivaInstaller {
                         TryDeleteFile(f);
                     }
                     foreach (var sub in Directory.GetDirectories(dir)) TryDeleteDir(sub);
-                    var psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"" + dir + "\"") {
-                        WindowStyle = ProcessWindowStyle.Hidden,
-                        CreateNoWindow = true,
-                    };
-                    try { Process.Start(psi); } catch { }
+                    // Defer self-directory removal until Uninstall.exe ACTUALLY exits (after user clicks Finish!)
+                    if (_deferredDeleteDir == null) {
+                        _deferredDeleteDir = dir;
+                        AppDomain.CurrentDomain.ProcessExit += (s, e) => {
+                            try {
+                                if (!string.IsNullOrEmpty(_deferredDeleteDir) && Directory.Exists(_deferredDeleteDir)) {
+                                    var psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 2 > nul & rmdir /s /q \"" + _deferredDeleteDir + "\"") {
+                                        WindowStyle = ProcessWindowStyle.Hidden,
+                                        CreateNoWindow = true,
+                                    };
+                                    Process.Start(psi);
+                                }
+                            } catch { }
+                        };
+                    }
                 }
             }
             progress(100, "完了しました");
@@ -515,28 +605,21 @@ namespace SonivaInstaller {
         private static void WriteCleanUninstallerStub(string selfExe, string destExe) {
             try {
                 using (var fs = new FileStream(selfExe, FileMode.Open, FileAccess.Read, FileShare.Read)) {
-                    if (fs.Length > 32) {
-                        fs.Seek(-24, SeekOrigin.End);
-                        var br = new BinaryReader(fs, Encoding.ASCII, true);
-                        long zipOff = br.ReadInt64();
-                        long zipLen = br.ReadInt64();
-                        byte[] magic = br.ReadBytes(8);
-                        bool match = magic.Length == 8;
-                        for (int i = 0; match && i < 8; i++) if (magic[i] != TrailerMagic[i]) match = false;
-                        if (match && zipOff > 1024 && zipOff + zipLen + 24 <= fs.Length) {
-                            fs.Seek(0, SeekOrigin.Begin);
-                            using (var outFs = File.Create(destExe)) {
-                                byte[] buf = new byte[65536];
-                                long rem = zipOff;
-                                while (rem > 0) {
-                                    int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, rem));
-                                    if (n <= 0) break;
-                                    outFs.Write(buf, 0, n);
-                                    rem -= n;
-                                }
+                    long payOff, payLen;
+                    bool isCab;
+                    if (TryReadTrailer(fs, out payOff, out payLen, out isCab) && payOff > 1024) {
+                        fs.Seek(0, SeekOrigin.Begin);
+                        using (var outFs = File.Create(destExe)) {
+                            byte[] buf = new byte[65536];
+                            long rem = payOff;
+                            while (rem > 0) {
+                                int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, rem));
+                                if (n <= 0) break;
+                                outFs.Write(buf, 0, n);
+                                rem -= n;
                             }
-                            return;
                         }
+                        return;
                     }
                 }
             } catch { }
@@ -618,6 +701,12 @@ namespace SonivaInstaller {
     // Exact port of Mobile MorphBlob (Widgets2.kt:234-282) used on SetupActivity Welcome & Finish screens:
     // 10-lobe scalloped M3 Expressive blob slowly rotating, breathing, and cycling gradient hues at 60fps.
     internal sealed class MorphBlobControl : FrameworkElement {
+        private static readonly Pen RimPen = CreateFrozenPen();
+        private static Pen CreateFrozenPen() {
+            var p = new Pen(M3.Br(Color.FromArgb(140, 74, 74, 84)), 1.2);
+            p.Freeze();
+            return p;
+        }
         private readonly Stopwatch clock = Stopwatch.StartNew();
         private readonly int lobes;
         private readonly double wobble;
@@ -644,7 +733,10 @@ namespace SonivaInstaller {
         }
 
         private void OnFrame(object sender, EventArgs e) {
-            if (IsVisible) InvalidateVisual();
+            if (!IsVisible) return;
+            var wnd = Window.GetWindow(this);
+            if (wnd != null && wnd.WindowState == WindowState.Minimized) return;
+            InvalidateVisual();
         }
 
         protected override void OnRender(DrawingContext dc) {
@@ -658,14 +750,14 @@ namespace SonivaInstaller {
             Color c1 = Color.FromRgb(l1, l1, (byte)(l1 + 3));
             Color c2 = Color.FromRgb(l2, l2, (byte)(l2 + 2));
             var grad = new LinearGradientBrush(c1, c2, new Point(0, 0), new Point(1, 1));
-            var rimPen = new Pen(M3.Br(Color.FromArgb(140, 74, 74, 84)), 1.2);
+            grad.Freeze();
 
             double cx = w * 0.5, cy = h * 0.5;
             double baseR = Math.Min(w, h) * 0.43;
             double rot = t * 0.24;
             double w2 = wobble * (0.85 + 0.15 * Math.Sin(t * 0.9));
 
-            const int steps = 96;
+            const int steps = 72;
             var geom = new StreamGeometry();
             using (var ctx = geom.Open()) {
                 for (int i = 0; i <= steps; i++) {
@@ -677,7 +769,7 @@ namespace SonivaInstaller {
                 }
             }
             geom.Freeze();
-            dc.DrawGeometry(grad, rimPen, geom);
+            dc.DrawGeometry(grad, RimPen, geom);
         }
     }
 

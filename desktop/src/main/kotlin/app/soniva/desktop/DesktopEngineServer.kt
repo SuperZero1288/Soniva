@@ -101,10 +101,16 @@ class DesktopEngineServer(
     }
 
     private val server: HttpServer = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), requestedPort), 32)
-    private val httpPool = Executors.newCachedThreadPool { r -> Thread(r, "soniva-ipc-http").apply { isDaemon = true } }
+    // Bounded worker pools prevent 100+ OS thread bursts on Home thumbnails & isolate SSE from SonivaRuntime.io!
+    private val httpPool = Executors.newFixedThreadPool(12) { r -> Thread(r, "soniva-ipc-http").apply { isDaemon = true } }
+    private val sseExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "soniva-ipc-sse").apply { isDaemon = true } }
     private val tickExec = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "soniva-ipc-tick").apply { isDaemon = true } }
     private val sseClients = CopyOnWriteArrayList<SseClient>()
+    private val statePushQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val artPruneQueued = java.util.concurrent.atomic.AtomicBoolean(false)
     private var tickFuture: ScheduledFuture<*>? = null
+    @Volatile private var spectrumTapHeld: Boolean = false
+    private val tickSb = StringBuilder(512)
 
     @Volatile private var adaptiveSeed: Int? = null
     @Volatile private var monochromeAdaptive: Boolean = false
@@ -131,6 +137,17 @@ class DesktopEngineServer(
 
     private val artDiskDir: File get() = File(SonivaRuntime.cacheDir, "img").apply { mkdirs() }
     private val seedCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private fun putSeedCached(url: String, seed: Int) {
+        if (seedCache.size >= 256) seedCache.clear()
+        seedCache[url] = seed
+    }
+
+    private fun syncSpectrumTap(wantActive: Boolean) {
+        if (wantActive == spectrumTapHeld) return
+        spectrumTapHeld = wantActive
+        if (wantActive) SpectrumTap.activeReaders++
+        else SpectrumTap.activeReaders = (SpectrumTap.activeReaders - 1).coerceAtLeast(0)
+    }
 
     private class SseClient(val exchange: HttpExchange, val out: OutputStream) {
         @Synchronized
@@ -174,7 +191,7 @@ class DesktopEngineServer(
         shutdownHookCallback = onShutdownRequested
         server.executor = httpPool
         server.createContext("/api/state") { ex -> handleAuth(ex) { handleGetState(ex) } }
-        server.createContext("/api/stream") { ex -> handleAuth(ex) { handleSseStream(ex) } }
+        server.createContext("/api/stream") { ex -> handleAuth(ex, isSse = true) { handleSseStream(ex) } }
         server.createContext("/api/art") { ex -> handleAuth(ex) { handleGetArt(ex) } }
         server.createContext("/api/home") { ex -> handleAuth(ex) { handleGetHome(ex) } }
         server.createContext("/api/search") { ex -> handleAuth(ex) { handleGetSearch(ex) } }
@@ -186,13 +203,16 @@ class DesktopEngineServer(
         server.start()
 
         Player.addListener(playerListener)
-        SpectrumTap.activeReaders++
-        probeOsDarkModeAsync()
+        if (Prefs.themeMode == 0) probeOsDarkModeAsync()
 
         var idleSkip = 0
         tickFuture = tickExec.scheduleAtFixedRate({
             try {
+                val hasClients = sseClients.isNotEmpty()
                 val playing = Player.isPlaying
+                syncSpectrumTap(hasClients && playing && Prefs.spectrumEnabled)
+                if (!playing && !hasClients) return@scheduleAtFixedRate
+
                 val pos = Player.position
                 if (abs(pos - lastTickPosMs) > 1500L && lastTickPosMs > 0L) {
                     DesktopRealtimeBpmTracker.reset()
@@ -211,31 +231,32 @@ class DesktopEngineServer(
                     }
                 }
 
-                if (sseClients.isEmpty()) return@scheduleAtFixedRate
+                if (!hasClients) return@scheduleAtFixedRate
                 if (!playing) {
                     idleSkip++
-                    if (idleSkip < 15) return@scheduleAtFixedRate // ~250ms heartbeat when idle
+                    if (idleSkip < 16) return@scheduleAtFixedRate // ~256ms heartbeat when idle
                 }
                 idleSkip = 0
 
-                val tickJson = buildTickJson(pos, playing)
-                broadcast("tick", tickJson.toString())
+                val tickPayload = buildTickJsonString(pos, playing)
+                sseExec.execute { broadcast("tick", tickPayload) }
             } catch (_: Throwable) { }
         }, 20L, 16L, TimeUnit.MILLISECONDS)
     }
 
     fun stop() {
         try { Player.removeListener(playerListener) } catch (_: Throwable) { }
-        SpectrumTap.activeReaders = (SpectrumTap.activeReaders - 1).coerceAtLeast(0)
+        syncSpectrumTap(false)
         tickFuture?.cancel(true)
         tickExec.shutdownNow()
         sseClients.forEach { it.closeQuietly() }
         sseClients.clear()
+        sseExec.shutdownNow()
         try { server.stop(0) } catch (_: Throwable) { }
         httpPool.shutdownNow()
     }
 
-    private fun handleAuth(ex: HttpExchange, block: () -> Unit) {
+    private fun handleAuth(ex: HttpExchange, isSse: Boolean = false, block: () -> Unit) {
         try {
             val hdr = ex.requestHeaders.getFirst("X-Soniva-Token")
             val qTok = parseQuery(ex.requestURI.rawQuery)["token"]
@@ -247,16 +268,24 @@ class DesktopEngineServer(
         } catch (t: Throwable) {
             try {
                 sendJson(ex, 500, JSONObject().put("error", t.message ?: t.javaClass.simpleName))
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+                if (!isSse) try { ex.close() } catch (_: Throwable) { }
+            }
         }
     }
 
+    /** Coalesced state push on dedicated SSE pool (never starves SonivaRuntime.io!). */
     private fun broadcastStateAsync() {
         if (sseClients.isEmpty()) return
-        SonivaRuntime.io.execute {
+        if (!statePushQueued.compareAndSet(false, true)) return
+        sseExec.execute {
             try {
+                statePushQueued.set(false)
+                if (sseClients.isEmpty()) return@execute
                 broadcast("state", buildStateJson().toString())
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+                statePushQueued.set(false)
+            }
         }
     }
 
@@ -270,6 +299,10 @@ class DesktopEngineServer(
     }
 
     private fun handleSseStream(ex: HttpExchange) {
+        // Bound concurrent SSE clients so abandoned reconnects never accumulate
+        while (sseClients.size >= 8) {
+            sseClients.removeFirstOrNull()?.closeQuietly()
+        }
         ex.responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
         ex.responseHeaders.set("Cache-Control", "no-cache")
         ex.responseHeaders.set("Connection", "keep-alive")
@@ -301,7 +334,13 @@ class DesktopEngineServer(
             ex.close()
             return
         }
-        val seed = seedCache[url] ?: extractSeedHeadless(bytes)?.also { seedCache[url] = it }
+        // Only run ImageIO.read dominant-color extraction when explicitly requested (`seed=1`)!
+        // Saves 80-120 simultaneous full BufferedImage decodes inside -Xmx192m on every Home load!
+        val seed = if (wantSeed) {
+            seedCache[url] ?: extractSeedHeadless(bytes)?.also { putSeedCached(url, it) }
+        } else {
+            seedCache[url]
+        }
         if (wantSeed && seed != null && seed != adaptiveSeed) {
             adaptiveSeed = seed
             broadcastStateAsync()
@@ -319,13 +358,23 @@ class DesktopEngineServer(
     private fun handleGetHome(ex: HttpExchange) {
         val q = parseQuery(ex.requestURI.rawQuery)
         val moodParams = q["mood"]?.takeIf { it.isNotBlank() }
-        val home = try { YTM.home(moodParams) } catch (_: Throwable) { null }
-        val scShelves = if (ServicePolicy.scEnabled() && moodParams == null) {
-            try { SoundCloud.homeShelves(compact = false) } catch (_: Throwable) { emptyList() }
-        } else emptyList()
-        val localSongs = if (Prefs.localMediaEnabled && moodParams == null) {
-            try { DesktopLocalLibrary.scanAll() } catch (_: Throwable) { emptyList() }
-        } else emptyList()
+        // Fetch YTM, SoundCloud, and Local in parallel instead of sequentially!
+        val ytmF = java.util.concurrent.CompletableFuture.supplyAsync({
+            try { YTM.home(moodParams) } catch (_: Throwable) { null }
+        }, SonivaRuntime.io)
+        val scF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (ServicePolicy.scEnabled() && moodParams == null) {
+                try { SoundCloud.homeShelves(compact = false) } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+        }, SonivaRuntime.io)
+        val locF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (Prefs.localMediaEnabled && moodParams == null) {
+                try { DesktopLocalLibrary.scanAll() } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+        }, SonivaRuntime.io)
+        val home = ytmF.join()
+        val scShelves = scF.join()
+        val localSongs = locF.join()
 
         val hist = History.list()
         val mask = Prefs.speedDialMask
@@ -368,28 +417,28 @@ class DesktopEngineServer(
             sendJson(ex, 200, JSONObject().put("shelves", JSONArray()).put("items", JSONArray()))
             return
         }
+        val ytmF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (ServicePolicy.ytmEnabled()) try { YTM.search(q, null) } catch (_: Throwable) { null } else null
+        }, SonivaRuntime.io)
+        val scF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (ServicePolicy.scEnabled()) try { SoundCloud.searchTracks(q, limit = 20) } catch (_: Throwable) { emptyList() } else emptyList()
+        }, SonivaRuntime.io)
+        val locF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (Prefs.localMediaEnabled) {
+                val lq = q.lowercase()
+                DesktopLocalLibrary.scanAll().filter {
+                    it.title.lowercase().contains(lq) || it.artistText.lowercase().contains(lq)
+                }
+            } else emptyList()
+        }, SonivaRuntime.io)
+
         val shelves = ArrayList<Shelf>()
         val items = ArrayList<Item>()
-        if (ServicePolicy.ytmEnabled()) {
-            try {
-                val res = YTM.search(q, null)
-                shelves.addAll(res.shelves)
-                items.addAll(res.items)
-            } catch (_: Throwable) { }
-        }
-        if (ServicePolicy.scEnabled()) {
-            try {
-                val sc = SoundCloud.searchTracks(q, limit = 20)
-                if (sc.isNotEmpty()) shelves.add(Shelf("SoundCloud", sc, listStyle = true))
-            } catch (_: Throwable) { }
-        }
-        if (Prefs.localMediaEnabled) {
-            val lq = q.lowercase()
-            val loc = DesktopLocalLibrary.scanAll().filter {
-                it.title.lowercase().contains(lq) || it.artistText.lowercase().contains(lq)
-            }
-            if (loc.isNotEmpty()) shelves.add(Shelf("ローカル音楽", loc, listStyle = true))
-        }
+        ytmF.join()?.let { res -> shelves.addAll(res.shelves); items.addAll(res.items) }
+        val sc = scF.join()
+        if (sc.isNotEmpty()) shelves.add(Shelf("SoundCloud", sc, listStyle = true))
+        val loc = locF.join()
+        if (loc.isNotEmpty()) shelves.add(Shelf("ローカル音楽", loc, listStyle = true))
         val root = JSONObject().apply {
             put("shelves", JSONArray().apply { shelves.forEach { put(shelfToJson(it)) } })
             put("items", JSONArray().apply { items.forEach { put(itemToJson(it)) } })
@@ -437,16 +486,29 @@ class DesktopEngineServer(
     }
 
     private fun handleGetLibrary(ex: HttpExchange) {
-        val ytmItems = if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
-            try { YTM.library("FEmusic_liked_playlists").first } catch (_: Throwable) { emptyList() }
-        } else emptyList()
-        val ytmLiked = if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
-            try { YTM.browse("VLLM", null).songs } catch (_: Throwable) { emptyList() }
-        } else emptyList()
-        val scLiked = if (Prefs.scLoggedIn && ServicePolicy.scEnabled()) {
-            try { SoundCloud.likedTracks(limit = 50) } catch (_: Throwable) { emptyList() }
-        } else emptyList()
-        val localSongs = if (Prefs.localMediaEnabled) DesktopLocalLibrary.scanAll() else emptyList()
+        val plF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
+                try { YTM.library("FEmusic_liked_playlists").first } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+        }, SonivaRuntime.io)
+        val likeF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
+                try { YTM.browse("VLLM", null).songs } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+        }, SonivaRuntime.io)
+        val scF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (Prefs.scLoggedIn && ServicePolicy.scEnabled()) {
+                try { SoundCloud.likedTracks(limit = 50) } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+        }, SonivaRuntime.io)
+        val locF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (Prefs.localMediaEnabled) DesktopLocalLibrary.scanAll() else emptyList()
+        }, SonivaRuntime.io)
+
+        val ytmItems = plF.join()
+        val ytmLiked = likeF.join()
+        val scLiked = scF.join()
+        val localSongs = locF.join()
         val setlists = SetlistStore.list()
         val hist = History.list().take(40)
 
@@ -466,8 +528,24 @@ class DesktopEngineServer(
         sendJson(ex, 200, root)
     }
 
+    private fun readBodyBounded(ex: HttpExchange, maxBytes: Int = 4 * 1024 * 1024): String {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        ex.requestBody.use { ins ->
+            while (true) {
+                val n = ins.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) throw IllegalArgumentException("Request body too large")
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun handlePostAction(ex: HttpExchange) {
-        val bodyStr = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+        val bodyStr = readBodyBounded(ex)
         val req = if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)
         val cmd = req.optString("cmd")
         val res = JSONObject().put("ok", true)
@@ -496,7 +574,6 @@ class DesktopEngineServer(
                 val vol = req.optDouble("value", 1.0).toFloat().coerceIn(0f, 1f)
                 Player.setMasterVolume(vol)
                 Prefs.prefStore.putFloat(KEY_MASTER_VOLUME, vol)
-                DesktopBootstrap.flushPrefs()
             }
             "shuffle" -> Player.toggleShuffle()
             "repeat" -> Player.cycleRepeat()
@@ -506,6 +583,7 @@ class DesktopEngineServer(
             "queue_add" -> Player.addToQueue(songFromJson(req.getJSONObject("song")))
             "set_output" -> {
                 val name = req.optString("name", "").takeIf { it.isNotBlank() }
+                DesktopAudioOutputs.invalidateCache()
                 Player.setPreferredOutputName(name)
             }
             "like" -> {
@@ -524,7 +602,7 @@ class DesktopEngineServer(
                 val vid = req.optString("videoId", Player.current?.videoId.orEmpty())
                 val path = req.optString("path")
                 val f = File(path)
-                if (vid.isNotBlank() && f.isFile) {
+                if (vid.isNotBlank() && f.isFile && f.length() <= 2L * 1024 * 1024) {
                     val saved = LocalLyricsStore.save(vid, f.readBytes())
                     if (saved != null) Player.reloadCurrentLyrics()
                     res.put("imported", saved != null)
@@ -613,7 +691,6 @@ class DesktopEngineServer(
                 if (discordChanged) {
                     DesktopDiscordIpc.onPlayback(forceRefresh = true)
                 }
-                DesktopBootstrap.flushPrefs()
             }
             "eq_create_custom" -> {
                 val entry = CustomEqStore.create(
@@ -635,7 +712,6 @@ class DesktopEngineServer(
                     CustomEqStore.updateBands(id, bands)?.let { updated ->
                         Prefs.eqCustomBands = updated.bandsRaw
                         res.put("effectDelayMs", Player.refreshAudioEffectsAndEstimateDelayMs())
-                        DesktopBootstrap.flushPrefs()
                     }
                 }
             }
@@ -793,12 +869,15 @@ class DesktopEngineServer(
         val stateJson = buildStateJson()
         res.put("state", stateJson)
         sendJson(ex, 200, res)
-        broadcastStateAsync()
+        // Only fan out over SSE when multiple clients are attached; single Flutter client already applies `res.state`!
+        if (sseClients.size > 1) broadcastStateAsync()
     }
 
-    private fun buildTickJson(posMs: Long, playing: Boolean): JSONObject {
-        val bands = Prefs.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_BARS)
-        if (playing) {
+    /** Low-allocation tick serializer (~0 boxed Doubles at 62.5Hz; omits spectrum when disabled/idle). */
+    private fun buildTickJsonString(posMs: Long, playing: Boolean): String {
+        val wantSpec = playing && Prefs.spectrumEnabled
+        val bands = if (wantSpec) Prefs.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_BARS) else 0
+        if (wantSpec) {
             val sr = SpectrumTap.readSpeakerWindow(pcmBuf, SpectrumMath.FFT_SIZE)
             if (sr > 0) {
                 SpectrumMath.fftLogBands(pcmBuf, sr, reBuf, imBuf, logBands, bands, agcRef)
@@ -806,23 +885,26 @@ class DesktopEngineServer(
             } else {
                 arrangedBands.fill(0f, 0, bands)
             }
-        } else {
-            arrangedBands.fill(0f, 0, bands)
         }
         val (bpmVal, bpmEst) = resolveLiveBpm(posMs)
-        return JSONObject().apply {
-            put("pos", posMs)
-            put("dur", Player.duration)
-            put("buf", Player.bufferedFraction.toDouble())
-            put("playing", playing)
-            if (bpmVal != null) {
-                put("liveBpm", bpmVal.toDouble())
-                put("liveBpmEst", bpmEst)
-            }
-            val arr = JSONArray()
-            for (i in 0 until bands) arr.put((arrangedBands[i] * 1000f).roundToInt() / 1000.0)
-            put("spec", arr)
+        val sb = tickSb
+        sb.setLength(0)
+        sb.append("{\"pos\":").append(posMs)
+        sb.append(",\"dur\":").append(Player.duration)
+        sb.append(",\"buf\":").append((Player.bufferedFraction * 1000f).roundToInt() / 1000.0)
+        sb.append(",\"playing\":").append(playing)
+        if (bpmVal != null) {
+            sb.append(",\"liveBpm\":").append((bpmVal * 10f).roundToInt() / 10.0)
+            sb.append(",\"liveBpmEst\":").append(bpmEst)
         }
+        sb.append(",\"spec\":[")
+        for (i in 0 until bands) {
+            if (i > 0) sb.append(',')
+            val v = (arrangedBands[i] * 1000f).roundToInt()
+            if (v <= 0) sb.append('0') else sb.append(v / 1000.0)
+        }
+        sb.append("]}")
+        return sb.toString()
     }
 
     private fun resolveLiveBpm(posMs: Long): Pair<Float?, Boolean> {
@@ -1038,8 +1120,9 @@ class DesktopEngineServer(
 
             put("discord", JSONObject().put("status", DesktopDiscordIpc.status).put("active", DesktopDiscordIpc.isActive))
             put("watchedDirs", JSONArray(DesktopLocalLibrary.watchedDirectories().map { it.absolutePath }))
-            put("coreScheme", schemeToJson(buildCoreScheme()))
-            put("playerScheme", schemeToJson(buildPlayerScheme()))
+            val schemeJson = schemeToJson(buildCoreScheme())
+            put("coreScheme", schemeJson)
+            put("playerScheme", schemeJson)
             lastUpdateJson?.let { put("update", it) }
         }
     }
@@ -1101,11 +1184,46 @@ class DesktopEngineServer(
             val req = Request.Builder().url(resolved).header("User-Agent", Http.desktopUA).build()
             Http.client.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) null
-                else r.body()?.bytes()?.takeIf { it.isNotEmpty() }?.also {
-                    try { f.writeBytes(it) } catch (_: Throwable) { }
+                else r.body()?.bytes()?.takeIf { it.isNotEmpty() }?.also { data ->
+                    // Atomic temp+move write prevents truncated/corrupted cache files under concurrent loads!
+                    try {
+                        val tmp = File(artDiskDir, "${f.name}.${Thread.currentThread().id}.tmp")
+                        tmp.writeBytes(data)
+                        java.nio.file.Files.move(
+                            tmp.toPath(),
+                            f.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        )
+                        scheduleArtCachePrune()
+                    } catch (_: Throwable) { }
                 }
             }
         } catch (_: Throwable) { null }
+    }
+
+    /** Caps disk artwork cache to 120 MB / 500 entries (LRU by lastModified). */
+    private fun scheduleArtCachePrune() {
+        if (!artPruneQueued.compareAndSet(false, true)) return
+        SonivaRuntime.io.execute {
+            try {
+                val files = artDiskDir.listFiles { f -> f.isFile && f.name.endsWith(".img") } ?: return@execute
+                var total = files.sumOf { it.length() }
+                if (files.size <= 500 && total <= 120L * 1024 * 1024) return@execute
+                files.sortBy { it.lastModified() }
+                var count = files.size
+                for (f in files) {
+                    if (count <= 400 && total <= 96L * 1024 * 1024) break
+                    val len = f.length()
+                    if (f.delete()) {
+                        total -= len
+                        count--
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                artPruneQueued.set(false)
+            }
+        }
     }
 
     private fun extractSeedHeadless(bytes: ByteArray): Int? {
@@ -1136,15 +1254,19 @@ class DesktopEngineServer(
             val detected = try {
                 when {
                     "win" in os -> {
-                        val p = ProcessBuilder("reg", "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme").start()
-                        val out = p.inputStream.bufferedReader().readText()
-                        p.waitFor(2, TimeUnit.SECONDS)
+                        val out = DesktopMediaProbe.runBoundedProcess(
+                            listOf("reg", "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme"),
+                            timeoutMs = 2_000L,
+                            maxBytes = 8192,
+                        )?.toString(Charsets.UTF_8).orEmpty()
                         !out.contains("0x1")
                     }
                     "mac" in os -> {
-                        val p = ProcessBuilder("defaults", "read", "-g", "AppleInterfaceStyle").start()
-                        val out = p.inputStream.bufferedReader().readText()
-                        p.waitFor(2, TimeUnit.SECONDS)
+                        val out = DesktopMediaProbe.runBoundedProcess(
+                            listOf("defaults", "read", "-g", "AppleInterfaceStyle"),
+                            timeoutMs = 2_000L,
+                            maxBytes = 4096,
+                        )?.toString(Charsets.UTF_8).orEmpty()
                         out.contains("Dark", ignoreCase = true)
                     }
                     else -> {

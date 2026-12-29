@@ -53,8 +53,8 @@ bool FlutterWindow::OnCreate() {
               result) {
         const auto& method = call.method_name();
         if (method == "startDrag") {
-          StartWindowDrag();
           result->Success();
+          StartWindowDrag();
         } else if (method == "minimize") {
           MinimizeWindow();
           result->Success();
@@ -176,7 +176,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_ && flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

@@ -45,7 +45,7 @@ build() {
     ./gradlew :desktop:prepareEngineLibs --no-daemon --console=plain
 
     cd "$root/desktop/ui-flutter"
-    flutter build linux --release
+    flutter build linux --release --tree-shake-icons --split-debug-info=build/debug-symbols
 }
 
 check() {

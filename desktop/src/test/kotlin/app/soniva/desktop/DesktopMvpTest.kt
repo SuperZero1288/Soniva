@@ -1,37 +1,9 @@
 package app.soniva.desktop
 
-import androidx.compose.ui.geometry.Rect
 import app.soniva.AppTheme
 import app.soniva.MemoryPrefStore
-import app.soniva.PlayerTheme
 import app.soniva.Prefs
 import app.soniva.SonivaRuntime
-import app.soniva.desktop.ui.AppThemeWeights
-import app.soniva.desktop.ui.DesktopEqStudioLogic
-import app.soniva.desktop.ui.DesktopHomePreviewGridMath
-import app.soniva.desktop.ui.DesktopJacketSwipeMath
-import app.soniva.desktop.ui.DesktopMaterialThemeState
-import app.soniva.desktop.ui.DesktopNothingAtmosphere
-import app.soniva.desktop.ui.DesktopOdometerMath
-import app.soniva.desktop.ui.DesktopOnboardingGate
-import app.soniva.desktop.ui.DesktopPlayerMorphMath
-import app.soniva.desktop.ui.DesktopPreviewMath
-import app.soniva.desktop.ui.DesktopSeekWaveformRenderer
-import app.soniva.desktop.ui.DesktopSettingsCat
-import app.soniva.desktop.ui.DesktopSmoothScrollMath
-import app.soniva.desktop.ui.DesktopSolidBleed
-import app.soniva.desktop.ui.DesktopSongMixColumnsMath
-import app.soniva.desktop.ui.DesktopStageGeometry
-import app.soniva.desktop.ui.DesktopSupernovaShakeMath
-import app.soniva.desktop.ui.DesktopTitleScrollMath
-import app.soniva.desktop.ui.DesktopWaveformDensityMath
-import app.soniva.desktop.ui.LaunchOverlayMode
-import app.soniva.desktop.ui.PlayerThemeWeights
-import app.soniva.desktop.ui.SONIVA_DESKTOP_VERSION
-import app.soniva.desktop.ui.SonivaBrandIcon
-import app.soniva.desktop.ui.SonivaIconCache
-import app.soniva.desktop.ui.SonivaSnackController
-import app.soniva.WaveformPos
 import app.soniva.net.GitHubUpdater
 import app.soniva.player.CustomEqStore
 import app.soniva.player.DseeMode
@@ -41,7 +13,6 @@ import app.soniva.player.Player
 import app.soniva.player.PlayerListener
 import app.soniva.player.SpectrumMath
 import app.soniva.player.SpectrumTap
-import app.soniva.ui.Ic
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -312,228 +283,7 @@ class DesktopMvpTest {
     }
 
     @Test
-    fun composeVectorIconCacheAndMaterialThemeResolveCleanly() {
-        val dir = Files.createTempDirectory("soniva-compose-test").toFile()
-        try {
-            val store = FilePrefStore(File(dir, "prefs.json"))
-            SonivaRuntime.init(DesktopPlatformBridge(dir, File(dir, "cache"), headless = true), store)
-            DesktopMaterialThemeState.syncFromPrefs()
-            DesktopMaterialThemeState.themeMode = 2
-            val darkSch = DesktopMaterialThemeState.currentCoreScheme()
-            assertTrue(darkSch.dark)
-            assertTrue("Player scheme must reflect Dark mode", DesktopMaterialThemeState.currentPlayerScheme().dark)
-            DesktopMaterialThemeState.themeMode = 1
-            val lightSch = DesktopMaterialThemeState.currentCoreScheme()
-            assertFalse(lightSch.dark)
-            assertFalse("Player scheme must reflect Light mode", DesktopMaterialThemeState.currentPlayerScheme().dark)
-
-            listOf(AppTheme.MATERIAL, AppTheme.SOLID, AppTheme.GRAPHITE, AppTheme.EVERYTHING).forEach { th ->
-                Prefs.appTheme = th
-                DesktopMaterialThemeState.syncFromPrefs()
-                assertNotNull(DesktopMaterialThemeState.currentCoreScheme())
-            }
-            Prefs.appTheme = AppTheme.MATERIAL
-            DesktopMaterialThemeState.syncFromPrefs()
-
-            assertEquals(72f, SonivaBrandIcon.vector.viewportWidth, 0.01f)
-            assertEquals(56f, SonivaBrandIcon.logoOnlyVector.viewportWidth, 0.01f)
-            assertEquals(7, DesktopSettingsCat.entries.size)
-
-            listOf(Ic.PLAY, Ic.PAUSE, Ic.HOME, Ic.HOME_O, Ic.SEARCH, Ic.LIBRARY, Ic.LIBRARY_O, Ic.SETTINGS, Ic.LYRICS, Ic.QUEUE, Ic.EXPLORE, Ic.DISCORD, Ic.PALETTE, Ic.EQUALIZER, Ic.GOOGLE_G, Ic.CLOUD, Ic.FAV).forEach { path ->
-                val vec = SonivaIconCache.vectorFor(path)
-                assertEquals(24f, vec.viewportWidth, 0.01f)
-            }
-            listOf(
-                "fonts/Geist-Regular.ttf",
-                "fonts/Geist-SemiBold.ttf",
-                "fonts/GeistMono-Regular.ttf",
-                "fonts/GenZenGothicKai.ttf",
-                "soniva_icon.png",
-                "soniva_supernova.png",
-            ).forEach { res ->
-                assertNotNull("Missing bundled resource $res", javaClass.classLoader.getResource(res))
-            }
-            assertFalse("WM influence toggle must default to OFF (false)", DesktopMaterialThemeState.wmManaged)
-            assertEquals(10f, DesktopTitleScrollMath.wrapOffset(210f, 200f), 0.01f)
-            assertEquals(175f, DesktopTitleScrollMath.wrapOffset(-25f, 200f), 0.01f)
-
-            // Verify single-spring 4-theme simplex weights & Light/Dark Everything player isolation!
-            val wMid = AppThemeWeights.lerp(AppThemeWeights.targetFor(AppTheme.MATERIAL), AppThemeWeights.targetFor(AppTheme.SOLID), 0.5f)
-            assertEquals(1f, wMid.material + wMid.solid + wMid.graphite + wMid.everything, 0.001f)
-            assertEquals(0.5f, wMid.solid, 0.001f)
-            Prefs.playerArtTheme = PlayerTheme.EVERYTHING
-            DesktopMaterialThemeState.themeMode = 1 // Light mode
-            DesktopMaterialThemeState.syncFromPrefs()
-            DesktopMaterialThemeState.themeMode = 1
-            assertTrue("Everything jacket must honor Light mode plinth", DesktopMaterialThemeState.isEverythingPlayerLight())
-            assertFalse("Light Everything player scheme must be light", DesktopMaterialThemeState.currentPlayerScheme().dark)
-            Prefs.playerArtTheme = PlayerTheme.MATERIAL
-            DesktopMaterialThemeState.syncFromPrefs()
-            val pw = PlayerThemeWeights.targetFor(PlayerTheme.EVERYTHING, PlayerTheme.LEAN)
-            assertEquals(1f, pw.evArt, 0.001f)
-            assertEquals(1f, pw.leanCtrl, 0.001f)
-
-            // Verify horizontal-first dual preview framing math
-            assertTrue(DesktopPreviewMath.DEFAULT_LANDSCAPE_ASPECT > 1.6f)
-            assertTrue(DesktopPreviewMath.stackHorizontalsVertically(480f, 540f))
-            assertFalse(DesktopPreviewMath.stackHorizontalsVertically(760f, 232f))
-
-            // Verify PC Studio EQ zero-popup auto-forking from built-in preset & in-place custom update!
-            CustomEqStore.initAndSyncActive()
-            val boosted = FloatArray(EqPresets.BAND_COUNT) { if (it == 0) 6.5f else 0f }
-            val forked = DesktopEqStudioLogic.ensureEditableCustomPreset(selectedId = 0, newBands = boosted, preferredColorIdx = 2)
-            assertTrue("Built-in preset edit must auto-fork to custom ID", EqPresets.isCustomId(forked.id))
-            assertEquals(2, forked.colorIdx)
-            assertEquals(6.5f, EqPresets.parseBands(forked.bandsRaw)[0], 0.01f)
-            val tweaked = FloatArray(EqPresets.BAND_COUNT) { if (it == 9) 4.0f else 0f }
-            val updatedInPlace = DesktopEqStudioLogic.ensureEditableCustomPreset(selectedId = forked.id, newBands = tweaked, preferredColorIdx = 2)
-            assertEquals("Editing an active custom preset must update in-place without extra forks", forked.id, updatedInPlace.id)
-            assertEquals(4.0f, EqPresets.parseBands(updatedInPlace.bandsRaw)[9], 0.01f)
-            assertEquals(Ic.FAV to false, SonivaSnackController.inferMobileSnackIcon("高く評価しました"))
-            assertEquals(Ic.WARNING to true, SonivaSnackController.inferMobileSnackIcon("読み込みに失敗しました"))
-            assertEquals(Ic.EQUALIZER to false, SonivaSnackController.inferMobileSnackIcon("イコライザを更新"))
-            if (System.getProperty("os.name", "").lowercase().contains("win")) {
-                val wmf = WinMediaFoundationLocator.find()
-                assertNotNull("Bundled Windows Media Foundation decoder must extract cleanly", wmf)
-                val wav = File(dir, "wmf_url_test.wav")
-                writeSineWav(wav, sampleRate = 44100, channels = 2, durationSec = 0.2, freqHz = 440.0)
-                val captured = AtomicInteger(0)
-                val errRef = AtomicReference<String?>(null)
-                val done = CountDownLatch(1)
-                val deck = JvmPcmDseeDeck(sinkFactory = { _, _, _ -> captureSink(captured) })
-                deck.setOnPreparedListener { it.start() }
-                deck.setOnCompletionListener { done.countDown() }
-                deck.setOnErrorListener { _, w, e -> errRef.set("WMF deck error $w/$e"); done.countDown(); true }
-                // Use setDataSourceUrl (routes through openFfmpegStream -> WinMediaFoundationLocator when FFmpeg is absent)
-                deck.setDataSourceUrl(wav.toURI().toString())
-                deck.prepareAsync()
-                assertTrue("Windows Media Foundation decoder should decode URL stream", done.await(6, TimeUnit.SECONDS))
-                assertEquals(null, errRef.get())
-                assertTrue("Expected decoded PCM bytes > 20000, got ${captured.get()}", captured.get() > 20_000)
-                deck.release()
-            }
-        } finally {
-            dir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun odometerDrumCounterPropagatesCarriesAndStaysC0Continuous() {
-        // 1) Single-digit roll (158 -> 159 at 158.4): hundreds & tens stay locked, ones drum rotates 40%
-        val c158 = DesktopOdometerMath.sampleColumns(158.4f)
-        assertEquals(3, c158.size)
-        assertEquals('1', c158[0].lowerChar); assertEquals(0f, c158[0].fraction, 0.001f)
-        assertEquals('5', c158[1].lowerChar); assertEquals(0f, c158[1].fraction, 0.001f)
-        assertEquals('8', c158[2].lowerChar); assertEquals('9', c158[2].upperChar); assertEquals(0.4f, c158[2].fraction, 0.001f)
-
-        // 2) Carry propagation (159 -> 160 at 159.65): tens & ones roll together, hundreds stays locked
-        val c159 = DesktopOdometerMath.sampleColumns(159.65f)
-        assertEquals(3, c159.size)
-        assertEquals('1', c159[0].lowerChar); assertEquals(0f, c159[0].fraction, 0.001f)
-        assertEquals('5', c159[1].lowerChar); assertEquals('6', c159[1].upperChar); assertEquals(0.65f, c159[1].fraction, 0.001f)
-        assertEquals('9', c159[2].lowerChar); assertEquals('0', c159[2].upperChar); assertEquals(0.65f, c159[2].fraction, 0.001f)
-
-        // 3) Digit-count expansion & collapse (0 -> 100 -> 0 across 250 steps): verify C0 width & drum projection invariants
-        var prevTotalWidth = DesktopOdometerMath.sampleColumns(0f).sumOf { it.widthFrac.toDouble() }.toFloat()
-        for (step in 1..200) {
-            val v = step * 0.5f // 0.5 .. 100.0
-            val cols = DesktopOdometerMath.sampleColumns(v)
-            assertTrue("Columns must never be empty at v=$v", cols.isNotEmpty())
-            val totalWidth = cols.sumOf { it.widthFrac.toDouble() }.toFloat()
-            assertTrue("Total digit slot width must change smoothly at v=$v (prev=$prevTotalWidth, cur=$totalWidth)", abs(totalWidth - prevTotalWidth) < 0.65f)
-            prevTotalWidth = totalWidth
-        }
-
-        // Verify boundary continuity right across 99.999 -> 100.000
-        val near100 = DesktopOdometerMath.sampleColumns(99.999f)
-        val exact100 = DesktopOdometerMath.sampleColumns(100.0f)
-        assertEquals(3, near100.size)
-        assertEquals(3, exact100.size)
-        assertEquals('1', near100[0].upperChar); assertEquals(1f, near100[0].widthFrac, 0.002f)
-        assertEquals('1', exact100[0].lowerChar); assertEquals(1f, exact100[0].widthFrac, 0.002f)
-
-        // 4) Tenths reveal & carry (159.95 -> 160.0 in BPM popup mode)
-        val tenthsCols = DesktopOdometerMath.sampleColumns(159.95f, tenthsReveal = 1f)
-        assertEquals(5, tenthsCols.size) // '1', '5'->'6', '9'->'0', '.', '9'->'0'
-        assertEquals('.', tenthsCols[3].lowerChar)
-        assertEquals('9', tenthsCols[4].lowerChar); assertEquals('0', tenthsCols[4].upperChar)
-        assertTrue(tenthsCols[1].fraction > 0.4f) // Carry propagated from .9 -> .0 into integer 159 -> 160!
-
-        // 5) 3D cylindrical drum foreshortening & roll-scale invariants
-        assertEquals(1f, DesktopOdometerMath.drumScaleY(0f), 0.001f)
-        assertEquals(0.78f, DesktopOdometerMath.drumScaleY(1f), 0.001f)
-        assertEquals(0f, DesktopOdometerMath.drumOffsetY(0f, 20f), 0.001f)
-        assertEquals(1f, DesktopOdometerMath.drumGlyphAlpha(0f), 0.001f)
-        assertEquals(0f, DesktopOdometerMath.drumGlyphAlpha(1f), 0.001f)
-        assertTrue(DesktopOdometerMath.chipRollScale(1f) in 0.90f..0.96f)
-    }
-
-    @Test
-    fun sevenPartSharedPlayerMorphMatchesEndpointsAndAvoidsCollisions() {
-        val barShell = Rect(480f, 768f, 812f, 826f)
-        val barArt = Rect(489f, 777f, 529f, 817f)
-        val barTitle = Rect(539f, 780f, 700f, 797f)
-        val barArtist = Rect(539f, 797f, 700f, 813f)
-        val barProg = Rect(500f, 821f, 792f, 824f)
-        val barPrev = Rect(706f, 782f, 736f, 812f)
-        val barPlay = Rect(738f, 779f, 774f, 815f)
-        val barNext = Rect(776f, 782f, 806f, 812f)
-
-        val fullShell = Rect(0f, 0f, 1360f, 840f)
-        val fullArt = Rect(80f, 140f, 600f, 660f)
-        val fullTitle = Rect(710f, 310f, 1180f, 346f)
-        val fullArtist = Rect(710f, 350f, 1180f, 374f)
-        val fullSeek = Rect(710f, 430f, 1280f, 468f)
-        val fullPrev = Rect(910f, 510f, 960f, 560f)
-        val fullPlay = Rect(976f, 501f, 1044f, 569f)
-        val fullNext = Rect(1060f, 510f, 1110f, 560f)
-
-        fun eval(p: Float) = DesktopPlayerMorphMath.compute(
-            p = p,
-            barShell = barShell, barArt = barArt, barTitle = barTitle, barArtist = barArtist,
-            barProg = barProg, barPrev = barPrev, barPlay = barPlay, barNext = barNext,
-            fullShell = fullShell, fullArt = fullArt, fullTitle = fullTitle, fullArtist = fullArtist,
-            fullSeek = fullSeek, fullPrev = fullPrev, fullPlay = fullPlay, fullNext = fullNext,
-            arcLiftPx = 16f, clearanceGapPx = 14f,
-        )
-
-        val atZero = eval(0f)
-        assertEquals(barShell, atZero.shell)
-        assertEquals(barArt, atZero.art)
-        assertEquals(barTitle, atZero.title)
-        assertEquals(barArtist, atZero.artist)
-        assertEquals(barProg, atZero.seek)
-        assertEquals(barPrev, atZero.prev)
-        assertEquals(barPlay, atZero.play)
-        assertEquals(barNext, atZero.next)
-
-        val atOne = eval(1f)
-        assertEquals(fullShell, atOne.shell)
-        assertEquals(fullArt, atOne.art)
-        assertEquals(fullTitle, atOne.title)
-        assertEquals(fullArtist, atOne.artist)
-        assertEquals(fullSeek, atOne.seek)
-        assertEquals(fullPrev, atOne.prev)
-        assertEquals(fullPlay, atOne.play)
-        assertEquals(fullNext, atOne.next)
-
-        // Mid-flight arc lifts transport upward above pure linear path, and C0 continuity holds across 100 steps
-        val atMid = eval(0.5f)
-        val linearPlayCy = (barPlay.center.y + fullPlay.center.y) * 0.5f
-        assertEquals(linearPlayCy - 16f, atMid.play.center.y, 0.05f)
-
-        var prev = atZero
-        for (i in 1..100) {
-            val cur = eval(i / 100f)
-            assertTrue(cur.art.width > 0f && cur.seek.width > 0f && cur.play.width > 0f)
-            assertTrue("Smooth C0 step on play button X", abs(cur.play.center.x - prev.play.center.x) < 12f)
-            assertTrue("Smooth C0 step on title X", abs(cur.title.left - prev.title.left) < 18f)
-            prev = cur
-        }
-    }
-
-    @Test
-    fun graphiteDarkMonochromeDefaultsFhdScaleAndOnboardingUpdateGatesWork() {
+    fun windowsMediaFoundationDecoderAndDesktopDefaultsWork() {
         val fresh = MemoryPrefStore()
         DesktopBootstrap.ensureDesktopThemeDefaults(fresh)
         assertEquals(AppTheme.GRAPHITE, fresh.getInt("app_theme", -1))
@@ -542,61 +292,6 @@ class DesktopMvpTest {
         assertTrue("Dynamic artwork accent must default to ON", fresh.getBoolean("dyn_player", false))
         assertFalse("PC stream quality must default to highest (low_quality = false)", fresh.getBoolean("low_quality", true))
         assertEquals("PC stream mode must lock to direct high quality (1)", 1, fresh.getInt("stream_mode", 0))
-
-        // Verify Graphite dark scheme keeps dark neutral monochrome surface while preserving purple primary accent
-        val dir = Files.createTempDirectory("soniva-graphite-test").toFile()
-        try {
-            val store = FilePrefStore(File(dir, "prefs.json"))
-            DesktopBootstrap.ensureDesktopThemeDefaults(store)
-            SonivaRuntime.init(DesktopPlatformBridge(dir, File(dir, "cache"), headless = true), store)
-            DesktopMaterialThemeState.syncFromPrefs()
-
-            assertEquals(AppTheme.GRAPHITE, DesktopMaterialThemeState.appTheme)
-            assertEquals(1.16f, DesktopMaterialThemeState.DEFAULT_FHD_UI_SCALE, 0.001f)
-            assertEquals(1.16f, DesktopMaterialThemeState.uiScaleFactor, 0.001f)
-            DesktopMaterialThemeState.setUiScaleIndexPref(2)
-            assertEquals(1.28f, DesktopMaterialThemeState.uiScaleFactor, 0.001f)
-            DesktopMaterialThemeState.setUiScaleIndexPref(1)
-
-            val sch = DesktopMaterialThemeState.currentCoreScheme()
-            assertTrue(sch.dark)
-            val sr = (sch.surface ushr 16) and 0xFF
-            val sg = (sch.surface ushr 8) and 0xFF
-            val sb = sch.surface and 0xFF
-            assertTrue("Graphite dark surface must be dark neutral monochrome, got rgb($sr,$sg,$sb)", sr <= 20 && abs(sr - sb) <= 4 && abs(sr - sg) <= 4)
-
-            val pr = (sch.primary ushr 16) and 0xFF
-            val pg = (sch.primary ushr 8) and 0xFF
-            val pb = sch.primary and 0xFF
-            assertTrue("Graphite primary accent must remain purple (B > G and R > G), got rgb($pr,$pg,$pb)", pb > pg + 18 && pr > pg + 8)
-
-            val tokBefore = DesktopMaterialThemeState.themeTransitionToken
-            Prefs.appTheme = AppTheme.MATERIAL
-            DesktopMaterialThemeState.syncFromPrefs(triggerThemePulse = true)
-            assertTrue("Theme switch must increment themeTransitionToken for 0.986->1.0 pulse", DesktopMaterialThemeState.themeTransitionToken > tokBefore)
-        } finally {
-            dir.deleteRecursively()
-        }
-
-        // Verify Initial Setup, Update Complete, and Latest Mobile Version Badge Channel Chips
-        assertEquals(
-            LaunchOverlayMode.INITIAL_SETUP,
-            DesktopOnboardingGate.resolveLaunchOverlay(setupDone = false, lastAppVersion = ""),
-        )
-        assertEquals(
-            LaunchOverlayMode.UPDATE_COMPLETE,
-            DesktopOnboardingGate.resolveLaunchOverlay(setupDone = true, lastAppVersion = "FORM 00.00.900-alpha.2"),
-        )
-        assertEquals(
-            LaunchOverlayMode.NONE,
-            DesktopOnboardingGate.resolveLaunchOverlay(setupDone = true, lastAppVersion = "FORM $SONIVA_DESKTOP_VERSION"),
-        )
-
-        val (prevB, currB) = DesktopOnboardingGate.splitTransitionBadges("FORM 00.01.000-beta.1", "FORM 00.01.002-rc.1")
-        assertEquals("FORM 00.01.000", prevB.base)
-        assertEquals("BETA 1", prevB.chip)
-        assertEquals("00.01.002", currB.base)
-        assertEquals("RC 1", currB.chip)
 
         // Verify GitHubUpdater desktop asset selection prioritizes Windows -setup.exe
         val picked = GitHubUpdater.pickBestDesktopAsset(
@@ -608,6 +303,33 @@ class DesktopMvpTest {
         )
         assertNotNull(picked)
         assertEquals("Soniva-00.01.000-beta.1-windows-x64-setup.exe", picked!!.name)
+
+        if (System.getProperty("os.name", "").lowercase().contains("win")) {
+            val dir = Files.createTempDirectory("soniva-wmf-test").toFile()
+            try {
+                val store = FilePrefStore(File(dir, "prefs.json"))
+                SonivaRuntime.init(DesktopPlatformBridge(dir, File(dir, "cache"), headless = true), store)
+                val wmf = WinMediaFoundationLocator.find()
+                assertNotNull("Bundled Windows Media Foundation decoder must extract cleanly", wmf)
+                val wav = File(dir, "wmf_url_test.wav")
+                writeSineWav(wav, sampleRate = 44100, channels = 2, durationSec = 0.2, freqHz = 440.0)
+                val captured = AtomicInteger(0)
+                val errRef = AtomicReference<String?>(null)
+                val done = CountDownLatch(1)
+                val deck = JvmPcmDseeDeck(sinkFactory = { _, _, _ -> captureSink(captured) })
+                deck.setOnPreparedListener { it.start() }
+                deck.setOnCompletionListener { done.countDown() }
+                deck.setOnErrorListener { _, w, e -> errRef.set("WMF deck error $w/$e"); done.countDown(); true }
+                deck.setDataSourceUrl(wav.toURI().toString())
+                deck.prepareAsync()
+                assertTrue("Windows Media Foundation decoder should decode URL stream", done.await(6, TimeUnit.SECONDS))
+                assertEquals(null, errRef.get())
+                assertTrue("Expected decoded PCM bytes > 20000, got ${captured.get()}", captured.get() > 20_000)
+                deck.release()
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
     }
 
     @Test
@@ -638,157 +360,7 @@ class DesktopMvpTest {
     }
 
     @Test
-    fun winWmExemptionStylesPreviewLayoutDensityAndSwipeShakeMathHold() {
-        // 1) D:\MverseXR Win32 tiling-WM exemption style bitmasks
-        val rawStyle = DesktopWinWmStyleMath.WS_CAPTION or DesktopWinWmStyleMath.WS_THICKFRAME or DesktopWinWmStyleMath.WS_MAXIMIZEBOX or DesktopWinWmStyleMath.WS_BORDER
-        val rawEx = DesktopWinWmStyleMath.WS_EX_TOOLWINDOW or DesktopWinWmStyleMath.WS_EX_WINDOWEDGE
-        val (st, ex) = DesktopWinWmStyleMath.computeWmExemptStyles(rawStyle, rawEx)
-        assertEquals(0, st and DesktopWinWmStyleMath.WS_CAPTION)
-        assertEquals(0, st and DesktopWinWmStyleMath.WS_THICKFRAME)
-        assertEquals(0, st and DesktopWinWmStyleMath.WS_MAXIMIZEBOX)
-        assertTrue((st and DesktopWinWmStyleMath.WS_POPUP) != 0)
-        assertTrue((st and DesktopWinWmStyleMath.WS_MINIMIZEBOX) != 0)
-        assertEquals(0, ex and DesktopWinWmStyleMath.WS_EX_TOOLWINDOW)
-        assertTrue((ex and DesktopWinWmStyleMath.WS_EX_APPWINDOW) != 0)
-
-        // 2) Dual Preview Portrait <-> Landscape interpolation: strictly zero overlap across all t in [0, 1]
-        for ((aw, ah) in listOf(520f to 580f, 880f to 260f)) {
-            for (step in 0..50) {
-                val t = step / 50f
-                val boxes = DesktopPreviewMath.computePairLayout(aw, ah, t, gapPx = 14f)
-                val overlapX = minOf(boxes.home.right, boxes.player.right) - maxOf(boxes.home.left, boxes.player.left)
-                val overlapY = minOf(boxes.home.bottom, boxes.player.bottom) - maxOf(boxes.home.top, boxes.player.top)
-                assertFalse(
-                    "Preview cards must never overlap at t=$t (${aw}x$ah): home=${boxes.home}, player=${boxes.player}",
-                    overlapX > 0.5f && overlapY > 0.5f,
-                )
-            }
-        }
-        // Speed Dial preview height grows monotonically with row count 1..4 without squishing tiles
-        val h1 = DesktopPreviewMath.speedDialSectionHeightDp(34f, 1, 4f)
-        val h2 = DesktopPreviewMath.speedDialSectionHeightDp(34f, 2, 4f)
-        val h4 = DesktopPreviewMath.speedDialSectionHeightDp(34f, 4, 4f)
-        assertTrue(h1 < h2 && h2 < h4)
-
-        // 3) PC-calibrated Waveform & Audio Spectrum density + Multi-column Song Mix
-        val narrowBins = DesktopWaveformDensityMath.targetWaveformBins(260f, 1f)
-        val wideBins = DesktopWaveformDensityMath.targetWaveformBins(680f, 1f)
-        assertTrue("Wide PC seekbar must render denser waveform bins ($wideBins vs $narrowBins)", wideBins >= narrowBins * 2)
-        val wideSpec = DesktopWaveformDensityMath.targetSpectrumBars(1440f, 1f, 48)
-        assertTrue("Wide PC spectrum must scale above mobile 48-bar cap, got $wideSpec", wideSpec > 96)
-        assertEquals(1, DesktopSongMixColumnsMath.columnsForWidthDp(680f))
-        assertEquals(2, DesktopSongMixColumnsMath.columnsForWidthDp(960f))
-        assertEquals(3, DesktopSongMixColumnsMath.columnsForWidthDp(1400f))
-
-        // 4) Jacket mouse-drag swipe skip thresholds & pose
-        assertEquals(1, DesktopJacketSwipeMath.shouldCommitSkip(-120f, 420f))
-        assertEquals(-1, DesktopJacketSwipeMath.shouldCommitSkip(120f, 420f))
-        assertEquals(0, DesktopJacketSwipeMath.shouldCommitSkip(30f, 420f))
-        val pose = DesktopJacketSwipeMath.dragPose(-100f, 400f, tiltEnabled = true)
-        assertTrue(pose.translationX < -80f && pose.rotationDeg < 0f && pose.scale < 1f)
-
-        // 5) Supernova gradual monotonic shake curve peaking right before Black Hole birth (charge -> 0.98)
-        assertEquals(0f, DesktopSupernovaShakeMath.shakeAmplitudePx(0f, false, 0f, false, 6f), 0.001f)
-        var prevAmp = 0f
-        for (s in 10..98 step 4) {
-            val c = s / 100f
-            val amp = DesktopSupernovaShakeMath.shakeAmplitudePx(c, false, 0f, false, 6f)
-            assertTrue("Shake must grow monotonically toward Black Hole birth at c=$c ($amp >= $prevAmp)", amp >= prevAmp)
-            prevAmp = amp
-        }
-        assertTrue("Peak shake before Black Hole birth must reach near maxPx, got $prevAmp", prevAmp > 5.4f)
-        assertEquals("Shake must settle to 0 once Black Hole is born", 0f, DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 0f, false, 6f), 0.001f)
-        assertTrue("Core compression must gradually build shake before Act 3 supernova",
-            DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 0.95f, false, 6f) >
-                DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 0.35f, false, 6f))
-        assertEquals("Act 3 Home reassembly must have zero shake", 0f, DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 1f, true, 6f), 0.001f)
-
-        // 6) macOS smooth vertical wheel scroll integrator converges monotonically at 120Hz/240Hz without overshoot
-        var rem = 240f
-        var traveled = 0f
-        var prevStep = Float.MAX_VALUE
-        repeat(60) {
-            val (step, nextRem) = DesktopSmoothScrollMath.step(rem, dtSec = 1f / 144f)
-            assertTrue("Smooth scroll step must stay positive and non-overshooting", step >= 0f && nextRem >= 0f)
-            if (rem > DesktopSmoothScrollMath.SETTLE_EPS_PX * 2f) {
-                assertTrue("Exponential velocity must decay smoothly", step <= prevStep + 0.01f)
-            }
-            prevStep = step
-            traveled += step
-            rem = nextRem
-        }
-        assertEquals("Smooth scroll must converge to exact target distance", 240f, traveled + rem, 0.05f)
-        assertTrue("Most of 240px impulse should settle within ~0.42s", rem < 1.5f)
-
-        // 7) Home preview Speed Dial tiles must overflow past the right edge of the Home card (`外まで並んでる感じ`)
-        for (lp in listOf(0f, 1f)) {
-            val grid = DesktopHomePreviewGridMath.computeOverflowing(
-                cardW = 320f, u = 1f, lp = lp, leftPad = 11f, gridTop = 60f, maxGridH = 140f, rows = 3,
-            )
-            val rightmost = grid.tiles.maxOf { it.left + it.size }
-            assertTrue("Preview Speed Dial must extend past card right edge (320f) at lp=$lp, got $rightmost", rightmost > 320f)
-            assertTrue("Preview Speed Dial must include the Dice tile", grid.tiles.any { it.id == DesktopHomePreviewGridMath.DICE_ID })
-        }
-    }
-
-    @Test
-    fun solidBleedNothingAtmosphereSeparatedWaveformSwipeAndRealtimeBpmWork() {
-        // 1) Mobile SolidBleed Skia pre-composite & expandMorph schedule
-        val sz = 64
-        val srcPx = IntArray(sz * sz) { i ->
-            val x = i % sz; val y = i / sz
-            val r = (40 + (x * 180) / sz).coerceIn(0, 255)
-            val g = (60 + (y * 160) / sz).coerceIn(0, 255)
-            val b = 210
-            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-        val solidPair = DesktopSolidBleed.argbToSkiaImage(srcPx, sz, sz).use { img ->
-            DesktopSolidBleed.compose(img, null, cw = 240, ch = 140, cxFrac = 0.25f, cyFrac = 0.50f, landscape = true)
-        }
-        assertNotNull("DesktopSolidBleed.compose must return (blurOut, sharpOut) bitmaps", solidPair)
-        assertEquals(240, solidPair!!.blurOut.width)
-        assertEquals(140, solidPair.sharpOut.height)
-        val morphMid = DesktopSolidBleed.expandMorph(0.50f)
-        val morphEnd = DesktopSolidBleed.expandMorph(1.00f)
-        assertTrue("Mid-expand SolidBleed stays ambient-only to prevent double image", morphMid.bleedBlurMix >= 0.99f && morphMid.artHide <= 0.01f)
-        assertTrue("Settled SolidBleed reveals sharpOut and hides flying card cleanly", morphEnd.bleedBlurMix <= 0.01f && morphEnd.artHide >= 0.99f)
-
-        // 2) Mobile NothingAtmosphere Dark/Light grading + 1:1 physical-pixel subtle grain
-        val darkPx = DesktopNothingAtmosphere.frostedGlassPixels(srcPx, sz, sz, dark = true)
-        val lightPx = DesktopNothingAtmosphere.frostedGlassPixels(srcPx, sz, sz, dark = false)
-        assertEquals(srcPx.size, darkPx.size)
-        val maxDarkCh = darkPx.maxOf { maxOf((it ushr 16) and 0xFF, maxOf((it ushr 8) and 0xFF, it and 0xFF)) }
-        val minLightCh = lightPx.minOf { minOf((it ushr 16) and 0xFF, minOf((it ushr 8) and 0xFF, it and 0xFF)) }
-        assertTrue("Dark Everything frost must stay moody (max channel <= 122), got $maxDarkCh", maxDarkCh <= 122)
-        assertTrue("Light Everything frost must stay airy bright (min channel >= 168), got $minLightCh", minLightCh >= 168)
-        val grainPx = DesktopNothingAtmosphere.generateGrainPixels(64)
-        val maxGrainAlpha = grainPx.maxOf { (it ushr 24) and 0xFF }
-        assertTrue("1px micro-grain alpha must stay subtle (<= 14/255), got $maxGrainAlpha", maxGrainAlpha in 1..14)
-
-        // 3) Separated Seekbar Waveform geometry (upper & lower bars strictly separated around cy by 2*gap)
-        val split = DesktopSeekWaveformRenderer.computeBarSplit(
-            top = 0f, bottom = 48f, waveformPos = WaveformPos.BOTH, amp = 0.85f, unitPx = 1.5f, matW = 1f,
-        )
-        assertTrue("Upper bar must stay strictly above center baseline (${split.upperBottom} < ${split.cy})", split.upperBottom < split.cy)
-        assertTrue("Lower bar must stay strictly below center baseline (${split.lowerTop} > ${split.cy})", split.lowerTop > split.cy)
-        assertEquals("Physical separation gap must equal 2 * gapPx", split.gapPx * 2f, split.lowerTop - split.upperBottom, 0.01f)
-
-        // 4) 2-Phase Jacket Swipe: Phase 1 flings completely off-screen, Phase 2 enters from opposite side!
-        assertTrue("Next track flings off left (< 0)", DesktopJacketSwipeMath.flingOutTargetTx(1, 500f) == -500f)
-        assertTrue("Next track incoming starts on right (> 0)", DesktopJacketSwipeMath.incomingStartTx(1, 500f, isMaterial = true) > 300f)
-        assertTrue("Prev track flings off right (> 0)", DesktopJacketSwipeMath.flingOutTargetTx(-1, 500f) == 500f)
-        assertTrue("Prev track incoming starts on left (< 0)", DesktopJacketSwipeMath.incomingStartTx(-1, 500f, isMaterial = false) == -500f)
-
-        // 5) Resize invalidation on DesktopStageGeometry immediately discards stale pre-resize rects
-        val geo = DesktopStageGeometry()
-        geo.markFullLayout(1280f, 800f, isPortrait = false, stageTab = 0)
-        geo.fullJacketRect = Rect(40f, 100f, 440f, 500f)
-        assertTrue(geo.hasValidFullFor(1280f, 800f, isPortrait = false, stageTab = 0))
-        geo.markFullLayout(1600f, 900f, isPortrait = false, stageTab = 0)
-        assertFalse("Resizing window must invalidate stale full player rects before next animation", geo.hasValidFullFor(1600f, 900f, isPortrait = false, stageTab = 0))
-        assertTrue(geo.fullJacketRect.isEmpty)
-
-        // 6) Real-time PCM BPM tracker detects 118 BPM and tracks live tempo shift up to 152 BPM!
+    fun realtimePcmBpmTrackerFollowsLiveTempoShift() {
         DesktopRealtimeBpmTracker.reset()
         fun feedBeats(bpm: Double, seconds: Double) {
             val sr = 48_000
@@ -1011,6 +583,78 @@ class DesktopMvpTest {
             assertEquals(1.26f, DesktopEngineServer.resolveDesktopUiScale(), 0.005f)
         } finally {
             Player.setMasterVolume(1.0f)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun engineActorSerializesCallbacksAndMixerRecoversFromSinkDisconnect() {
+        val dir = Files.createTempDirectory("soniva-resilience-test").toFile()
+        try {
+            val store = FilePrefStore(File(dir, "prefs.json"))
+            val bridge = DesktopPlatformBridge(dir, File(dir, "cache"), headless = true)
+            SonivaRuntime.init(bridge, store)
+
+            // 1) All runOnUi calls from multiple concurrent threads must serialize onto ONE single actor thread!
+            val seenThreads = java.util.Collections.synchronizedSet(HashSet<String>())
+            val counter = AtomicInteger(0)
+            val allDone = CountDownLatch(40)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+            repeat(40) {
+                pool.execute {
+                    bridge.runOnUi {
+                        seenThreads.add(Thread.currentThread().name)
+                        counter.incrementAndGet()
+                        allDone.countDown()
+                    }
+                }
+            }
+            assertTrue("Engine actor must finish all 40 queued callbacks", allDone.await(5, TimeUnit.SECONDS))
+            pool.shutdownNow()
+            assertEquals(40, counter.get())
+            assertEquals("All callbacks must execute on one actor thread", 1, seenThreads.size)
+
+            // 2) MasterMixer must survive an audio device disconnect exception and auto-recover onto next sink!
+            val openCount = AtomicInteger(0)
+            val capturedBytes = AtomicInteger(0)
+            val mixer = DesktopMasterMixer(sinkFactory = { _, _, _ ->
+                val attempt = openCount.incrementAndGet()
+                if (attempt == 1) {
+                    object : PcmAudioSink {
+                        override val bufferFrames: Int = 4096
+                        override val queuedFrames: Int = 0
+                        override fun start() {}
+                        override fun pause() {}
+                        override fun flush() {}
+                        override fun drain() {}
+                        override fun close() {}
+                        override fun writePcm16LE(data: ByteArray, offset: Int, length: Int): Int {
+                            throw RuntimeException("Simulated Bluetooth disconnect")
+                        }
+                    }
+                } else {
+                    captureSink(capturedBytes)
+                }
+            })
+            try {
+                Prefs.dseeEnabled = false
+                Prefs.eqEnabled = false
+                val wav = File(dir, "recover.wav")
+                writeSineWav(wav, sampleRate = 48000, channels = 2, durationSec = 0.25, freqHz = 440.0)
+                val done = CountDownLatch(1)
+                val deck = JvmPcmDseeDeck(mixer = mixer)
+                deck.setOnPreparedListener { it.start() }
+                deck.setOnCompletionListener { done.countDown() }
+                deck.setDataSourceFile(wav)
+                deck.prepareAsync()
+                assertTrue("Mixer should recover from sink exception and finish track", done.await(6, TimeUnit.SECONDS))
+                assertTrue("Mixer must reopen sink after disconnect (opens=${openCount.get()})", openCount.get() >= 2)
+                assertTrue("Recovered sink must receive decoded PCM bytes (${capturedBytes.get()})", capturedBytes.get() > 10_000)
+                deck.release()
+            } finally {
+                mixer.shutdown()
+            }
+        } finally {
             dir.deleteRecursively()
         }
     }

@@ -156,7 +156,18 @@ class SonivaStore extends ChangeNotifier {
   bool? _lastDark;
   String _lastTitle = '';
   double? _optimisticUiScale;
+  double? _optimisticVol;
   Timer? _uiScaleDebounce;
+  Timer? _volThrottle;
+  double? _pendingVol;
+  Timer? _eqThrottle;
+  String? _pendingEqCsv;
+  Timer? _suggestDebounce;
+  String _lastStateRaw = '';
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
 
   HomeData home = const HomeData();
   bool homeLoading = true;
@@ -202,6 +213,9 @@ class SonivaStore extends ChangeNotifier {
 
   double get uiScale =>
       (_optimisticUiScale ?? state.prefs.desktopUiScale).clamp(0.85, 1.40);
+
+  double get effectiveVolume =>
+      muted ? 0.0 : (_optimisticVol ?? state.volume).clamp(0.0, 1.0);
 
   void setUiScale(double value, {bool commitNow = false}) {
     final clamped = value.clamp(0.85, 1.40);
@@ -253,13 +267,13 @@ class SonivaStore extends ChangeNotifier {
       token = envTok;
       connected = true;
       engineStatus = '';
-      notifyListeners();
+      _notify();
       unawaited(refreshHome());
       unawaited(refreshLibrary());
       return;
     }
 
-    final runtime = _locateEngineRuntime();
+    final runtime = await _locateEngineRuntime();
     if (runtime == null) {
       throw StateError('Soniva headless engine JARs not found (run :desktop:prepareEngineLibs)');
     }
@@ -268,9 +282,9 @@ class SonivaStore extends ChangeNotifier {
       javaBin,
       [
         '-Djava.awt.headless=true',
-        '-Xms48m',
-        '-Xmx256m',
-        '-XX:+UseG1GC',
+        '-Xms16m',
+        '-Xmx192m',
+        '-XX:+UseSerialGC',
         '-cp',
         classpath,
         'app.soniva.desktop.EngineMainKt',
@@ -283,45 +297,52 @@ class SonivaStore extends ChangeNotifier {
 
     final readyComp = Completer<(int, String)>();
     proc.stdout
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen((line) {
-      if (!readyComp.isCompleted && line.startsWith('SONIVA_ENGINE_READY ')) {
-        try {
-          final j = jsonDecode(line.substring('SONIVA_ENGINE_READY '.length))
-              as Map<String, dynamic>;
-          readyComp.complete(
-            ((j['port'] as num).toInt(), (j['token'] ?? '').toString()),
-          );
-        } catch (e) {
-          readyComp.completeError(e);
+        .listen(
+      (line) {
+        if (!readyComp.isCompleted && line.startsWith('SONIVA_ENGINE_READY ')) {
+          try {
+            final j = jsonDecode(line.substring('SONIVA_ENGINE_READY '.length))
+                as Map<String, dynamic>;
+            readyComp.complete(
+              ((j['port'] as num).toInt(), (j['token'] ?? '').toString()),
+            );
+          } catch (e) {
+            readyComp.completeError(e);
+          }
         }
-      }
-    }, onDone: () {
-      if (!readyComp.isCompleted) {
-        readyComp.completeError('Soniva Engine exited before ready handshake');
-      }
-    });
-    proc.stderr.drain<void>();
+      },
+      onError: (_) {},
+      onDone: () {
+        if (!readyComp.isCompleted) {
+          readyComp.completeError('Soniva Engine exited before ready handshake');
+        }
+      },
+    );
+    proc.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .listen((_) {}, onError: (_) {});
 
     final (p, t) = await readyComp.future.timeout(const Duration(seconds: 15));
+    if (_disposed) return;
     port = p;
     token = t;
     connected = true;
     engineStatus = '';
-    notifyListeners();
+    _notify();
     unawaited(refreshHome());
     unawaited(refreshLibrary());
   }
 
-  (String, String)? _locateEngineRuntime() {
+  Future<(String, String)?> _locateEngineRuntime() async {
     final exeDir = File(Platform.resolvedExecutable).parent;
     final sep = Platform.isWindows ? ';' : ':';
     final javaName = Platform.isWindows ? 'java.exe' : 'java';
 
     Directory? jarDir;
     final envDir = Platform.environment['SONIVA_ENGINE_DIR'];
-    if (envDir != null && _hasJars(Directory(envDir))) {
+    if (envDir != null && await _hasJars(Directory(envDir))) {
       jarDir = Directory(envDir);
     }
 
@@ -349,7 +370,7 @@ class SonivaStore extends ChangeNotifier {
       for (final root in roots) {
         for (final sub in subs) {
           final cand = Directory('${root.path}${Platform.pathSeparator}$sub');
-          if (_hasJars(cand)) {
+          if (await _hasJars(cand)) {
             jarDir = cand;
             break;
           }
@@ -359,17 +380,17 @@ class SonivaStore extends ChangeNotifier {
     }
     if (jarDir == null) return null;
 
-    final jars = jarDir
-        .listSync()
-        .whereType<File>()
-        .where((f) => f.path.toLowerCase().endsWith('.jar'))
-        .map((f) => f.path)
-        .toList();
+    final jars = <String>[];
+    await for (final entity in jarDir.list()) {
+      if (entity is File && entity.path.toLowerCase().endsWith('.jar')) {
+        jars.add(entity.path);
+      }
+    }
     if (jars.isEmpty) return null;
 
     String javaBin = javaName;
     final envJava = Platform.environment['SONIVA_JAVA_BIN'];
-    if (envJava != null && File(envJava).existsSync()) {
+    if (envJava != null && await File(envJava).exists()) {
       javaBin = envJava;
     } else {
       bool found = false;
@@ -380,9 +401,9 @@ class SonivaStore extends ChangeNotifier {
           'lib/soniva/runtime/bin',
           'jre/bin',
         ]) {
-          final cand =
-              File('${root.path}${Platform.pathSeparator}$sub${Platform.pathSeparator}$javaName');
-          if (cand.existsSync()) {
+          final cand = File(
+              '${root.path}${Platform.pathSeparator}$sub${Platform.pathSeparator}$javaName');
+          if (await cand.exists()) {
             javaBin = cand.path;
             found = true;
             break;
@@ -393,73 +414,93 @@ class SonivaStore extends ChangeNotifier {
       if (!found) {
         final jh = Platform.environment['JAVA_HOME'];
         if (jh != null) {
-          final cand = File('$jh${Platform.pathSeparator}bin${Platform.pathSeparator}$javaName');
-          if (cand.existsSync()) javaBin = cand.path;
+          final cand =
+              File('$jh${Platform.pathSeparator}bin${Platform.pathSeparator}$javaName');
+          if (await cand.exists()) javaBin = cand.path;
         }
       }
     }
     return (javaBin, jars.join(sep));
   }
 
-  bool _hasJars(Directory dir) {
-    if (!dir.existsSync()) return false;
+  Future<bool> _hasJars(Directory dir) async {
+    if (!await dir.exists()) return false;
     try {
-      return dir
-          .listSync()
-          .whereType<File>()
-          .any((f) => f.path.toLowerCase().endsWith('.jar'));
+      await for (final entity in dir.list()) {
+        if (entity is File && entity.path.toLowerCase().endsWith('.jar')) {
+          return true;
+        }
+      }
+      return false;
     } catch (_) {
       return false;
     }
   }
 
   Future<void> _runSseLoop() async {
+    int backoffMs = 250;
     while (!_disposed) {
+      bool gotEvent = false;
       try {
-        final req = await _sseHttp!.getUrl(Uri.parse('http://127.0.0.1:$port/api/stream'));
+        final req =
+            await _sseHttp!.getUrl(Uri.parse('http://127.0.0.1:$port/api/stream'));
         req.headers.set('X-Soniva-Token', token);
         req.headers.set('Accept', 'text/event-stream');
         final resp = await req.close();
-        String evName = '';
-        final dataBuf = StringBuffer();
-        await for (final line
-            in resp.transform(utf8.decoder).transform(const LineSplitter())) {
-          if (_disposed) break;
-          if (line.startsWith('event:')) {
-            evName = line.substring(6).trim();
-          } else if (line.startsWith('data:')) {
-            if (dataBuf.isNotEmpty) dataBuf.write('\n');
-            dataBuf.write(line.substring(5).trim());
-          } else if (line.isEmpty && dataBuf.isNotEmpty) {
-            final payload = dataBuf.toString();
-            dataBuf.clear();
-            _handleSseEvent(evName, payload);
-            evName = '';
+        if (resp.statusCode == 200) {
+          String evName = '';
+          final dataBuf = StringBuffer();
+          await for (final line in resp
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .transform(const LineSplitter())) {
+            if (_disposed) break;
+            if (line.startsWith('event:')) {
+              evName = line.substring(6).trim();
+            } else if (line.startsWith('data:')) {
+              if (dataBuf.isNotEmpty) dataBuf.write('\n');
+              dataBuf.write(line.substring(5).trim());
+            } else if (line.isEmpty && dataBuf.isNotEmpty) {
+              final payload = dataBuf.toString();
+              dataBuf.clear();
+              gotEvent = true;
+              backoffMs = 250;
+              _handleSseEvent(evName, payload);
+              evName = '';
+            }
           }
+        } else {
+          await resp.drain<void>();
         }
-      } catch (_) {
-        if (_disposed) break;
-        await Future<void>.delayed(const Duration(milliseconds: 500));
+      } catch (_) {}
+      if (_disposed) break;
+      await Future<void>.delayed(Duration(milliseconds: backoffMs));
+      if (!gotEvent) {
+        backoffMs = (backoffMs * 2).clamp(250, 2000);
       }
     }
   }
 
   void _handleSseEvent(String name, String data) {
+    if (_disposed) return;
     try {
-      final j = jsonDecode(data) as Map<String, dynamic>;
-      if (name == 'tick') {
-        tickNotifier.value = TickFrame.fromJson(j);
-      } else if (name == 'state') {
-        _applyStateJson(j);
+      if (name == 'state') {
+        if (data == _lastStateRaw) return;
+        _lastStateRaw = data;
+        _applyStateJson(jsonDecode(data) as Map<String, dynamic>);
+      } else if (name == 'tick') {
+        tickNotifier.value =
+            TickFrame.fromJson(jsonDecode(data) as Map<String, dynamic>);
       }
     } catch (_) {}
   }
 
   void _applyStateJson(Map<String, dynamic> j) {
+    if (_disposed) return;
     final prevEqRaw = state.prefs.eqCustomBands;
     final prevEqId = state.prefs.eqPreset;
     final prevSongId = state.current?.v;
     state = EngineState.fromJson(j);
+    if (_pendingVol == null) _optimisticVol = null;
 
     // Sync initial overlay, restored master volume & window attributes cleanly
     if (!_setupChecked && state.version.isNotEmpty) {
@@ -584,8 +625,11 @@ class SonivaStore extends ChangeNotifier {
       final resp = await req.close();
       final body = await resp.transform(utf8.decoder).join();
       final decoded = jsonDecode(body) as Map<String, dynamic>;
+      if (_disposed) return decoded;
       if (decoded['state'] is Map<String, dynamic>) {
-        _applyStateJson(decoded['state'] as Map<String, dynamic>);
+        final stObj = decoded['state'] as Map<String, dynamic>;
+        _lastStateRaw = jsonEncode(stObj);
+        _applyStateJson(stObj);
       }
       if (decoded['ok'] == false && decoded['error'] != null) {
         showSnack(decoded['error'].toString());
@@ -774,22 +818,26 @@ class SonivaStore extends ChangeNotifier {
 
   Future<void> updateSearchInput(String q) async {
     searchQuery = q;
+    _suggestDebounce?.cancel();
     if (q.trim().isEmpty) {
       searchSuggestions = const [];
-      notifyListeners();
+      _notify();
       return;
     }
-    notifyListeners();
-    try {
-      final j = await getJson('/api/suggest?q=${Uri.encodeQueryComponent(q)}');
-      if (searchQuery == q) {
-        searchSuggestions = (j['suggestions'] as List?)
-                ?.map((e) => e.toString())
-                .toList() ??
-            const [];
-        notifyListeners();
-      }
-    } catch (_) {}
+    _notify();
+    _suggestDebounce = Timer(const Duration(milliseconds: 140), () async {
+      if (_disposed || searchQuery != q) return;
+      try {
+        final j = await getJson('/api/suggest?q=${Uri.encodeQueryComponent(q)}');
+        if (!_disposed && searchQuery == q) {
+          searchSuggestions = (j['suggestions'] as List?)
+                  ?.map((e) => e.toString())
+                  .toList() ??
+              const [];
+          _notify();
+        }
+      } catch (_) {}
+    });
   }
 
   Future<void> submitSearch(String raw) async {
@@ -880,8 +928,18 @@ class SonivaStore extends ChangeNotifier {
     final nv = v.clamp(0.0, 1.0);
     muted = nv <= 0.001;
     if (nv > 0.01) preMuteVol = nv;
-    notifyListeners();
-    await postAction({'cmd': 'volume', 'value': nv});
+    _optimisticVol = nv;
+    _pendingVol = nv;
+    _notify();
+    if (_volThrottle == null || !_volThrottle!.isActive) {
+      _volThrottle = Timer(const Duration(milliseconds: 32), () {
+        final target = _pendingVol;
+        _pendingVol = null;
+        if (target != null && !_disposed) {
+          unawaited(postAction({'cmd': 'volume', 'value': target}));
+        }
+      });
+    }
   }
 
   Future<void> toggleMute() async {
@@ -914,23 +972,30 @@ class SonivaStore extends ChangeNotifier {
   void setEqBand(int band, double db) {
     if (band < 0 || band >= 10) return;
     eqBands[band] = db.clamp(-12.0, 12.0);
-    notifyListeners();
-    final csv = formatEqBandsCsv(eqBands);
-    if (state.prefs.eqPreset <= -100) {
-      unawaited(postAction({
-        'cmd': 'eq_update_custom',
-        'id': state.prefs.eqPreset,
-        'bands': csv,
-      }));
-    } else {
-      unawaited(postAction({
-        'cmd': 'set_prefs',
-        'prefs': {
-          'eq_enabled': true,
-          'eq_preset': -1,
-          'eq_custom_bands': csv,
-        },
-      }));
+    _notify();
+    _pendingEqCsv = formatEqBandsCsv(eqBands);
+    if (_eqThrottle == null || !_eqThrottle!.isActive) {
+      _eqThrottle = Timer(const Duration(milliseconds: 40), () {
+        final csv = _pendingEqCsv;
+        _pendingEqCsv = null;
+        if (csv == null || _disposed) return;
+        if (state.prefs.eqPreset <= -100) {
+          unawaited(postAction({
+            'cmd': 'eq_update_custom',
+            'id': state.prefs.eqPreset,
+            'bands': csv,
+          }));
+        } else {
+          unawaited(postAction({
+            'cmd': 'set_prefs',
+            'prefs': {
+              'eq_enabled': true,
+              'eq_preset': -1,
+              'eq_custom_bands': csv,
+            },
+          }));
+        }
+      });
     }
   }
 
@@ -949,6 +1014,9 @@ class SonivaStore extends ChangeNotifier {
     _disposed = true;
     _snackTimer?.cancel();
     _uiScaleDebounce?.cancel();
+    _volThrottle?.cancel();
+    _eqThrottle?.cancel();
+    _suggestDebounce?.cancel();
     tickNotifier.dispose();
     _http?.close(force: true);
     _sseHttp?.close(force: true);

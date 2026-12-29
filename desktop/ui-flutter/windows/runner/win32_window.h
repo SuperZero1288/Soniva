@@ -85,10 +85,14 @@ class Win32Window {
 
   // Native mouse-capture border resize state (works without WS_THICKFRAME so WMs never hook us!)
   bool resizing_ = false;
+  bool has_pending_resize_ = false;
+  bool in_wm_lock_ = false;
   WPARAM resize_hit_ = HTNOWHERE;
   POINT resize_start_pt_{};
   RECT resize_start_rect_{};
+  RECT pending_resize_rect_{};
   WNDPROC orig_child_wndproc_ = nullptr;
+  void FlushPendingResize(HWND hwnd);
 
   HWND window_handle_ = nullptr;
   HWND owner_handle_ = nullptr;

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
@@ -34,6 +35,8 @@ class _SonivaRootAppState extends State<SonivaRootApp>
     vsync: this,
     value: _store.uiScale,
   );
+  late final ValueNotifier<bool> _darkN =
+      ValueNotifier<bool>(_store.state.coreScheme.dark);
   late double _lastScaleTarget = _store.uiScale;
 
   @override
@@ -46,6 +49,8 @@ class _SonivaRootAppState extends State<SonivaRootApp>
   }
 
   void _onScaleCheck() {
+    final nextDark = _store.state.coreScheme.dark;
+    if (_darkN.value != nextDark) _darkN.value = nextDark;
     final target = _store.uiScale;
     if ((target - _lastScaleTarget).abs() > 0.001) {
       _lastScaleTarget = target;
@@ -62,6 +67,7 @@ class _SonivaRootAppState extends State<SonivaRootApp>
   void dispose() {
     _store.removeListener(_onScaleCheck);
     _scaleCtrl.dispose();
+    _darkN.dispose();
     if (widget.injectedStore == null) {
       _store.dispose();
     }
@@ -70,16 +76,16 @@ class _SonivaRootAppState extends State<SonivaRootApp>
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: _store,
-      builder: (_, _) => MaterialApp(
+    // Only rebuild MaterialApp when light/dark Brightness actually flips (not on every store tick!)
+    return ValueListenableBuilder<bool>(
+      valueListenable: _darkN,
+      builder: (_, isDark, _) => MaterialApp(
         title: 'Soniva',
         debugShowCheckedModeBanner: false,
         scrollBehavior: const SonivaScrollBehavior(),
         theme: ThemeData(
           fontFamily: kFontSans,
-          brightness:
-              _store.state.coreScheme.dark ? Brightness.dark : Brightness.light,
+          brightness: isDark ? Brightness.dark : Brightness.light,
           useMaterial3: true,
         ),
         builder: (context, child) {
@@ -130,8 +136,8 @@ class _SonivaShellState extends State<SonivaShell>
   SonivaScheme _playerTo = const SonivaScheme();
   String _lastPrecachedArt = '';
 
-  // Volume floating odometer chip state (strictly visible ONLY while cursor hovers over volume bar!)
-  bool _volHover = false;
+  // Isolated ValueNotifier for volume floating odometer chip (never rebuilds root shell on hover!)
+  final ValueNotifier<bool> _volHoverN = ValueNotifier<bool>(false);
 
   // Notification chip vertical slide controller
   late final AnimationController _snackCtrl = AnimationController(
@@ -235,7 +241,8 @@ class _SonivaShellState extends State<SonivaShell>
         return KeyEventResult.ignored;
       }
     }
-    final ctrl = HardwareKeyboard.instance.isControlPressed;
+    final ctrl = HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
     final alt = HardwareKeyboard.instance.isAltPressed;
     if (ev.logicalKey == LogicalKeyboardKey.escape) {
       if (_playerOpen) {
@@ -294,6 +301,7 @@ class _SonivaShellState extends State<SonivaShell>
     _expandCtrl.dispose();
     _schemeCtrl.dispose();
     _snackCtrl.dispose();
+    _volHoverN.dispose();
     super.dispose();
   }
 
@@ -313,12 +321,12 @@ class _SonivaShellState extends State<SonivaShell>
         autofocus: true,
         onKeyEvent: _onKey,
         child: AnimatedBuilder(
-          animation:
-              Listenable.merge([store, _schemeCtrl, _expandCtrl, _snackCtrl]),
+          // Isolate _expandCtrl & _snackCtrl into leaf builders so expand/collapse & toasts
+          // NEVER rebuild Home/Search/Library/Settings screens on every animation frame!
+          animation: Listenable.merge([store, _schemeCtrl]),
           builder: (context, _) {
             final cs = _activeCoreScheme;
             final ps = _activePlayerScheme;
-            final p = _expandCtrl.value.clamp(0.0, 1.0);
 
             final bool inBrowse = store.browse != null;
             final Widget activeScreen;
@@ -337,29 +345,46 @@ class _SonivaShellState extends State<SonivaShell>
               };
             }
 
+            final mainContent = Padding(
+              padding: const EdgeInsets.only(top: 44),
+              child: SonivaTransitionSwitcher(
+                pageKey: screenKey,
+                forward: inBrowse
+                    ? store.browseDirection >= 0
+                    : store.tabDirection >= 0,
+                duration: const Duration(milliseconds: 420),
+                keepAliveKeys: const {
+                  DesktopTab.home,
+                  DesktopTab.search,
+                  DesktopTab.library,
+                  DesktopTab.settings,
+                },
+                child: activeScreen,
+              ),
+            );
+
             return Scaffold(
               backgroundColor: cs.surface,
               body: Stack(
                 fit: StackFit.expand,
                 children: [
-                  // 1) Main Content with Eased Symmetric Non-Overlapping Blur+Slide+Scale Switcher
-                  //    + keepAlive cache for top-level tabs -> ZERO cold-build hitch returning to Home!
-                  Padding(
-                    padding: const EdgeInsets.only(top: 44),
-                    child: SonivaTransitionSwitcher(
-                      pageKey: screenKey,
-                      forward: inBrowse
-                          ? store.browseDirection >= 0
-                          : store.tabDirection >= 0,
-                      duration: const Duration(milliseconds: 420),
-                      keepAliveKeys: const {
-                        DesktopTab.home,
-                        DesktopTab.search,
-                        DesktopTab.library,
-                        DesktopTab.settings,
-                      },
-                      child: activeScreen,
-                    ),
+                  // 1) Main Content: Offstage + TickerMode paused whenever Now Playing or Setup Popup
+                  //    fully covers the screen -> ZERO wasted background tickers or overdraw!
+                  AnimatedBuilder(
+                    animation: _expandCtrl,
+                    child: mainContent,
+                    builder: (_, child) {
+                      final fullyCovered = _expandCtrl.value >= 0.999;
+                      final pauseTickers =
+                          fullyCovered || store.launchOverlay != null;
+                      return TickerMode(
+                        enabled: !pauseTickers,
+                        child: Offstage(
+                          offstage: fullyCovered,
+                          child: child,
+                        ),
+                      );
+                    },
                   ),
 
                   // 2) Unified TRUE SINGLE-INSTANCE Morph Now Playing + Always-Visible Dock!
@@ -390,17 +415,29 @@ class _SonivaShellState extends State<SonivaShell>
                       store.state.update?.status == 'available')
                     _buildUpdateDialog(store, cs),
 
-                  // 6) Pure Vertical-Slide Frosted Notification Chip
-                  if (_snackCtrl.value > 0.01 && store.snackText.isNotEmpty)
-                    _buildSnackChip(store, p > 0.5 ? ps : cs),
+                  // 6) Pure Vertical-Slide Frosted Notification Chip (isolated AnimatedBuilder!)
+                  AnimatedBuilder(
+                    animation: Listenable.merge([_snackCtrl, _expandCtrl]),
+                    builder: (_, _) {
+                      if (_snackCtrl.value <= 0.01 || store.snackText.isEmpty) {
+                        return const SizedBox.shrink();
+                      }
+                      final p = _expandCtrl.value.clamp(0.0, 1.0);
+                      return _buildSnackChip(store, p > 0.5 ? ps : cs);
+                    },
+                  ),
 
-                  // 7) Seamless Transparent 44px Titlebar pinned on top!
+                  // 7) Seamless Transparent 44px Titlebar pinned on top (isolated AnimatedBuilder!)
                   Positioned(
                     top: 0,
                     left: 0,
                     right: 0,
                     height: 44,
-                    child: _buildTitlebar(store, cs, ps, p),
+                    child: AnimatedBuilder(
+                      animation: _expandCtrl,
+                      builder: (_, _) => _buildTitlebar(
+                          store, cs, ps, _expandCtrl.value.clamp(0.0, 1.0)),
+                    ),
                   ),
                 ],
               ),
@@ -449,8 +486,9 @@ class _SonivaShellState extends State<SonivaShell>
           ),
         );
 
+    final isMac = Platform.isMacOS;
     return Padding(
-      padding: const EdgeInsets.only(left: 18, right: 10),
+      padding: EdgeInsets.only(left: isMac ? 78 : 18, right: 10),
       child: Row(
         children: [
           Expanded(
@@ -500,12 +538,14 @@ class _SonivaShellState extends State<SonivaShell>
               ),
             ),
           ),
-          _winBtn(Icons.remove_rounded, fgMuted, WindowBridge.minimize),
-          const SizedBox(width: 4),
-          _winBtn(Icons.crop_square_rounded, fgMuted,
-              WindowBridge.toggleMaximize),
-          const SizedBox(width: 4),
-          _winBtn(Icons.close_rounded, fgMuted, store.shutdownAndClose),
+          if (!isMac) ...[
+            _winBtn(Icons.remove_rounded, fgMuted, WindowBridge.minimize),
+            const SizedBox(width: 4),
+            _winBtn(Icons.crop_square_rounded, fgMuted,
+                WindowBridge.toggleMaximize),
+            const SizedBox(width: 4),
+            _winBtn(Icons.close_rounded, fgMuted, store.shutdownAndClose),
+          ],
         ],
       ),
     );
@@ -585,53 +625,56 @@ class _SonivaShellState extends State<SonivaShell>
     );
 
     // (3) Volume Pill + Floating 3D Cylindrical Odometer Chip ABOVE!
-    final effVol = store.muted ? 0.0 : store.state.volume.clamp(0.0, 1.0);
+    final effVol = store.effectiveVolume;
     final isZero = store.muted || effVol < 0.005;
 
     final volWidget = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        AnimatedOpacity(
-          duration: const Duration(milliseconds: 160),
-          opacity: _volHover ? 1.0 : 0.0,
-          child: AnimatedSlide(
-            duration: const Duration(milliseconds: 200),
-            curve: SonivaMotion.sharpEnter,
-            offset: _volHover ? Offset.zero : const Offset(0, 0.25),
-            child: IgnorePointer(
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: FrostedGlass(
-                  borderRadius: BorderRadius.circular(99),
-                  tint: cs.surfaceHighest,
-                  blur: blur,
-                  height: 33,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.24),
-                      blurRadius: 10,
-                      offset: const Offset(0, 3),
-                    ),
-                  ],
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        isZero
-                            ? Icons.volume_off_rounded
-                            : Icons.volume_up_rounded,
-                        size: 15,
-                        color: isZero ? cs.error : cs.primary,
-                      ),
-                      const SizedBox(width: 4),
-                      OdometerText(
-                        value: effVol * 100.0,
-                        suffix: '%',
-                        fontSize: 12.5,
-                        color: isZero ? cs.error : cs.onSurface,
+        ValueListenableBuilder<bool>(
+          valueListenable: _volHoverN,
+          builder: (_, volHover, _) => AnimatedOpacity(
+            duration: const Duration(milliseconds: 160),
+            opacity: volHover ? 1.0 : 0.0,
+            child: AnimatedSlide(
+              duration: const Duration(milliseconds: 200),
+              curve: SonivaMotion.sharpEnter,
+              offset: volHover ? Offset.zero : const Offset(0, 0.25),
+              child: IgnorePointer(
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: FrostedGlass(
+                    borderRadius: BorderRadius.circular(99),
+                    tint: cs.surfaceHighest,
+                    blur: blur && volHover,
+                    height: 33,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.24),
+                        blurRadius: 10,
+                        offset: const Offset(0, 3),
                       ),
                     ],
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          isZero
+                              ? Icons.volume_off_rounded
+                              : Icons.volume_up_rounded,
+                          size: 15,
+                          color: isZero ? cs.error : cs.primary,
+                        ),
+                        const SizedBox(width: 4),
+                        OdometerText(
+                          value: effVol * 100.0,
+                          suffix: '%',
+                          fontSize: 12.5,
+                          color: isZero ? cs.error : cs.onSurface,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -640,8 +683,8 @@ class _SonivaShellState extends State<SonivaShell>
         ),
         MouseRegion(
           key: const Key('dock_volume_hover_region'),
-          onEnter: (_) => setState(() => _volHover = true),
-          onExit: (_) => setState(() => _volHover = false),
+          onEnter: (_) => _volHoverN.value = true,
+          onExit: (_) => _volHoverN.value = false,
           child: Listener(
             onPointerSignal: (ev) {
               if (ev is PointerScrollEvent && ev.scrollDelta.dy.abs() > 0.01) {
@@ -718,18 +761,22 @@ class _SonivaShellState extends State<SonivaShell>
       ),
     );
 
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        tabPill,
-        SizedBox(width: dm.gap),
-        playBarShell,
-        SizedBox(width: dm.gap),
-        volWidget,
-        SizedBox(width: dm.gap),
-        setBtn,
-      ],
+    return RepaintBoundary(
+      child: BackdropGroup(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            tabPill,
+            SizedBox(width: dm.gap),
+            playBarShell,
+            SizedBox(width: dm.gap),
+            volWidget,
+            SizedBox(width: dm.gap),
+            setBtn,
+          ],
+        ),
+      ),
     );
   }
 

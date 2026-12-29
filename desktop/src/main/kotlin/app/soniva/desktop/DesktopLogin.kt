@@ -3,10 +3,6 @@ package app.soniva.desktop
 import app.soniva.SonivaRuntime
 import app.soniva.auth.Accounts
 import app.soniva.net.TvAuth
-import java.awt.Desktop
-import java.awt.Toolkit
-import java.awt.datatransfer.StringSelection
-import java.net.URI
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -14,8 +10,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Cross-platform Desktop sign-in flows reusing :core [TvAuth] and [Accounts] (zero embedded WebView needed).
- * Opens the OS default browser on Windows / macOS / Linux and polls device activation cleanly.
+ * Pure-headless cross-platform Desktop sign-in flows reusing :core [TvAuth] and [Accounts]
+ * (zero AWT/Swing/WebView dependencies; works under `-Djava.awt.headless=true` on Win / macOS / Linux).
  */
 object DesktopLogin {
     private val poller = Executors.newSingleThreadScheduledExecutor { r ->
@@ -23,28 +19,43 @@ object DesktopLogin {
     }
 
     fun openBrowser(url: String): Boolean {
-        try {
-            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(URI(url))
-                return true
-            }
-        } catch (_: Throwable) { }
         val os = System.getProperty("os.name", "").lowercase()
         val cmd = when {
             "mac" in os -> listOf("open", url)
-            "win" in os -> listOf("rundll32", "url.dll,FileProtocolHandler", url)
+            "win" in os -> listOf("explorer.exe", url)
             else -> listOf("xdg-open", url)
         }
         return try {
-            ProcessBuilder(cmd).start()
+            ProcessBuilder(cmd)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
             true
         } catch (_: Throwable) { false }
     }
 
     fun copyClipboard(text: String) {
-        try {
-            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
-        } catch (_: Throwable) { }
+        val os = System.getProperty("os.name", "").lowercase()
+        val candidates: List<List<String>> = when {
+            "win" in os -> listOf(listOf("clip.exe"))
+            "mac" in os -> listOf(listOf("pbcopy"))
+            else -> listOf(
+                listOf("wl-copy"),
+                listOf("xclip", "-selection", "clipboard"),
+                listOf("xsel", "--clipboard", "--input"),
+            )
+        }
+        for (cmd in candidates) {
+            try {
+                val p = ProcessBuilder(cmd)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start()
+                p.outputStream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                if (p.waitFor(2, TimeUnit.SECONDS) && p.exitValue() == 0) return
+                p.destroyForcibly()
+            } catch (_: Throwable) { }
+        }
     }
 
     interface CancelHandle {
@@ -76,8 +87,14 @@ object DesktopLogin {
                 onCodeReady(dc.userCode, url)
 
                 var intervalSec = dc.intervalSec.coerceIn(3, 30)
+                val deadlineMs = SonivaRuntime.uptimeMs() + (dc.expiresInSec.coerceIn(60, 1800) * 1000L)
                 fun scheduleNext() {
                     if (cancelled.get()) return
+                    if (SonivaRuntime.uptimeMs() >= deadlineMs) {
+                        cancelled.set(true)
+                        SonivaRuntime.ui { onComplete(Result.failure(RuntimeException("ログインの有効期限が切れました"))) }
+                        return
+                    }
                     task.set(poller.schedule({
                         if (cancelled.get()) return@schedule
                         val res = try { TvAuth.pollToken(dc.deviceCode) } catch (_: Throwable) { TvAuth.PollResult.Pending }

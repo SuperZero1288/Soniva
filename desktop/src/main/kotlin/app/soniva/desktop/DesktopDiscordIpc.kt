@@ -8,14 +8,14 @@ import app.soniva.player.PState
 import app.soniva.player.Player
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.lang.management.ManagementFactory
 import java.net.StandardProtocolFamily
 import java.net.UnixDomainSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
 import java.nio.file.Files
 import java.nio.file.Path
@@ -27,7 +27,8 @@ import java.util.concurrent.TimeUnit
 /**
  * Zero-dependency Desktop Discord Local IPC client (Windows named pipe \\.\pipe\discord-ipc-N,
  * macOS/Linux Unix domain socket via JDK StandardProtocolFamily.UNIX).
- * Shows Rich Presence with ZERO user token required whenever local Discord is running.
+ * Uses bounded timeouts so a hung/restarting Discord client never blocks `soniva-discord-ipc`,
+ * and requires zero `java.management` dependency (`ProcessHandle.current().pid()`).
  */
 object DesktopDiscordIpc {
     private const val OP_HANDSHAKE = 0
@@ -35,6 +36,7 @@ object DesktopDiscordIpc {
     private const val OP_CLOSE = 2
     private const val OP_PING = 3
     private const val OP_PONG = 4
+    private const val IO_TIMEOUT_MS = 2500L
 
     private interface IpcPipe : AutoCloseable {
         fun writeFully(data: ByteArray)
@@ -44,8 +46,14 @@ object DesktopDiscordIpc {
     private class WinNamedPipe(private val raf: RandomAccessFile) : IpcPipe {
         override fun writeFully(data: ByteArray) = raf.write(data)
         override fun readFully(dst: ByteArray): Boolean {
+            // Poll available length briefly so a wedged Discord pipe never blocks forever!
+            val deadline = System.nanoTime() + IO_TIMEOUT_MS * 1_000_000L
             var off = 0
             while (off < dst.size) {
+                while (raf.length() <= 0L && System.nanoTime() < deadline) {
+                    Thread.sleep(15)
+                }
+                if (raf.length() <= 0L && System.nanoTime() >= deadline) return false
                 val n = raf.read(dst, off, dst.size - off)
                 if (n < 0) return false
                 off += n
@@ -56,18 +64,46 @@ object DesktopDiscordIpc {
     }
 
     private class UnixSocketPipe(private val ch: SocketChannel) : IpcPipe {
+        init {
+            ch.configureBlocking(false)
+        }
+
+        private fun waitReady(ops: Int, deadlineNs: Long): Boolean {
+            val remMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+            Selector.open().use { sel ->
+                ch.register(sel, ops)
+                return sel.select(remMs) > 0
+            }
+        }
+
         override fun writeFully(data: ByteArray) {
             val bb = ByteBuffer.wrap(data)
-            while (bb.hasRemaining()) ch.write(bb)
+            val deadline = System.nanoTime() + IO_TIMEOUT_MS * 1_000_000L
+            while (bb.hasRemaining()) {
+                val n = ch.write(bb)
+                if (n == 0) {
+                    if (System.nanoTime() >= deadline || !waitReady(SelectionKey.OP_WRITE, deadline)) {
+                        throw IOException("Discord IPC write timeout")
+                    }
+                }
+            }
         }
+
         override fun readFully(dst: ByteArray): Boolean {
             val bb = ByteBuffer.wrap(dst)
+            val deadline = System.nanoTime() + IO_TIMEOUT_MS * 1_000_000L
             while (bb.hasRemaining()) {
                 val n = ch.read(bb)
                 if (n < 0) return false
+                if (n == 0) {
+                    if (System.nanoTime() >= deadline || !waitReady(SelectionKey.OP_READ, deadline)) {
+                        return false
+                    }
+                }
             }
             return true
         }
+
         override fun close() { try { ch.close() } catch (_: Throwable) { } }
     }
 
@@ -91,16 +127,13 @@ object DesktopDiscordIpc {
             disconnect()
             return
         }
-        val song = Player.current
-        val st = Player.state
-        val pos = Player.position
-        val dur = Player.duration
         val delayMs = if (forceRefresh) 120L else 450L
         sched.execute {
             debounceTask?.cancel(false)
             debounceTask = sched.schedule({
                 if (forceRefresh) lastPayload = null
-                pushActivity(song, st, pos, dur)
+                // Sample live playback snapshot AFTER debounce so timestamps are never shifted stale!
+                pushActivity(Player.current, Player.state, Player.position, Player.duration)
             }, delayMs, TimeUnit.MILLISECONDS)
         }
     }
@@ -284,6 +317,6 @@ object DesktopDiscordIpc {
     private fun currentPid(): Long = try {
         ProcessHandle.current().pid()
     } catch (_: Throwable) {
-        ManagementFactory.getRuntimeMXBean().name.substringBefore('@').toLongOrNull() ?: 1L
+        1L
     }
 }
