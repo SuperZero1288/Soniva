@@ -147,6 +147,11 @@ class WidgetConfigActivity : Activity() {
                             lp(l = dp(16), r = dp(16), b = dp(12)),
                         )
                     }
+                    if (kind == WidgetKind.RECORD) {
+                        addSwitch(Ic.EXPLORE, "針を表示", "レコード盤の上にターンテーブルの針を表示", cfg.needle) { on ->
+                            update(cfg.copy(needle = on))
+                        }
+                    }
                 }
                 val bgOptsWrap = Collapsible(context, bgOptsBox, initiallyExpanded = cfg.bg)
                 addSwitch(Ic.PALETTE, "背景", "カード・チップの背景を表示", cfg.bg) { on ->
@@ -156,7 +161,7 @@ class WidgetConfigActivity : Activity() {
                 addView(bgOptsWrap, lp(MATCH, if (cfg.bg) WRAP else 0))
             }
 
-            if (kind != WidgetKind.CONTROLS) {
+            if (kind == WidgetKind.JACKET || kind == WidgetKind.PLAYER) {
                 val allowedArt = JacketWidgetMath.allowedArtThemes(kind)
                 val artItems = allowedArt.map { theme ->
                     when (theme) {
@@ -180,7 +185,7 @@ class WidgetConfigActivity : Activity() {
                 }
             }
 
-            if (kind != WidgetKind.JACKET) {
+            if (kind == WidgetKind.PLAYER || kind == WidgetKind.CONTROLS) {
                 addGroup("コントロールのテーマ") {
                     addView(text("コントロール", Type.LabelLarge, s.onSurfaceVariant), lp(l = dp(16), t = dp(12), b = dp(8)))
                     addView(

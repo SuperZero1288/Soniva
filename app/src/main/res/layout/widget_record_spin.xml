@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- While playing: smooth continuous 360-degree turntable spin driven natively by the launcher while visible. -->
+<ViewFlipper xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/w_record_spin"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:autoStart="true"
+    android:contentDescription="Soniva レコード"
+    android:flipInterval="800"
+    android:inAnimation="@anim/widget_record_spin_in"
+    android:outAnimation="@anim/widget_record_spin_out" />

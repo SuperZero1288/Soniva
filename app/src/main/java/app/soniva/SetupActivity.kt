@@ -75,6 +75,16 @@ object UpdateNotice {
         return prev to next
     }
 
+    /** Splits previous and current versions into clean bases + prerelease chips (omitting duplicate `FORM ` on target). */
+    fun splitBadges(fromVersion: String, toVersion: String): Pair<app.soniva.net.GitHubUpdater.VersionBadge, app.soniva.net.GitHubUpdater.VersionBadge> {
+        val prev = fromVersion.trim().ifEmpty { "1.0.0" }
+        val nextRaw = toVersion.trim().ifEmpty { prev }
+        val bothForm = prev.startsWith("FORM ") && nextRaw.startsWith("FORM ")
+        val prevBadge = app.soniva.net.GitHubUpdater.splitDisplay(prev, compact = false, addVPrefix = false)
+        val nextBadge = app.soniva.net.GitHubUpdater.splitDisplay(nextRaw, compact = bothForm, addVPrefix = false)
+        return prevBadge to nextBadge
+    }
+
     fun format(fromVersion: String, toVersion: String): String {
         val (prev, next) = split(fromVersion, toVersion)
         return "$prev → $next"
@@ -747,7 +757,7 @@ class SetupActivity : Activity() {
             addView(text("タブのデザイン", Type.LabelLarge, s.onSurfaceVariant), lp(b = dp(8)))
             addView(ConnectedGroup(context, listOf("デフォルト" to null, "フローティング" to null), Prefs.tabBarStyle) { i ->
                 Prefs.tabBarStyle = i
-                preview.syncState(animate = true, focus = PreviewFocus.FULL)
+                preview.syncState(animate = true, focus = PreviewFocus.TAB_BAR)
             }, lp(b = dp(14)))
             addView(text("ジャケット表示", Type.LabelLarge, s.onSurfaceVariant), lp(b = dp(8)))
             addView(ConnectedGroup(context, listOf("Material" to Ic.ALBUM, "Solid" to Ic.FULLSCREEN, "Lean" to Ic.SQUARE, "Everything" to Ic.DOT_GRID), Prefs.playerArtTheme) { i ->
@@ -1344,18 +1354,67 @@ class SetupActivity : Activity() {
         val bottom = vbox(Gravity.CENTER_HORIZONTAL) {
             gravity = Gravity.CENTER
             if (updateMode) {
-                val (prevVer, nextVer) = UpdateNotice.split(fromVersion, toVersion)
-                val pill = hbox(Gravity.CENTER_VERTICAL) {
-                    bgd = shape(s.surfaceContainerHigh, Shape.FULL)
-                    setPadding(dp(18), dp(9), dp(18), dp(9))
-                    addView(text(prevVer, Type.LabelLarge, s.onSurfaceVariant, 1))
-                    addView(text("→", Type.LabelLarge, s.outline, 1), lp(WRAP, WRAP, l = dp(10), r = dp(10)))
-                    addView(text(nextVer, Type.LabelLarge, s.primary, 1) {
-                        typeface = app.soniva.ui.Fonts.weight(700)
-                        if (App.sdk < 21) paint.isFakeBoldText = true
-                    })
+                val (prevBadge, nextBadge) = UpdateNotice.splitBadges(fromVersion, toVersion)
+                val pill = object : LinearLayout(context) {
+                    private val prevTv: TextView
+                    private val prevChip: TextView?
+                    private val arrowTv: TextView
+                    private val nextTv: TextView
+                    private val nextChip: TextView?
+
+                    init {
+                        orientation = HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        bgd = shape(s.surfaceContainerHigh, Shape.FULL)
+                        setPadding(dp(16), dp(9), dp(16), dp(9))
+                        prevTv = text(prevBadge.base, Type.LabelLarge, s.onSurfaceVariant, 1)
+                        addView(prevTv)
+                        prevChip = prevBadge.chip?.let { ch ->
+                            app.soniva.ui.versionChannelChip(context, ch, prevBadge.channel, compact = true, muted = true).also {
+                                addView(it, lp(WRAP, WRAP, l = dp(5)))
+                            }
+                        }
+                        arrowTv = text("→", Type.LabelLarge, s.outline, 1)
+                        addView(arrowTv, lp(WRAP, WRAP, l = dp(8), r = dp(8)))
+                        nextTv = text(nextBadge.base, Type.LabelLarge, s.primary, 1) {
+                            typeface = app.soniva.ui.Fonts.weight(700)
+                            if (App.sdk < 21) paint.isFakeBoldText = true
+                        }
+                        addView(nextTv)
+                        nextChip = nextBadge.chip?.let { ch ->
+                            app.soniva.ui.versionChannelChip(context, ch, nextBadge.channel, compact = true).also {
+                                addView(it, lp(WRAP, WRAP, l = dp(5)))
+                            }
+                        }
+                    }
+
+                    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                        val mode = MeasureSpec.getMode(widthMeasureSpec)
+                        val maxW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                        val baseSp = 14f
+                        val chipSp = 10f
+                        prevTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, baseSp)
+                        arrowTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, baseSp)
+                        nextTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, baseSp)
+                        prevChip?.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, chipSp)
+                        nextChip?.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, chipSp)
+                        if (mode != MeasureSpec.UNSPECIFIED && maxW > 0) {
+                            val uSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                            super.onMeasure(uSpec, heightMeasureSpec)
+                            val need = measuredWidth - paddingLeft - paddingRight
+                            if (need > maxW && need > 1) {
+                                val scale = (maxW.toFloat() / need.toFloat() * 0.97f).coerceIn(0.72f, 1f)
+                                prevTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, baseSp * scale)
+                                arrowTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, baseSp * scale)
+                                nextTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, baseSp * scale)
+                                prevChip?.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, (chipSp * scale).coerceAtLeast(8.5f))
+                                nextChip?.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, (chipSp * scale).coerceAtLeast(8.5f))
+                            }
+                        }
+                        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                    }
                 }
-                addView(pill, lp(WRAP, WRAP, l = dp(20), r = dp(20), b = dp(if (land) 18 else 24)))
+                addView(pill, lp(WRAP, WRAP, l = dp(16), r = dp(16), b = dp(if (land) 18 else 24)))
             } else {
                 addView(text("さあ、音楽を楽しみましょう", Type.HeadlineSmallE, s.onSurface) { gravity = Gravity.CENTER }, lp(b = dp(if (land) 18 else 24)))
             }

@@ -6,7 +6,8 @@ plugins {
 }
 
 // Single source of truth for FORM Versioning System 1.0 (canonical SemVer -> padded FORM display & GitHub tag)
-val canonicalVersion = "0.1.0-beta.1"
+val canonicalVersion = "0.2.0-beta.1"
+val appVersionCode = 95
 val formMatch = Regex("""^([0-9]+)\.([0-9]+)\.([0-9]+)(-(?:dev|alpha|beta|rc)\.[1-9][0-9]*)?$""")
     .matchEntire(canonicalVersion)
     ?: throw GradleException("Invalid FORM canonical version: $canonicalVersion")
@@ -36,7 +37,7 @@ android {
         applicationId = "app.soniva"
         minSdk = 14
         targetSdk = 37
-        versionCode = 94
+        versionCode = appVersionCode
         versionName = formVersionName
     }
 
@@ -99,7 +100,7 @@ tasks.matching { it.name in setOf("validateSigningRelease", "packageRelease", "s
 tasks.register("printSonivaReleaseInfo") {
     doLast {
         println(
-            """{"version":"$canonicalVersion","version_name":"$formVersionName","version_code":94,"tag_name":"$formReleaseTag","name":"Soniva — $formVersionName","prerelease":$formIsPrerelease,"apk":"$formApkName"}"""
+            """{"version":"$canonicalVersion","version_name":"$formVersionName","version_code":$appVersionCode,"tag_name":"$formReleaseTag","name":"Soniva — $formVersionName","prerelease":$formIsPrerelease,"apk":"$formApkName"}"""
         )
     }
 }

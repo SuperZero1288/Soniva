@@ -1340,42 +1340,88 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         App.main.postDelayed(prefetchTask, 1200L)
     }
 
-    private var finalWatchReportedToken = -1
+    private var watchSession: app.soniva.net.WatchtimeSession? = null
+
+    private fun cancelWatchtimeHeartbeat() {
+        watchtimeTask?.let { App.main.removeCallbacks(it) }
+        watchtimeTask = null
+    }
+
+    private fun dispatchWatchPing(sess: app.soniva.net.WatchtimeSession, ping: app.soniva.net.WatchtimeSession.Ping?) {
+        if (ping == null) return
+        App.io.execute { YTM.reportPlaybackPing(sess, ping) }
+    }
+
+    private fun scheduleWatchtimeHeartbeat(tok: Int, delayMs: Long) {
+        cancelWatchtimeHeartbeat()
+        val wt = object : Runnable {
+            override fun run() {
+                val sess = watchSession ?: return
+                if (token != tok || state != PState.PLAYING || current?.videoId != sess.videoId || sess.finished) return
+                val ping = sess.flush(position, SystemClock.uptimeMillis(), nextState = "playing", isFinal = false)
+                dispatchWatchPing(sess, ping)
+                if (!sess.finished && token == tok && state == PState.PLAYING) {
+                    App.main.postDelayed(this, app.soniva.net.WatchtimeSession.PERIODIC_HEARTBEAT_MS)
+                }
+            }
+        }
+        watchtimeTask = wt
+        App.main.postDelayed(wt, delayMs)
+    }
 
     private fun reportYouTubeHistoryIfNeeded() {
         val song = current ?: return
         if (!Prefs.loggedIn || SoundCloud.isTrack(song.videoId) || LocalMusic.isLocal(song.videoId) || historyReportedToken == token) return
         val tok = token
-        val vid = song.videoId
         val st = stream
-        val cpn = playCpn
         val durSec = (duration / 1000L).toInt().coerceAtLeast(song.durationSec)
         historyReportedToken = tok
-        finalWatchReportedToken = -1
-        App.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, 0, isInitial = true, durationSec = durSec) }
-        watchtimeTask?.let { App.main.removeCallbacks(it) }
-        val wt = Runnable {
-            if (token == tok && state == PState.PLAYING && current?.videoId == vid) {
-                val sec = (position / 1000L).toInt().coerceAtLeast(10)
-                App.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, sec, isInitial = false, durationSec = durSec) }
-            }
+        val sess = app.soniva.net.WatchtimeSession(
+            videoId = song.videoId,
+            cpn = playCpn,
+            playbackUrl = st?.playbackUrl,
+            watchtimeUrl = st?.watchtimeUrl,
+            durationSec = durSec,
+            startUptimeMs = SystemClock.uptimeMillis(),
+            initialPosMs = position,
+        )
+        watchSession = sess
+        dispatchWatchPing(sess, sess.initialPing())
+        scheduleWatchtimeHeartbeat(tok, app.soniva.net.WatchtimeSession.FIRST_HEARTBEAT_MS)
+    }
+
+    private fun onWatchtimePause() {
+        cancelWatchtimeHeartbeat()
+        val sess = watchSession ?: return
+        if (historyReportedToken != token || sess.finished) return
+        dispatchWatchPing(sess, sess.flush(position, SystemClock.uptimeMillis(), nextState = "paused", isFinal = false))
+    }
+
+    private fun onWatchtimeResume() {
+        val sess = watchSession
+        if (sess == null || historyReportedToken != token || sess.finished) {
+            reportYouTubeHistoryIfNeeded()
+            return
         }
-        watchtimeTask = wt
-        App.main.postDelayed(wt, 10_000L)
+        sess.onResume(position, SystemClock.uptimeMillis())
+        scheduleWatchtimeHeartbeat(token, app.soniva.net.WatchtimeSession.PERIODIC_HEARTBEAT_MS)
+    }
+
+    private fun onWatchtimeSeek(fromMs: Long, toMs: Long) {
+        val sess = watchSession ?: return
+        if (historyReportedToken != token || sess.finished) return
+        dispatchWatchPing(sess, sess.onSeek(fromMs, toMs, SystemClock.uptimeMillis()))
+        if (state == PState.PLAYING) {
+            scheduleWatchtimeHeartbeat(token, app.soniva.net.WatchtimeSession.PERIODIC_HEARTBEAT_MS)
+        }
     }
 
     private fun reportFinalWatchtimeIfNeeded() {
-        val song = current ?: return
-        if (!Prefs.loggedIn || SoundCloud.isTrack(song.videoId) || LocalMusic.isLocal(song.videoId)) return
-        if (historyReportedToken != token || finalWatchReportedToken == token) return
-        val sec = (position / 1000L).toInt()
-        if (sec < 5) return
-        finalWatchReportedToken = token
-        val vid = song.videoId
-        val st = stream
-        val cpn = playCpn
-        val durSec = (duration / 1000L).toInt().coerceAtLeast(song.durationSec)
-        App.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, sec, isInitial = false, durationSec = durSec, isFinal = true) }
+        cancelWatchtimeHeartbeat()
+        val sess = watchSession ?: return
+        if (historyReportedToken != token || sess.finished) return
+        watchSession = null
+        dispatchWatchPing(sess, sess.flush(position, SystemClock.uptimeMillis(), nextState = "paused", isFinal = true))
     }
 
     /** Hydrates likedIds from YouTube Music so heart icons reflect account state across restarts/switches. */
@@ -1475,6 +1521,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         fadeVolume = 1f; applyVolume()
         p.start(); state = PState.PLAYING
         if (Build.VERSION.SDK_INT >= 23 && !crossfading) p.resetSpeedIfPlaying()
+        onWatchtimeResume()
         notifyState()
         scheduleOutroWatcher()
         PlaybackService.ensureStarted(ctx)
@@ -1482,7 +1529,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
 
     fun pause() {
         autoSkipTask?.let { App.main.removeCallbacks(it) }; autoSkipTask = null
-        reportFinalWatchtimeIfNeeded()
+        onWatchtimePause()
         playWhenReady = false
         App.main.removeCallbacks(outroWatcher)
         if (crossfading) releaseOutgoingDeck(notify = false)
@@ -1503,8 +1550,10 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     }
 
     fun seekTo(ms: Long) {
+        val prevPos = position
         if (crossfading) releaseOutgoingDeck(notify = true)
         val target = ms.coerceAtLeast(0L)
+        onWatchtimeSeek(prevPos, target)
         if (outroTrimMs > 0L && target >= outroTrimMs - 1000L) userSoughtPastTrim = true
         outroConfirm = 0
         lastValidPos = target
@@ -1641,6 +1690,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     }
 
     fun stop() {
+        reportFinalWatchtimeIfNeeded()
         autoSkipTask?.let { App.main.removeCallbacks(it) }; autoSkipTask = null
         consecutiveErrors = 0
         token++

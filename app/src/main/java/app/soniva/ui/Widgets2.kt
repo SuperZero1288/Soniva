@@ -374,3 +374,114 @@ class Swatch(ctx: Context, val seed: Int) : View(ctx) {
         }
     }
 }
+
+/** Pill chip for FORM prerelease channels (BETA 1, ALPHA 2, DEV 12, RC 1), themed live across all 4 app themes. */
+fun versionChannelChip(
+    ctx: Context,
+    label: String,
+    channel: String,
+    compact: Boolean = false,
+    muted: Boolean = false,
+    onContainer: Boolean = false,
+): TextView {
+    val ch = channel.lowercase()
+    return TextView(ctx).apply {
+        text = label
+        maxLines = 1
+        setSingleLine(true)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        typeface = Fonts.weight(700)
+        if (android.os.Build.VERSION.SDK_INT < 21) paint.isFakeBoldText = true
+        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, if (compact) 10f else 11f)
+        if (android.os.Build.VERSION.SDK_INT >= 21) letterSpacing = 0.03f
+        val hp = dp(if (compact) 7 else 9)
+        val vp = dp(if (compact) 2 else 3)
+        setPadding(hp, vp, hp, vp)
+    }.themeBind { sch ->
+        val isEv = AppTheme.isEverything()
+        val (bg, fg) = when {
+            muted -> ColorMath.withAlpha(sch.onSurfaceVariant, if (sch.dark) 0.20f else 0.14f) to sch.onSurfaceVariant
+            onContainer && isEv -> sch.inverseSurface to sch.inverseOnSurface
+            onContainer -> when (ch) {
+                "alpha", "dev" -> sch.tertiary to sch.onTertiary
+                "rc" -> sch.secondary to sch.onSecondary
+                else -> sch.primary to sch.onPrimary
+            }
+            isEv && (ch == "alpha" || ch == "dev") -> ColorMath.withAlpha(Scheme.NOTHING_RED, if (sch.dark) 0.24f else 0.16f) to Scheme.NOTHING_RED
+            isEv -> sch.inverseSurface to sch.inverseOnSurface
+            ch == "alpha" || ch == "dev" -> ColorMath.withAlpha(sch.tertiary, if (sch.dark) 0.24f else 0.16f) to sch.tertiary
+            ch == "rc" -> ColorMath.withAlpha(sch.secondary, if (sch.dark) 0.24f else 0.16f) to sch.secondary
+            else -> ColorMath.withAlpha(sch.primary, if (sch.dark) 0.24f else 0.16f) to sch.primary
+        }
+        bgd = shape(bg, Shape.FULL)
+        setTextColor(fg)
+    }
+}
+
+/**
+ * Single-line version text + optional prerelease chip that scales down smoothly in [onMeasure]
+ * so narrow cards ("更新を確認") and spec rows never clip or overflow on any screen width or font scale.
+ */
+@SuppressLint("ViewConstructor")
+class VersionBadgeRow(
+    ctx: Context,
+    baseText: String,
+    chipLabel: String?,
+    channel: String,
+    private val maxSp: Float = 20f,
+    private val minSp: Float = 11.5f,
+    bold: Boolean = true,
+    compactChip: Boolean = true,
+    alignEnd: Boolean = false,
+    mutedChip: Boolean = false,
+    onContainerChip: Boolean = false,
+    private val textColorProvider: (Scheme) -> Int = { it.onSurface },
+) : LinearLayout(ctx) {
+    val baseTv: TextView
+    val chipTv: TextView?
+    private val gapPx = dp(6)
+
+    init {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL or if (alignEnd) Gravity.END else Gravity.START
+        baseTv = TextView(ctx).apply {
+            text = baseText
+            maxLines = 1
+            setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            typeface = Fonts.weight(if (bold) 700 else 600)
+            if (bold && android.os.Build.VERSION.SDK_INT < 21) paint.isFakeBoldText = true
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, maxSp)
+        }.themeBind { sch -> setTextColor(textColorProvider(sch)) }
+        addView(baseTv, LayoutParams(WRAP, WRAP))
+
+        chipTv = if (!chipLabel.isNullOrEmpty()) {
+            versionChannelChip(ctx, chipLabel, channel, compact = compactChip, muted = mutedChip, onContainer = onContainerChip).also {
+                addView(it, LayoutParams(WRAP, WRAP).apply { leftMargin = gapPx })
+            }
+        } else null
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val mode = MeasureSpec.getMode(widthMeasureSpec)
+        val avail = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+        if (mode != MeasureSpec.UNSPECIFIED && avail > 0) {
+            val chipW = if (chipTv != null) {
+                chipTv.measure(MeasureSpec.makeMeasureSpec(avail, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                chipTv.measuredWidth + gapPx
+            } else 0
+            val maxBaseW = (avail - chipW).coerceAtLeast(1)
+            val txt = baseTv.text?.toString() ?: ""
+            baseTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, maxSp)
+            val naturalW = baseTv.paint.measureText(txt) + baseTv.paddingLeft + baseTv.paddingRight
+            if (naturalW > maxBaseW && naturalW > 1f) {
+                val fittedSp = (maxSp * (maxBaseW / naturalW) * 0.98f).coerceIn(minSp, maxSp)
+                baseTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, fittedSp)
+            }
+        } else {
+            baseTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, maxSp)
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+}

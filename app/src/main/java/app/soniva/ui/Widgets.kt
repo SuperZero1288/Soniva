@@ -1503,19 +1503,21 @@ class NavBar(ctx: Context, private val items: List<Triple<String, String, String
 
                 rect.set(dockMx, my, width - dockMx, height - my)
                 val glass = parent as? GlassLayout
-                val blurOn = glass?.hasActiveBlur == true
-                if (blurOn) {
-                    glass!!.drawBlurredChildRegion(canvas, this, rect, dockRad, fp)
+                val capsuleBlurVis = ((fp - 0.45f) / 0.55f).coerceIn(0f, 1f)
+                val glassBlurActive = glass?.hasActiveBlur == true
+                if (glassBlurActive && capsuleBlurVis > 0.01f) {
+                    glass!!.drawBlurredChildRegion(canvas, this, rect, dockRad, capsuleBlurVis)
                 }
+                val blurBlend = if (glassBlurActive) capsuleBlurVis else 0f
                 val matDockFill = ColorMath.blend(s.surfaceContainerHigh, s.surfaceContainer, 0.28f)
                 val solDockFill = ColorMath.blend(s.surfaceContainerLow, s.surfaceContainerHigh, if (s.dark) 0.45f else 0.55f)
                 val grDockFill = if (s.dark) 0xFF151515.toInt() else 0xFFF0F0F0.toInt()
                 val evDockFill = if (s.dark) 0xFF141417.toInt() else 0xFFF0F0F4.toInt()
                 val dockRgb = ColorMath.blend(ColorMath.blend(ColorMath.blend(matDockFill, solDockFill, solP), grDockFill, grP), evDockFill, evP)
-                val matDockA = if (blurOn) (if (s.dark) 0.60f else 0.66f) else if (app.soniva.Prefs.blur) 0.90f else 1.0f
-                val solDockA = if (blurOn) (if (s.dark) 0.58f else 0.64f) else if (s.dark) 0.84f else 0.88f
-                val grDockA = if (blurOn) 0.66f else 0.92f
-                val evDockA = if (blurOn) 0.72f else 0.93f
+                val matDockA = lerp(if (app.soniva.Prefs.blur) 0.90f else 1.0f, if (s.dark) 0.60f else 0.66f, blurBlend)
+                val solDockA = lerp(if (s.dark) 0.84f else 0.88f, if (s.dark) 0.58f else 0.64f, blurBlend)
+                val grDockA = lerp(0.92f, 0.66f, blurBlend)
+                val evDockA = lerp(0.93f, 0.72f, blurBlend)
                 val dockA = ((matDockA * matP + solDockA * solP + grDockA * grP + evDockA * evP) * fp).coerceIn(0f, 1f)
                 paint.color = if (dockA >= 0.995f) (dockRgb or (0xFF shl 24)) else ColorMath.withAlpha(dockRgb, dockA)
                 canvas.drawRoundRect(rect, dockRad, dockRad, paint)

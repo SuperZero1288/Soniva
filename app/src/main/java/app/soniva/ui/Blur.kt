@@ -206,13 +206,18 @@ open class GlassLayout(ctx: Context) : FrameLayout(ctx) {
     /** 0 = none, 1 = fade toward bottom edge (top bar), 2 = fade toward top edge (bottom bar). */
     var fadeEdge = 0
         set(v) { if (field != v) { field = v; dirty = true; fadeGrad = null; invalidate() } }
-    /** 0..1 animation progress for top-to-bottom scroll header gradient unfurl (1f = fully revealed). */
+    /** 0..1 animation progress for edge-faded bar blur & gradient reveal (1f = fully revealed, 0f = hidden). */
     var fadeProgress = 1f
         set(v) {
             val c = v.coerceIn(0f, 1f)
-            if (kotlin.math.abs(field - c) > 0.004f) {
+            val cross = captureEvenWhenTransparent && fadeEdge != 0 && ((field > 0.005f) != (c > 0.005f))
+            if (cross || kotlin.math.abs(field - c) > 0.004f) {
                 field = c
                 fadeGrad = null
+                if (cross) {
+                    dirty = true
+                    lastCaptureMs = 0L
+                }
                 invalidate()
             }
         }
@@ -388,7 +393,8 @@ open class GlassLayout(ctx: Context) : FrameLayout(ctx) {
         try { src.draw(c) } catch (_: Throwable) { } finally { Blur.capturing = false }
         c.restoreToCount(save)
         Blur.blur(b, blurRadius, pxBuf, tmpBuf, blurPasses)
-        if (fadeEdge != 0 && edgeFadeStrength > 0.5f) Blur.applyEdgeFade(b, fadeTop = fadeEdge == 2, pxBuf)
+        val bakeEdgeFade = fadeEdge != 0 && edgeFadeStrength > 0.5f && (!captureEvenWhenTransparent || fadeProgress > 0.005f)
+        if (bakeEdgeFade) Blur.applyEdgeFade(b, fadeTop = fadeEdge == 2, pxBuf)
         invalidate()
         if (captureEvenWhenTransparent) {
             for (i in 0 until childCount) getChildAt(i).invalidate()
@@ -401,7 +407,7 @@ open class GlassLayout(ctx: Context) : FrameLayout(ctx) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (tintAlpha <= 0.005f && !rim) return
+        if ((tintAlpha <= 0.005f || (fadeEdge != 0 && fadeProgress <= 0.005f)) && !rim) return
         rect.set(0f, 0f, width.toFloat(), height.toFloat())
         val r = min(radius, min(width, height) / 2f)
         val b = bmp
@@ -421,7 +427,7 @@ open class GlassLayout(ctx: Context) : FrameLayout(ctx) {
         if (hasBlur) {
             shaderMatrix.setScale(width.toFloat() / b!!.width, height.toFloat() / b.height)
             blurPaint.shader?.setLocalMatrix(shaderMatrix)
-            val blurFade = if (fadeEdge == 1) fadeProgress else 1f
+            val blurFade = if (fadeEdge != 0) fadeProgress else 1f
             blurPaint.alpha = (mix * blurFade * 255).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(rect, r, r, blurPaint)
         }

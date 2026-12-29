@@ -1334,7 +1334,7 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
             addView(ctx.text("タブのデザイン", Type.LabelLarge, s.onSurfaceVariant).also { secondaryTexts.add(it) }, lp(l = dp(16), t = dp(2), b = dp(8)))
             addView(ConnectedGroup(ctx, listOf("デフォルト" to null, "フローティング" to null), Prefs.tabBarStyle) { i ->
                 Prefs.tabBarStyle = i
-                appearancePreview?.syncState(animate = true, focus = PreviewFocus.FULL)
+                appearancePreview?.syncState(animate = true, focus = PreviewFocus.TAB_BAR)
                 main.refreshTabBarStyle()
             }, lp(l = dp(16), r = dp(16), b = dp(12)))
         }
@@ -1842,6 +1842,8 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
         lateinit var shapeGroup: ConnectedGroup
         lateinit var bgThemeGroup: ConnectedGroup
         lateinit var bgThemeWrap: Collapsible
+        lateinit var needleSw: M3Switch
+        lateinit var needleWrap: Collapsible
         lateinit var bgOptsWrap: Collapsible
         lateinit var slidesSw: M3Switch
         lateinit var artGroupJacket: ConnectedGroup
@@ -1865,17 +1867,21 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
         }
 
         group("ウィジェットの種類") {
-            addView(ctx.text("プレビュー・追加する種類", Type.LabelLarge, s.onSurfaceVariant).also { secondaryTexts.add(it) }, lp(l = dp(16), t = dp(12), b = dp(8)))
+            val kindHdr = ctx.text("プレビュー・追加する種類  •  ${widgetKind.size}", Type.LabelLarge, s.onSurfaceVariant).also { secondaryTexts.add(it) }
+            addView(kindHdr, lp(l = dp(16), t = dp(12), b = dp(8)))
             addView(
-                ConnectedGroup(ctx, WidgetKind.entries.map { "${it.label} ${it.size}" to null }, widgetKind.ordinal) { i ->
+                ConnectedGroup(ctx, WidgetKind.entries.map { it.label to null }, widgetKind.ordinal) { i ->
                     val nextKind = WidgetKind.entries[i]
                     widgetKind = nextKind
+                    kindHdr.text = "プレビュー・追加する種類  •  ${nextKind.size}"
                     curCfg = JacketWidget.defaults(nextKind)
                     syncingControls = true
                     bgSw.checked = curCfg.bg
                     shapeGroup.select(if (curCfg.chip) 1 else 0, notify = false)
                     bgThemeGroup.select(bgThemeIdx(nextKind, curCfg), notify = false)
                     bgThemeWrap.setExpanded(nextKind != WidgetKind.JACKET, animate = true)
+                    needleSw.checked = curCfg.needle
+                    needleWrap.setExpanded(nextKind == WidgetKind.RECORD, animate = true)
                     bgOptsWrap.setExpanded(curCfg.bg, animate = true)
                     slidesSw.checked = curCfg.slides
                     if (nextKind == WidgetKind.JACKET) artGroupJacket.select(artIdx(nextKind, curCfg), notify = false)
@@ -1883,8 +1889,8 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
                     artJacketWrap.setExpanded(nextKind == WidgetKind.JACKET, animate = true)
                     artPlayerWrap.setExpanded(nextKind == WidgetKind.PLAYER, animate = true)
                     ctrlGroup.select(if (curCfg.ctrl >= 0) curCfg.ctrl else Prefs.playerCtrlTheme, notify = false)
-                    artSectionWrap.setExpanded(nextKind != WidgetKind.CONTROLS, animate = true)
-                    ctrlSectionWrap.setExpanded(nextKind != WidgetKind.JACKET, animate = true)
+                    artSectionWrap.setExpanded(nextKind == WidgetKind.JACKET || nextKind == WidgetKind.PLAYER, animate = true)
+                    ctrlSectionWrap.setExpanded(nextKind == WidgetKind.PLAYER || nextKind == WidgetKind.CONTROLS, animate = true)
                     syncingControls = false
                     widgetPreview?.syncState(nextKind, curCfg, animate = true)
                 },
@@ -1914,6 +1920,15 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
                 val showBgTheme = widgetKind != WidgetKind.JACKET
                 bgThemeWrap = Collapsible(ctx, bgThemeBox, initiallyExpanded = showBgTheme)
                 addView(bgThemeWrap, lp(MATCH, if (showBgTheme) WRAP else 0))
+
+                val needleBox = ctx.vbox {
+                    addView(switch(Ic.EXPLORE, "針を表示", "レコード盤の上にターンテーブルの針を表示", curCfg.needle, onSwitchRef = { needleSw = it }) { on ->
+                        if (!syncingControls) applyCfg(curCfg.copy(needle = on))
+                    })
+                }
+                val showNeedleOpt = widgetKind == WidgetKind.RECORD
+                needleWrap = Collapsible(ctx, needleBox, initiallyExpanded = showNeedleOpt)
+                addView(needleWrap, lp(MATCH, if (showNeedleOpt) WRAP else 0))
             }
             bgOptsWrap = Collapsible(ctx, bgOptsBox, initiallyExpanded = curCfg.bg)
             addView(switch(Ic.PALETTE, "背景", "カード・チップの背景を表示", curCfg.bg, onSwitchRef = { bgSw = it }) { on ->
@@ -1958,7 +1973,7 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
                 addView(artPlayerWrap, lp(MATCH, if (isP) WRAP else 0))
             }
         }
-        val showArt = widgetKind != WidgetKind.CONTROLS
+        val showArt = widgetKind == WidgetKind.JACKET || widgetKind == WidgetKind.PLAYER
         artSectionWrap = Collapsible(ctx, artSectionBox, initiallyExpanded = showArt)
         body.addView(artSectionWrap, lp(MATCH, if (showArt) WRAP else 0))
 
@@ -1975,7 +1990,7 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
                 addView(ctrlGroup, lp(l = dp(16), r = dp(16), b = dp(12)))
             }
         }
-        val showCtrl = widgetKind != WidgetKind.JACKET
+        val showCtrl = widgetKind == WidgetKind.PLAYER || widgetKind == WidgetKind.CONTROLS
         ctrlSectionWrap = Collapsible(ctx, ctrlSectionBox, initiallyExpanded = showCtrl)
         body.addView(ctrlSectionWrap, lp(MATCH, if (showCtrl) WRAP else 0))
 
@@ -2470,19 +2485,31 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
             isSubpixelText = true
             textAlign = Paint.Align.CENTER
         }
+        private val valPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            isSubpixelText = true
+            textAlign = Paint.Align.CENTER
+            if (Build.VERSION.SDK_INT >= 21) fontFeatureSettings = "tnum"
+        }
         private val dbAxisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             isSubpixelText = true
             textAlign = Paint.Align.RIGHT
         }
+        private val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            pathEffect = android.graphics.DashPathEffect(floatArrayOf(dpf(4f), dpf(3f)), 0f)
+        }
+        private val colHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             isSubpixelText = true
             textAlign = Paint.Align.CENTER
             typeface = Fonts.weight(700)
+            if (Build.VERSION.SDK_INT >= 21) fontFeatureSettings = "tnum"
         }
         private val curvePath = Path()
         private val fillPath = Path()
         private val badgeRect = RectF()
+        private val colRect = RectF()
         private val xs = FloatArray(EqPresets.BAND_COUNT)
         private val ys = FloatArray(EqPresets.BAND_COUNT)
         private var cachedShaderH = -1
@@ -2520,8 +2547,8 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
 
         private fun chartLeft(): Float = dpf(32f)
         private fun chartRight(): Float = (width - dp(8)).toFloat().coerceAtLeast(chartLeft() + 10f)
-        private fun chartTop(): Float = dpf(26f)
-        private fun chartBottom(): Float = (height - dp(26)).toFloat().coerceAtLeast(chartTop() + 20f)
+        private fun chartTop(): Float = dpf(28f)
+        private fun chartBottom(): Float = (height - dp(40)).toFloat().coerceAtLeast(chartTop() + 20f)
 
         private fun bandX(i: Int): Float {
             val l = chartLeft(); val r = chartRight()
@@ -2611,18 +2638,46 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
             curvePaint.strokeWidth = dpf(2.0f)
             c.drawPath(curvePath, curvePaint)
 
-            // 3) Vertical fader tracks, active stems, thumbs, and frequency labels
+            // 3) Vertical fader tracks, active stems, thumbs, frequency labels, and always-visible per-band dB values
+            val step = ((cRight - cLeft).coerceAtLeast(1f)) / EqPresets.BAND_COUNT.toFloat()
+            if (draggingBand in 0 until EqPresets.BAND_COUNT) {
+                val bx = xs[draggingBand]
+                val by = ys[draggingBand]
+                val halfCol = step * 0.38f
+                colRect.set(bx - halfCol, cTop - dpf(4f), bx + halfCol, cBot + dpf(4f))
+                colHighlightPaint.color = ColorMath.withAlpha(accent, if (s.dark) 0.14f else 0.10f)
+                c.drawRoundRect(colRect, dpf(8f), dpf(8f), colHighlightPaint)
+
+                // Horizontal dashed alignment guide across all 10 bands at the dragged level
+                guidePaint.color = ColorMath.withAlpha(accent, 0.74f)
+                guidePaint.strokeWidth = dpf(1.1f)
+                c.drawLine(cLeft, by, cRight, by, guidePaint)
+            }
+
             trackPaint.color = ColorMath.withAlpha(s.outlineVariant, 0.45f)
             trackPaint.strokeWidth = dpf(2.5f)
             activeBarPaint.color = ColorMath.withAlpha(accent, if (activeEnabled) 0.92f else 0.45f)
             activeBarPaint.strokeWidth = dpf(3.2f)
-            labelPaint.textSize = dpf(10f)
-            if (ev) labelPaint.typeface = Fonts.geistMono(context)
+            labelPaint.textSize = minOf(dpf(9.8f), step * 0.36f)
+            valPaint.textSize = minOf(dpf(9.6f), step * 0.34f)
+            if (ev) {
+                val mono = Fonts.geistMono(context)
+                labelPaint.typeface = mono
+                valPaint.typeface = mono
+            } else {
+                labelPaint.typeface = Fonts.weight(500)
+            }
+
+            val freqY = h - dpf(22f)
+            val valY = h - dpf(7f)
 
             for (i in 0 until EqPresets.BAND_COUNT) {
                 val bx = xs[i]
                 val by = ys[i]
                 val isDrag = i == draggingBand
+                val bandDb = drawBands[i]
+                val nonZero = kotlin.math.abs(bandDb) >= 0.25f
+
                 c.drawLine(bx, cTop, bx, cBot, trackPaint)
                 c.drawLine(bx, zeroY, bx, by, activeBarPaint)
 
@@ -2635,18 +2690,28 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
                 thumbPaint.color = s.surfaceContainer
                 c.drawCircle(bx, by, dpf(if (isDrag) 3.0f else 2.2f), thumbPaint)
 
-                labelPaint.color = if (isDrag) accent else s.onSurfaceVariant
+                labelPaint.color = if (isDrag) accent else ColorMath.withAlpha(s.onSurfaceVariant, 0.82f)
                 labelPaint.isFakeBoldText = isDrag
-                c.drawText(EqPresets.LABELS[i], bx, h - dpf(7f), labelPaint)
+                c.drawText(EqPresets.LABELS[i], bx, freqY, labelPaint)
+
+                val dbTxt = formatBandDb(bandDb)
+                if (!ev) valPaint.typeface = Fonts.weight(if (isDrag) 700 else if (nonZero && activeEnabled) 600 else 500)
+                valPaint.isFakeBoldText = isDrag || (ev && nonZero && activeEnabled)
+                valPaint.color = when {
+                    isDrag -> accent
+                    nonZero && activeEnabled -> s.onSurface
+                    else -> ColorMath.withAlpha(s.onSurfaceVariant, 0.64f)
+                }
+                c.drawText(dbTxt, bx, valY, valPaint)
             }
 
             // 4) Floating live dB readout pill while dragging
             if (draggingBand in 0 until EqPresets.BAND_COUNT) {
                 val bx = xs[draggingBand]
                 val v = targetBands[draggingBand]
-                val txt = String.format(Locale.US, "%s%.1f dB", if (v > 0.01f) "+" else "", v)
+                val txt = "${EqPresets.LABELS[draggingBand]}Hz  ${formatBandDb(v)} dB"
                 badgeTextPaint.textSize = dpf(10.5f)
-                val tw = badgeTextPaint.measureText(txt) + dpf(14f)
+                val tw = badgeTextPaint.measureText(txt) + dpf(16f)
                 val bh = dpf(20f)
                 val left = (bx - tw * 0.5f).coerceIn(cLeft, cRight - tw)
                 badgeRect.set(left, dpf(2f), left + tw, dpf(2f) + bh)
@@ -2733,6 +2798,20 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
             /** Pure JVM-testable drag-band selector: locks to initial slider when [curveMode] is false, follows finger X when true. */
             internal fun resolveDragBand(lockedBand: Int, nearestBand: Int, curveMode: Boolean): Int =
                 if (curveMode || lockedBand < 0) nearestBand else lockedBand
+
+            /** Compact per-band dB formatter quantized to 0.5 dB: `"0"`, `"+4"`, `"-2"`, `"+3.5"`, `"-1.5"`. */
+            internal fun formatBandDb(db: Float): String {
+                if (!db.isFinite()) return "0"
+                val q = kotlin.math.round(db.coerceIn(EqPresets.MIN_DB, EqPresets.MAX_DB) * 2f) / 2f
+                if (kotlin.math.abs(q) < 0.05f) return "0"
+                val whole = kotlin.math.round(q)
+                return if (kotlin.math.abs(q - whole) < 0.05f) {
+                    val iv = whole.toInt()
+                    if (iv > 0) "+$iv" else "$iv"
+                } else {
+                    String.format(Locale.US, "%s%.1f", if (q > 0f) "+" else "", q)
+                }
+            }
         }
     }
 
@@ -2740,10 +2819,10 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
 
     private fun buildSonivaDetail(land: Boolean) {
         val s = Theme.scheme
-        val verRaw = versionName() ?: "FORM 00.01.000-beta.1"
+        val verRaw = versionName() ?: "FORM 00.02.000-beta.1"
         val verDisplay = app.soniva.net.GitHubUpdater.formatDisplay(verRaw)
-        val verCompact = app.soniva.net.GitHubUpdater.formatCompact(verRaw)
-        val verChannel = app.soniva.net.GitHubUpdater.channelLabelOf(verRaw)
+        val verBadge = app.soniva.net.GitHubUpdater.splitDisplay(verRaw, compact = false)
+        val verCompactBadge = app.soniva.net.GitHubUpdater.splitDisplay(verRaw, compact = true)
 
         // 1) Brand Hero Card with circular Soniva Logo + 3-stat quick ribbon
         val hero = ctx.vbox(Gravity.CENTER_HORIZONTAL) {
@@ -2759,18 +2838,21 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
                 typeface = Fonts.weight(700)
                 if (App.sdk < 21) paint.isFakeBoldText = true
             }.also { primaryTexts.add(it) }, lp(WRAP, WRAP))
-            val themeTag = when (Prefs.appTheme) {
-                AppTheme.SOLID -> "Solid"
-                AppTheme.GRAPHITE -> "Graphite"
-                AppTheme.EVERYTHING -> "Everything"
-                else -> "Material 3 Expressive"
-            }
-            addView(ctx.text("$verDisplay  •  $themeTag", Type.LabelMedium, s.onPrimaryContainer, 1) {
-                setPadding(dp(14), dp(5), dp(14), dp(5))
+            val heroBadgePill = ctx.hbox(Gravity.CENTER_VERTICAL) {
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+                addView(ctx.text(verBadge.base, Type.LabelMedium, s.onPrimaryContainer, 1) {
+                    typeface = Fonts.weight(600)
+                }.themeBind { sch -> setTextColor(sch.onPrimaryContainer) })
+                verBadge.chip?.let { chip ->
+                    addView(
+                        app.soniva.ui.versionChannelChip(ctx, chip, verBadge.channel, compact = true, onContainer = true),
+                        lp(WRAP, WRAP, l = dp(6)),
+                    )
+                }
             }.themeBind { sch ->
                 bgd = shape(ColorMath.withAlpha(sch.primaryContainer, 0.88f), Shape.FULL)
-                setTextColor(sch.onPrimaryContainer)
-            }, lp(WRAP, WRAP, t = dp(8), b = dp(18)))
+            }
+            addView(heroBadgePill, lp(WRAP, WRAP, t = dp(8), b = dp(18)))
 
             // 3-stat quick ribbon inside Hero
             val ribbon = ctx.hbox(Gravity.CENTER_VERTICAL) {
@@ -2805,7 +2887,10 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
             cacheValueTv.text = String.format(Locale.US, "%.1f MB", mb)
         }
 
-        val updateStatusTv = ctx.text("GitHub の最新を確認", Type.BodySmall, s.primary, 1).themeBind { sch ->
+        fun defaultUpdateStatusText(): String = app.soniva.net.UpdateUi.latestAvailable?.let {
+            "${app.soniva.net.GitHubUpdater.formatCompact(it.version)} が利用可能"
+        } ?: "GitHub の最新を確認"
+        val updateStatusTv = ctx.text(defaultUpdateStatusText(), Type.BodySmall, s.primary, 1).themeBind { sch ->
             setTextColor(sch.primary)
         }
         var checkingUpdate = false
@@ -2817,112 +2902,26 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
                 addView(View(ctx).themeBind { sch -> bgd = IconDrawable(Ic.REFRESH, sch.primary) }, lp(dp(18), dp(18), r = dp(6)))
                 addView(ctx.text("更新を確認", Type.LabelMedium, s.onSurfaceVariant, 1).also { secondaryTexts.add(it) })
             }, lp(b = dp(8)))
-            addView(ctx.text(verCompact, Type.TitleLarge, s.onSurface, 1) {
-                typeface = Fonts.weight(700)
-                if (App.sdk < 21) paint.isFakeBoldText = true
-            }.also { primaryTexts.add(it) })
+            addView(
+                app.soniva.ui.VersionBadgeRow(
+                    ctx = ctx,
+                    baseText = verCompactBadge.base,
+                    chipLabel = verCompactBadge.chip,
+                    channel = verCompactBadge.channel,
+                    maxSp = if (verCompactBadge.chip != null) 20f else 22f,
+                    minSp = 12f,
+                    bold = true,
+                    compactChip = true,
+                ).also { primaryTexts.add(it.baseTv) },
+                lp(MATCH, WRAP),
+            )
             addView(updateStatusTv, lp(t = dp(3)))
             setOnClickListener { runUpdateCheck() }
             Press.attach(this, 0.96f)
         }
         groupCards.add(updateCard)
 
-        fun openUrlExternal(url: String) {
-            try {
-                main.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            } catch (_: Throwable) {
-                main.snack("ブラウザを開けませんでした")
-            }
-        }
-
-        fun startApkDownloadAndInstall(avail: app.soniva.net.GitHubUpdater.UpdateResult.Available) {
-            val apkUrl = avail.apkUrl ?: run { openUrlExternal(avail.htmlUrl); return }
-            val apkName = avail.apkName ?: "Soniva-${avail.tag}.apk"
-            var cancelled = false
-            val sch = Theme.scheme
-            val pctTv = ctx.text("接続中…", Type.BodyMedium, sch.onSurfaceVariant)
-            val barTrack = FrameLayout(ctx).apply {
-                bgd = shape(ColorMath.withAlpha(sch.onSurfaceVariant, 0.20f), Shape.FULL)
-            }
-            val barFill = View(ctx).apply {
-                bgd = shape(sch.primary, Shape.FULL)
-            }
-            barTrack.addView(barFill, flp(0, MATCH, Gravity.START))
-            val contentBox = ctx.vbox {
-                addView(pctTv, lp(b = dp(10)))
-                addView(barTrack, lp(MATCH, dp(8)))
-            }
-            val dlDlg = M3Dialog(ctx)
-                .icon(Ic.REFRESH)
-                .title("${app.soniva.net.GitHubUpdater.formatDisplay(avail.version)} をダウンロード中")
-                .view(contentBox)
-                .button("キャンセル") { d ->
-                    cancelled = true
-                    d.dismiss()
-                }
-                .onDismiss { cancelled = true }
-            dlDlg.show()
-
-            App.io.execute {
-                var lastUiMs = 0L
-                val result = runCatching {
-                    app.soniva.net.GitHubUpdater.downloadApk(
-                        ctx = main,
-                        apkUrl = apkUrl,
-                        apkName = apkName,
-                        onProgress = { done, total ->
-                            val now = android.os.SystemClock.uptimeMillis()
-                            if (now - lastUiMs < 80L && done < total) return@downloadApk
-                            lastUiMs = now
-                            App.main.post {
-                                if (cancelled) return@post
-                                val doneMb = done / (1024.0 * 1024.0)
-                                if (total > 0L) {
-                                    val totMb = total / (1024.0 * 1024.0)
-                                    val frac = (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                                    pctTv.text = String.format(Locale.US, "%.1f / %.1f MB (%d%%)", doneMb, totMb, (frac * 100f).toInt())
-                                    val tw = barTrack.width
-                                    if (tw > 0) {
-                                        val fl = barFill.layoutParams
-                                        fl.width = (tw * frac).toInt().coerceAtLeast(dp(4))
-                                        barFill.layoutParams = fl
-                                    }
-                                } else {
-                                    pctTv.text = String.format(Locale.US, "%.1f MB ダウンロード済み", doneMb)
-                                }
-                            }
-                        },
-                        isCancelled = { cancelled },
-                    )
-                }
-                App.main.post {
-                    if (cancelled) return@post
-                    dlDlg.dismiss()
-                    result.onSuccess { file ->
-                        try {
-                            val started = app.soniva.net.GitHubUpdater.launchInstaller(main, file)
-                            if (!started) {
-                                main.snack("「不明なアプリのインストール」を許可してからもう一度お試しください")
-                            }
-                        } catch (_: Throwable) {
-                            main.snack("インストーラーを起動できませんでした。GitHub からお試しください")
-                            openUrlExternal(avail.htmlUrl)
-                        }
-                    }.onFailure { err ->
-                        M3Dialog(ctx)
-                            .icon(Ic.INFO)
-                            .title("ダウンロードに失敗しました")
-                            .message(err.message ?: "ネットワークエラーが発生しました。")
-                            .button("閉じる") { it.dismiss() }
-                            .button("GitHub で開く", primary = true) { d ->
-                                d.dismiss()
-                                openUrlExternal(avail.htmlUrl)
-                            }
-                            .show()
-                    }
-                }
-            }
-        }
+        fun openUrlExternal(url: String) = app.soniva.net.UpdateUi.openUrlExternal(main, url)
 
         runUpdateCheck = {
             if (!checkingUpdate) {
@@ -2930,37 +2929,20 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
                 updateStatusTv.text = "確認中…"
                 App.bg({ app.soniva.net.GitHubUpdater.checkForUpdate(verRaw) }) { res ->
                     checkingUpdate = false
-                    updateStatusTv.text = "GitHub の最新を確認"
+                    val u = res.getOrNull() ?: app.soniva.net.GitHubUpdater.UpdateResult.Failed("確認に失敗しました")
+                    if (app.soniva.net.GitHubUpdater.shouldRecordCheckTimestamp(u)) {
+                        Prefs.lastAutoUpdateCheckMs = System.currentTimeMillis()
+                    }
+                    when (u) {
+                        is app.soniva.net.GitHubUpdater.UpdateResult.Available -> app.soniva.net.UpdateUi.latestAvailable = u
+                        is app.soniva.net.GitHubUpdater.UpdateResult.UpToDate -> app.soniva.net.UpdateUi.latestAvailable = null
+                        else -> {}
+                    }
+                    updateStatusTv.text = defaultUpdateStatusText()
                     if (main.isFinishing) return@bg
-                    when (val u = res.getOrNull() ?: app.soniva.net.GitHubUpdater.UpdateResult.Failed("確認に失敗しました")) {
+                    when (u) {
                         is app.soniva.net.GitHubUpdater.UpdateResult.Available -> {
-                            val nextDisp = app.soniva.net.GitHubUpdater.formatDisplay(u.version)
-                            val sizeNote = if (u.apkSizeBytes > 0L) {
-                                String.format(Locale.US, "（APK: %.1f MB）", u.apkSizeBytes / (1024.0 * 1024.0))
-                            } else ""
-                            val notesPreview = u.notes.take(500).let { if (u.notes.length > 500) "$it…" else it }
-                            val bodyMsg = buildString {
-                                append("新しいバージョン $nextDisp が公開されています$sizeNote\n現在: $verDisplay")
-                                if (notesPreview.isNotEmpty()) append("\n\n").append(notesPreview)
-                            }
-                            val dlg = M3Dialog(ctx)
-                                .icon(Ic.REFRESH)
-                                .title("アップデートがあります")
-                                .message(bodyMsg)
-                                .button("閉じる") { it.dismiss() }
-                            if (u.apkUrl != null) {
-                                dlg.button("GitHub") { d -> d.dismiss(); openUrlExternal(u.htmlUrl) }
-                                dlg.button("更新する", primary = true) { d ->
-                                    d.dismiss()
-                                    startApkDownloadAndInstall(u)
-                                }
-                            } else {
-                                dlg.button("GitHub で開く", primary = true) { d ->
-                                    d.dismiss()
-                                    openUrlExternal(u.htmlUrl)
-                                }
-                            }
-                            dlg.show()
+                            app.soniva.net.UpdateUi.showAvailableDialog(main, u, verDisplay, allowSkip = false)
                         }
                         is app.soniva.net.GitHubUpdater.UpdateResult.UpToDate -> {
                             val latestDisp = app.soniva.net.GitHubUpdater.formatDisplay(u.latestVersion)
@@ -3040,9 +3022,18 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
         groupCards.add(cacheTile)
 
         val bentoRow = ctx.hbox {
-            addView(updateCard, lp(0, WRAP, 1f, r = dp(6)))
-            addView(cacheTile, lp(0, WRAP, 1f, l = dp(6)))
+            addView(updateCard, lp(0, MATCH, 1f, r = dp(6)))
+            addView(cacheTile, lp(0, MATCH, 1f, l = dp(6)))
         }
+
+        val autoUpdateCard = ctx.vbox {
+            bgd = shape(s.surfaceContainer, Shape.XL)
+            setPadding(0, dp(4), 0, dp(4))
+            addView(switch(Ic.REFRESH, "更新を自動確認", "起動時に GitHub の新しいリリースを自動で確認", Prefs.autoUpdateCheck) { on ->
+                Prefs.autoUpdateCheck = on
+            })
+        }
+        groupCards.add(autoUpdateCard)
 
         // 3) Environment & Specs card (Version, Device, Connected Playback Device)
         val deviceSummary = AudioRoute.connectedSummary(
@@ -3054,13 +3045,30 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
         val specCard = ctx.vbox {
             bgd = shape(s.surfaceContainer, Shape.XL)
             setPadding(0, dp(6), 0, dp(6))
+            addView(ctx.hbox(Gravity.CENTER_VERTICAL) {
+                setPadding(dp(18), dp(11), dp(18), dp(11))
+                addView(ctx.text("バージョン", Type.BodyMedium, s.onSurfaceVariant, 1).also { secondaryTexts.add(it) }, lp(WRAP, WRAP, r = dp(12)))
+                addView(
+                    app.soniva.ui.VersionBadgeRow(
+                        ctx = ctx,
+                        baseText = verBadge.base,
+                        chipLabel = verBadge.chip,
+                        channel = verBadge.channel,
+                        maxSp = 14f,
+                        minSp = 11f,
+                        bold = false,
+                        compactChip = true,
+                        alignEnd = true,
+                    ).also { primaryTexts.add(it.baseTv) },
+                    lp(0, WRAP, 1f),
+                )
+            })
             val entries = listOf(
-                "バージョン" to "$verDisplay（$verChannel）",
                 "端末" to "${Build.MANUFACTURER} ${Build.MODEL}",
                 "再生デバイス" to deviceSummary,
             )
-            entries.forEachIndexed { idx, (k, v) ->
-                if (idx > 0) addView(View(ctx).apply { setBackgroundColor(ColorMath.withAlpha(s.outlineVariant, 0.30f)) }, lp(MATCH, 1, l = dp(18), r = dp(18)))
+            entries.forEach { (k, v) ->
+                addView(View(ctx).apply { setBackgroundColor(ColorMath.withAlpha(s.outlineVariant, 0.30f)) }, lp(MATCH, 1, l = dp(18), r = dp(18)))
                 addView(specRow(k, v))
             }
         }
@@ -3157,6 +3165,19 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
         }
         groupCards.add(setupCard)
 
+        val linksCard = ctx.vbox {
+            bgd = shape(s.surfaceContainer, Shape.XL)
+            setPadding(0, dp(4), 0, dp(4))
+            addView(row(Ic.LANGUAGE, "作者のウェブサイト", "zerrrrro.vercel.app/g/") {
+                openUrlExternal("https://zerrrrro.vercel.app/g/")
+            })
+            addView(thinDiv(), lp(MATCH, 1, l = dp(56), r = dp(16)))
+            addView(row(Ic.OPEN_IN_NEW, "作者のGithub", "github.com/SuperZero1288") {
+                openUrlExternal("https://github.com/SuperZero1288")
+            })
+        }
+        groupCards.add(linksCard)
+
         val specHdr = ctx.text("環境と仕様", Type.TitleSmall, s.primary).also { groupHeaders.add(it) }
         val lyricsHdr = ctx.text("歌詞ソース", Type.TitleSmall, s.primary).also { groupHeaders.add(it) }
         val bpmHdr = ctx.text("BPM ソース", Type.TitleSmall, s.primary).also { groupHeaders.add(it) }
@@ -3169,11 +3190,13 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
             val cols = ctx.hbox(Gravity.TOP) {
                 val leftCol = ctx.vbox {
                     addView(hero, lp(b = dp(12)))
+                    addView(linksCard, lp(b = dp(12)))
                     addView(setupCard, lp(b = dp(12)))
                     addView(legal, lp(l = dp(8), r = dp(8), t = dp(4)))
                 }
                 val rightCol = ctx.vbox {
-                    addView(bentoRow, lp(b = dp(14)))
+                    addView(bentoRow, lp(b = dp(12)))
+                    addView(autoUpdateCard, lp(b = dp(14)))
                     addView(specHdr, lp(l = dp(12), b = dp(8)))
                     addView(specCard, lp(b = dp(14)))
                     addView(lyricsHdr, lp(l = dp(12), b = dp(8)))
@@ -3187,13 +3210,15 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
             body.addView(cols, lp(l = dp(16), r = dp(16)))
         } else {
             body.addView(hero, lp(l = dp(16), r = dp(16), b = dp(12)))
-            body.addView(bentoRow, lp(l = dp(16), r = dp(16), b = dp(14)))
+            body.addView(bentoRow, lp(l = dp(16), r = dp(16), b = dp(12)))
+            body.addView(autoUpdateCard, lp(l = dp(16), r = dp(16), b = dp(14)))
             body.addView(specHdr, lp(l = dp(28), b = dp(8)))
             body.addView(specCard, lp(l = dp(16), r = dp(16), b = dp(14)))
             body.addView(lyricsHdr, lp(l = dp(28), b = dp(8)))
             body.addView(lyricsSourcesCard, lp(l = dp(16), r = dp(16), b = dp(14)))
             body.addView(bpmHdr, lp(l = dp(28), b = dp(8)))
             body.addView(bpmSourcesCard, lp(l = dp(16), r = dp(16), b = dp(14)))
+            body.addView(linksCard, lp(l = dp(16), r = dp(16), b = dp(12)))
             body.addView(setupCard, lp(l = dp(16), r = dp(16), b = dp(6)))
             body.addView(legal, lp(l = dp(24), r = dp(24), t = dp(12), b = dp(8)))
         }
@@ -4143,7 +4168,7 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
                 )
                 eqGraph = graph
                 graph.themeBind { invalidate() }
-                addView(graph, lp(MATCH, dp(if (compact) (if (land) 168 else 196) else (if (land) 216 else 242)), t = dp(2)))
+                addView(graph, lp(MATCH, dp(if (compact) (if (land) 184 else 212) else (if (land) 232 else 258)), t = dp(2)))
             }
 
             val rootCol = ctx.vbox {

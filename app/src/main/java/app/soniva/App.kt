@@ -145,6 +145,12 @@ object Prefs {
     var setupDone: Boolean get() = sp.getBoolean("setup_done", false); set(v) = put("setup_done", v)
     var lastSetupStamp: Long get() = sp.getLong("last_setup_stamp", 0L); set(v) = put("last_setup_stamp", v)
     var lastAppVersion: String get() = str("last_app_version"); set(v) = put("last_app_version", v)
+    /** Automatically check GitHub Releases for newer Soniva versions on app launch (default ON). */
+    var autoUpdateCheck: Boolean get() = sp.getBoolean("auto_update_check", true); set(v) = put("auto_update_check", v)
+    /** Epoch millis of the last completed GitHub Releases update check (throttles background checks). */
+    var lastAutoUpdateCheckMs: Long get() = sp.getLong("last_auto_update_check_ms", 0L); set(v) = put("last_auto_update_check_ms", v)
+    /** Release tag explicitly skipped by the user from an automatic update prompt (manual checks still display it). */
+    var skippedUpdateTag: String get() = str("skipped_update_tag"); set(v) = put("skipped_update_tag", v)
     var stopOnTaskKill: Boolean get() = sp.getBoolean("stop_on_task_kill", true); set(v) = put("stop_on_task_kill", v)
     /** 0 = system, 1 = light, 2 = dark */
     var themeMode: Int get() = sp.getInt("theme_mode", 2); set(v) = put("theme_mode", v)

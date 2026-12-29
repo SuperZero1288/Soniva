@@ -23,6 +23,7 @@ import app.soniva.player.PState
 import app.soniva.player.Player
 import app.soniva.widget.JacketWidget
 import app.soniva.widget.JacketWidgetMath
+import app.soniva.widget.VinylDiscRenderer
 import app.soniva.widget.WidgetConfig
 import app.soniva.widget.WidgetKind
 import kotlin.math.abs
@@ -39,6 +40,7 @@ object WidgetPreviewMath {
         WidgetKind.JACKET -> BoundsSpec(160f, 160f)
         WidgetKind.PLAYER -> if (playerBarMode) BoundsSpec(320f, 92f) else BoundsSpec(320f, 160f)
         WidgetKind.CONTROLS -> BoundsSpec(188f, 88f)
+        WidgetKind.RECORD -> BoundsSpec(160f, 160f)
     }
 
     /** Background surface corner radius: smoothly morphs between rounded card/square and full pill/circle. */
@@ -109,6 +111,7 @@ class WidgetPreviewView(
     private var jacketW = if (initialKind == WidgetKind.JACKET) 1f else 0f
     private var playerW = if (initialKind == WidgetKind.PLAYER) 1f else 0f
     private var controlsW = if (initialKind == WidgetKind.CONTROLS) 1f else 0f
+    private var recordW = if (initialKind == WidgetKind.RECORD) 1f else 0f
     private var barModeP = 0f
 
     private val boxWSpring = Spring(boxW, Motion.liquid) { v -> boxW = v.coerceAtLeast(48f); invalidate() }
@@ -116,14 +119,17 @@ class WidgetPreviewView(
     private val jacketWSpring = Spring(jacketW, Motion.liquid) { v -> jacketW = v.coerceIn(0f, 1f); invalidate() }
     private val playerWSpring = Spring(playerW, Motion.liquid) { v -> playerW = v.coerceIn(0f, 1f); invalidate() }
     private val controlsWSpring = Spring(controlsW, Motion.liquid) { v -> controlsW = v.coerceIn(0f, 1f); invalidate() }
+    private val recordWSpring = Spring(recordW, Motion.liquid) { v -> recordW = v.coerceIn(0f, 1f); syncTicker(); invalidate() }
     private val barModeSpring = Spring(0f, Motion.liquid) { v -> barModeP = v.coerceIn(0f, 1f); invalidate() }
 
-    // Setting springs (Background ON/OFF, Card <-> Chip, Idle Scroll)
+    // Setting springs (Background ON/OFF, Card <-> Chip, Record Needle, Idle Scroll)
     private var bgP = if (initialCfg.bg) 1f else 0f
     private var chipP = if (initialCfg.bg && initialCfg.chip) 1f else 0f
+    private var needleP = if (initialCfg.bg && initialCfg.needle) 1f else 0f
     private var slidesP = if (initialCfg.slides) 1f else 0f
     private val bgSpring = Spring(bgP, Motion.spatialDefault) { v -> bgP = v.coerceIn(0f, 1f); invalidate() }
     private val chipSpring = Spring(chipP, Motion.liquid) { v -> chipP = v.coerceIn(0f, 1f); invalidate() }
+    private val needleSpring = Spring(needleP, Motion.spatialDefault) { v -> needleP = v.coerceIn(0f, 1f); invalidate() }
     private val slidesSpring = Spring(slidesP, Motion.effectsDefault) { v -> slidesP = v.coerceIn(0f, 1f); syncTicker(); invalidate() }
 
     private fun effArt(k: WidgetKind, c: WidgetConfig): Int = JacketWidgetMath.effectiveArtTheme(k, c.art, Prefs.playerArtTheme)
@@ -172,7 +178,7 @@ class WidgetPreviewView(
     private val rowTogglePressSpring = Spring(1f, Motion.spatialFast) { v -> rowTogglePress = v; invalidate() }
     private var pressingToggle = false
 
-    // Live idle jacket carousel animation when slides == true
+    // Live idle jacket carousel + live spinning vinyl animation
     private var tickerOn = false
     private var slideHoldSec = 0f
     private var slideIdx = 0
@@ -180,26 +186,36 @@ class WidgetPreviewView(
     private var slideTransP = 1f
     private val slideTransSpring = Spring(1f, Motion.liquid) { v -> slideTransP = v.coerceIn(0f, 1f); invalidate() }
     private var previewSlidesNudgeSec = 0f
+    private var recordAngleDeg = 0f
+    private var recordSpinVel = 0f
 
     private val tick: (Float) -> Boolean = { dt ->
-        val wantSlides = slidesP > 0.05f && controlsW < 0.85f && (isIdleNow() || previewSlidesNudgeSec > 0f)
-        if (!isShown || !wantSlides) {
+        val wantSlides = slidesP > 0.05f && (jacketW + playerW) > 0.15f && (isIdleNow() || previewSlidesNudgeSec > 0f)
+        val wantRecord = recordW > 0.05f
+        if (!isShown || (!wantSlides && !wantRecord)) {
             tickerOn = false
             false
         } else {
             val cdt = dt.coerceIn(0.001f, 0.08f)
-            if (previewSlidesNudgeSec > 0f) previewSlidesNudgeSec = (previewSlidesNudgeSec - cdt).coerceAtLeast(0f)
-            slideHoldSec += cdt
-            if (slideHoldSec >= 2.2f) {
-                slideHoldSec = 0f
-                val count = slideCount()
-                if (count > 1) {
-                    slidePrevIdx = slideIdx % count
-                    slideIdx = (slideIdx + 1) % count
-                    slideTransP = 0f
-                    slideTransSpring.snapTo(0f)
-                    slideTransSpring.animateTo(1f, if (solidArtP > 0.5f) Motion.effectsSlow else Motion.liquid)
+            if (wantSlides) {
+                if (previewSlidesNudgeSec > 0f) previewSlidesNudgeSec = (previewSlidesNudgeSec - cdt).coerceAtLeast(0f)
+                slideHoldSec += cdt
+                if (slideHoldSec >= 2.2f) {
+                    slideHoldSec = 0f
+                    val count = slideCount()
+                    if (count > 1) {
+                        slidePrevIdx = slideIdx % count
+                        slideIdx = (slideIdx + 1) % count
+                        slideTransP = 0f
+                        slideTransSpring.snapTo(0f)
+                        slideTransSpring.animateTo(1f, if (solidArtP > 0.5f) Motion.effectsSlow else Motion.liquid)
+                    }
                 }
+            }
+            if (wantRecord) {
+                val targetVel = (360f / (JacketWidgetMath.RECORD_SPIN_FRAMES * JacketWidgetMath.RECORD_FLIP_MS / 1000f)) * recordW
+                recordSpinVel += (targetVel - recordSpinVel) * (cdt * 6f).coerceIn(0f, 1f)
+                recordAngleDeg = (recordAngleDeg + recordSpinVel * cdt) % 360f
             }
             invalidate()
             true
@@ -239,6 +255,10 @@ class WidgetPreviewView(
     private var idleUnifiedSrc: Bitmap? = null
     private var idleUnifiedBmp: Bitmap? = null
 
+    // Cached preview vinyl artwork fallback when idle (so the settings preview always demonstrates a jacket printed onto a record)
+    private var synthRecordKey: Int = 0
+    private var synthRecordBmp: Bitmap? = null
+
     private fun recyclePreviewBuffers() {
         jacketBuf?.let { if (!it.isRecycled) it.recycle() }
         jacketBuf = null
@@ -247,6 +267,39 @@ class WidgetPreviewView(
         idleAmbientBmp = null; idleAmbientSrc = null; idleAmbientKey = 0
         idleUnifiedBmp?.let { if (!it.isRecycled) it.recycle() }
         idleUnifiedBmp = null; idleUnifiedSrc = null; idleUnifiedKey = 0
+        synthRecordBmp?.let { if (!it.isRecycled) it.recycle() }
+        synthRecordBmp = null; synthRecordKey = 0
+    }
+
+    private fun previewRecordArt(primary: Int, container: Int): Bitmap? {
+        JacketWidget.currentArt()?.let { return it }
+        JacketWidget.currentSlides().firstOrNull()?.let { return it }
+        val key = primary * 31 + container
+        if (synthRecordBmp != null && !synthRecordBmp!!.isRecycled && synthRecordKey == key) return synthRecordBmp
+        synthRecordBmp?.let { if (!it.isRecycled) it.recycle() }
+        synthRecordBmp = null; synthRecordKey = key
+        val sz = 220
+        val bmp = try { Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888) } catch (_: Throwable) { return null }
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        val c0 = ColorMath.blend(primary, Color.WHITE, 0.22f)
+        val c1 = ColorMath.blend(container, primary, 0.55f)
+        val c2 = ColorMath.blend(0xFF15121E.toInt(), primary, 0.28f)
+        p.shader = LinearGradient(0f, 0f, sz.toFloat(), sz.toFloat(), intArrayOf(c0, c1, c2), floatArrayOf(0f, 0.52f, 1f), Shader.TileMode.CLAMP)
+        c.drawRect(0f, 0f, sz.toFloat(), sz.toFloat(), p)
+        p.shader = null
+        p.color = ColorMath.withAlpha(Color.WHITE, 0.22f)
+        c.drawCircle(sz * 0.72f, sz * 0.28f, sz * 0.30f, p)
+        p.color = ColorMath.withAlpha(primary, 0.42f)
+        c.drawCircle(sz * 0.26f, sz * 0.76f, sz * 0.24f, p)
+        val icSz = (sz * 0.26f).roundToInt()
+        IconDrawable(Ic.NOTE, 0xCCFFFFFF.toInt(), icSz).apply {
+            val l = (sz * 0.5f - icSz * 0.5f).roundToInt()
+            val t = (sz * 0.22f - icSz * 0.5f).roundToInt()
+            setBounds(l, t, l + icSz, t + icSz)
+        }.draw(c)
+        synthRecordBmp = bmp
+        return bmp
     }
 
     private fun ensureJacketBuf(bw: Int, bh: Int): Pair<Bitmap, Canvas>? {
@@ -325,7 +378,7 @@ class WidgetPreviewView(
         kind = newKind
         cfg = newCfg
         if (newKind != WidgetKind.PLAYER && playerBarMode) playerBarMode = false
-        JacketWidget.ensurePreviewLoaded(context, needSlides = newCfg.slides)
+        JacketWidget.ensurePreviewLoaded(context, needSlides = newCfg.slides || newKind == WidgetKind.RECORD)
         if (slidesTurnedOn) {
             previewSlidesNudgeSec = 6.5f
             slideHoldSec = 1.6f
@@ -354,10 +407,12 @@ class WidgetPreviewView(
         val wantJ = if (kind == WidgetKind.JACKET) 1f else 0f
         val wantP = if (kind == WidgetKind.PLAYER) 1f else 0f
         val wantC = if (kind == WidgetKind.CONTROLS) 1f else 0f
+        val wantR = if (kind == WidgetKind.RECORD) 1f else 0f
         val wantBar = if (kind == WidgetKind.PLAYER && playerBarMode) 1f else 0f
         val wantBg = if (cfg.bg) 1f else 0f
         val wantChip = if (cfg.bg && cfg.chip) 1f else 0f
-        val wantSlides = if (cfg.slides && kind != WidgetKind.CONTROLS) 1f else 0f
+        val wantNeedle = if (cfg.bg && cfg.needle) 1f else 0f
+        val wantSlides = if (cfg.slides && (kind == WidgetKind.JACKET || kind == WidgetKind.PLAYER)) 1f else 0f
 
         val bgTheme = effBg(kind, cfg)
         val wantSolidBg = if (bgTheme == PlayerTheme.SOLID) 1f else 0f
@@ -383,9 +438,11 @@ class WidgetPreviewView(
             jacketWSpring.animateTo(wantJ, Motion.liquid)
             playerWSpring.animateTo(wantP, Motion.liquid)
             controlsWSpring.animateTo(wantC, Motion.liquid)
+            recordWSpring.animateTo(wantR, Motion.liquid)
             barModeSpring.animateTo(wantBar, Motion.liquid)
             bgSpring.animateTo(wantBg, Motion.spatialDefault)
             chipSpring.animateTo(wantChip, Motion.liquid)
+            needleSpring.animateTo(wantNeedle, Motion.spatialDefault)
             slidesSpring.animateTo(wantSlides, Motion.effectsDefault)
 
             if (bgThemeChanged) {
@@ -414,9 +471,11 @@ class WidgetPreviewView(
             jacketWSpring.snapTo(wantJ); jacketW = wantJ
             playerWSpring.snapTo(wantP); playerW = wantP
             controlsWSpring.snapTo(wantC); controlsW = wantC
+            recordWSpring.snapTo(wantR); recordW = wantR
             barModeSpring.snapTo(wantBar); barModeP = wantBar
             bgSpring.snapTo(wantBg); bgP = wantBg
             chipSpring.snapTo(wantChip); chipP = wantChip
+            needleSpring.snapTo(wantNeedle); needleP = wantNeedle
             slidesSpring.snapTo(wantSlides); slidesP = wantSlides
             solidBgSpring.snapTo(wantSolidBg); solidBgP = wantSolidBg
             evBgSpring.snapTo(wantEvBg); evBgP = wantEvBg
@@ -433,7 +492,9 @@ class WidgetPreviewView(
     }
 
     private fun syncTicker() {
-        val want = windowToken != null && isShown && slidesP > 0.05f && controlsW < 0.85f && (isIdleNow() || previewSlidesNudgeSec > 0f)
+        val wantSlides = slidesP > 0.05f && (jacketW + playerW) > 0.15f && (isIdleNow() || previewSlidesNudgeSec > 0f)
+        val wantRecord = recordW > 0.05f
+        val want = windowToken != null && isShown && (wantSlides || wantRecord)
         if (want && !tickerOn) {
             tickerOn = true
             Ticker.add(tick)
@@ -446,7 +507,7 @@ class WidgetPreviewView(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         JacketWidget.previews.add(redrawCb)
-        JacketWidget.ensurePreviewLoaded(context, needSlides = cfg.slides)
+        JacketWidget.ensurePreviewLoaded(context, needSlides = cfg.slides || kind == WidgetKind.RECORD)
         JacketWidget.refresh(context)
         syncTicker()
     }
@@ -527,7 +588,8 @@ class WidgetPreviewView(
         val onContainer = curColors[3]
         val bgCol = curColors[4]
 
-        val bgCorner = WidgetPreviewMath.surfaceCornerRadius(r.width(), r.height(), chipP, jacketW, u)
+        val squareW = (jacketW + recordW).coerceIn(0f, 1f)
+        val bgCorner = WidgetPreviewMath.surfaceCornerRadius(r.width(), r.height(), chipP, squareW, u)
 
         val carouselActive = slidesP > 0.05f && (isIdleNow() || previewSlidesNudgeSec > 0f)
         val unifiedSolidP = if (carouselActive) 0f else (bgP * solidBgP * solidArtP * playerW).coerceIn(0f, 1f)
@@ -565,7 +627,7 @@ class WidgetPreviewView(
             // 2) Solid background (unified optical bokeh-dissolve when Jacket=Solid too, or lush vibrant bloom otherwise!)
             if (sBgW > 0.005f) {
                 val sAlpha = bgP * sBgW
-                val anchorLeft = controlsW < 0.5f
+                val anchorLeft = playerW > 0.5f
                 val barMode = barModeP > 0.5f
                 val ambientShare = (1f - unifiedSolidP).coerceIn(0f, 1f)
                 if (ambientShare > 0.005f) {
@@ -651,7 +713,63 @@ class WidgetPreviewView(
                 playMaxDp = 46f, skipMaxDp = 40f,
             )
         }
+        if (recordW > 0.01f) {
+            drawRecordDisc(canvas, r, primary, onPrimary, container, recordW)
+        }
         canvas.restoreToCount(save)
+    }
+
+    private fun drawRecordDisc(canvas: Canvas, r: RectF, primary: Int, onPrimary: Int, container: Int, alphaW: Float) {
+        val side = min(r.width(), r.height())
+        val inset = side * 0.08f * bgP
+        val dia = (side - inset * 2f).coerceAtLeast(16f)
+        val rad = dia * 0.5f
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val artBmp = previewRecordArt(primary, container)
+        val sc = lerp(0.86f, 1f, alphaW)
+        val bw = dia.roundToInt().coerceIn(32, 360)
+        val pair = ensureJacketBuf(bw, bw) ?: return
+        val (buf, jc) = pair
+        buf.eraseColor(Color.TRANSPARENT)
+        val mid = bw * 0.5f
+        VinylDiscRenderer.drawDisc(jc, mid, mid, mid - 1f, artBmp, recordAngleDeg, primary, onPrimary, container, punchHole = true)
+        VinylDiscRenderer.drawSheen(jc, mid, mid, mid - 1f)
+
+        canvas.save()
+        canvas.scale(sc, sc, cx, cy)
+        if (bgP < 0.95f) {
+            paint.style = Paint.Style.FILL
+            paint.shader = null
+            paint.color = ColorMath.withAlpha(Color.BLACK, (if (Theme.scheme.dark) 0.34f else 0.16f) * (1f - bgP) * alphaW)
+            canvas.drawCircle(cx, cy + rad * 0.05f, rad * 0.985f, paint)
+        }
+        jacketDstRect.set(cx - rad, cy - rad, cx + rad, cy + rad)
+        bmpPaint.alpha = (alphaW.coerceIn(0f, 1f) * 255f).roundToInt()
+        canvas.drawBitmap(buf, null, jacketDstRect, bmpPaint)
+        bmpPaint.alpha = 255
+
+        val needleAlpha = (bgP * needleP * alphaW).coerceIn(0f, 1f)
+        if (needleAlpha > 0.01f) {
+            val boxL = cx - side * 0.5f
+            val boxT = cy - side * 0.5f
+            val pivX = boxL + side * (0.860f - 0.065f * chipP)
+            val pivY = boxT + side * (0.145f + 0.060f * chipP)
+            val nScale = lerp(0.86f, 1f, needleP)
+            canvas.save()
+            canvas.scale(nScale, nScale, pivX, pivY)
+            VinylDiscRenderer.drawNeedle(
+                canvas, boxL, boxT, side,
+                chipFrac = chipP,
+                engaged = true,
+                primary = primary,
+                onPrimary = onPrimary,
+                container = container,
+                alphaFrac = needleAlpha,
+            )
+            canvas.restore()
+        }
+        canvas.restore()
     }
 
     private fun drawBitmapCenterCrop(canvas: Canvas, dst: RectF, bmp: Bitmap, alphaFrac: Float, biasY: Float) {

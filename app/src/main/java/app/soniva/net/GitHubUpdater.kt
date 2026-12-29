@@ -11,8 +11,29 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import app.soniva.App
+import app.soniva.MainActivity
+import app.soniva.Prefs
+import app.soniva.ui.ColorMath
+import app.soniva.ui.Ic
+import app.soniva.ui.M3Dialog
+import app.soniva.ui.MATCH
+import app.soniva.ui.Shape
+import app.soniva.ui.Theme
+import app.soniva.ui.Type
+import app.soniva.ui.bgd
+import app.soniva.ui.dp
+import app.soniva.ui.flp
+import app.soniva.ui.lp
+import app.soniva.ui.shape
+import app.soniva.ui.text
+import app.soniva.ui.vbox
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,6 +41,8 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import java.lang.ref.WeakReference
+import java.util.Locale
 
 /**
  * Checks GitHub Releases for SuperZero1288/Soniva and downloads/launches attached release APKs.
@@ -32,6 +55,8 @@ object GitHubUpdater {
     private const val TRUSTED_DOWNLOAD_PREFIX = "https://github.com/$REPOSITORY/releases/download/"
     private const val MAX_JSON_BYTES = 512 * 1024
     internal const val AUTHORITY = "app.soniva.apkprovider"
+    /** Minimum interval between automatic background update checks (6 hours; stays well under GitHub API limits). */
+    const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
 
     sealed class UpdateResult {
         data class Available(
@@ -66,9 +91,19 @@ object GitHubUpdater {
         val assets: List<AssetInfo>,
     )
 
+    data class VersionBadge(
+        val base: String,
+        val chip: String?,
+        val channel: String,
+    )
+
     private val channels = listOf("dev", "alpha", "beta", "rc", "")
     private val versionRegex = Regex(
         """([0-9]{1,9}(?:\.[0-9]{1,9}){1,3})(?:-(dev|alpha|beta|rc)\.([1-9][0-9]{0,8}))?""",
+    )
+    private val loosePrereleaseRegex = Regex(
+        """^(.*?)-(dev|alpha|beta|rc)(?:\.([0-9]+))?$""",
+        RegexOption.IGNORE_CASE,
     )
 
     data class ParsedVersion(
@@ -78,6 +113,11 @@ object GitHubUpdater {
     ) : Comparable<ParsedVersion> {
         val maturity: Int get() = channels.indexOf(channel)
         val channelLabel: String get() = if (channel.isEmpty()) "STABLE" else channel.uppercase()
+        val prereleaseChip: String? get() = when {
+            channel.isEmpty() -> null
+            revision > 0 -> "${channel.uppercase()} $revision"
+            else -> channel.uppercase()
+        }
 
         override fun compareTo(other: ParsedVersion): Int {
             val len = maxOf(parts.size, other.parts.size, 3)
@@ -90,18 +130,27 @@ object GitHubUpdater {
             return revision.compareTo(other.revision)
         }
 
+        /** Canonical SemVer 2.0.0 core string without prerelease suffix (e.g. 1.4.2, 0.1.0). */
+        fun displayCanonicalCore(): String = parts.joinToString(".")
+
         /** Canonical SemVer 2.0.0 string without FORM prefix or leading zeroes (e.g. 1.4.2, 0.1.0-beta.1). */
         fun displayCanonical(): String {
-            val core = parts.joinToString(".")
+            val core = displayCanonicalCore()
             return if (channel.isEmpty()) core else "$core-$channel.$revision"
         }
 
-        /** User-facing FORM display string with 2/2/3 minimum digit widths (e.g. FORM 01.04.002-beta.1). */
-        fun displayForm(includePrefix: Boolean = true): String {
+        /** User-facing FORM core string with 2/2/3 minimum digit widths and no prerelease suffix (e.g. FORM 01.04.002). */
+        fun displayFormCore(includePrefix: Boolean = true): String {
             val widths = intArrayOf(2, 2, 3)
             val core = (0 until 3).joinToString(".") { i ->
                 (parts.getOrNull(i) ?: 0).toString().padStart(widths[i], '0')
             }
+            return if (includePrefix) "FORM $core" else core
+        }
+
+        /** User-facing FORM display string with 2/2/3 minimum digit widths (e.g. FORM 01.04.002-beta.1). */
+        fun displayForm(includePrefix: Boolean = true): String {
+            val core = displayFormCore(includePrefix = false)
             val body = if (channel.isEmpty()) core else "$core-$channel.$revision"
             return if (includePrefix) "FORM $body" else body
         }
@@ -160,6 +209,46 @@ object GitHubUpdater {
     fun formatCompact(ver: String): String {
         val t = ver.trim()
         return if (t.startsWith("FORM ")) t.removePrefix("FORM ") else formatDisplay(t)
+    }
+
+    /**
+     * Splits a version string into its clean base version (no inline `-beta.1` suffix) and an optional
+     * prerelease chip label (e.g. `"BETA 1"`, `"ALPHA 2"`, `"DEV 12"`, `"RC 1"`). Stable builds return `chip = null`.
+     */
+    fun splitDisplay(ver: String, compact: Boolean = false, addVPrefix: Boolean = true): VersionBadge {
+        val t = ver.trim()
+        val isForm = t.startsWith("FORM ")
+        val parsed = parseVersion(t)
+        if (parsed != null) {
+            val base = when {
+                isForm -> parsed.displayFormCore(includePrefix = !compact)
+                compact -> parsed.displayCanonicalCore()
+                addVPrefix -> if (t.startsWith("v", ignoreCase = true)) "v${parsed.displayCanonicalCore()}" else "v${parsed.displayCanonicalCore()}"
+                else -> if (t.startsWith("v", ignoreCase = true)) "v${parsed.displayCanonicalCore()}" else parsed.displayCanonicalCore()
+            }
+            return VersionBadge(base = base, chip = parsed.prereleaseChip, channel = parsed.channel)
+        }
+        val loose = loosePrereleaseRegex.matchEntire(t)
+        if (loose != null) {
+            val rawBase = loose.groupValues[1].trim()
+            val ch = loose.groupValues[2].lowercase()
+            val rev = loose.groupValues[3]
+            val base = when {
+                rawBase.startsWith("FORM ") -> if (compact) rawBase.removePrefix("FORM ") else rawBase
+                compact -> rawBase.removePrefix("v").removePrefix("V")
+                addVPrefix -> formatDisplay(rawBase)
+                else -> rawBase
+            }
+            val chip = if (rev.isNotEmpty()) "${ch.uppercase()} $rev" else ch.uppercase()
+            return VersionBadge(base = base, chip = chip, channel = ch)
+        }
+        val base = when {
+            isForm && compact -> t.removePrefix("FORM ")
+            compact -> t.removePrefix("v").removePrefix("V")
+            addVPrefix -> formatDisplay(t)
+            else -> t
+        }
+        return VersionBadge(base = base, chip = null, channel = "")
     }
 
     fun channelLabelOf(ver: String): String = parseVersion(ver)?.channelLabel ?: "STABLE"
@@ -260,6 +349,26 @@ object GitHubUpdater {
         code == 429 || (code == 403 && (remaining == "0" || retryAfter != null)) -> UpdateResult.RateLimited
         else -> UpdateResult.Failed("HTTP $code")
     }
+
+    /** Returns true when an automatic startup check is allowed and the cooldown window has elapsed. */
+    fun shouldAutoCheck(
+        enabled: Boolean,
+        lastCheckedMs: Long,
+        nowMs: Long,
+        intervalMs: Long = AUTO_CHECK_INTERVAL_MS,
+    ): Boolean {
+        if (!enabled) return false
+        if (lastCheckedMs <= 0L) return true
+        val elapsed = nowMs - lastCheckedMs
+        return elapsed < 0L || elapsed >= intervalMs
+    }
+
+    /** Filters an automatic check result, returning the update only when it is available and not user-skipped. */
+    fun shouldNotifyAutoUpdate(result: UpdateResult, skippedTag: String): UpdateResult.Available? =
+        (result as? UpdateResult.Available)?.takeIf { it.tag.isNotEmpty() && it.tag != skippedTag }
+
+    /** Avoid stamping cooldown on transient offline/network failures so the next launch retries cleanly. */
+    fun shouldRecordCheckTimestamp(result: UpdateResult): Boolean = result !is UpdateResult.Failed
 
     /** Blocking network check. Call from a background thread (App.io). */
     fun checkForUpdate(installedVersion: String): UpdateResult = try {
@@ -386,6 +495,201 @@ private object Api26InstallPerm {
             data = Uri.parse("package:${act.packageName}")
         }
         act.startActivity(intent)
+    }
+}
+
+@TargetApi(17)
+private object Api17Destroyed {
+    fun isDestroyed(act: Activity): Boolean = act.isDestroyed
+}
+
+/** Shared Android update UI (automatic startup check, update-available dialog, APK download & installer launch). */
+object UpdateUi {
+    @Volatile private var autoCheckedThisProcess = false
+    @Volatile private var updateDialogOpen = false
+    @Volatile var latestAvailable: GitHubUpdater.UpdateResult.Available? = null
+
+    private fun isAlive(act: Activity): Boolean =
+        !act.isFinishing && (Build.VERSION.SDK_INT < 17 || !Api17Destroyed.isDestroyed(act))
+
+    fun openUrlExternal(act: MainActivity, url: String) {
+        try {
+            act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Throwable) {
+            act.snack("ブラウザを開けませんでした")
+        }
+    }
+
+    /** Silently checks GitHub Releases once per launch when auto-check is enabled and the cooldown has elapsed. */
+    fun runAutoCheckIfDue(act: MainActivity) {
+        if (autoCheckedThisProcess || !isAlive(act)) return
+        val now = System.currentTimeMillis()
+        if (!GitHubUpdater.shouldAutoCheck(Prefs.autoUpdateCheck, Prefs.lastAutoUpdateCheckMs, now)) return
+        autoCheckedThisProcess = true
+        val installedRaw = App.versionName(act)
+        val installedDisplay = GitHubUpdater.formatDisplay(installedRaw)
+        val actRef = WeakReference(act)
+        App.bg({ GitHubUpdater.checkForUpdate(installedRaw) }) { res ->
+            val u = res.getOrNull() ?: return@bg
+            if (GitHubUpdater.shouldRecordCheckTimestamp(u)) {
+                Prefs.lastAutoUpdateCheckMs = System.currentTimeMillis()
+            }
+            when (u) {
+                is GitHubUpdater.UpdateResult.Available -> latestAvailable = u
+                is GitHubUpdater.UpdateResult.UpToDate -> latestAvailable = null
+                else -> {}
+            }
+            val notify = GitHubUpdater.shouldNotifyAutoUpdate(u, Prefs.skippedUpdateTag) ?: return@bg
+            val host = actRef.get() ?: return@bg
+            if (!isAlive(host) || host.supernovaOverlay != null || !Prefs.autoUpdateCheck) return@bg
+            showAvailableDialog(host, notify, installedDisplay, allowSkip = true)
+        }
+    }
+
+    fun showAvailableDialog(
+        act: MainActivity,
+        avail: GitHubUpdater.UpdateResult.Available,
+        installedDisplay: String,
+        allowSkip: Boolean = false,
+    ) {
+        if (!isAlive(act) || updateDialogOpen) return
+        updateDialogOpen = true
+        val nextDisp = GitHubUpdater.formatDisplay(avail.version)
+        val sizeNote = if (avail.apkSizeBytes > 0L) {
+            String.format(Locale.US, "（APK: %.1f MB）", avail.apkSizeBytes / (1024.0 * 1024.0))
+        } else ""
+        val notesPreview = avail.notes.take(500).let { if (avail.notes.length > 500) "$it…" else it }
+        val bodyMsg = buildString {
+            append("新しいバージョン $nextDisp が公開されています$sizeNote\n現在: $installedDisplay")
+            if (notesPreview.isNotEmpty()) append("\n\n").append(notesPreview)
+        }
+        val dlg = M3Dialog(act)
+            .icon(Ic.REFRESH)
+            .title("アップデートがあります")
+            .message(bodyMsg)
+            .onDismiss { updateDialogOpen = false }
+
+        if (allowSkip) {
+            dlg.button("スキップ") { d ->
+                Prefs.skippedUpdateTag = avail.tag
+                d.dismiss()
+            }
+            dlg.button("あとで") { it.dismiss() }
+        } else {
+            dlg.button("閉じる") { it.dismiss() }
+            if (avail.apkUrl != null) {
+                dlg.button("GitHub") { d -> d.dismiss(); openUrlExternal(act, avail.htmlUrl) }
+            }
+        }
+
+        if (avail.apkUrl != null) {
+            dlg.button("更新する", primary = true) { d ->
+                d.dismiss()
+                startApkDownloadAndInstall(act, avail)
+            }
+        } else {
+            dlg.button("GitHub で開く", primary = true) { d ->
+                d.dismiss()
+                openUrlExternal(act, avail.htmlUrl)
+            }
+        }
+        try {
+            dlg.show()
+        } catch (_: Throwable) {
+            updateDialogOpen = false
+        }
+    }
+
+    fun startApkDownloadAndInstall(act: MainActivity, avail: GitHubUpdater.UpdateResult.Available) {
+        val apkUrl = avail.apkUrl ?: run { openUrlExternal(act, avail.htmlUrl); return }
+        val apkName = avail.apkName ?: "Soniva-${avail.tag}.apk"
+        var cancelled = false
+        val sch = Theme.scheme
+        val pctTv = act.text("接続中…", Type.BodyMedium, sch.onSurfaceVariant)
+        val barTrack = FrameLayout(act).apply {
+            bgd = shape(ColorMath.withAlpha(sch.onSurfaceVariant, 0.20f), Shape.FULL)
+        }
+        val barFill = View(act).apply {
+            bgd = shape(sch.primary, Shape.FULL)
+        }
+        barTrack.addView(barFill, flp(0, MATCH, Gravity.START))
+        val contentBox = act.vbox {
+            addView(pctTv, lp(b = dp(10)))
+            addView(barTrack, lp(MATCH, dp(8)))
+        }
+        val dlDlg = M3Dialog(act)
+            .icon(Ic.REFRESH)
+            .title("${GitHubUpdater.formatDisplay(avail.version)} をダウンロード中")
+            .view(contentBox)
+            .button("キャンセル") { d ->
+                cancelled = true
+                d.dismiss()
+            }
+            .onDismiss { cancelled = true }
+        dlDlg.show()
+
+        val actRef = WeakReference(act)
+        App.io.execute {
+            var lastUiMs = 0L
+            val result = runCatching {
+                GitHubUpdater.downloadApk(
+                    ctx = act.applicationContext,
+                    apkUrl = apkUrl,
+                    apkName = apkName,
+                    onProgress = { done, total ->
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastUiMs < 80L && done < total) return@downloadApk
+                        lastUiMs = now
+                        App.main.post {
+                            if (cancelled) return@post
+                            val doneMb = done / (1024.0 * 1024.0)
+                            if (total > 0L) {
+                                val totMb = total / (1024.0 * 1024.0)
+                                val frac = (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                pctTv.text = String.format(Locale.US, "%.1f / %.1f MB (%d%%)", doneMb, totMb, (frac * 100f).toInt())
+                                val tw = barTrack.width
+                                if (tw > 0) {
+                                    val fl = barFill.layoutParams
+                                    fl.width = (tw * frac).toInt().coerceAtLeast(dp(4))
+                                    barFill.layoutParams = fl
+                                }
+                            } else {
+                                pctTv.text = String.format(Locale.US, "%.1f MB ダウンロード済み", doneMb)
+                            }
+                        }
+                    },
+                    isCancelled = { cancelled },
+                )
+            }
+            App.main.post {
+                if (cancelled) return@post
+                dlDlg.dismiss()
+                val host = actRef.get() ?: return@post
+                if (!isAlive(host)) return@post
+                result.onSuccess { file ->
+                    try {
+                        val started = GitHubUpdater.launchInstaller(host, file)
+                        if (!started) {
+                            host.snack("「不明なアプリのインストール」を許可してからもう一度お試しください")
+                        }
+                    } catch (_: Throwable) {
+                        host.snack("インストーラーを起動できませんでした。GitHub からお試しください")
+                        openUrlExternal(host, avail.htmlUrl)
+                    }
+                }.onFailure { err ->
+                    M3Dialog(host)
+                        .icon(Ic.INFO)
+                        .title("ダウンロードに失敗しました")
+                        .message(err.message ?: "ネットワークエラーが発生しました。")
+                        .button("閉じる") { it.dismiss() }
+                        .button("GitHub で開く", primary = true) { d ->
+                            d.dismiss()
+                            openUrlExternal(host, avail.htmlUrl)
+                        }
+                        .show()
+                }
+            }
+        }
     }
 }
 

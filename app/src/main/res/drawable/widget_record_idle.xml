@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="160dp"
+    android:height="160dp"
+    android:viewportWidth="160"
+    android:viewportHeight="160">
+    <!-- Material 3 tonal vinyl disc -->
+    <path
+        android:fillColor="#26232D"
+        android:pathData="M80,6A74,74 0 1,1 79.99,6Z" />
+    <!-- Clean geometric Material groove rings -->
+    <path
+        android:strokeColor="#1FFFFFFF"
+        android:strokeWidth="1.2"
+        android:pathData="M80,18A62,62 0 1,1 79.99,18Z" />
+    <path
+        android:strokeColor="#18FFFFFF"
+        android:strokeWidth="1.2"
+        android:pathData="M80,32A48,48 0 1,1 79.99,32Z" />
+    <!-- Vibrant Material primary center label -->
+    <path
+        android:fillColor="#D0BCFF"
+        android:pathData="M80,52A28,28 0 1,1 79.99,52Z" />
+    <!-- Tonal inner collar & spindle hole -->
+    <path
+        android:fillColor="#381E72"
+        android:pathData="M80,71A9,9 0 1,1 79.99,71Z" />
+</vector>

@@ -35,7 +35,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-enum class PreviewFocus { FULL, ARTWORK, CONTROLS, SPEED_DIAL, SPECTRUM }
+enum class PreviewFocus { FULL, ARTWORK, CONTROLS, SPEED_DIAL, SPECTRUM, TAB_BAR }
 
 /** Pure-Kotlin continuous camera framing calculator for dual-phone (Home left, Player right) portrait <-> landscape preview (unit-tested on JVM). */
 object PreviewCameraMath {
@@ -102,6 +102,7 @@ object PreviewCameraMath {
                 PreviewFocus.CONTROLS -> 0.73f
                 PreviewFocus.SPECTRUM -> 0.30f
                 PreviewFocus.SPEED_DIAL -> 0.50f
+                PreviewFocus.TAB_BAR -> 0.50f
                 PreviewFocus.FULL -> 0.50f
             }
             val rawPanX = (0.50f - anchorX) * basePhoneW * z
@@ -116,6 +117,7 @@ object PreviewCameraMath {
             PreviewFocus.CONTROLS -> 0.74f
             PreviewFocus.SPECTRUM -> 0.52f
             PreviewFocus.SPEED_DIAL -> 0.44f
+            PreviewFocus.TAB_BAR -> 0.88f
             PreviewFocus.FULL -> 0.50f
         }
         val rawPan = (0.50f - anchorFrac) * basePhoneH * z
@@ -145,7 +147,7 @@ object PreviewCameraMath {
         )
     }
 
-    /** Dual-phone camera target: FULL shows both phones; SPEED_DIAL focuses LEFT (Home); ARTWORK/CONTROLS focus RIGHT (Player). */
+    /** Dual-phone camera target: FULL shows both phones; SPEED_DIAL/TAB_BAR focus LEFT (Home); ARTWORK/CONTROLS/SPECTRUM focus RIGHT (Player). */
     fun targetDual(
         focus: PreviewFocus,
         pair: PairLayout,
@@ -156,13 +158,16 @@ object PreviewCameraMath {
         if (focus == PreviewFocus.FULL || pair.phoneW <= 1f || pair.phoneH <= 1f || availW <= 1f || availH <= 1f) {
             return Transform(1f, 0f, 0f)
         }
-        val isHome = focus == PreviewFocus.SPEED_DIAL
+        val isHome = focus == PreviewFocus.SPEED_DIAL || focus == PreviewFocus.TAB_BAR
         val phoneRelX = if (isHome) pair.homeRelX else pair.playerRelX
         if (landscape) {
             val maxZoomH = ((availH * 0.92f) / pair.phoneH).coerceAtLeast(1f)
             val singleFitW = ((availW * 0.94f) / pair.phoneW).coerceAtLeast(1f)
-            val wantZoom = if (isHome) min(maxZoomH, singleFitW * 1.12f).coerceIn(1f, 2.25f)
-            else min(maxZoomH, singleFitW * 1.32f).coerceIn(1f, 2.55f)
+            val wantZoom = when {
+                focus == PreviewFocus.TAB_BAR -> min(maxZoomH, singleFitW * 1.24f).coerceIn(1f, 2.40f)
+                isHome -> min(maxZoomH, singleFitW * 1.12f).coerceIn(1f, 2.25f)
+                else -> min(maxZoomH, singleFitW * 1.32f).coerceIn(1f, 2.55f)
+            }
             val z = wantZoom.coerceAtLeast(1f)
             val anchorX = when (focus) {
                 PreviewFocus.ARTWORK -> 0.27f
@@ -172,18 +177,29 @@ object PreviewCameraMath {
             }
             val maxInnerPanX = ((pair.phoneW * z - availW) * 0.5f + availW * 0.06f).coerceAtLeast(0f)
             val innerPanX = ((0.50f - anchorX) * pair.phoneW * z).coerceIn(-maxInnerPanX, maxInnerPanX)
-            val anchorY = if (isHome) 0.52f else if (focus == PreviewFocus.SPECTRUM) 0.56f else 0.50f
+            val anchorY = when (focus) {
+                PreviewFocus.TAB_BAR -> 0.84f
+                PreviewFocus.SPEED_DIAL -> 0.52f
+                PreviewFocus.SPECTRUM -> 0.56f
+                else -> 0.50f
+            }
             val maxPanY = ((pair.phoneH * z - availH) * 0.5f + availH * 0.05f).coerceAtLeast(0f)
             val panY = ((0.50f - anchorY) * pair.phoneH * z).coerceIn(-maxPanY, maxPanY)
             return Transform(z, -phoneRelX * z + innerPanX, panY)
         }
         val maxZoomW = ((availW * 0.90f) / pair.phoneW).coerceAtLeast(1f)
-        val z = min(if (isHome) 1.42f else 1.38f, maxZoomW).coerceAtLeast(1f)
+        val wantPortZoom = when {
+            focus == PreviewFocus.TAB_BAR -> 1.54f
+            isHome -> 1.42f
+            else -> 1.38f
+        }
+        val z = min(wantPortZoom, maxZoomW).coerceAtLeast(1f)
         val anchorY = when (focus) {
             PreviewFocus.ARTWORK -> 0.34f
             PreviewFocus.CONTROLS -> 0.74f
             PreviewFocus.SPECTRUM -> 0.68f
             PreviewFocus.SPEED_DIAL -> 0.44f
+            PreviewFocus.TAB_BAR -> 0.88f
             PreviewFocus.FULL -> 0.50f
         }
         val maxPanY = ((pair.phoneH * z - availH) * 0.5f + availH * 0.06f).coerceAtLeast(0f)
@@ -389,10 +405,12 @@ class PlayerThemePreviewView(ctx: Context) : View(ctx) {
     private var ctrlFocusW = 0f
     private var sdFocusW = 0f
     private var specFocusW = 0f
+    private var tabFocusW = 0f
     private val artFocusSpring = Spring(0f, Motion.liquid) { v -> artFocusW = v.coerceIn(0f, 1f); invalidate() }
     private val ctrlFocusSpring = Spring(0f, Motion.liquid) { v -> ctrlFocusW = v.coerceIn(0f, 1f); invalidate() }
     private val sdFocusSpring = Spring(0f, Motion.liquid) { v -> sdFocusW = v.coerceIn(0f, 1f); invalidate() }
     private val specFocusSpring = Spring(0f, Motion.liquid) { v -> specFocusW = v.coerceIn(0f, 1f); invalidate() }
+    private val tabFocusSpring = Spring(0f, Motion.liquid) { v -> tabFocusW = v.coerceIn(0f, 1f); invalidate() }
 
     // Home preview state springs (Tab Bar style + persistent-tile Speed Dial morph)
     private var tabFloatP = if (TabBarStyle.isFloating()) 1f else 0f
@@ -604,18 +622,21 @@ class PlayerThemePreviewView(ctx: Context) : View(ctx) {
         val wantCtrl = if (mode == PreviewFocus.CONTROLS) 1f else 0f
         val wantSd = if (mode == PreviewFocus.SPEED_DIAL) 1f else 0f
         val wantSpec = if (mode == PreviewFocus.SPECTRUM) 1f else 0f
-        if (mode == PreviewFocus.SPEED_DIAL) playerBlurDirty = true
+        val wantTab = if (mode == PreviewFocus.TAB_BAR) 1f else 0f
+        if (mode == PreviewFocus.SPEED_DIAL || mode == PreviewFocus.TAB_BAR) playerBlurDirty = true
         else if (mode != PreviewFocus.FULL) homeBlurDirty = true
         if (animate) {
             artFocusSpring.animateTo(wantArt, Motion.liquid)
             ctrlFocusSpring.animateTo(wantCtrl, Motion.liquid)
             sdFocusSpring.animateTo(wantSd, Motion.liquid)
             specFocusSpring.animateTo(wantSpec, Motion.liquid)
+            tabFocusSpring.animateTo(wantTab, Motion.liquid)
         } else {
             artFocusSpring.snapTo(wantArt); artFocusW = wantArt
             ctrlFocusSpring.snapTo(wantCtrl); ctrlFocusW = wantCtrl
             sdFocusSpring.snapTo(wantSd); sdFocusW = wantSd
             specFocusSpring.snapTo(wantSpec); specFocusW = wantSpec
+            tabFocusSpring.snapTo(wantTab); tabFocusW = wantTab
             invalidate()
         }
     }
@@ -933,14 +954,15 @@ class PlayerThemePreviewView(ctx: Context) : View(ctx) {
         val bezelRad = 20f * u
 
         // Continuous focus-safe dual-phone camera:
-        // FULL = Home (left) + Player (right); SPEED_DIAL = left phone; ARTWORK / CONTROLS / SPECTRUM = right phone.
+        // FULL = Home (left) + Player (right); SPEED_DIAL / TAB_BAR = left phone; ARTWORK / CONTROLS / SPECTRUM = right phone.
         val tArt = PreviewCameraMath.targetDualContinuous(PreviewFocus.ARTWORK, portPair, landPair, availW, availH, lp)
         val tCtrl = PreviewCameraMath.targetDualContinuous(PreviewFocus.CONTROLS, portPair, landPair, availW, availH, lp)
         val tSd = PreviewCameraMath.targetDualContinuous(PreviewFocus.SPEED_DIAL, portPair, landPair, availW, availH, lp)
         val tSpec = PreviewCameraMath.targetDualContinuous(PreviewFocus.SPECTRUM, portPair, landPair, availW, availH, lp)
-        val curZoom = 1f + (tArt.zoom - 1f) * artFocusW + (tCtrl.zoom - 1f) * ctrlFocusW + (tSd.zoom - 1f) * sdFocusW + (tSpec.zoom - 1f) * specFocusW
-        val curPanX = tArt.panX * artFocusW + tCtrl.panX * ctrlFocusW + tSd.panX * sdFocusW + tSpec.panX * specFocusW
-        val curPanY = tArt.panY * artFocusW + tCtrl.panY * ctrlFocusW + tSd.panY * sdFocusW + tSpec.panY * specFocusW
+        val tTab = PreviewCameraMath.targetDualContinuous(PreviewFocus.TAB_BAR, portPair, landPair, availW, availH, lp)
+        val curZoom = 1f + (tArt.zoom - 1f) * artFocusW + (tCtrl.zoom - 1f) * ctrlFocusW + (tSd.zoom - 1f) * sdFocusW + (tSpec.zoom - 1f) * specFocusW + (tTab.zoom - 1f) * tabFocusW
+        val curPanX = tArt.panX * artFocusW + tCtrl.panX * ctrlFocusW + tSd.panX * sdFocusW + tSpec.panX * specFocusW + tTab.panX * tabFocusW
+        val curPanY = tArt.panY * artFocusW + tCtrl.panY * ctrlFocusW + tSd.panY * sdFocusW + tSpec.panY * specFocusW + tTab.panY * tabFocusW
 
         if (abs(lp - lastBlurLp) > 0.05f) {
             homeBlurDirty = true
@@ -955,7 +977,7 @@ class PlayerThemePreviewView(ctx: Context) : View(ctx) {
         }
 
         val homeBlurAmt = maxOf(artFocusW, ctrlFocusW, specFocusW).coerceIn(0f, 1f)
-        val playerBlurAmt = sdFocusW.coerceIn(0f, 1f)
+        val playerBlurAmt = maxOf(sdFocusW, tabFocusW).coerceIn(0f, 1f)
 
         // Draw the unfocused (blurred) phone FIRST so its feathered bokeh boundary sits naturally behind the focused foreground phone
         if (playerBlurAmt > homeBlurAmt) {
@@ -989,7 +1011,7 @@ class PlayerThemePreviewView(ctx: Context) : View(ctx) {
         canvas.restore()
 
         // 2) Left neighbor: same-shape text pill shown ONLY when focused (resets focus back to full preview)
-        val focusVis = maxOf(artFocusW, ctrlFocusW, sdFocusW, specFocusW).coerceIn(0f, 1f)
+        val focusVis = maxOf(artFocusW, ctrlFocusW, sdFocusW, specFocusW, tabFocusW).coerceIn(0f, 1f)
         if (focusVis > 0.02f) {
             val fullLabel = "全体表示"
             textPaint.typeface = Fonts.weight(600)

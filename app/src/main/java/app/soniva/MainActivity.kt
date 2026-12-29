@@ -104,6 +104,7 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
     private var pendingAudioDone: ((Song) -> Unit)? = null
     private var pendingPermDone: ((Boolean) -> Unit)? = null
     private val themeListener: () -> Unit = { applyLiveTheme() }
+    private val autoUpdateRunnable = Runnable { app.soniva.net.UpdateUi.runAutoCheckIfDue(this) }
 
     /** 0 = collapsed mini pill, 1 = expanded full player */
     private val expand = Spring(0f, Motion.liquid) { applyExpand(it) }
@@ -246,8 +247,11 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         val evP = Theme.everythingAppP.coerceIn(0f, 1f)
         val cleanP = (solP + grP).coerceIn(0f, 1f)
         val fp = (floatProgressOverride ?: if (::nav.isInitialized) nav.floatProgress else if (TabBarStyle.isFloating()) 1f else 0f).coerceIn(0f, 1f)
+        // Fade out the full-width gradient bar & blur before fp crosses 0.45 so the Floating capsule swaps to clean uniform blur with zero seam
+        val barVis = (1f - fp / 0.45f).coerceIn(0f, 1f)
         navGlass.fadeEdge = 2
-        navGlass.edgeFadeStrength = (1f - fp).coerceIn(0f, 1f)
+        navGlass.edgeFadeStrength = 1f
+        navGlass.fadeProgress = barVis
         navGlass.topHairline = false
         navGlass.dotHairline = false
         navGlass.hairlineAlpha = 0f
@@ -255,7 +259,7 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         navGlass.captureEvenWhenTransparent = true
         navGlass.paused = false
         val baseTintA = lerp(0.90f, 0.88f, cleanP) * (1f - 0.04f * evP)
-        navGlass.tintAlpha = baseTintA * (1f - fp)
+        navGlass.tintAlpha = baseTintA * barVis
         navGlass.invalidate()
     }
 
@@ -302,9 +306,11 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         onPlayerState(); onQueueChanged()
         ensureTick()
         if (intent?.getBooleanExtra("expand", false) == true) expandPlayer()
+        App.main.postDelayed(autoUpdateRunnable, 2500L)
     }
 
     override fun onDestroy() {
+        App.main.removeCallbacks(autoUpdateRunnable)
         supernovaOverlay?.dismiss()
         supernovaOverlay = null
         Theme.listeners.remove(themeListener)

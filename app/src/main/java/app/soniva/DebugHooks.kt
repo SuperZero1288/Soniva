@@ -42,6 +42,14 @@ object DebugHooks {
                 if (i.hasExtra("state")) {
                     Log.i("SonivaDebug", "player state=${Player.state} pos=${Player.position} dur=${Player.duration} idx=${Player.index}/${Player.queue.size} title=${Player.current?.title} err=${Player.error}")
                 }
+                if (i.getBooleanExtra("probe_badges", false)) {
+                    App.io.execute {
+                        val out = app.soniva.net.YTM.probeBadgesDebug()
+                        out.lineSequence().filter { it.isNotBlank() }.forEach { line ->
+                            Log.i("SonivaDebug", "BADGE_PROBE: $line")
+                        }
+                    }
+                }
                 if (i.hasExtra("expand") && a is MainActivity) {
                     if (i.getBooleanExtra("expand", true)) a.expandPlayer() else a.collapsePlayer()
                 }

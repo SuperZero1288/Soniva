@@ -1221,6 +1221,14 @@ class CoreCheckTest {
         assertEquals((dualSd.zoom + dualSdLand.zoom) * 0.5f, dualSdMid.zoom, 0.001f)
         assertEquals((dualSd.panX + dualSdLand.panX) * 0.5f, dualSdMid.panX, 0.001f)
 
+        val dualTab = app.soniva.ui.PreviewCameraMath.targetDual(app.soniva.ui.PreviewFocus.TAB_BAR, portPair, 320f, 228f)
+        assertTrue("Tab bar focus zooms into LEFT Home phone bottom", dualTab.zoom > 1.45f && dualTab.panX > 40f && dualTab.panY < -20f)
+        val dualTabLand = app.soniva.ui.PreviewCameraMath.targetDual(app.soniva.ui.PreviewFocus.TAB_BAR, landPair, 320f, 228f, landscape = true)
+        assertTrue("Landscape tab bar focus zooms into LEFT Home phone", dualTabLand.zoom > 1.5f && dualTabLand.panX > 80f && dualTabLand.panY <= 0f)
+        val tightLandPair = app.soniva.ui.PreviewCameraMath.pairLayout(420f, 160f, 1.94f, gapFrac = 0.055f)
+        val dualTabTightLand = app.soniva.ui.PreviewCameraMath.targetDual(app.soniva.ui.PreviewFocus.TAB_BAR, tightLandPair, 420f, 160f, landscape = true)
+        assertTrue("Short landscape viewport zooms to fit height while biasing upward to tab bar (zoom=${dualTabTightLand.zoom}, panY=${dualTabTightLand.panY})", dualTabTightLand.zoom > 1.35f && dualTabTightLand.panX > 80f && dualTabTightLand.panY < 0f)
+
         // 9) SolidBleed edge-stretch C0 seam continuity & expand-linked pause brightness
         val topStrip = app.soniva.ui.SolidBleed.stripFrac(marginPx = 160f, coverSide = 720f, stretch = 2.3f, minFrac = 0.06f, maxFrac = 0.16f)
         assertTrue("Top strip stays compact (6..16%)", topStrip in 0.06f..0.16f)
@@ -1651,6 +1659,14 @@ class CoreCheckTest {
         // 19) Equalizer 1-slider lock vs curve-draw mode, YT vs YTM source tag, and LocalMusic strict title+composer matching
         assertEquals(3, app.soniva.screens.SettingsScreen.GraphicEqView.resolveDragBand(lockedBand = 3, nearestBand = 7, curveMode = false))
         assertEquals(7, app.soniva.screens.SettingsScreen.GraphicEqView.resolveDragBand(lockedBand = 3, nearestBand = 7, curveMode = true))
+        assertEquals("0", app.soniva.screens.SettingsScreen.GraphicEqView.formatBandDb(0f))
+        assertEquals("0", app.soniva.screens.SettingsScreen.GraphicEqView.formatBandDb(-0.0f))
+        assertEquals("+4", app.soniva.screens.SettingsScreen.GraphicEqView.formatBandDb(4f))
+        assertEquals("-2", app.soniva.screens.SettingsScreen.GraphicEqView.formatBandDb(-2f))
+        assertEquals("+3.5", app.soniva.screens.SettingsScreen.GraphicEqView.formatBandDb(3.5f))
+        assertEquals("-11.5", app.soniva.screens.SettingsScreen.GraphicEqView.formatBandDb(-11.5f))
+        assertEquals("+12", app.soniva.screens.SettingsScreen.GraphicEqView.formatBandDb(15f))
+        assertEquals("0", app.soniva.screens.SettingsScreen.GraphicEqView.formatBandDb(Float.NaN))
 
         val ytmAtv = Song("vid_atv", "Song A", listOf(app.soniva.model.Ref("Composer A", null)), null, 200, null, isVideo = false)
         val ytOnly = Song("vid_yt", "Upload B", listOf(app.soniva.model.Ref("Uploader B", null)), null, 210, null, isVideo = true)
@@ -3048,10 +3064,14 @@ class CoreCheckTest {
         assertEquals(listOf(196, 98, 98, 98), listOf(wm.surfaceHeight(393, 229), wm.surfaceHeight(295, 115), wm.surfaceHeight(393, 115), wm.surfaceHeight(197, 98)))
         assertEquals(app.soniva.widget.WidgetKind.JACKET.h, app.soniva.widget.WidgetKind.PLAYER.let { wm.surfaceHeight(it.w, it.h) })
         assertEquals(0, wm.surfaceHeight(0, 0))
-        val cfg = app.soniva.widget.WidgetConfig(bg = false, chip = true, slides = true, art = 2, ctrl = -1, bgTheme = PlayerTheme.SOLID)
+        val cfg = app.soniva.widget.WidgetConfig(bg = false, chip = true, slides = true, art = 2, ctrl = -1, bgTheme = PlayerTheme.SOLID, needle = false)
         assertEquals(cfg, app.soniva.widget.WidgetConfig.decode(cfg.encode()))
-        // Backward-compatible 5-field config decode (pre-1.3.73 placed widgets default bgTheme = -1)
-        assertEquals(app.soniva.widget.WidgetConfig(bg = true, chip = false, slides = true, art = 2, ctrl = 3, bgTheme = -1), app.soniva.widget.WidgetConfig.decode("1,0,1,2,3"))
+        // Backward-compatible 5-field & 6-field config decode default bgTheme = -1 and needle = true
+        assertEquals(app.soniva.widget.WidgetConfig(bg = true, chip = false, slides = true, art = 2, ctrl = 3, bgTheme = -1, needle = true), app.soniva.widget.WidgetConfig.decode("1,0,1,2,3"))
+        assertEquals(app.soniva.widget.WidgetConfig(bg = true, chip = false, slides = false, art = -1, ctrl = -1, bgTheme = PlayerTheme.SOLID, needle = true), app.soniva.widget.WidgetConfig.decode("1,0,0,-1,-1,1"))
+        assertTrue(app.soniva.widget.WidgetConfig(bg = true, needle = true).summary(app.soniva.widget.WidgetKind.RECORD).contains("針あり"))
+        assertTrue(!app.soniva.widget.WidgetConfig(bg = true, needle = false).summary(app.soniva.widget.WidgetKind.RECORD).contains("針あり"))
+        assertTrue(!app.soniva.widget.WidgetConfig(bg = false, needle = true).summary(app.soniva.widget.WidgetKind.RECORD).contains("針あり"))
         assertNull(app.soniva.widget.WidgetConfig.decode("broken"))
         assertNull(app.soniva.widget.WidgetConfig.decode(null))
         // Allowed art themes & background themes per widget kind
@@ -3301,5 +3321,110 @@ class CoreCheckTest {
         assertTrue(gu.evaluateReleases("FORM 01.03.082", emptyList()) is app.soniva.net.GitHubUpdater.UpdateResult.NoReleases)
         assertTrue(gu.mapHttpFailure(404, null, null) is app.soniva.net.GitHubUpdater.UpdateResult.NoReleases)
         assertTrue(gu.mapHttpFailure(403, "0", null) is app.soniva.net.GitHubUpdater.UpdateResult.RateLimited)
+    }
+
+    @Test
+    fun versionBadgeChipsAndSpinningRecordWidgetMath() {
+        // 1) UpdateNotice.splitBadges strips duplicate FORM prefix while keeping prerelease chips on both sides
+        val (fromBeta, toBeta) = UpdateNotice.splitBadges("FORM 00.01.000-alpha.2", "FORM 00.01.000-beta.1")
+        assertEquals("FORM 00.01.000", fromBeta.base)
+        assertEquals("ALPHA 2", fromBeta.chip)
+        assertEquals("00.01.000", toBeta.base)
+        assertEquals("BETA 1", toBeta.chip)
+
+        val (fromBetaToStable, toStable) = UpdateNotice.splitBadges("FORM 00.01.000-beta.1", "FORM 01.00.000")
+        assertEquals("BETA 1", fromBetaToStable.chip)
+        assertEquals("01.00.000", toStable.base)
+        assertNull(toStable.chip)
+
+        // 2) Record widget rules: 2x2 bounds, no jacket-shape overrides, Material/Solid/Everything backdrop support, safe spin frames
+        val wm = app.soniva.widget.JacketWidgetMath
+        assertEquals(emptyList<Int>(), wm.allowedArtThemes(app.soniva.widget.WidgetKind.RECORD))
+        assertEquals(PlayerTheme.SOLID, wm.effectiveBgTheme(app.soniva.widget.WidgetKind.RECORD, PlayerTheme.SOLID, PlayerTheme.MATERIAL))
+        assertEquals(PlayerTheme.EVERYTHING, wm.effectiveBgTheme(app.soniva.widget.WidgetKind.RECORD, -1, PlayerTheme.EVERYTHING))
+
+        val angles = wm.recordSpinAngles()
+        assertEquals(wm.RECORD_SPIN_FRAMES, angles.size)
+        assertEquals(0f, angles.first(), 0.001f)
+        assertEquals(315f, angles.last(), 0.001f)
+
+        // Spin frame resolution keeps total 8 frames + sheen + needle safely below Android's 6 bytes/screen-pixel budget
+        for ((sw, sh) in listOf(320 to 480, 480 to 800, 1080 to 2400)) {
+            val px = wm.recordSpinPx(sw, sh)
+            assertTrue("spinPx=$px in 112..280", px in 112..280)
+            val totalBytes = (wm.RECORD_SPIN_FRAMES + 2).toLong() * px * px * 4L
+            val limitBytes = 6L * sw * sh
+            assertTrue("record widget bitmaps ($totalBytes) < RemoteViews limit ($limitBytes) on ${sw}x${sh}", totalBytes < limitBytes)
+        }
+
+        val recBounds = app.soniva.ui.WidgetPreviewMath.targetBounds(app.soniva.widget.WidgetKind.RECORD, false)
+        assertEquals(160f, recBounds.wDp, 0.01f)
+        assertEquals(160f, recBounds.hDp, 0.01f)
+
+        // 3) GitHubUpdater prerelease badge splitting & auto-update policy
+        val gu = app.soniva.net.GitHubUpdater
+        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("FORM 00.01.000", "BETA 1", "beta"), gu.splitDisplay("FORM 00.01.000-beta.1", compact = false))
+        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("00.02.000", "BETA 1", "beta"), gu.splitDisplay("FORM 00.02.000-beta.1", compact = true))
+        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("FORM 01.00.000", null, ""), gu.splitDisplay("FORM 01.00.000", compact = false))
+
+        val interval = gu.AUTO_CHECK_INTERVAL_MS
+        val t0 = 1_700_000_000_000L
+        assertEquals(false, gu.shouldAutoCheck(enabled = false, lastCheckedMs = 0L, nowMs = t0))
+        assertEquals(true, gu.shouldAutoCheck(enabled = true, lastCheckedMs = 0L, nowMs = t0))
+        assertEquals(false, gu.shouldAutoCheck(enabled = true, lastCheckedMs = t0, nowMs = t0 + interval - 1L))
+        assertEquals(true, gu.shouldAutoCheck(enabled = true, lastCheckedMs = t0, nowMs = t0 + interval))
+        assertEquals(true, gu.shouldAutoCheck(enabled = true, lastCheckedMs = t0 + 60_000L, nowMs = t0))
+
+        val avail2 = app.soniva.net.GitHubUpdater.UpdateResult.Available(
+            version = "FORM 00.02.000-beta.1",
+            tag = "FORM-00.02.000-beta.1",
+            title = "Soniva — FORM 00.02.000-beta.1",
+            notes = "Release",
+            htmlUrl = "https://github.com/SuperZero1288/Soniva/releases/tag/FORM-00.02.000-beta.1",
+            apkUrl = "https://github.com/SuperZero1288/Soniva/releases/download/FORM-00.02.000-beta.1/Soniva-FORM-00.02.000-beta.1.apk",
+            apkName = "Soniva-FORM-00.02.000-beta.1.apk",
+            apkSizeBytes = 8_600_000L,
+        )
+        assertEquals(avail2, gu.shouldNotifyAutoUpdate(avail2, skippedTag = ""))
+        assertNull(gu.shouldNotifyAutoUpdate(avail2, skippedTag = "FORM-00.02.000-beta.1"))
+        assertEquals(true, gu.shouldRecordCheckTimestamp(avail2))
+        assertEquals(false, gu.shouldRecordCheckTimestamp(app.soniva.net.GitHubUpdater.UpdateResult.Failed("offline")))
+
+        // 4) WatchtimeSession segmented playback tracking & music.youtube.com watchtime URL
+        val sess = app.soniva.net.WatchtimeSession(
+            videoId = "dQw4w9WgXcQ",
+            cpn = "1234567890abcdef",
+            playbackUrl = "https://s.youtube.com/api/stats/playback?ns=yt",
+            watchtimeUrl = "https://s.youtube.com/api/stats/watchtime?ns=yt",
+            durationSec = 180,
+            startUptimeMs = 1_000L,
+            initialPosMs = 0L,
+        )
+        assertTrue(sess.initialPing().isInitial)
+        val p1 = sess.flush(posMs = 10_000L, nowMs = 11_000L, nextState = "playing", isFinal = false)!!
+        assertEquals(0.0, p1.startSec, 0.01); assertEquals(10.0, p1.endSec, 0.01)
+        val pPause = sess.flush(posMs = 15_000L, nowMs = 16_000L, nextState = "paused", isFinal = false)!!
+        assertEquals("paused", pPause.state); assertTrue(!pPause.isFinal && !sess.finished)
+        sess.onResume(posMs = 15_000L, nowMs = 76_000L)
+        val pSeek = sess.onSeek(fromPosMs = 45_000L, toPosMs = 120_000L, nowMs = 106_000L)!!
+        assertEquals(15.0, pSeek.startSec, 0.01); assertEquals(45.0, pSeek.endSec, 0.01)
+        val pFinal = sess.flush(posMs = 150_000L, nowMs = 136_000L, nextState = "paused", isFinal = true)!!
+        assertTrue(pFinal.isFinal && sess.finished)
+        val wtUrl = YTM.buildTrackingUrl(
+            baseUrl = "https://s.youtube.com/api/stats/watchtime?ns=yt",
+            videoId = "dQw4w9WgXcQ",
+            cpn = "1234567890abcdef",
+            clientName = "WEB_REMIX",
+            clientVersion = YTM.WEB_REMIX_VERSION,
+            useMusicHost = true,
+            durationSec = 180,
+            isFinal = pFinal.isFinal,
+            startSec = pFinal.startSec,
+            endSec = pFinal.endSec,
+            cmtSec = pFinal.cmtSec,
+            rtSec = pFinal.rtSec,
+            stateOverride = pFinal.state,
+        )
+        assertTrue(wtUrl.contains("st=120.000") && wtUrl.contains("et=150.000") && wtUrl.contains("final=1"))
     }
 }
