@@ -1896,7 +1896,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           SonivaTransitionSwitcher(
             pageKey: active,
             forward: store.libraryDirection >= 0,
-            duration: const Duration(milliseconds: 560),
+            duration: const Duration(milliseconds: 520),
             slidePx: 46.0,
             maxBlur: 8.5,
             child: _buildTabBody(active, store, cs),

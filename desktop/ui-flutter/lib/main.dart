@@ -327,7 +327,8 @@ class _SonivaShellState extends State<SonivaShell>
               body: Stack(
                 fit: StackFit.expand,
                 children: [
-                  // 1) Main Content with Universal Strictly Non-Overlapping Blur+Slide+Scale Switcher!
+                  // 1) Main Content with Symmetric Non-Overlapping Blur+Slide+Scale Switcher
+                  //    + keepAlive cache for top-level tabs -> ZERO cold-build hitch returning to Home!
                   Padding(
                     padding: const EdgeInsets.only(top: 44),
                     child: SonivaTransitionSwitcher(
@@ -335,7 +336,13 @@ class _SonivaShellState extends State<SonivaShell>
                       forward: inBrowse
                           ? store.browseDirection >= 0
                           : store.tabDirection >= 0,
-                      duration: const Duration(milliseconds: 620),
+                      duration: const Duration(milliseconds: 560),
+                      keepAliveKeys: const {
+                        DesktopTab.home,
+                        DesktopTab.search,
+                        DesktopTab.library,
+                        DesktopTab.settings,
+                      },
                       child: activeScreen,
                     ),
                   ),

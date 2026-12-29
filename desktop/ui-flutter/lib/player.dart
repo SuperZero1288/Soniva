@@ -455,8 +455,10 @@ ChipPopupMorphFrame computeChipPopupMorphFrame(
   );
 }
 
-/// GPU-cached blurred artwork backdrop so the 2-pass blur is NEVER recomputed during morph frames!
-class _CachedBlurredBackdrop extends StatelessWidget {
+/// GPU-cached blurred artwork backdrop with silky 650ms cross-fade on track changes!
+/// Keeps the previous blurred backdrop underneath until the new artwork decodes & dissolves in ->
+/// ZERO hard cut or dark flash when switching songs, and ZERO per-frame blur recompute during morph!
+class _CachedBlurredBackdrop extends StatefulWidget {
   final String artUrl;
   final Map<String, String> headers;
   final Color baseBg;
@@ -470,40 +472,122 @@ class _CachedBlurredBackdrop extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  State<_CachedBlurredBackdrop> createState() => _CachedBlurredBackdropState();
+}
+
+class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _fadeCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 650),
+    value: 1.0,
+  );
+  late String _curUrl = widget.artUrl;
+  String _prevUrl = '';
+  bool _awaitingFrame = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _fadeCtrl.addStatusListener((s) {
+      if (s == AnimationStatus.completed && _prevUrl.isNotEmpty) {
+        setState(() => _prevUrl = '');
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _CachedBlurredBackdrop oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.artUrl != _curUrl) {
+      if (_curUrl.isNotEmpty) {
+        _prevUrl = _curUrl;
+      }
+      _curUrl = widget.artUrl;
+      if (_curUrl.isEmpty) {
+        _awaitingFrame = false;
+        _fadeCtrl.forward(from: 0.0);
+      } else {
+        // Wait until first decoded frame of new art arrives (instant if pre-cached!) before fading in.
+        _awaitingFrame = true;
+        _fadeCtrl.stop();
+        _fadeCtrl.value = 0.0;
+      }
+    }
+  }
+
+  void _onNewArtFrameReady() {
+    if (!_awaitingFrame || !mounted) return;
+    _awaitingFrame = false;
+    _fadeCtrl.forward(from: 0.0);
+  }
+
+  @override
+  void dispose() {
+    _fadeCtrl.dispose();
+    super.dispose();
+  }
+
+  Widget _blurredLayer(String url, {required bool isCurrent}) {
+    if (url.isEmpty) return const SizedBox.shrink();
     return RepaintBoundary(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ColoredBox(color: baseBg),
-          if (artUrl.isNotEmpty)
-            ImageFiltered(
-              imageFilter: buildSmoothBlurFilter(28.0),
-              child: Image.network(
-                artUrl,
-                headers: headers,
-                fit: BoxFit.cover,
-                filterQuality: FilterQuality.high,
-                gaplessPlayback: true,
-                errorBuilder: (_, _, _) => const SizedBox.shrink(),
-              ),
-            ),
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                stops: const [0.0, 0.55, 1.0],
-                colors: [
-                  baseBg.withValues(alpha: dark ? 0.40 : 0.52),
-                  baseBg.withValues(alpha: dark ? 0.74 : 0.80),
-                  baseBg.withValues(alpha: 0.94),
-                ],
-              ),
+      key: ValueKey('backdrop_$url'),
+      child: ImageFiltered(
+        imageFilter: buildSmoothBlurFilter(28.0),
+        child: Image.network(
+          url,
+          headers: widget.headers,
+          fit: BoxFit.cover,
+          filterQuality: FilterQuality.high,
+          gaplessPlayback: true,
+          frameBuilder: (ctx, child, frame, wasSyncLoaded) {
+            if (isCurrent && (wasSyncLoaded || frame != null) && _awaitingFrame) {
+              WidgetsBinding.instance.addPostFrameCallback((_) => _onNewArtFrameReady());
+            }
+            return child;
+          },
+          errorBuilder: (_, _, _) {
+            if (isCurrent && _awaitingFrame) {
+              WidgetsBinding.instance.addPostFrameCallback((_) => _onNewArtFrameReady());
+            }
+            return const SizedBox.shrink();
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ColoredBox(color: widget.baseBg),
+        if (_prevUrl.isNotEmpty) _blurredLayer(_prevUrl, isCurrent: false),
+        if (_curUrl.isNotEmpty)
+          AnimatedBuilder(
+            animation: _fadeCtrl,
+            child: _blurredLayer(_curUrl, isCurrent: true),
+            builder: (_, child) => Opacity(
+              opacity: Curves.easeInOutCubic.transform(_fadeCtrl.value),
+              child: child,
             ),
           ),
-        ],
-      ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.55, 1.0],
+              colors: [
+                widget.baseBg.withValues(alpha: widget.dark ? 0.40 : 0.52),
+                widget.baseBg.withValues(alpha: widget.dark ? 0.74 : 0.80),
+                widget.baseBg.withValues(alpha: 0.94),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -580,7 +664,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   // Smooth non-overlapping track-skip transition (PlayBar swipe & Prev/Next buttons!)
   late final AnimationController _trackCtrl = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 440),
+    duration: const Duration(milliseconds: 480),
     value: 1.0,
   );
   String _lastSongId = '';
@@ -1870,7 +1954,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     return SonivaTransitionSwitcher(
       pageKey: sub,
       forward: _subDir >= 0,
-      duration: const Duration(milliseconds: 560),
+      duration: const Duration(milliseconds: 520),
       slidePx: 46.0,
       maxBlur: 8.5,
       child: switch (sub) {

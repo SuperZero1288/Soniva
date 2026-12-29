@@ -34,9 +34,17 @@ class SonivaMotion {
 
   /// Silky Apple/mobile Player expand/collapse spring (critically damped, zero end snap!).
   static final SpringDescription playerExpand = _from(250, 0.98);
-  /// Silky Apple-style list disclosure springs (unhurried, velocity-continuous, zero snap!).
-  static final SpringDescription appleExpand = _from(115, 0.96);
-  static final SpringDescription appleCollapse = _from(140, 1.0);
+  /// Exact SwiftUI-matched Apple list disclosure springs (520ms open / 440ms close, zero bounce).
+  static final SpringDescription appleExpand =
+      SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 520),
+    bounce: 0.0,
+  );
+  static final SpringDescription appleCollapse =
+      SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 440),
+    bounce: 0.0,
+  );
   static final SpringDescription pauseShrink = _from(185, 0.92);
   static final SpringDescription spatialFast = _from(480, 0.94);
   static final SpringDescription spatialDefault = _from(290, 0.94);
@@ -49,10 +57,10 @@ class SonivaMotion {
   static final SpringDescription themeMorph = _from(210, 0.96);
 }
 
-/// Pure split-phase non-overlapping transition math (unit-tested):
-/// Exit completes cleanly in [0 .. split], Enter occupies the longer [split .. 1] window so
-/// incoming pages glide, expand, and unblur more slowly and gracefully (ZERO overlap!).
-const double kNonOverlapSplit = 0.34;
+/// Exact 50/50 split-phase non-overlapping transition math (unit-tested):
+/// Exit occupies [0.0 .. 0.5] and Enter occupies [0.5 .. 1.0] with EXACT mirror curves,
+/// so Forward and Back are 100% left-right symmetric with ZERO overlap on any frame!
+const double kNonOverlapSplit = 0.50;
 
 double splitPhaseProgress(double animValue, bool isIncoming) {
   final v = animValue.clamp(0.0, 1.0);
@@ -64,12 +72,10 @@ double splitPhaseProgress(double animValue, bool isIncoming) {
   return ((v - (1.0 - kNonOverlapSplit)) / kNonOverlapSplit).clamp(0.0, 1.0);
 }
 
-/// Pure single-frame pose for Soniva's universal non-overlapping transition (unit-tested):
-/// - Forward (`forward == true`):
-///   - Phase 1 (exit): current screen shrinks (`1.0 -> 0.94`), moves Left (`0 -> -slidePx`), blurs (`0 -> maxBlur`), fades out (`1 -> 0`).
-///   - Phase 2 (enter): next screen expands (`0.94 -> 1.0`), arrives from Right (`+slidePx -> 0`), unblurs (`maxBlur -> 0`), fades in (`0 -> 1`).
-/// - Back (`forward == false`): exact mirror reverse (exit Right while shrinking+blurring; enter from Left while expanding+unblurring).
-/// - Outgoing and incoming are NEVER simultaneously visible (`showingOutgoing` flips strictly at `kNonOverlapSplit`).
+/// Pure single-frame pose for Soniva's universal non-overlapping symmetric transition (unit-tested):
+/// - Exit curve `Cubic(0.42, 0.0, 0.88, 0.52)` and Enter curve `Cubic(0.12, 0.48, 0.58, 1.0)`
+///   are exact mathematical reflections: `enter(u) == 1 - exit(1 - u)`.
+/// - Forward (`forward == true`) and Back (`forward == false`) are 100% symmetric mirror images!
 class SonivaTransitionPose {
   final bool showingOutgoing;
   final double tx;
@@ -86,15 +92,15 @@ class SonivaTransitionPose {
   });
 }
 
-const Curve _kTransExitCurve = Cubic(0.32, 0.0, 0.67, 0.28);
-const Curve _kTransEnterCurve = Cubic(0.18, 0.92, 0.24, 1.0);
+const Curve _kTransExitCurve = Cubic(0.42, 0.0, 0.88, 0.52);
+const Curve _kTransEnterCurve = Cubic(0.12, 0.48, 0.58, 1.0);
 
 SonivaTransitionPose computeSonivaTransitionPose(
   double t,
   bool forward, {
-  double slidePx = 50.0,
-  double maxBlur = 9.0,
-  double minScale = 0.93,
+  double slidePx = 52.0,
+  double maxBlur = 8.5,
+  double minScale = 0.94,
 }) {
   final tc = t.clamp(0.0, 1.0);
   final dir = forward ? 1.0 : -1.0;
@@ -109,7 +115,8 @@ SonivaTransitionPose computeSonivaTransitionPose(
       opacity: (1.0 - u).clamp(0.0, 1.0),
     );
   }
-  final raw = ((tc - kNonOverlapSplit) / (1.0 - kNonOverlapSplit)).clamp(0.0, 1.0);
+  final raw =
+      ((tc - kNonOverlapSplit) / (1.0 - kNonOverlapSplit)).clamp(0.0, 1.0);
   final u = _kTransEnterCurve.transform(raw);
   return SonivaTransitionPose(
     showingOutgoing: false,
@@ -120,9 +127,10 @@ SonivaTransitionPose computeSonivaTransitionPose(
   );
 }
 
-/// Universal strictly non-overlapping directional shrink/expand + blur/unblur + fade switcher.
-/// Uses ONE AnimationController so outgoing & incoming NEVER overlap and BOTH always follow
-/// the CURRENT transition's direction (fixing `AnimatedSwitcher`'s stale-direction overlap bug!).
+/// Universal strictly non-overlapping symmetric blur+slide+scale switcher.
+/// - Supports `keepAliveKeys` so heavy tabs (like Home with 60+ artworks) stay pre-laid-out
+///   in GPU-idle `Offstage` + `TickerMode(enabled: false)` -> ZERO cold-build hitch on return!
+/// - Wraps every screen in `RepaintBoundary` so blur frames transform a cached GPU layer smoothly!
 class SonivaTransitionSwitcher extends StatefulWidget {
   final Object pageKey;
   final bool forward;
@@ -132,17 +140,19 @@ class SonivaTransitionSwitcher extends StatefulWidget {
   final double maxBlur;
   final double minScale;
   final bool clip;
+  final Set<Object> keepAliveKeys;
 
   const SonivaTransitionSwitcher({
     super.key,
     required this.pageKey,
     required this.forward,
     required this.child,
-    this.duration = const Duration(milliseconds: 620),
-    this.slidePx = 54.0,
-    this.maxBlur = 9.0,
-    this.minScale = 0.93,
+    this.duration = const Duration(milliseconds: 560),
+    this.slidePx = 52.0,
+    this.maxBlur = 8.5,
+    this.minScale = 0.94,
     this.clip = true,
+    this.keepAliveKeys = const {},
   });
 
   @override
@@ -157,17 +167,24 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
     duration: widget.duration,
     value: 1.0,
   );
-  late Widget _current = widget.child;
-  Widget? _outgoing;
+  final Map<Object, Widget> _cached = {};
+  late Object _currentKey = widget.pageKey;
+  Object? _outgoingKey;
   bool _forward = true;
 
   @override
   void initState() {
     super.initState();
+    _cached[widget.pageKey] = widget.child;
     _forward = widget.forward;
     _ctrl.addStatusListener((s) {
-      if (s == AnimationStatus.completed && _outgoing != null) {
-        setState(() => _outgoing = null);
+      if (s == AnimationStatus.completed && _outgoingKey != null) {
+        final doneKey = _outgoingKey!;
+        _outgoingKey = null;
+        if (!widget.keepAliveKeys.contains(doneKey) && doneKey != _currentKey) {
+          _cached.remove(doneKey);
+        }
+        if (mounted) setState(() {});
       }
     });
   }
@@ -178,17 +195,20 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
     if (widget.duration != oldWidget.duration) {
       _ctrl.duration = widget.duration;
     }
-    if (widget.pageKey != oldWidget.pageKey) {
-      // If still in exit phase, keep the currently exiting screen so we never double-flash;
-      // otherwise capture the currently visible screen as outgoing.
+    _cached[widget.pageKey] = widget.child;
+    if (widget.pageKey != _currentKey) {
       if (!_ctrl.isAnimating || _ctrl.value >= kNonOverlapSplit) {
-        _outgoing = _current;
+        // Evict any previously exited non-keepAlive page before capturing the new outgoing page.
+        if (_outgoingKey != null &&
+            !widget.keepAliveKeys.contains(_outgoingKey) &&
+            _outgoingKey != _currentKey) {
+          _cached.remove(_outgoingKey);
+        }
+        _outgoingKey = _currentKey;
       }
-      _current = widget.child;
+      _currentKey = widget.pageKey;
       _forward = widget.forward;
       _ctrl.forward(from: 0.0);
-    } else {
-      _current = widget.child;
     }
   }
 
@@ -203,45 +223,76 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
     return AnimatedBuilder(
       animation: _ctrl,
       builder: (_, _) {
-        if (_outgoing == null || _ctrl.value >= 0.999) {
-          return _current;
-        }
-        final pose = computeSonivaTransitionPose(
-          _ctrl.value,
-          _forward,
-          slidePx: widget.slidePx,
-          maxBlur: widget.maxBlur,
-          minScale: widget.minScale,
-        );
-        final active = pose.showingOutgoing ? _outgoing! : _current;
-        Widget out = active;
-        if (pose.blurSigma > 0.12) {
-          out = ImageFiltered(
-            imageFilter: ImageFilter.blur(
-              sigmaX: pose.blurSigma,
-              sigmaY: pose.blurSigma,
-              tileMode: TileMode.decal,
+        final bool animating = _outgoingKey != null && _ctrl.value < 0.999;
+        final SonivaTransitionPose? pose = animating
+            ? computeSonivaTransitionPose(
+                _ctrl.value,
+                _forward,
+                slidePx: widget.slidePx,
+                maxBlur: widget.maxBlur,
+                minScale: widget.minScale,
+              )
+            : null;
+        final Object visibleKey =
+            (pose != null && pose.showingOutgoing) ? _outgoingKey! : _currentKey;
+
+        // Always keep identical Stack -> Offstage -> TickerMode -> _decorate -> RepaintBoundary depth
+        // so adding a 2nd tab or toggling visibility/blur NEVER remounts any screen's State!
+        final children = <Widget>[];
+        for (final entry in _cached.entries) {
+          final isVis = entry.key == visibleKey;
+          final Widget decorated = _decorate(
+            RepaintBoundary(
+              key: ValueKey(entry.key),
+              child: entry.value,
             ),
-            child: out,
+            isVis ? pose : null,
+          );
+          children.add(
+            Offstage(
+              key: ValueKey('slot_${entry.key}'),
+              offstage: !isVis,
+              child: TickerMode(
+                enabled: isVis,
+                child: decorated,
+              ),
+            ),
           );
         }
-        out = Opacity(
-          opacity: pose.opacity,
-          child: Transform.translate(
-            offset: Offset(pose.tx, 0),
-            child: Transform.scale(
-              scale: pose.scale,
-              alignment: Alignment.center,
-              child: out,
-            ),
-          ),
-        );
-        if (pose.showingOutgoing) {
-          out = IgnorePointer(child: out);
-        }
-        return widget.clip ? ClipRect(child: out) : out;
+        return Stack(fit: StackFit.expand, children: children);
       },
     );
+  }
+
+  Widget _decorate(Widget active, SonivaTransitionPose? pose) {
+    final bool blurOn = pose != null && pose.blurSigma > 0.14;
+    final double sigma = blurOn ? pose.blurSigma : 0.0;
+    // Keep wrapper depth 100% INVARIANT across idle / blur / unblur frames using
+    // `ImageFiltered(enabled: blurOn)` so Flutter NEVER reparents or remounts `active`'s State!
+    final Widget filtered = ImageFiltered(
+      enabled: blurOn,
+      imageFilter: ImageFilter.blur(
+        sigmaX: sigma,
+        sigmaY: sigma,
+        tileMode: TileMode.decal,
+      ),
+      child: active,
+    );
+    final Widget transformed = IgnorePointer(
+      ignoring: pose?.showingOutgoing ?? false,
+      child: Opacity(
+        opacity: pose?.opacity ?? 1.0,
+        child: Transform.translate(
+          offset: Offset(pose?.tx ?? 0.0, 0.0),
+          child: Transform.scale(
+            scale: pose?.scale ?? 1.0,
+            alignment: Alignment.center,
+            child: filtered,
+          ),
+        ),
+      ),
+    );
+    return widget.clip ? ClipRect(child: transformed) : transformed;
   }
 }
 
@@ -508,10 +559,17 @@ class _SmoothDesktopScrollState extends State<SmoothDesktopScroll> {
           builder: (_, pair, child) {
             final sA = pair.$1;
             final eA = pair.$2;
-            if (sA <= 0.01 && eA <= 0.01) return child!;
+            // ALWAYS keep ShaderMask in the tree (solid white when sA==0 & eA==0!)
+            // so crossing maxScrollExtent == 0 NEVER destroys/remounts child State
+            // (fixing CollapsibleSection's 1-frame open teleport when Settings grows!).
             return ShaderMask(
               blendMode: BlendMode.dstIn,
               shaderCallback: (bounds) {
+                if (sA <= 0.005 && eA <= 0.005) {
+                  return const LinearGradient(
+                    colors: [Colors.white, Colors.white],
+                  ).createShader(bounds);
+                }
                 final extent = widget.axis == Axis.vertical
                     ? bounds.height
                     : bounds.width;
@@ -1166,22 +1224,19 @@ class _CollapsibleSectionState extends State<CollapsibleSection>
         if (!widget.expanded && p <= 0.003) {
           return const SizedBox(width: double.infinity, height: 0);
         }
-        if (widget.expanded && _settled && p >= 0.997) {
-          return child!;
-        }
-        final pose = computeCollapsiblePose(p);
-        Widget content = child!;
-        if (pose.blurSigma > 0.14) {
-          content = ImageFiltered(
-            imageFilter: ImageFilter.blur(
-              sigmaX: pose.blurSigma,
-              sigmaY: pose.blurSigma,
-              tileMode: TileMode.decal,
-            ),
-            child: content,
-          );
-        }
-        content = IgnorePointer(
+        final pose = (widget.expanded && _settled && p >= 0.997)
+            ? const CollapsiblePose(
+                heightFactor: 1.0,
+                opacity: 1.0,
+                offsetY: 0.0,
+                scale: 1.0,
+                blurSigma: 0.0,
+              )
+            : computeCollapsiblePose(p);
+        final bool blurOn = pose.blurSigma > 0.14;
+        // Keep wrapper depth 100% INVARIANT from p=0.004..1.0 so nested TextFields & accordions
+        // NEVER remount when blur turns off or when the spring settles!
+        final Widget content = IgnorePointer(
           ignoring: !widget.expanded,
           child: Opacity(
             opacity: pose.opacity,
@@ -1190,7 +1245,15 @@ class _CollapsibleSectionState extends State<CollapsibleSection>
               child: Transform.scale(
                 scale: pose.scale,
                 alignment: Alignment.topCenter,
-                child: content,
+                child: ImageFiltered(
+                  enabled: blurOn,
+                  imageFilter: ImageFilter.blur(
+                    sigmaX: blurOn ? pose.blurSigma : 0.0,
+                    sigmaY: blurOn ? pose.blurSigma : 0.0,
+                    tileMode: TileMode.decal,
+                  ),
+                  child: child!,
+                ),
               ),
             ),
           ),

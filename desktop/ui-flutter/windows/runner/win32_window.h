@@ -62,10 +62,15 @@ class Win32Window {
                                   UINT const message,
                                   WPARAM const wparam,
                                   LPARAM const lparam) noexcept;
+  static LRESULT CALLBACK ChildSubclassProc(HWND const child,
+                                            UINT const message,
+                                            WPARAM const wparam,
+                                            LPARAM const lparam) noexcept;
   static Win32Window* GetThisFromHandle(HWND const window) noexcept;
   static void ApplyDwm(HWND const window, bool dark, bool rounded);
   static RECT MonitorWorkArea(HWND const window);
   static double DpiScale(HWND const window);
+  LRESULT HitTestResizeBorder(HWND const hwnd, int screen_x, int screen_y) const;
   HWND EnsureOwnerWindow();
   void EnsureWmExemptLocked();
   void ApplyWmModeStyles(bool show_toggle);
@@ -77,6 +82,13 @@ class Win32Window {
   bool shown_once_ = false;
   bool has_saved_rect_ = false;
   RECT saved_restore_rect_{};
+
+  // Native mouse-capture border resize state (works without WS_THICKFRAME so WMs never hook us!)
+  bool resizing_ = false;
+  WPARAM resize_hit_ = HTNOWHERE;
+  POINT resize_start_pt_{};
+  RECT resize_start_rect_{};
+  WNDPROC orig_child_wndproc_ = nullptr;
 
   HWND window_handle_ = nullptr;
   HWND owner_handle_ = nullptr;

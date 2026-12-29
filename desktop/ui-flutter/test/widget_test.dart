@@ -242,30 +242,32 @@ void main() {
     store.dispose();
   });
 
-  test('computeSonivaTransitionPose enforces zero overlap and exact forward/back blur-slide symmetry', () {
-    // Forward exit moves left, shrinks, blurs, fades out; incoming never overlaps
-    final fOutMid = computeSonivaTransitionPose(0.22, true);
-    expect(fOutMid.showingOutgoing, isTrue);
-    expect(fOutMid.tx, lessThan(0));
-    expect(fOutMid.scale, lessThan(1.0));
-    expect(fOutMid.blurSigma, greaterThan(0));
-    expect(fOutMid.opacity, inInclusiveRange(0.0, 1.0));
+  test('computeSonivaTransitionPose enforces zero overlap and exact 50/50 left-right symmetry', () {
+    // Exact time-mirror symmetry across kNonOverlapSplit == 0.50:
+    // pose(0.5 - d) exit and pose(0.5 + d) enter share identical opacity, scale, blurSigma & |tx|!
+    for (final d in [0.10, 0.25, 0.40]) {
+      final fOut = computeSonivaTransitionPose(0.5 - d, true);
+      final fIn = computeSonivaTransitionPose(0.5 + d, true);
+      final bOut = computeSonivaTransitionPose(0.5 - d, false);
+      final bIn = computeSonivaTransitionPose(0.5 + d, false);
 
-    // Forward enter arrives from right, expands, unblurs, fades in
-    final fInMid = computeSonivaTransitionPose(0.65, true);
-    expect(fInMid.showingOutgoing, isFalse);
-    expect(fInMid.tx, greaterThan(0));
-    expect(fInMid.scale, inInclusiveRange(0.94, 1.0));
-    expect(fInMid.blurSigma, greaterThan(0));
+      expect(fOut.showingOutgoing, isTrue);
+      expect(fIn.showingOutgoing, isFalse);
+      expect(fOut.tx, lessThan(0));
+      expect(fIn.tx, greaterThan(0));
 
-    // Back reverses direction: exit moves right, enter arrives from left
-    final bOutMid = computeSonivaTransitionPose(0.22, false);
-    expect(bOutMid.showingOutgoing, isTrue);
-    expect(bOutMid.tx, greaterThan(0));
+      // Forward exit == exact mirror of Forward enter around midpoint 0.5!
+      expect(fOut.opacity, closeTo(fIn.opacity, 0.015));
+      expect(fOut.scale, closeTo(fIn.scale, 0.005));
+      expect(fOut.blurSigma, closeTo(fIn.blurSigma, 0.15));
+      expect(fOut.tx.abs(), closeTo(fIn.tx.abs(), 0.8));
 
-    final bInMid = computeSonivaTransitionPose(0.65, false);
-    expect(bInMid.showingOutgoing, isFalse);
-    expect(bInMid.tx, lessThan(0));
+      // Forward and Back are exact left-right mirrors (zero asymmetry!)
+      expect(bOut.tx, closeTo(-fOut.tx, 1e-6));
+      expect(bIn.tx, closeTo(-fIn.tx, 1e-6));
+      expect(bOut.opacity, closeTo(fOut.opacity, 1e-6));
+      expect(bIn.opacity, closeTo(fIn.opacity, 1e-6));
+    }
 
     // Rest state has zero blur, zero offset, unit scale, full opacity
     final rest = computeSonivaTransitionPose(1.0, true);
@@ -395,5 +397,34 @@ void main() {
     expect(open.offsetY, 0.0);
     expect(open.scale, 1.0);
     expect(open.blurSigma, 0.0);
+  });
+
+  testWidgets('Settings Account accordion expands smoothly through intermediate heights without remount snap',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()..homeLoading = false;
+    store.selectTab(DesktopTab.settings);
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pumpAndSettle();
+
+    final closedH = tester.getSize(find.byType(CollapsibleSection).first).height;
+    expect(closedH, 0.0);
+
+    await tester.tap(find.text('アカウント連携'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    final midH = tester.getSize(find.byType(CollapsibleSection).first).height;
+
+    await tester.pumpAndSettle();
+    final fullH = tester.getSize(find.byType(CollapsibleSection).first).height;
+
+    expect(fullH, greaterThan(150.0));
+    // Must animate smoothly through intermediate height (NOT teleport 0 -> fullH on frame 1!)
+    expect(midH, greaterThan(10.0));
+    expect(midH, lessThan(fullH * 0.85));
+    store.dispose();
   });
 }

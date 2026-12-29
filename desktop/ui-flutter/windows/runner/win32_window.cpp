@@ -27,7 +27,24 @@ constexpr DWORD kDwmwcpRound = 2;
 constexpr DWORD kDwmwaColorNone = 0xFFFFFFFE;
 
 constexpr const wchar_t kWindowClassName[] = L"SONIVA_FLUTTER_WIN32_WINDOW";
+constexpr const wchar_t kChildHostProp[] = L"SONIVA_WIN32_HOST";
 static int g_active_window_count = 0;
+
+bool IsResizeHitCode(WPARAM hit) {
+  switch (hit) {
+    case HTLEFT:
+    case HTRIGHT:
+    case HTTOP:
+    case HTBOTTOM:
+    case HTTOPLEFT:
+    case HTTOPRIGHT:
+    case HTBOTTOMLEFT:
+    case HTBOTTOMRIGHT:
+      return true;
+    default:
+      return false;
+  }
+}
 
 using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
 
@@ -465,32 +482,76 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_NCHITTEST: {
-      if (!wm_managed_ && !custom_maximized_) {
-        int x = GET_X_LPARAM(lparam);
-        int y = GET_Y_LPARAM(lparam);
-        RECT r{};
-        if (GetWindowRect(hwnd, &r)) {
-          double scale = DpiScale(hwnd);
-          int b = std::max(6, static_cast<int>(std::lround(7.0 * scale)));
-          int corner = std::max(11, static_cast<int>(std::lround(13.0 * scale)));
-          int btn_guard = static_cast<int>(std::lround(132.0 * scale));
+      LRESULT hit = HitTestResizeBorder(hwnd, GET_X_LPARAM(lparam),
+                                        GET_Y_LPARAM(lparam));
+      if (hit != HTCLIENT) return hit;
+      break;
+    }
 
-          bool on_l = x >= r.left && x < r.left + b;
-          bool on_r = x <= r.right && x > r.right - b;
-          bool on_t = y >= r.top && y < r.top + b;
-          bool on_b = y <= r.bottom && y > r.bottom - b;
+    case WM_NCLBUTTONDOWN: {
+      if (!wm_managed_ && IsResizeHitCode(wparam)) {
+        resizing_ = true;
+        resize_hit_ = wparam;
+        GetCursorPos(&resize_start_pt_);
+        GetWindowRect(hwnd, &resize_start_rect_);
+        SetCapture(hwnd);
+        return 0;
+      }
+      break;
+    }
 
-          if (x < r.left + corner && y < r.top + corner) return HTTOPLEFT;
-          if (x < r.left + corner && y > r.bottom - corner) return HTBOTTOMLEFT;
-          if (x > r.right - corner && y > r.bottom - corner) {
-            return HTBOTTOMRIGHT;
+    case WM_MOUSEMOVE: {
+      if (resizing_) {
+        POINT pt{};
+        if (GetCursorPos(&pt)) {
+          const LONG dx = pt.x - resize_start_pt_.x;
+          const LONG dy = pt.y - resize_start_pt_.y;
+          const double scale = DpiScale(hwnd);
+          const LONG min_w = static_cast<LONG>(std::lround(460.0 * scale));
+          const LONG min_h = static_cast<LONG>(std::lround(560.0 * scale));
+
+          LONG nl = resize_start_rect_.left;
+          LONG nt = resize_start_rect_.top;
+          LONG nr = resize_start_rect_.right;
+          LONG nb = resize_start_rect_.bottom;
+
+          if (resize_hit_ == HTLEFT || resize_hit_ == HTTOPLEFT ||
+              resize_hit_ == HTBOTTOMLEFT) {
+            nl = std::min(resize_start_rect_.right - min_w,
+                          resize_start_rect_.left + dx);
           }
-          if (on_r && on_t) return HTTOPRIGHT;
-          if (on_l) return HTLEFT;
-          if (on_r) return HTRIGHT;
-          if (on_b) return HTBOTTOM;
-          if (on_t && x < r.right - btn_guard) return HTTOP;
+          if (resize_hit_ == HTRIGHT || resize_hit_ == HTTOPRIGHT ||
+              resize_hit_ == HTBOTTOMRIGHT) {
+            nr = std::max(resize_start_rect_.left + min_w,
+                          resize_start_rect_.right + dx);
+          }
+          if (resize_hit_ == HTTOP || resize_hit_ == HTTOPLEFT ||
+              resize_hit_ == HTTOPRIGHT) {
+            nt = std::min(resize_start_rect_.bottom - min_h,
+                          resize_start_rect_.top + dy);
+          }
+          if (resize_hit_ == HTBOTTOM || resize_hit_ == HTBOTTOMLEFT ||
+              resize_hit_ == HTBOTTOMRIGHT) {
+            nb = std::max(resize_start_rect_.top + min_h,
+                          resize_start_rect_.bottom + dy);
+          }
+          SetWindowPos(hwnd, nullptr, nl, nt, nr - nl, nb - nt,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        return 0;
+      }
+      break;
+    }
+
+    case WM_LBUTTONUP:
+    case WM_CAPTURECHANGED: {
+      if (resizing_) {
+        resizing_ = false;
+        resize_hit_ = HTNOWHERE;
+        if (GetCapture() == hwnd) {
+          ReleaseCapture();
+        }
+        return 0;
       }
       break;
     }
@@ -555,7 +616,68 @@ Win32Window::MessageHandler(HWND hwnd,
   return DefWindowProc(window_handle_, message, wparam, lparam);
 }
 
+LRESULT Win32Window::HitTestResizeBorder(HWND const hwnd,
+                                         int screen_x,
+                                         int screen_y) const {
+  if (!hwnd || custom_maximized_ || IsZoomed(hwnd)) return HTCLIENT;
+  RECT r{};
+  if (!GetWindowRect(hwnd, &r)) return HTCLIENT;
+  double scale = DpiScale(hwnd);
+  int b = std::max(7, static_cast<int>(std::lround(8.0 * scale)));
+  int corner = std::max(13, static_cast<int>(std::lround(14.0 * scale)));
+  int btn_guard = static_cast<int>(std::lround(136.0 * scale));
+
+  bool on_l = screen_x >= r.left && screen_x < r.left + b;
+  bool on_r = screen_x <= r.right && screen_x > r.right - b;
+  bool on_t = screen_y >= r.top && screen_y < r.top + b;
+  bool on_b = screen_y <= r.bottom && screen_y > r.bottom - b;
+
+  if (screen_x < r.left + corner && screen_y < r.top + corner) return HTTOPLEFT;
+  if (screen_x < r.left + corner && screen_y > r.bottom - corner) {
+    return HTBOTTOMLEFT;
+  }
+  if (screen_x > r.right - corner && screen_y > r.bottom - corner) {
+    return HTBOTTOMRIGHT;
+  }
+  if (on_r && on_t) return HTTOPRIGHT;
+  if (on_l) return HTLEFT;
+  if (on_r) return HTRIGHT;
+  if (on_b) return HTBOTTOM;
+  if (on_t && screen_x < r.right - btn_guard) return HTTOP;
+  return HTCLIENT;
+}
+
+// static
+LRESULT CALLBACK Win32Window::ChildSubclassProc(HWND const child,
+                                                UINT const message,
+                                                WPARAM const wparam,
+                                                LPARAM const lparam) noexcept {
+  auto* host =
+      reinterpret_cast<Win32Window*>(GetPropW(child, kChildHostProp));
+  if (host) {
+    if (message == WM_NCHITTEST && host->window_handle_) {
+      int sx = GET_X_LPARAM(lparam);
+      int sy = GET_Y_LPARAM(lparam);
+      if (host->HitTestResizeBorder(host->window_handle_, sx, sy) != HTCLIENT) {
+        // Yield the outer resize border to the parent Win32Window so edge resize & cursors work!
+        return HTTRANSPARENT;
+      }
+    }
+    if (host->orig_child_wndproc_) {
+      return CallWindowProcW(host->orig_child_wndproc_, child, message, wparam,
+                             lparam);
+    }
+  }
+  return DefWindowProcW(child, message, wparam, lparam);
+}
+
 void Win32Window::Destroy() {
+  if (child_content_ && orig_child_wndproc_) {
+    SetWindowLongPtrW(child_content_, GWLP_WNDPROC,
+                      reinterpret_cast<LONG_PTR>(orig_child_wndproc_));
+    RemovePropW(child_content_, kChildHostProp);
+    orig_child_wndproc_ = nullptr;
+  }
   OnDestroy();
   if (window_handle_) {
     DestroyWindow(window_handle_);
@@ -578,6 +700,12 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
 void Win32Window::SetChildContent(HWND content) {
   child_content_ = content;
   SetParent(content, window_handle_);
+  if (content && !orig_child_wndproc_) {
+    SetPropW(content, kChildHostProp, reinterpret_cast<HANDLE>(this));
+    orig_child_wndproc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        content, GWLP_WNDPROC,
+        reinterpret_cast<LONG_PTR>(&Win32Window::ChildSubclassProc)));
+  }
   RECT frame = GetClientArea();
   MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
              frame.bottom - frame.top, true);
