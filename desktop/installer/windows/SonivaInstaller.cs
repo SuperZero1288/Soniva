@@ -393,7 +393,7 @@ namespace SonivaInstaller {
                             if (string.IsNullOrEmpty(rel)) { done++; continue; }
                             string dest = IOPath.GetFullPath(IOPath.Combine(stageDir, rel));
                             if (!dest.StartsWith(stageRoot, StringComparison.OrdinalIgnoreCase)) continue;
-                            if (entry.FullName.EndsWith("/")) {
+                            if (string.IsNullOrEmpty(entry.Name) || entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\")) {
                                 Directory.CreateDirectory(dest);
                             } else {
                                 Directory.CreateDirectory(IOPath.GetDirectoryName(dest));
