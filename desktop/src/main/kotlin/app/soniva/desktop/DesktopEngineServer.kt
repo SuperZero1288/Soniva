@@ -819,25 +819,12 @@ class DesktopEngineServer(
 
     private fun buildCoreScheme(): Scheme {
         val dark = isDark()
-        return when {
-            AppTheme.isEverything(Prefs.appTheme) -> Scheme.everything(dark)
-            isMono() && AppTheme.isGraphite(Prefs.appTheme) -> Scheme.lerp(Scheme.graphite(0xFF808080.toInt(), dark), Scheme.monochrome(dark), 0.45f)
-            isMono() -> Scheme.monochrome(dark)
-            AppTheme.isGraphite(Prefs.appTheme) -> Scheme.graphite(effectiveSeed(), dark)
-            AppTheme.isSolid(Prefs.appTheme) -> Scheme.solid(effectiveSeed(), dark)
-            else -> Scheme(effectiveSeed(), dark)
-        }
+        return if (isMono()) Scheme.monochrome(dark) else Scheme(effectiveSeed(), dark)
     }
 
     private fun buildPlayerScheme(): Scheme {
         val dark = isDark()
-        return when {
-            PlayerTheme.isEverythingArt(Prefs.playerArtTheme) -> Scheme.everything(dark)
-            isMono() -> Scheme.monochrome(dark)
-            PlayerTheme.isSolidCtrl(Prefs.playerCtrlTheme) -> Scheme.solid(effectiveSeed(), dark)
-            AppTheme.isGraphite(Prefs.appTheme) && !Prefs.dynamicPlayer -> Scheme.graphite(effectiveSeed(), dark)
-            else -> Scheme(effectiveSeed(), dark)
-        }
+        return if (isMono()) Scheme.monochrome(dark) else Scheme(effectiveSeed(), dark)
     }
 
     private fun schemeToJson(s: Scheme): JSONObject = JSONObject().apply {
@@ -921,6 +908,7 @@ class DesktopEngineServer(
                     put("formatLabel", lyr.formatLabel)
                     put("plainText", lyr.plainText)
                     put("footer", lyr.footer)
+                    put("subeanaStyle", lyr.subeanaStyle)
                     put("lines", JSONArray().apply {
                         lyr.lines.forEach { ln ->
                             put(JSONObject().put("s", ln.startMs).put("e", ln.endMs).put("t", ln.text))
@@ -936,7 +924,7 @@ class DesktopEngineServer(
             }
 
             put("prefs", JSONObject().apply {
-                put("app_theme", if (Prefs.prefStore.contains("app_theme")) Prefs.appTheme else AppTheme.GRAPHITE)
+                put("app_theme", Prefs.appTheme)
                 put("player_art_theme", Prefs.playerArtTheme)
                 put("player_ctrl_theme", Prefs.playerCtrlTheme)
                 put("theme_mode", Prefs.themeMode)

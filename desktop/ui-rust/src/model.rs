@@ -271,6 +271,8 @@ pub struct LyricsInfo {
     pub plain_text: String,
     #[serde(default)]
     pub footer: String,
+    #[serde(default, rename = "subeanaStyle")]
+    pub subeana_style: bool,
     #[serde(default)]
     pub lines: Vec<LyricLine>,
 }
@@ -359,7 +361,7 @@ pub struct UpdateInfo {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PrefsData {
-    #[serde(default = "def_graphite")]
+    #[serde(default = "def_material")]
     pub app_theme: i32,
     #[serde(default)]
     pub player_art_theme: i32,
@@ -464,7 +466,7 @@ pub struct PrefsData {
 fn def_true() -> bool { true }
 fn def_one() -> i32 { 1 }
 fn def_two() -> i32 { 2 }
-fn def_graphite() -> i32 { 3 }
+fn def_material() -> i32 { 0 }
 fn def_five() -> i32 { 5 }
 fn def_seven() -> i32 { 7 }
 fn def_seed() -> i32 { 0xFF6750A4_u32 as i32 }
