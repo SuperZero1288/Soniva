@@ -167,7 +167,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return SonivaTransitionSwitcher(
       pageKey: page ?? 'settings_hub',
       forward: store.settingsDirection >= 0,
-      duration: const Duration(milliseconds: 460),
+      duration: const Duration(milliseconds: 620),
       child: page == null
           ? _buildScrollWrapper(cs, _buildHub(store, cs))
           : page == SettingsPage.appearance

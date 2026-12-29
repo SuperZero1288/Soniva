@@ -32,8 +32,8 @@ class SonivaMotion {
   static const Duration pageTransitionDur = Duration(milliseconds: 260);
   static const Duration subTabTransitionDur = Duration(milliseconds: 240);
 
-  /// Silky Apple/mobile Player expand/collapse spring (unhurried Full <-> Circle <-> PlayBar morph).
-  static final SpringDescription playerExpand = _from(195, 0.96);
+  /// Silky Apple/mobile Player expand/collapse spring (critically damped, zero end snap!).
+  static final SpringDescription playerExpand = _from(250, 0.98);
   static final SpringDescription pauseShrink = _from(185, 0.92);
   static final SpringDescription spatialFast = _from(480, 0.94);
   static final SpringDescription spatialDefault = _from(290, 0.94);
@@ -47,9 +47,9 @@ class SonivaMotion {
 }
 
 /// Pure split-phase non-overlapping transition math (unit-tested):
-/// Exit completes cleanly in [0 .. split], Enter begins strictly at [split .. 1].
-/// Outgoing and incoming widgets NEVER both have opacity > 0 on the same frame!
-const double kNonOverlapSplit = 0.44;
+/// Exit completes cleanly in [0 .. split], Enter occupies the longer [split .. 1] window so
+/// incoming pages glide, expand, and unblur more slowly and gracefully (ZERO overlap!).
+const double kNonOverlapSplit = 0.34;
 
 double splitPhaseProgress(double animValue, bool isIncoming) {
   final v = animValue.clamp(0.0, 1.0);
@@ -84,7 +84,7 @@ class SonivaTransitionPose {
 }
 
 const Curve _kTransExitCurve = Cubic(0.32, 0.0, 0.67, 0.28);
-const Curve _kTransEnterCurve = Cubic(0.16, 1.0, 0.30, 1.0);
+const Curve _kTransEnterCurve = Cubic(0.18, 0.92, 0.24, 1.0);
 
 SonivaTransitionPose computeSonivaTransitionPose(
   double t,
@@ -135,8 +135,8 @@ class SonivaTransitionSwitcher extends StatefulWidget {
     required this.pageKey,
     required this.forward,
     required this.child,
-    this.duration = const Duration(milliseconds: 460),
-    this.slidePx = 50.0,
+    this.duration = const Duration(milliseconds: 620),
+    this.slidePx = 54.0,
     this.maxBlur = 9.0,
     this.minScale = 0.93,
     this.clip = true,
@@ -1913,6 +1913,220 @@ class _WavySeekPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _WavySeekPainter old) => true;
+}
+
+/// M3 Expressive smooth spring-gliding Volume Slider matching `WavySeekBar`'s feel:
+/// - Spring-gliding fill & vertical pill thumb on click, wheel scroll, and mute/unmute!
+/// - Crisp 5px thumb gap separating active & inactive track, plus hover & drag thumb morph!
+class SonivaSmoothVolumeSlider extends StatefulWidget {
+  final double value;
+  final SonivaScheme cs;
+  final bool muted;
+  final ValueChanged<double> onChanged;
+
+  const SonivaSmoothVolumeSlider({
+    super.key,
+    required this.value,
+    required this.cs,
+    this.muted = false,
+    required this.onChanged,
+  });
+
+  @override
+  State<SonivaSmoothVolumeSlider> createState() =>
+      _SonivaSmoothVolumeSliderState();
+}
+
+class _SonivaSmoothVolumeSliderState extends State<SonivaSmoothVolumeSlider>
+    with TickerProviderStateMixin {
+  late final AnimationController _valCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.value.clamp(0.0, 1.0),
+  );
+  late final AnimationController _dragCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 160),
+    value: 0.0,
+  );
+  bool _dragging = false;
+  bool _hovered = false;
+  double _target = 0.0;
+
+  @override
+  void initState() {
+    super.initState();
+    _target = widget.value.clamp(0.0, 1.0);
+  }
+
+  @override
+  void didUpdateWidget(covariant SonivaSmoothVolumeSlider oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final next = widget.value.clamp(0.0, 1.0);
+    if (!_dragging && (next - _target).abs() > 0.002) {
+      _target = next;
+      _valCtrl.animateWith(SpringSimulation(
+        SonivaMotion.spatialFast,
+        _valCtrl.value.clamp(0.0, 1.0),
+        next,
+        _valCtrl.velocity.clamp(-8.0, 8.0),
+      ));
+    }
+  }
+
+  double _fracFor(Offset local, double width) =>
+      ((local.dx - 6.0) / (width - 12.0).clamp(1.0, double.infinity))
+          .clamp(0.0, 1.0);
+
+  @override
+  void dispose() {
+    _valCtrl.dispose();
+    _dragCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (_, box) => MouseRegion(
+        cursor:
+            _dragging ? SystemMouseCursors.grabbing : SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (d) {
+            final f = _fracFor(d.localPosition, box.maxWidth);
+            _target = f;
+            _valCtrl.animateWith(SpringSimulation(
+              SonivaMotion.spatialFast,
+              _valCtrl.value.clamp(0.0, 1.0),
+              f,
+              _valCtrl.velocity.clamp(-8.0, 8.0),
+            ));
+            widget.onChanged(f);
+          },
+          onHorizontalDragStart: (d) {
+            final f = _fracFor(d.localPosition, box.maxWidth);
+            _dragging = true;
+            _target = f;
+            _valCtrl.stop();
+            _valCtrl.value = f;
+            _dragCtrl.forward();
+            widget.onChanged(f);
+          },
+          onHorizontalDragUpdate: (d) {
+            final f = _fracFor(d.localPosition, box.maxWidth);
+            _target = f;
+            _valCtrl.value = f;
+            widget.onChanged(f);
+          },
+          onHorizontalDragEnd: (_) {
+            _dragging = false;
+            _dragCtrl.reverse();
+          },
+          onHorizontalDragCancel: () {
+            _dragging = false;
+            _dragCtrl.reverse();
+          },
+          child: SizedBox(
+            height: 36,
+            width: double.infinity,
+            child: AnimatedBuilder(
+              animation: Listenable.merge([_valCtrl, _dragCtrl]),
+              builder: (_, _) => CustomPaint(
+                painter: _SmoothVolumePainter(
+                  value: _valCtrl.value.clamp(0.0, 1.0),
+                  dragT: _dragCtrl.value,
+                  hovered: _hovered,
+                  muted: widget.muted,
+                  cs: widget.cs,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SmoothVolumePainter extends CustomPainter {
+  final double value;
+  final double dragT;
+  final bool hovered;
+  final bool muted;
+  final SonivaScheme cs;
+
+  const _SmoothVolumePainter({
+    required this.value,
+    required this.dragT,
+    required this.hovered,
+    required this.muted,
+    required this.cs,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const pad = 6.0;
+    final left = pad;
+    final right = math.max(left + 8.0, size.width - pad);
+    final cy = size.height * 0.5;
+    final thumbX = left + (right - left) * value;
+    const strokeW = 4.6;
+    final gap = lerpDouble(5.0, 6.0, dragT)!;
+    final activeCol = muted ? cs.error : cs.primary;
+    final trackCol = cs.onSurface.withValues(alpha: 0.17);
+
+    final inactiveStart = math.min(right, thumbX + gap);
+    if (inactiveStart < right) {
+      canvas.drawLine(
+        Offset(inactiveStart, cy),
+        Offset(right, cy),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = strokeW
+          ..strokeCap = StrokeCap.round
+          ..color = trackCol,
+      );
+      canvas.drawCircle(
+        Offset(right, cy),
+        1.8,
+        Paint()..color = activeCol.withValues(alpha: 0.72),
+      );
+    }
+
+    final activeEnd = math.max(left, thumbX - gap);
+    if (activeEnd > left + 0.5) {
+      canvas.drawLine(
+        Offset(left, cy),
+        Offset(activeEnd, cy),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = strokeW
+          ..strokeCap = StrokeCap.round
+          ..color = activeCol,
+      );
+    }
+
+    // M3E vertical pill thumb matching WavySeekBar (squishes sleekly thinner & taller when dragging!)
+    final tw = lerpDouble(hovered ? 4.2 : 3.8, 2.4, dragT)!;
+    final th = lerpDouble(hovered ? 21.0 : 18.5, 24.0, dragT)!;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: Offset(thumbX, cy), width: tw, height: th),
+        Radius.circular(tw * 0.5),
+      ),
+      Paint()..color = activeCol,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _SmoothVolumePainter old) =>
+      old.value != value ||
+      old.dragT != dragT ||
+      old.hovered != hovered ||
+      old.muted != muted ||
+      old.cs != cs;
 }
 
 /// 144 Hz GPU Audio Spectrum with 3-frame motion trails.

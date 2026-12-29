@@ -335,7 +335,7 @@ class _SonivaShellState extends State<SonivaShell>
                       forward: inBrowse
                           ? store.browseDirection >= 0
                           : store.tabDirection >= 0,
-                      duration: const Duration(milliseconds: 460),
+                      duration: const Duration(milliseconds: 620),
                       child: activeScreen,
                     ),
                   ),
@@ -650,23 +650,14 @@ class _SonivaShellState extends State<SonivaShell>
                     },
                   ),
                   Expanded(
-                    child: SliderTheme(
-                      data: SliderThemeData(
-                        trackHeight: 5.5,
-                        activeTrackColor: cs.primary,
-                        inactiveTrackColor: cs.onSurface.withValues(alpha: 0.17),
-                        thumbColor: cs.primary,
-                        overlayShape: SliderComponentShape.noOverlay,
-                        thumbShape: const RoundSliderThumbShape(
-                            enabledThumbRadius: 7.0),
-                      ),
-                      child: Slider(
-                        value: effVol,
-                        onChanged: (v) {
-                          store.setVolume(v);
-                          _showVolChip();
-                        },
-                      ),
+                    child: SonivaSmoothVolumeSlider(
+                      value: effVol,
+                      cs: cs,
+                      muted: isZero,
+                      onChanged: (v) {
+                        store.setVolume(v);
+                        _showVolChip();
+                      },
                     ),
                   ),
                 ],

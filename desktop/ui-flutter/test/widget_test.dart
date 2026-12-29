@@ -295,36 +295,83 @@ void main() {
         expect((cur.seekRect.top - prev.seekRect.top).abs(), lessThan(22.0));
         expect((cur.artRect.center.dx - prev.artRect.center.dx).abs(), lessThan(18.0));
       }
+      // Landscape keeps Output/Source/BPM chips visible even when Lyrics/Queue/Related are open!
+      expect(cur.chipsVis, 1.0);
       prev = cur;
     }
   });
 
-  test('computePlayerShellMorph morphs Full Screen -> 64x64 Close Circle -> Wide PlayBar Pill in lockstep', () {
-    const win = Size(1360, 840);
-    final origin = computePlaybarOriginRect(win, true);
+  test('computeChipPopupMorphFrame morphs smoothly from pill chip anchor to XL card', () {
+    const anchor = Rect.fromLTWH(980, 420, 108, 32);
+    const target = Rect.fromLTWH(500, 260, 360, 248);
 
-    final atFull = computePlayerShellMorph(1.0, origin, win);
-    expect(atFull.shellRect, Offset.zero & win);
-    expect(atFull.shellRadius, 0.0);
-    expect(atFull.dockBarW, kDockHeight);
+    final f0 = computeChipPopupMorphFrame(0.0, anchor, target);
+    expect(f0.cardRect, anchor);
+    expect(f0.radius, closeTo(16.0, 0.01));
+    expect(f0.bodyAlpha, 0.0);
+    expect(f0.closeAlpha, 0.0);
 
-    final atCircle = computePlayerShellMorph(kPlayerCirclePivot, origin, win);
-    expect(atCircle.shellRect.width, closeTo(kDockHeight, 0.01));
-    expect(atCircle.shellRect.height, closeTo(kDockHeight, 0.01));
-    expect(atCircle.shellRect.center.dx, closeTo(origin.center.dx, 0.01));
-    expect(atCircle.shellRadius, closeTo(kDockHeight * 0.5, 0.01));
-    expect(atCircle.dockBarW, closeTo(kDockHeight, 0.01));
+    final fMid = computeChipPopupMorphFrame(0.5, anchor, target);
+    expect(fMid.cardRect.width, greaterThan(anchor.width));
+    expect(fMid.cardRect.width, lessThan(target.width));
+    expect(fMid.bodyAlpha, inInclusiveRange(0.4, 0.6));
 
-    // Mid-way between Circle and PlayBar: shellRect and dockBarW stretch horizontally in 1:1 lockstep!
-    final midBar = computePlayerShellMorph(kPlayerCirclePivot * 0.5, origin, win);
-    expect(midBar.shellRect.width, closeTo(midBar.dockBarW, 0.01));
-    expect(midBar.shellRect.width, greaterThan(kDockHeight));
-    expect(midBar.shellRect.width, lessThan(origin.width));
-    expect(midBar.shellRect.center.dx, closeTo(origin.center.dx, 0.01));
+    final f1 = computeChipPopupMorphFrame(1.0, anchor, target);
+    expect(f1.cardRect, target);
+    expect(f1.radius, 28.0);
+    expect(f1.bodyAlpha, 1.0);
+    expect(f1.closeAlpha, 1.0);
+  });
 
-    final atRest = computePlayerShellMorph(0.0, origin, win);
-    expect(atRest.shellRect, origin);
-    expect(atRest.shellRadius, closeTo(kDockHeight * 0.5, 0.01));
-    expect(atRest.dockBarW, origin.width);
+  testWidgets('BPM and Output chips stay visible with Lyrics open and morph cleanly into popups',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = const EngineState(
+        current: Song(v: 'vid1', t: 'Freedom Dive', artistText: 'xi'),
+        dur: 240000,
+        bpm: BpmInfo(value: 222.2, rangeSummary: '222 BPM', sourceLabel: 'osu!'),
+        outputs: ['Headphones'],
+      );
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // Expand Now Playing
+    await tester.tap(find.byKey(const Key('playbar_expand_area')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    // Open Lyrics 3-tab and verify Output & BPM chips remain visible!
+    await tester.tap(find.text('歌詞'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text('システム出力'), findsOneWidget);
+
+    // Tap Output chip -> morphs cleanly through mid-frames with ZERO overflow!
+    await tester.tap(find.text('システム出力'));
+    for (int i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    expect(find.text('出力デバイスを選択'), findsOneWidget);
+    expect(find.text('Headphones'), findsOneWidget);
+
+    // Dismiss via popup Close icon -> morphs smoothly back into chip
+    await tester.tap(find.byKey(const Key('chip_popup_close')));
+    for (int i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    expect(find.text('出力デバイスを選択'), findsNothing);
+
+    // Tap BPM chip (first OdometerText is the Now Playing BPM chip; last is the hidden dock volume chip!)
+    await tester.tap(find.byType(OdometerText).first);
+    for (int i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    expect(find.textContaining('222 BPM'), findsOneWidget);
+    store.dispose();
   });
 }

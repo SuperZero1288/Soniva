@@ -15,80 +15,6 @@ enum _PlayerPopup { output, bpm, quick, playlist }
 
 const double kDockHeight = 64.0;
 const double kDockBottomPad = 14.0;
-const double kPlayerCirclePivot = 0.36;
-
-/// Continuous 2-stage Player shell morph (`Full Screen <-> 64x64 Close Circle <-> Wide PlayBar Pill`, unit-tested):
-/// - `p ∈ [kPlayerCirclePivot .. 1.0]`: Full window morphs smoothly down into the exact 64x64 close circle.
-/// - `p ∈ [0.0 .. kPlayerCirclePivot]`: The 64x64 close circle stretches horizontally in lockstep into the full PlayBar pill!
-class PlayerShellMorph {
-  final Rect shellRect;
-  final double shellRadius;
-  final double dockBarW;
-  final double playbarTintMix;
-  final double dockGlassAlpha;
-  final double closeChevronAlpha;
-
-  const PlayerShellMorph({
-    required this.shellRect,
-    required this.shellRadius,
-    required this.dockBarW,
-    required this.playbarTintMix,
-    required this.dockGlassAlpha,
-    required this.closeChevronAlpha,
-  });
-}
-
-PlayerShellMorph computePlayerShellMorph(double pRaw, Rect origin, Size win) {
-  final p = pRaw.clamp(0.0, 1.0);
-  final full = Offset.zero & win;
-  final circleRect = Rect.fromCenter(
-    center: origin.center,
-    width: kDockHeight,
-    height: kDockHeight,
-  );
-  const halfH = kDockHeight * 0.5;
-
-  final Rect shellRect;
-  final double shellRadius;
-  final double dockBarW;
-
-  if (p <= kPlayerCirclePivot) {
-    final v = (p / kPlayerCirclePivot).clamp(0.0, 1.0);
-    final ve = Curves.easeInOutCubic.transform(v);
-    dockBarW = lerpDouble(origin.width, kDockHeight, ve)!;
-    shellRect = Rect.fromCenter(
-      center: origin.center,
-      width: dockBarW,
-      height: kDockHeight,
-    );
-    shellRadius = halfH;
-  } else {
-    final u =
-        ((p - kPlayerCirclePivot) / (1.0 - kPlayerCirclePivot)).clamp(0.0, 1.0);
-    final ue = Curves.easeInOutCubic.transform(u);
-    dockBarW = kDockHeight;
-    shellRect = Rect.lerp(circleRect, full, ue)!;
-    shellRadius = lerpDouble(halfH, 0.0, ue)!;
-  }
-
-  // Smoothly morph the Now Playing backdrop tint into the PlayBar glass color as it turns into circle -> bar!
-  final playbarTintMix = 1.0 - _smoothstep(0.06, 0.72, p);
-  // Show Dock frosted glass at rest (p=0) AND when the close circle stands proud over the full backdrop (p>0.44);
-  // during the Circle<->Bar stretch itself, shellRect IS the single unified pill surface (zero double-shadow seam!).
-  final atRestGlass = 1.0 - _smoothstep(0.0, 0.10, p);
-  final closePillGlass = _smoothstep(0.42, 0.76, p);
-  final dockGlassAlpha = math.max(atRestGlass, closePillGlass);
-  final closeChevronAlpha = _smoothstep(0.42, 0.84, p);
-
-  return PlayerShellMorph(
-    shellRect: shellRect,
-    shellRadius: shellRadius,
-    dockBarW: dockBarW,
-    playbarTintMix: playbarTintMix,
-    dockGlassAlpha: dockGlassAlpha,
-    closeChevronAlpha: closeChevronAlpha,
-  );
-}
 
 double _smoothstep(double edge0, double edge1, double x) {
   final t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -350,7 +276,8 @@ PlayerStageLayout computePlayerStageLayout({
 
   // Landscape: continuous 2-stage mobile parity!
   // d=0: Left 50% big Jacket, Right 50% Controls
-  // d=1: Left 43% compact Jacket on TOP + Controls directly UNDERNEATH; Right 57% frameless Queue/Lyrics/Related!
+  // d=1: Left 43% compact Jacket on TOP + Controls (including Output/Source/BPM chips!) directly UNDERNEATH;
+  //      Right 57% frameless Queue/Lyrics/Related!
   const gutter = 40.0;
   final closedColW = (stageW - gutter) * 0.5;
   final openLeftW = (stageW - gutter) * 0.43;
@@ -361,28 +288,30 @@ PlayerStageLayout computePlayerStageLayout({
   final closedArtSz =
       math.min(closedColW * 0.88, stageH * 0.90).clamp(240.0, 540.0);
   final openArtSz =
-      math.min(openLeftW * 0.62, math.max(140.0, stageH - 266.0))
-          .clamp(136.0, 260.0);
+      math.min(openLeftW * 0.60, math.max(124.0, stageH - 296.0))
+          .clamp(124.0, 240.0);
 
-  // Smoothly collapse chips height (`1 -> 0`) across `d ∈ [0.0 .. 0.52]` with ZERO hard jump!
-  final chipsVis = 1.0 - _smoothstep(0.0, 0.52, d);
-  final titleH = lerpDouble(62.0, 50.0, d)!;
+  // Keep Output / Source / BPM chips visible in Landscape even when Lyrics/Queue/Related are open (mobile loChipRect parity!).
+  const chipsVis = 1.0;
+  final chipH = lerpDouble(34.0, 30.0, d)!;
+  final chipGap = lerpDouble(10.0, 6.0, d)!;
+  final titleH = lerpDouble(62.0, 48.0, d)!;
   final actBtnSz = lerpDouble(40.0, 34.0, d)!;
   final skipBtnSz = lerpDouble(54.0, 44.0, d)!;
-  final playBtnSz = lerpDouble(78.0, 62.0, d)!;
+  final playBtnSz = lerpDouble(78.0, 60.0, d)!;
   final skipGap = lerpDouble(16.0, 12.0, d)!;
   final shufBtnSz = lerpDouble(44.0, 36.0, d)!;
   final transGap = lerpDouble(12.0, 6.0, d)!;
 
   final closedCtrlH = 62.0 + 8.0 + 34.0 + 10.0 + seekH + 20.0 + 12.0 + 78.0;
-  final openCtrlH = 50.0 + 8.0 + seekH + 20.0 + 6.0 + 62.0;
+  final openCtrlH = 48.0 + 6.0 + 30.0 + 6.0 + seekH + 20.0 + 6.0 + 60.0;
 
   final lArtRect = Rect.fromCenter(
     center: Offset(padH + closedColW * 0.5, stageTop + stageH * 0.5),
     width: closedArtSz,
     height: closedArtSz,
   );
-  final openStackH = openArtSz + 14.0 + openCtrlH;
+  final openStackH = openArtSz + 12.0 + openCtrlH;
   final openTopY = stageTop + math.max(0.0, (stageH - openStackH) * 0.5);
   final loArtRect = Rect.fromCenter(
     center: Offset(padH + openLeftW * 0.5, openTopY + openArtSz * 0.5),
@@ -396,9 +325,9 @@ PlayerStageLayout computePlayerStageLayout({
       padH + closedColW + gutter + (closedColW - closedCtrlW) * 0.5;
   final closedCtrlTop = stageTop + (stageH - closedCtrlH) * 0.5;
 
-  final openCtrlW = math.min(430.0, openLeftW);
+  final openCtrlW = math.min(436.0, openLeftW);
   final openCtrlL = padH + (openLeftW - openCtrlW) * 0.5;
-  final openCtrlTop = loArtRect.bottom + 14.0;
+  final openCtrlTop = loArtRect.bottom + 12.0;
 
   final ctrlL = lerpDouble(closedCtrlL, openCtrlL, d)!;
   final ctrlW = lerpDouble(closedCtrlW, openCtrlW, d)!;
@@ -413,9 +342,10 @@ PlayerStageLayout computePlayerStageLayout({
     actBtnSz * 3.0,
     actBtnSz,
   );
+  final titleToChipGap = lerpDouble(8.0, 6.0, d)!;
   final chipsRect =
-      Rect.fromLTWH(ctrlL, titleRect.bottom + 8.0 * chipsVis, ctrlW, 34.0);
-  final seekTop = titleRect.bottom + 8.0 + (34.0 + 10.0) * chipsVis;
+      Rect.fromLTWH(ctrlL, titleRect.bottom + titleToChipGap, ctrlW, chipH);
+  final seekTop = chipsRect.bottom + chipGap;
   final seekRect = Rect.fromLTWH(ctrlL, seekTop, ctrlW, seekH);
   final timeRect = Rect.fromLTWH(ctrlL, seekRect.bottom + 2.0, ctrlW, 18.0);
   final transW = skipBtnSz * 2.0 + playBtnSz + skipGap * 2.0;
@@ -472,7 +402,60 @@ PlayerStageLayout computePlayerStageLayout({
   );
 }
 
-/// GPU-cached blurred artwork backdrop so the 38px Gaussian blur is NEVER recomputed during morph frames!
+/// Exact mobile `ChipMorphPopup.applyMorphFrame` geometry (unit-tested):
+/// Container Transform expanding seamlessly from the tapped chip (`anchorRect`) to `targetRect`,
+/// with critically-damped close & outside-only dim scrim cutout!
+class ChipPopupMorphFrame {
+  final Rect cardRect;
+  final double radius;
+  final double scrimAlpha;
+  final double shadowAlpha;
+  final double bodyAlpha;
+  final double bodyScale;
+  final double bodyOffsetY;
+  final double closeAlpha;
+
+  const ChipPopupMorphFrame({
+    required this.cardRect,
+    required this.radius,
+    required this.scrimAlpha,
+    required this.shadowAlpha,
+    required this.bodyAlpha,
+    required this.bodyScale,
+    required this.bodyOffsetY,
+    required this.closeAlpha,
+  });
+}
+
+ChipPopupMorphFrame computeChipPopupMorphFrame(
+    double tRaw, Rect anchorRect, Rect targetRect) {
+  final t = tRaw.clamp(0.0, 1.06);
+  final tc = t.clamp(0.0, 1.0);
+  final cardRect = Rect.fromLTRB(
+    lerpDouble(anchorRect.left, targetRect.left, t)!,
+    lerpDouble(anchorRect.top, targetRect.top, t)!,
+    lerpDouble(anchorRect.right, targetRect.right, t)!,
+    lerpDouble(anchorRect.bottom, targetRect.bottom, t)!,
+  );
+  final startRad = anchorRect.height * 0.5;
+  final radius = lerpDouble(startRad, 28.0, tc)!;
+  final bodyAlpha = ((tc - 0.18) / 0.62).clamp(0.0, 1.0);
+  final bodyScale = lerpDouble(0.86, 1.0, tc)!;
+  final bodyOffsetY = 10.0 * (1.0 - tc);
+  final closeAlpha = ((tc - 0.35) / 0.55).clamp(0.0, 1.0);
+  return ChipPopupMorphFrame(
+    cardRect: cardRect,
+    radius: radius,
+    scrimAlpha: tc,
+    shadowAlpha: tc,
+    bodyAlpha: bodyAlpha,
+    bodyScale: bodyScale,
+    bodyOffsetY: bodyOffsetY,
+    closeAlpha: closeAlpha,
+  );
+}
+
+/// GPU-cached blurred artwork backdrop so the 2-pass blur is NEVER recomputed during morph frames!
 class _CachedBlurredBackdrop extends StatelessWidget {
   final String artUrl;
   final Map<String, String> headers;
@@ -567,7 +550,23 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   PlayerSubTab? _subTab;
   int _subDir = 1;
   _PlayerPopup? _popup;
+  bool _popupOpen = false;
+  Rect? _popupAnchorRect;
+  GlobalKey? _popupAnchorKey;
   double? _scrubFrac;
+
+  // Live anchor keys for mobile-parity Chip -> Popup shared-element Container Transform!
+  final GlobalKey _outputChipKey = GlobalKey();
+  final GlobalKey _bpmChipKey = GlobalKey();
+  final GlobalKey _headerOutputBtnKey = GlobalKey();
+  final GlobalKey _headerQuickBtnKey = GlobalKey();
+  final GlobalKey _playlistBtnKey = GlobalKey();
+
+  // Exact mobile ChipMorphPopup spring (`Motion.liquid` open, critically-damped `250/1.0` close!)
+  static final SpringDescription _popupCloseSpring =
+      SpringDescription.withDampingRatio(mass: 1.0, stiffness: 250, ratio: 1.0);
+  late final AnimationController _popupCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
 
   // Continuous drawer spring (`0 = closed`, `1 = Queue/Lyrics/Related open w/ controls under jacket!`)
   late final AnimationController _drawerCtrl =
@@ -581,7 +580,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   // Smooth non-overlapping track-skip transition (PlayBar swipe & Prev/Next buttons!)
   late final AnimationController _trackCtrl = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 360),
+    duration: const Duration(milliseconds: 440),
     value: 1.0,
   );
   String _lastSongId = '';
@@ -723,11 +722,72 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     widget.store.showSnack('共有リンクをコピーしました');
   }
 
+  Rect? _measureAnchorKey(GlobalKey? key) {
+    final ctx = key?.currentContext;
+    if (ctx == null) return null;
+    final box = ctx.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return null;
+    final overlayBox = context.findRenderObject();
+    final offset = overlayBox is RenderBox
+        ? box.localToGlobal(Offset.zero, ancestor: overlayBox)
+        : box.localToGlobal(Offset.zero);
+    return offset & box.size;
+  }
+
+  void _openPopup(_PlayerPopup pop, GlobalKey? anchorKey) {
+    if (_popupOpen && _popup == pop) {
+      _dismissPopup();
+      return;
+    }
+    final measured = _measureAnchorKey(anchorKey);
+    setState(() {
+      _popup = pop;
+      _popupOpen = true;
+      _popupAnchorKey = anchorKey;
+      _popupAnchorRect = measured;
+    });
+    _popupCtrl.stop();
+    _popupCtrl.value = 0.0;
+    _popupCtrl.animateWith(SpringSimulation(SonivaMotion.liquid, 0.0, 1.0, 0.0));
+  }
+
+  void _dismissPopup({bool immediate = false}) {
+    if (!_popupOpen && _popup == null) return;
+    _popupOpen = false;
+    if (immediate) {
+      _popupCtrl.stop();
+      _popupCtrl.value = 0.0;
+      setState(() {
+        _popup = null;
+        _popupAnchorKey = null;
+        _popupAnchorRect = null;
+      });
+      return;
+    }
+    // Re-measure live anchor rect before closing so changes (device name / BPM width) land at 0.0px shift!
+    final live = _measureAnchorKey(_popupAnchorKey);
+    if (live != null) _popupAnchorRect = live;
+    setState(() {});
+    _popupCtrl
+        .animateWith(SpringSimulation(
+            _popupCloseSpring, _popupCtrl.value, 0.0, _popupCtrl.velocity))
+        .whenComplete(() {
+      if (mounted && !_popupOpen) {
+        setState(() {
+          _popup = null;
+          _popupAnchorKey = null;
+          _popupAnchorRect = null;
+        });
+      }
+    });
+  }
+
   @override
   void dispose() {
     _drawerCtrl.dispose();
     _pauseDimCtrl.dispose();
     _trackCtrl.dispose();
+    _popupCtrl.dispose();
     _seekHintTimer?.cancel();
     _lyricsScroll.dispose();
     super.dispose();
@@ -754,7 +814,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
     return AnimatedBuilder(
       animation: Listenable.merge(
-          [widget.expandAnim, _drawerCtrl, _pauseDimCtrl, _trackCtrl]),
+          [widget.expandAnim, _drawerCtrl, _pauseDimCtrl, _trackCtrl, _popupCtrl]),
       child: cachedBackdrop,
       builder: (context, backdropChild) {
         final p = widget.expandAnim.value.clamp(0.0, 1.0);
@@ -765,11 +825,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         final size = MediaQuery.sizeOf(context);
         final dm = computeDockMetrics(size, prefs.desktopShowTabLabels);
         final origin = dm.playbarRect;
-        final shellMorph = computePlayerShellMorph(p, origin, size);
-        final shellRect = shellMorph.shellRect;
-        final shellRadius = shellMorph.shellRadius;
-        final chromeAlpha = _smoothstep(0.38, 0.88, p);
-        final pillShadowAlpha = 0.26 * (1.0 - _smoothstep(kPlayerCirclePivot, 0.72, p));
+        final full = Offset.zero & size;
+        final shellRect = Rect.lerp(origin, full, p)!;
+        final shellRadius = (kDockHeight * 0.5) * (1.0 - p);
+        final shellAlpha = _smoothstep(0.0, 0.12, p);
+        final chromeAlpha = _smoothstep(0.24, 0.86, p);
 
         final showWf = prefs.seekWaveform &&
             (widget.store.state.waveform?.isNotEmpty ?? false);
@@ -842,101 +902,82 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         final shownArt120 =
             shownSong != null ? widget.store.artUrl(shownSong.th, size: 120) : '';
 
-        // PlayBar Dock slot synchronized 1:1 with the 2-stage Full <-> 64x64 Circle <-> Wide PlayBar morph!
-        final barW = shellMorph.dockBarW;
-        final collapseBtnAlpha = shellMorph.closeChevronAlpha;
-        final dockGlassAlpha = shellMorph.dockGlassAlpha;
-        final dockShadow = dockGlassAlpha > 0.02
-            ? [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.26 * dockGlassAlpha),
-                  blurRadius: 16,
-                  offset: const Offset(0, 6),
-                ),
-              ]
-            : const <BoxShadow>[];
+        // Shrinking PlayBar Glass Shell inside Dock (NO Tooltip popup; smooth chevron fade-in!)
+        final barW = lerpDouble(dm.barW, kDockHeight, p)!;
+        final collapseBtnAlpha = _smoothstep(0.46, 0.92, p);
+        final dockShadow = [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.26),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ];
 
-        final Widget playBarInner = Stack(
-          fit: StackFit.expand,
-          children: [
-            // PlayBar tap-to-expand + horizontal swipe-to-skip hit target (active when resting!)
-            if (p < 0.20)
-              Padding(
-                padding: const EdgeInsets.only(right: 118),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    key: const Key('playbar_expand_area'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: widget.onExpand,
-                    onHorizontalDragEnd: (det) {
-                      final vx = det.primaryVelocity ?? 0;
-                      if (vx < -200) {
-                        _triggerTrackSkip(1);
-                      } else if (vx > 200) {
-                        _triggerTrackSkip(-1);
-                      }
-                    },
-                    child: const SizedBox.expand(),
+        final Widget playBarShell = FrostedGlass(
+          borderRadius: BorderRadius.circular(kDockHeight * 0.5),
+          tint: dockScheme.dockFill(isPlaybar: true),
+          blur: prefs.blur,
+          width: barW,
+          height: kDockHeight,
+          boxShadow: dockShadow,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // PlayBar tap-to-expand + horizontal swipe-to-skip hit target (active when resting!)
+              if (p < 0.20)
+                Padding(
+                  padding: const EdgeInsets.only(right: 118),
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GestureDetector(
+                      key: const Key('playbar_expand_area'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: widget.onExpand,
+                      onHorizontalDragEnd: (det) {
+                        final vx = det.primaryVelocity ?? 0;
+                        if (vx < -200) {
+                          _triggerTrackSkip(1);
+                        } else if (vx > 200) {
+                          _triggerTrackSkip(-1);
+                        }
+                      },
+                      child: const SizedBox.expand(),
+                    ),
                   ),
                 ),
-              ),
 
-            // 1-Icon Dock Collapse Pill when expanded (NO Tooltip hover box!)
-            if (collapseBtnAlpha > 0.01)
-              Opacity(
-                opacity: collapseBtnAlpha,
-                child: Transform.scale(
-                  scale: lerpDouble(0.76, 1.0, collapseBtnAlpha)!,
-                  child: Semantics(
-                    button: true,
-                    label: '再生バーへ戻す',
-                    child: SpringPress(
-                      key: const Key('dock_collapse_player'),
-                      scaleTo: 0.88,
-                      onTap: widget.onCollapse,
-                      child: Center(
-                        child: Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(
-                            color: dockScheme.secondaryContainer,
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            Icons.keyboard_arrow_down_rounded,
-                            size: 27,
-                            color: dockScheme.onSecondaryContainer,
+              // 1-Icon Dock Collapse Pill when expanded (NO Tooltip hover box!)
+              if (collapseBtnAlpha > 0.01)
+                Opacity(
+                  opacity: collapseBtnAlpha,
+                  child: Transform.scale(
+                    scale: lerpDouble(0.76, 1.0, collapseBtnAlpha)!,
+                    child: Semantics(
+                      button: true,
+                      label: '再生バーへ戻す',
+                      child: SpringPress(
+                        key: const Key('dock_collapse_player'),
+                        scaleTo: 0.88,
+                        onTap: widget.onCollapse,
+                        child: Center(
+                          child: Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: dockScheme.secondaryContainer,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              Icons.keyboard_arrow_down_rounded,
+                              size: 27,
+                              color: dockScheme.onSecondaryContainer,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-          ],
-        );
-
-        final Widget playBarShell = SizedBox(
-          width: barW,
-          height: kDockHeight,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              if (dockGlassAlpha > 0.01)
-                Opacity(
-                  opacity: dockGlassAlpha,
-                  child: FrostedGlass(
-                    borderRadius: BorderRadius.circular(kDockHeight * 0.5),
-                    tint: dockScheme.dockFill(isPlaybar: true),
-                    blur: prefs.blur,
-                    width: barW,
-                    height: kDockHeight,
-                    boxShadow: dockShadow,
-                    child: const SizedBox.expand(),
-                  ),
-                ),
-              playBarInner,
             ],
           ),
         );
@@ -955,25 +996,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           fit: StackFit.expand,
           children: [
             // ================================================================
-            // LAYER 1: Continuous Morphing Shell (Full Screen <-> 64x64 Circle <-> PlayBar Pill!)
+            // LAYER 1: Expanding Full-Screen Backdrop Shell & Full-Only Chrome
             // ================================================================
             if (p > 0.001)
               Positioned.fromRect(
                 rect: shellRect,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(shellRadius),
-                    boxShadow: pillShadowAlpha > 0.01
-                        ? [
-                            BoxShadow(
-                              color:
-                                  Colors.black.withValues(alpha: pillShadowAlpha),
-                              blurRadius: 16,
-                              offset: const Offset(0, 6),
-                            ),
-                          ]
-                        : const [],
-                  ),
+                child: Opacity(
+                  opacity: shellAlpha,
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(shellRadius),
                     child: IgnorePointer(
@@ -989,17 +1018,6 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                             height: size.height,
                             child: backdropChild!,
                           ),
-
-                          // 1a-2) Continuous tint morph: Now Playing backdrop seamlessly becomes PlayBar background!
-                          if (shellMorph.playbarTintMix > 0.005)
-                            ColoredBox(
-                              color: dockScheme
-                                  .dockFill(isPlaybar: true)
-                                  .withValues(
-                                      alpha: (shellMorph.playbarTintMix *
-                                              (prefs.blur ? 0.84 : 1.0))
-                                          .clamp(0.0, 1.0)),
-                            ),
 
                           // 1b) Smooth spring pause/scrub dark veil
                           if (pauseDim > 0.005)
@@ -1149,10 +1167,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               ),
 
             // ================================================================
-            // LAYER 4: Floating Material Popups (Output / BPM / Setlist / Quick)
+            // LAYER 4: Mobile-Ported Shared-Element ChipMorphPopup!
             // ================================================================
-            if (_popup != null && p > 0.78)
-              _buildPopupOverlay(_popup!, ps, prefs),
+            if (_popup != null && (_popupOpen || _popupCtrl.value > 0.002) && p > 0.65)
+              _buildChipMorphPopupOverlay(_popup!, size, ps, prefs),
           ],
         );
       },
@@ -1549,18 +1567,21 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                             ),
                   ),
                 ),
-                M3IconBtn(
-                  icon: Icons.playlist_add_rounded,
-                  size: st.actBtnSz,
-                  iconSize: st.actBtnSz * 0.55,
-                  bg: Colors.transparent,
-                  fg: cur != null
-                      ? ps.onSurface
-                      : ps.onSurfaceVariant.withValues(alpha: 0.4),
-                  tooltip: 'セットリスト・キューに追加',
-                  onTap: cur == null
-                      ? null
-                      : () => setState(() => _popup = _PlayerPopup.playlist),
+                KeyedSubtree(
+                  key: _playlistBtnKey,
+                  child: M3IconBtn(
+                    icon: Icons.playlist_add_rounded,
+                    size: st.actBtnSz,
+                    iconSize: st.actBtnSz * 0.55,
+                    bg: Colors.transparent,
+                    fg: cur != null
+                        ? ps.onSurface
+                        : ps.onSurfaceVariant.withValues(alpha: 0.4),
+                    tooltip: 'セットリスト・キューに追加',
+                    onTap: cur == null
+                        ? null
+                        : () => _openPopup(_PlayerPopup.playlist, _playlistBtnKey),
+                  ),
                 ),
                 M3IconBtn(
                   icon: Icons.share_rounded,
@@ -1598,50 +1619,63 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     final bpmEst = tk.liveBpmEst ||
                         (widget.store.state.bpm?.isEst ?? false);
                     final hasBpm = bpmVal >= 25.0;
+                    final popupActive =
+                        _popup != null && (_popupOpen || _popupCtrl.value > 0.002);
+                    final hideOutputChip = popupActive &&
+                        _popup == _PlayerPopup.output &&
+                        _popupAnchorKey == _outputChipKey;
+                    final hideBpmChip = popupActive &&
+                        _popup == _PlayerPopup.bpm &&
+                        _popupAnchorKey == _bpmChipKey;
                     return Row(
                       children: [
-                        SpringPress(
-                          scaleTo: 0.94,
-                          onTap: () =>
-                              setState(() => _popup = _PlayerPopup.output),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 6),
-                            decoration: BoxDecoration(
-                              color:
-                                  ps.secondaryContainer.withValues(alpha: 0.85),
-                              borderRadius: BorderRadius.circular(99),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.speaker_rounded,
-                                    size: 15, color: ps.onSecondaryContainer),
-                                const SizedBox(width: 6),
-                                ConstrainedBox(
-                                  constraints:
-                                      const BoxConstraints(maxWidth: 164),
-                                  child: Text(
-                                    outName,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontFamily: kFontSans,
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                      color: ps.onSecondaryContainer,
+                        Opacity(
+                          opacity: hideOutputChip ? 0.0 : 1.0,
+                          child: SpringPress(
+                            key: _outputChipKey,
+                            scaleTo: 0.94,
+                            onTap: () =>
+                                _openPopup(_PlayerPopup.output, _outputChipKey),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 11, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: ps.secondaryContainer
+                                    .withValues(alpha: 0.85),
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.speaker_rounded,
+                                      size: 15, color: ps.onSecondaryContainer),
+                                  const SizedBox(width: 6),
+                                  ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                        maxWidth:
+                                            math.max(92.0, st.chipsRect.width * 0.36)),
+                                    child: Text(
+                                      outName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: kFontSans,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: ps.onSecondaryContainer,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
-                        if (cur != null) ...[
-                          const SizedBox(width: 8),
+                        if (cur != null && st.chipsRect.width >= 310) ...[
+                          const SizedBox(width: 7),
                           Container(
                             padding: const EdgeInsets.symmetric(
-                                horizontal: 11, vertical: 6),
+                                horizontal: 10, vertical: 5),
                             decoration: BoxDecoration(
                               color: ps.onSurface.withValues(alpha: 0.10),
                               borderRadius: BorderRadius.circular(99),
@@ -1656,7 +1690,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                           : 'YouTube Music',
                               style: TextStyle(
                                 fontFamily: kFontSans,
-                                fontSize: 12,
+                                fontSize: 11.5,
                                 fontWeight: FontWeight.w600,
                                 color: ps.onSurfaceVariant,
                               ),
@@ -1664,24 +1698,25 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                           ),
                         ],
                         const Spacer(),
-                        // Smooth fade+scale entrance for BPM chip (ZERO sudden pop or half-digit freeze!)
+                        // Smooth fade+scale entrance for BPM chip (hides seamlessly while morphed into ChipMorphPopup!)
                         AnimatedOpacity(
                           duration: const Duration(milliseconds: 240),
                           curve: Curves.easeOutCubic,
-                          opacity: hasBpm ? 1.0 : 0.0,
+                          opacity: hasBpm ? (hideBpmChip ? 0.0 : 1.0) : 0.0,
                           child: AnimatedScale(
                             duration: const Duration(milliseconds: 240),
                             curve: Curves.easeOutCubic,
                             scale: hasBpm ? 1.0 : 0.88,
                             child: IgnorePointer(
-                              ignoring: !hasBpm,
+                              ignoring: !hasBpm || hideBpmChip,
                               child: SpringPress(
+                                key: _bpmChipKey,
                                 scaleTo: 0.94,
                                 onTap: () =>
-                                    setState(() => _popup = _PlayerPopup.bpm),
+                                    _openPopup(_PlayerPopup.bpm, _bpmChipKey),
                                 child: Container(
                                   padding: const EdgeInsets.symmetric(
-                                      horizontal: 12, vertical: 5),
+                                      horizontal: 11, vertical: 5),
                                   decoration: BoxDecoration(
                                     color:
                                         ps.surfaceHigh.withValues(alpha: 0.85),
@@ -1835,8 +1870,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     return SonivaTransitionSwitcher(
       pageKey: sub,
       forward: _subDir >= 0,
-      duration: const Duration(milliseconds: 400),
-      slidePx: 42.0,
+      duration: const Duration(milliseconds: 560),
+      slidePx: 46.0,
       maxBlur: 8.5,
       child: switch (sub) {
         PlayerSubTab.queue => _buildQueuePanel(ps),
@@ -1902,34 +1937,39 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               },
             ),
             const SizedBox(width: 7),
-            M3IconBtn(
-              icon: Icons.speaker_rounded,
-              size: 40,
-              iconSize: 20,
-              bg: _popup == _PlayerPopup.output
-                  ? ps.primaryContainer
-                  : ps.onSurface.withValues(alpha: 0.09),
-              fg: _popup == _PlayerPopup.output
-                  ? ps.onPrimaryContainer
-                  : ps.onSurface,
-              tooltip: '出力デバイス',
-              onTap: () => setState(() => _popup =
-                  _popup == _PlayerPopup.output ? null : _PlayerPopup.output),
+            KeyedSubtree(
+              key: _headerOutputBtnKey,
+              child: M3IconBtn(
+                icon: Icons.speaker_rounded,
+                size: 40,
+                iconSize: 20,
+                bg: _popupOpen && _popup == _PlayerPopup.output
+                    ? ps.primaryContainer
+                    : ps.onSurface.withValues(alpha: 0.09),
+                fg: _popupOpen && _popup == _PlayerPopup.output
+                    ? ps.onPrimaryContainer
+                    : ps.onSurface,
+                tooltip: '出力デバイス',
+                onTap: () =>
+                    _openPopup(_PlayerPopup.output, _headerOutputBtnKey),
+              ),
             ),
             const SizedBox(width: 7),
-            M3IconBtn(
-              icon: Icons.auto_awesome_rounded,
-              size: 40,
-              iconSize: 20,
-              bg: _popup == _PlayerPopup.quick
-                  ? ps.primaryContainer
-                  : ps.onSurface.withValues(alpha: 0.09),
-              fg: _popup == _PlayerPopup.quick
-                  ? ps.onPrimaryContainer
-                  : ps.onSurface,
-              tooltip: 'クイック設定',
-              onTap: () => setState(() => _popup =
-                  _popup == _PlayerPopup.quick ? null : _PlayerPopup.quick),
+            KeyedSubtree(
+              key: _headerQuickBtnKey,
+              child: M3IconBtn(
+                icon: Icons.auto_awesome_rounded,
+                size: 40,
+                iconSize: 20,
+                bg: _popupOpen && _popup == _PlayerPopup.quick
+                    ? ps.primaryContainer
+                    : ps.onSurface.withValues(alpha: 0.09),
+                fg: _popupOpen && _popup == _PlayerPopup.quick
+                    ? ps.onPrimaryContainer
+                    : ps.onSurface,
+                tooltip: 'クイック設定',
+                onTap: () => _openPopup(_PlayerPopup.quick, _headerQuickBtnKey),
+              ),
             ),
           ],
         ),
@@ -2429,18 +2469,58 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     );
   }
 
-  Widget _buildPopupOverlay(
-      _PlayerPopup pop, SonivaScheme ps, PrefsData prefs) {
-    Widget body;
+  /// Mobile-ported `ChipMorphPopup` shared-element M3E Container Transform:
+  /// - Outside-only dim scrim cutout (preserves luminous frosted translucency on the card!)
+  /// - Morphs container rect + pill->XL radius + background tint from the exact tapped chip!
+  /// - Shared Icon & Shared Label/BPM-Odometer glide continuously from chip size/pos -> popup hero/header!
+  /// - Critically-damped close spring (`250/1.0`) folds seamlessly back into the exact live chip!
+  Widget _buildChipMorphPopupOverlay(
+      _PlayerPopup pop, Size win, SonivaScheme ps, PrefsData prefs) {
+    final t = _popupCtrl.value.clamp(0.0, 1.06);
+    final tc = t.clamp(0.0, 1.0);
+    final isBpm = pop == _PlayerPopup.bpm;
+    final isOutput = pop == _PlayerPopup.output;
+    final centeredHero = isBpm;
+
+    final outName = widget.store.state.outputName.isNotEmpty
+        ? widget.store.state.outputName
+        : 'システム出力';
+    final b = widget.store.state.bpm;
+
+    final double cardW = math.min(win.width - 48.0, centeredHero ? 360.0 : 430.0);
+    final double estCardH = switch (pop) {
+      _PlayerPopup.bpm => 248.0,
+      _PlayerPopup.output =>
+        (114.0 + (widget.store.state.outputs.length + 1) * 48.0)
+            .clamp(190.0, math.min(460.0, win.height - 140.0)),
+      _PlayerPopup.playlist =>
+        (168.0 + widget.store.library.setlists.length * 48.0)
+            .clamp(190.0, math.min(460.0, win.height - 140.0)),
+      _PlayerPopup.quick => 360.0,
+    };
+    final targetRect = Rect.fromCenter(
+      center: Offset(win.width * 0.5, win.height * 0.46),
+      width: cardW,
+      height: estCardH,
+    );
+    final anchorRect = _popupAnchorRect ??
+        Rect.fromCenter(center: targetRect.center, width: 112, height: 32);
+    final frame = computeChipPopupMorphFrame(t, anchorRect, targetRect);
+
+    final Color startBg = isOutput && _popupAnchorKey == _outputChipKey
+        ? ps.secondaryContainer
+        : ps.surfaceHigh;
+    final Color cardTint = Color.lerp(startBg, ps.surfaceHigh, tc)!;
+
+    // Build shared icon + shared header/hero morph + body content
+    Widget bodyContent;
     switch (pop) {
       case _PlayerPopup.output:
         final devs = ['', ...widget.store.state.outputs];
-        body = Column(
+        bodyContent = Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _popupHeader(Icons.speaker_rounded, '出力デバイス', ps),
-            const SizedBox(height: 10),
             for (final dev in devs) ...[
               Builder(builder: (_) {
                 final active = (dev.isEmpty &&
@@ -2451,7 +2531,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   child: SpringPress(
                     scaleTo: 0.98,
                     onTap: () {
-                      setState(() => _popup = null);
+                      _dismissPopup();
                       widget.store.postAction(
                         {'cmd': 'set_output', 'name': dev},
                         snackOk: '出力デバイスを切り替えました',
@@ -2497,40 +2577,30 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         );
 
       case _PlayerPopup.bpm:
-        final b = widget.store.state.bpm;
-        body = Column(
+        bodyContent = Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _popupHeader(Icons.music_note_rounded, 'BPM・テンポ詳細', ps),
-            const SizedBox(height: 12),
-            Center(
-              child: ValueListenableBuilder<TickFrame>(
-                valueListenable: widget.store.tickNotifier,
-                builder: (_, tk, _) => OdometerText(
-                  value: tk.liveBpm ?? b?.value ?? 0,
-                  suffix: ' BPM',
-                  fontSize: 34,
-                  color: ps.primary,
-                  suffixColor: ps.onSurfaceVariant,
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
             if (b != null) ...[
               if (b.rangeSummary.isNotEmpty)
-                Text('推移レンジ: ${b.rangeSummary}',
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text('推移レンジ: ${b.rangeSummary}',
+                      style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13.5,
+                          color: ps.onSurface)),
+                ),
+              if (b.key.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(
+                    'キー: ${b.key}${b.camelot.isNotEmpty ? ' (${b.camelot})' : ''}',
                     style: TextStyle(
                         fontFamily: kFontSans,
                         fontSize: 13.5,
-                        color: ps.onSurface)),
-              if (b.key.isNotEmpty)
-                Text(
-                  'キー: ${b.key}${b.camelot.isNotEmpty ? ' (${b.camelot})' : ''}',
-                  style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 13.5,
-                      color: ps.onSurface),
+                        color: ps.onSurface),
+                  ),
                 ),
               if (b.sourceLabel.isNotEmpty)
                 Text('解析ソース: ${b.sourceLabel}',
@@ -2547,26 +2617,29 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                           fontSize: 12.5,
                           color: kAmberWarn)),
                 ),
-            ],
+            ] else
+              Text('リアルタイム音声解析でテンポを計測中',
+                  style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 13,
+                      color: ps.onSurfaceVariant)),
           ],
         );
 
       case _PlayerPopup.playlist:
         final cur = widget.store.state.current;
         final setlists = widget.store.library.setlists;
-        body = Column(
+        bodyContent = Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _popupHeader(Icons.playlist_add_rounded, '追加先を選択', ps),
-            const SizedBox(height: 10),
             if (cur != null) ...[
               _playlistActionRow(
                 Icons.queue_play_next_rounded,
                 '次に再生',
                 ps,
                 () {
-                  setState(() => _popup = null);
+                  _dismissPopup();
                   widget.store.postAction(
                     {'cmd': 'queue_next', 'song': cur.toJson()},
                     snackOk: '次に再生へ追加しました',
@@ -2578,7 +2651,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 'キューの末尾に追加',
                 ps,
                 () {
-                  setState(() => _popup = null);
+                  _dismissPopup();
                   widget.store.postAction(
                     {'cmd': 'queue_add', 'song': cur.toJson()},
                     snackOk: 'キューの末尾に追加しました',
@@ -2604,7 +2677,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     '${sl.name} (${sl.count}曲)',
                     ps,
                     () {
-                      setState(() => _popup = null);
+                      _dismissPopup();
                       widget.store.postAction(
                         {
                           'cmd': 'setlist_add_song',
@@ -2621,12 +2694,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         );
 
       case _PlayerPopup.quick:
-        body = Column(
+        bodyContent = Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _popupHeader(Icons.auto_awesome_rounded, '音質・表示クイック設定', ps),
-            const SizedBox(height: 10),
             _quickSwitch('DSEE 高域補完', prefs.dseeEnabled, ps,
                 (v) => widget.store.setPref('dsee_enabled', v)),
             const SizedBox(height: 8),
@@ -2654,32 +2725,213 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         );
     }
 
+    // Shared icon & shared title / BPM odometer coordinates inside `frame.cardRect`!
+    final IconData sharedIconData = switch (pop) {
+      _PlayerPopup.output => Icons.speaker_rounded,
+      _PlayerPopup.bpm => Icons.music_note_rounded,
+      _PlayerPopup.playlist => Icons.playlist_add_rounded,
+      _PlayerPopup.quick => Icons.auto_awesome_rounded,
+    };
+    final double iconSz = lerpDouble(15.0, centeredHero ? 22.0 : 21.0, tc)!;
+    final double headerTopPad = lerpDouble(
+        (anchorRect.height - iconSz) * 0.5, centeredHero ? 20.0 : 20.0, tc)!;
+    final double bodyTop = centeredHero ? 114.0 : 66.0;
+
     return Stack(
+      fit: StackFit.expand,
       children: [
+        // 1) Mobile OutsideScrimView: dim scrim ONLY outside the morphing rounded card!
         GestureDetector(
-          onTap: () => setState(() => _popup = null),
-          child: ColoredBox(color: Colors.black.withValues(alpha: 0.45)),
+          behavior: HitTestBehavior.opaque,
+          onTap: _dismissPopup,
+          child: CustomPaint(
+            painter: _OutsideCutoutScrimPainter(
+              cutoutRect: frame.cardRect,
+              cutoutRadius: frame.radius,
+              opacity: 0.52 * frame.scrimAlpha,
+            ),
+          ),
         ),
-        Center(
-          child: TweenAnimationBuilder<double>(
-            tween: Tween(begin: 0.90, end: 1.0),
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-            builder: (_, sc, child) => Transform.scale(scale: sc, child: child),
-            child: FrostedGlass(
-              borderRadius: BorderRadius.circular(28),
-              tint: ps.surfaceHigh,
-              blur: prefs.blur,
-              width: 430,
-              padding: const EdgeInsets.all(22),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.45),
-                  blurRadius: 28,
-                  offset: const Offset(0, 12),
-                ),
+
+        // 2) Morphing Frosted Card expanding smoothly from the exact tapped chip!
+        Positioned.fromRect(
+          rect: frame.cardRect,
+          child: FrostedGlass(
+            borderRadius: BorderRadius.circular(frame.radius),
+            tint: cardTint,
+            blur: prefs.blur,
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.42 * frame.shadowAlpha),
+                blurRadius: 28 * frame.shadowAlpha,
+                offset: Offset(0, 12 * frame.shadowAlpha),
+              ),
+            ],
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // 2a) Extra Body Content laid out at final `targetRect` size & clipped cleanly by card RRect
+                //     (exact mobile `layoutPopupChildren` + `bodyScroll` translation/scale -> ZERO per-frame reflow or overflow!)
+                if (frame.bodyAlpha > 0.01)
+                  Positioned(
+                    left: (frame.cardRect.width - targetRect.width) * 0.5,
+                    top: (frame.cardRect.height - targetRect.height) * 0.5,
+                    width: targetRect.width,
+                    height: targetRect.height,
+                    child: IgnorePointer(
+                      ignoring: frame.bodyAlpha < 0.35,
+                      child: Opacity(
+                        opacity: frame.bodyAlpha,
+                        child: Transform.translate(
+                          offset: Offset(0, frame.bodyOffsetY),
+                          child: Transform.scale(
+                            scale: frame.bodyScale,
+                            alignment: Alignment.topCenter,
+                            child: Padding(
+                              padding: EdgeInsets.fromLTRB(20, bodyTop, 20, 16),
+                              child: SingleChildScrollView(
+                                physics: const BouncingScrollPhysics(),
+                                child: bodyContent,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                // 2b) Shared Header / Hero (morphs continuously from exact chip icon+label!)
+                if (isBpm)
+                  ValueListenableBuilder<TickFrame>(
+                    valueListenable: widget.store.tickNotifier,
+                    builder: (_, tk, _) {
+                      final curBpm = tk.liveBpm ?? b?.value ?? 0;
+                      final bpmEst = tk.liveBpmEst || (b?.isEst ?? false);
+                      final iconCol = bpmEst ? kAmberWarn : ps.primary;
+                      final numSz = lerpDouble(12.5, 42.0, tc)!;
+                      final iconLeft = lerpDouble(
+                          11.0, (frame.cardRect.width - iconSz) * 0.5, tc)!;
+                      final iconTop =
+                          lerpDouble((anchorRect.height - 15.0) * 0.5, 18.0, tc)!;
+                      final odoTop =
+                          lerpDouble((anchorRect.height - 18.0) * 0.5, 44.0, tc)!;
+                      final odoCenterX = lerpDouble(
+                        math.min(frame.cardRect.width * 0.58, 62.0),
+                        frame.cardRect.width * 0.5,
+                        tc,
+                      )!;
+                      return Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Positioned(
+                            left: iconLeft,
+                            top: iconTop,
+                            child: Icon(sharedIconData,
+                                size: iconSz, color: iconCol),
+                          ),
+                          Positioned(
+                            left: odoCenterX - targetRect.width * 0.5,
+                            width: targetRect.width,
+                            top: odoTop,
+                            child: Center(
+                              child: OdometerText(
+                                value: curBpm,
+                                suffix: bpmEst ? ' BPM~' : ' BPM',
+                                fontSize: numSz,
+                                color: Color.lerp(
+                                    ps.onSurface, ps.primary, tc)!,
+                                suffixColor: ps.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  )
+                else
+                  Positioned(
+                    left: lerpDouble(11.0, 20.0, tc)!,
+                    top: headerTopPad,
+                    width: math.max(
+                        120.0, targetRect.width - lerpDouble(22.0, 76.0, tc)!),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Icon(
+                          sharedIconData,
+                          size: iconSz,
+                          color: isOutput
+                              ? Color.lerp(
+                                  ps.onSecondaryContainer, ps.primary, tc)!
+                              : ps.primary,
+                        ),
+                        SizedBox(width: lerpDouble(6.0, 10.0, tc)!),
+                        Expanded(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                switch (pop) {
+                                  _PlayerPopup.output => outName,
+                                  _PlayerPopup.playlist => '追加先を選択',
+                                  _PlayerPopup.quick => '音質・表示クイック設定',
+                                  _PlayerPopup.bpm => 'BPM・テンポ詳細',
+                                },
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: kFontSans,
+                                  fontSize: lerpDouble(12.0, 17.5, tc)!,
+                                  fontWeight: FontWeight.w600,
+                                  color: isOutput
+                                      ? Color.lerp(ps.onSecondaryContainer,
+                                          ps.onSurface, tc)!
+                                      : ps.onSurface,
+                                ),
+                              ),
+                              if (isOutput && tc > 0.25)
+                                Opacity(
+                                  opacity:
+                                      ((tc - 0.25) / 0.55).clamp(0.0, 1.0),
+                                  child: Text(
+                                    '出力デバイスを選択',
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      fontFamily: kFontSans,
+                                      fontSize: 12,
+                                      color: ps.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                // 2c) Close button pinned to top-right (reveals cleanly on mobile schedule!)
+                if (frame.closeAlpha > 0.01)
+                  Positioned(
+                    right: 12,
+                    top: 12,
+                    child: IgnorePointer(
+                      ignoring: frame.closeAlpha < 0.35,
+                      child: Opacity(
+                        opacity: frame.closeAlpha,
+                        child: M3IconBtn(
+                          key: const Key('chip_popup_close'),
+                          icon: Icons.close_rounded,
+                          size: 34,
+                          iconSize: 19,
+                          fg: ps.onSurfaceVariant,
+                          onTap: _dismissPopup,
+                        ),
+                      ),
+                    ),
+                  ),
               ],
-              child: body,
             ),
           ),
         ),
@@ -2725,33 +2977,6 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     );
   }
 
-  Widget _popupHeader(IconData ic, String title, SonivaScheme ps) {
-    return Row(
-      children: [
-        Icon(ic, size: 21, color: ps.primary),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(
-            title,
-            style: TextStyle(
-              fontFamily: kFontSans,
-              fontSize: 17.5,
-              fontWeight: FontWeight.w600,
-              color: ps.onSurface,
-            ),
-          ),
-        ),
-        M3IconBtn(
-          icon: Icons.close_rounded,
-          size: 34,
-          iconSize: 19,
-          fg: ps.onSurfaceVariant,
-          onTap: () => setState(() => _popup = null),
-        ),
-      ],
-    );
-  }
-
   Widget _quickSwitch(
       String label, bool val, SonivaScheme ps, ValueChanged<bool> onChanged) {
     return Padding(
@@ -2774,6 +2999,40 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       ),
     );
   }
+}
+
+/// Mobile `OutsideScrimView` parity: dims ONLY outside the rounded popup card cutout
+/// so frosted glass stays genuinely semi-transparent without double-darkening!
+class _OutsideCutoutScrimPainter extends CustomPainter {
+  final Rect cutoutRect;
+  final double cutoutRadius;
+  final double opacity;
+
+  const _OutsideCutoutScrimPainter({
+    required this.cutoutRect,
+    required this.cutoutRadius,
+    required this.opacity,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (opacity <= 0.004) return;
+    final path = Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(Offset.zero & size)
+      ..addRRect(RRect.fromRectAndRadius(
+          cutoutRect, Radius.circular(cutoutRadius)));
+    canvas.drawPath(
+      path,
+      Paint()..color = Colors.black.withValues(alpha: opacity.clamp(0.0, 1.0)),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _OutsideCutoutScrimPainter old) =>
+      old.cutoutRect != cutoutRect ||
+      old.cutoutRadius != cutoutRadius ||
+      old.opacity != opacity;
 }
 
 class _QueueRow extends StatelessWidget {
