@@ -298,4 +298,33 @@ void main() {
       prev = cur;
     }
   });
+
+  test('computePlayerShellMorph morphs Full Screen -> 64x64 Close Circle -> Wide PlayBar Pill in lockstep', () {
+    const win = Size(1360, 840);
+    final origin = computePlaybarOriginRect(win, true);
+
+    final atFull = computePlayerShellMorph(1.0, origin, win);
+    expect(atFull.shellRect, Offset.zero & win);
+    expect(atFull.shellRadius, 0.0);
+    expect(atFull.dockBarW, kDockHeight);
+
+    final atCircle = computePlayerShellMorph(kPlayerCirclePivot, origin, win);
+    expect(atCircle.shellRect.width, closeTo(kDockHeight, 0.01));
+    expect(atCircle.shellRect.height, closeTo(kDockHeight, 0.01));
+    expect(atCircle.shellRect.center.dx, closeTo(origin.center.dx, 0.01));
+    expect(atCircle.shellRadius, closeTo(kDockHeight * 0.5, 0.01));
+    expect(atCircle.dockBarW, closeTo(kDockHeight, 0.01));
+
+    // Mid-way between Circle and PlayBar: shellRect and dockBarW stretch horizontally in 1:1 lockstep!
+    final midBar = computePlayerShellMorph(kPlayerCirclePivot * 0.5, origin, win);
+    expect(midBar.shellRect.width, closeTo(midBar.dockBarW, 0.01));
+    expect(midBar.shellRect.width, greaterThan(kDockHeight));
+    expect(midBar.shellRect.width, lessThan(origin.width));
+    expect(midBar.shellRect.center.dx, closeTo(origin.center.dx, 0.01));
+
+    final atRest = computePlayerShellMorph(0.0, origin, win);
+    expect(atRest.shellRect, origin);
+    expect(atRest.shellRadius, closeTo(kDockHeight * 0.5, 0.01));
+    expect(atRest.dockBarW, origin.width);
+  });
 }

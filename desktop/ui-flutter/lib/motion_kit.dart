@@ -32,8 +32,8 @@ class SonivaMotion {
   static const Duration pageTransitionDur = Duration(milliseconds: 260);
   static const Duration subTabTransitionDur = Duration(milliseconds: 240);
 
-  /// Silky Apple/mobile Player expand/collapse spring (critically damped, zero end snap!).
-  static final SpringDescription playerExpand = _from(250, 0.98);
+  /// Silky Apple/mobile Player expand/collapse spring (unhurried Full <-> Circle <-> PlayBar morph).
+  static final SpringDescription playerExpand = _from(195, 0.96);
   static final SpringDescription pauseShrink = _from(185, 0.92);
   static final SpringDescription spatialFast = _from(480, 0.94);
   static final SpringDescription spatialDefault = _from(290, 0.94);
@@ -83,18 +83,21 @@ class SonivaTransitionPose {
   });
 }
 
+const Curve _kTransExitCurve = Cubic(0.32, 0.0, 0.67, 0.28);
+const Curve _kTransEnterCurve = Cubic(0.16, 1.0, 0.30, 1.0);
+
 SonivaTransitionPose computeSonivaTransitionPose(
   double t,
   bool forward, {
-  double slidePx = 44.0,
-  double maxBlur = 10.0,
-  double minScale = 0.94,
+  double slidePx = 50.0,
+  double maxBlur = 9.0,
+  double minScale = 0.93,
 }) {
   final tc = t.clamp(0.0, 1.0);
   final dir = forward ? 1.0 : -1.0;
   if (tc < kNonOverlapSplit) {
     final raw = (tc / kNonOverlapSplit).clamp(0.0, 1.0);
-    final u = SonivaMotion.sharpExit.transform(raw);
+    final u = _kTransExitCurve.transform(raw);
     return SonivaTransitionPose(
       showingOutgoing: true,
       tx: -dir * slidePx * u,
@@ -104,7 +107,7 @@ SonivaTransitionPose computeSonivaTransitionPose(
     );
   }
   final raw = ((tc - kNonOverlapSplit) / (1.0 - kNonOverlapSplit)).clamp(0.0, 1.0);
-  final u = SonivaMotion.sharpEnter.transform(raw);
+  final u = _kTransEnterCurve.transform(raw);
   return SonivaTransitionPose(
     showingOutgoing: false,
     tx: dir * slidePx * (1.0 - u),
@@ -132,10 +135,10 @@ class SonivaTransitionSwitcher extends StatefulWidget {
     required this.pageKey,
     required this.forward,
     required this.child,
-    this.duration = const Duration(milliseconds: 300),
-    this.slidePx = 44.0,
-    this.maxBlur = 10.0,
-    this.minScale = 0.94,
+    this.duration = const Duration(milliseconds: 460),
+    this.slidePx = 50.0,
+    this.maxBlur = 9.0,
+    this.minScale = 0.93,
     this.clip = true,
   });
 
@@ -440,8 +443,9 @@ class SmoothDesktopScroll extends StatefulWidget {
 class _SmoothDesktopScrollState extends State<SmoothDesktopScroll> {
   late final ScrollController _ctrl =
       widget.controller ?? SmoothScrollController();
-  bool _showStart = false;
-  bool _showEnd = false;
+  late final ValueNotifier<(double, double)> _edgeAlpha = ValueNotifier(
+    (0.0, widget.axis == Axis.vertical && widget.fadeEnd > 0 ? 1.0 : 0.0),
+  );
 
   @override
   void initState() {
@@ -453,19 +457,20 @@ class _SmoothDesktopScrollState extends State<SmoothDesktopScroll> {
   void _syncFadeFlags() {
     if (!mounted || !_ctrl.hasClients || widget.fadeSurface == null) return;
     final pos = _ctrl.position;
-    final nextStart = pos.pixels > 2.0 && widget.fadeStart > 0;
-    final nextEnd = (pos.maxScrollExtent - pos.pixels) > 2.0 && widget.fadeEnd > 0;
-    if (nextStart != _showStart || nextEnd != _showEnd) {
-      setState(() {
-        _showStart = nextStart;
-        _showEnd = nextEnd;
-      });
+    final s = widget.fadeStart > 0 ? (pos.pixels / 28.0).clamp(0.0, 1.0) : 0.0;
+    final e = widget.fadeEnd > 0
+        ? ((pos.maxScrollExtent - pos.pixels) / 28.0).clamp(0.0, 1.0)
+        : 0.0;
+    final prev = _edgeAlpha.value;
+    if ((s - prev.$1).abs() > 0.015 || (e - prev.$2).abs() > 0.015) {
+      _edgeAlpha.value = (s, e);
     }
   }
 
   @override
   void dispose() {
     _ctrl.removeListener(_syncFadeFlags);
+    _edgeAlpha.dispose();
     if (widget.controller == null) _ctrl.dispose();
     super.dispose();
   }
@@ -487,90 +492,49 @@ class _SmoothDesktopScrollState extends State<SmoothDesktopScroll> {
     }
 
     if (widget.fadeSurface != null) {
-      final surf = widget.fadeSurface!;
-      final clear = surf.withValues(alpha: 0);
+      // True alpha dstIn ShaderMask (NOT an opaque surface bar!) so parent Opacity/Blur
+      // transitions NEVER flicker the fade edge on tab switches!
       view = NotificationListener<ScrollMetricsNotification>(
         onNotification: (_) {
           _syncFadeFlags();
           return false;
         },
-        child: Stack(
-          fit: widget.axis == Axis.vertical ? StackFit.expand : StackFit.loose,
-          children: [
-            view,
-            if (_showStart && widget.axis == Axis.vertical)
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                height: widget.fadeStart,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [surf, clear],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            if (_showEnd && widget.axis == Axis.vertical)
-              Positioned(
-                bottom: 0,
-                left: 0,
-                right: 0,
-                height: widget.fadeEnd,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [clear, surf.withValues(alpha: 0.92)],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            if (_showStart && widget.axis == Axis.horizontal)
-              Positioned(
-                top: 0,
-                bottom: 0,
-                left: 0,
-                width: widget.fadeStart,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.centerLeft,
-                        end: Alignment.centerRight,
-                        colors: [surf, clear],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            if (_showEnd && widget.axis == Axis.horizontal)
-              Positioned(
-                top: 0,
-                bottom: 0,
-                right: 0,
-                width: widget.fadeEnd,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.centerLeft,
-                        end: Alignment.centerRight,
-                        colors: [clear, surf],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-          ],
+        child: ValueListenableBuilder<(double, double)>(
+          valueListenable: _edgeAlpha,
+          child: view,
+          builder: (_, pair, child) {
+            final sA = pair.$1;
+            final eA = pair.$2;
+            if (sA <= 0.01 && eA <= 0.01) return child!;
+            return ShaderMask(
+              blendMode: BlendMode.dstIn,
+              shaderCallback: (bounds) {
+                final extent = widget.axis == Axis.vertical
+                    ? bounds.height
+                    : bounds.width;
+                final safeExt = math.max(1.0, extent);
+                final sStop =
+                    (widget.fadeStart / safeExt).clamp(0.0, 0.35);
+                final eStop =
+                    1.0 - (widget.fadeEnd / safeExt).clamp(0.0, 0.35);
+                final startCol =
+                    Colors.white.withValues(alpha: (1.0 - sA).clamp(0.0, 1.0));
+                final endCol =
+                    Colors.white.withValues(alpha: (1.0 - eA).clamp(0.0, 1.0));
+                return LinearGradient(
+                  begin: widget.axis == Axis.vertical
+                      ? Alignment.topCenter
+                      : Alignment.centerLeft,
+                  end: widget.axis == Axis.vertical
+                      ? Alignment.bottomCenter
+                      : Alignment.centerRight,
+                  stops: [0.0, sStop, eStop, 1.0],
+                  colors: [startCol, Colors.white, Colors.white, endCol],
+                ).createShader(bounds);
+              },
+              child: child,
+            );
+          },
         ),
       );
     }
@@ -654,8 +618,35 @@ const List<double> _kFrostSat135 = [
   0, 0, 0, 1, 0,
 ];
 
+/// Builds a smooth, zero-mosaic 2-pass cascaded Gaussian `ImageFilter` (each pass stays below
+/// Skia's coarse 8x/16x mipmap downsample cutoff so high-contrast edges NEVER pixelate into blocks!).
+ImageFilter buildSmoothBlurFilter(double sigma, {bool boostSaturation = false}) {
+  // Split total blur into two equal Gaussian passes: sqrt(s1^2 + s2^2) == sigma,
+  // capped at 11.5 per pass so Skia stays in high-precision smooth kernel mode.
+  final pass = (sigma * 0.68).clamp(3.0, 11.5);
+  final first = ImageFilter.blur(
+    sigmaX: pass,
+    sigmaY: pass,
+    tileMode: TileMode.clamp,
+  );
+  final mid = boostSaturation
+      ? ImageFilter.compose(
+          outer: const ColorFilter.matrix(_kFrostSat135),
+          inner: first,
+        )
+      : first;
+  return ImageFilter.compose(
+    outer: ImageFilter.blur(
+      sigmaX: pass,
+      sigmaY: pass,
+      tileMode: TileMode.clamp,
+    ),
+    inner: mid,
+  );
+}
+
 /// Authentic mobile Material 3 Expressive creamy matte frosted blur (`Blur.kt` `GlassLayout`):
-/// 1.35x saturation boost + deep Gaussian blur + tonal tint + ZERO border outline!
+/// Smooth 2-pass cascaded GPU blur (zero blocky pixels!) + 1.35x saturation + tonal tint + ZERO border!
 class FrostedGlass extends StatelessWidget {
   final Widget child;
   final BorderRadius borderRadius;
@@ -673,7 +664,7 @@ class FrostedGlass extends StatelessWidget {
     required this.borderRadius,
     required this.tint,
     required this.blur,
-    this.sigma = 28,
+    this.sigma = 24,
     this.boxShadow,
     this.padding,
     this.width,
@@ -687,7 +678,17 @@ class FrostedGlass extends StatelessWidget {
       height: height,
       padding: padding,
       decoration: BoxDecoration(
-        color: blur ? tint.withValues(alpha: 0.64) : tint,
+        color: blur ? tint.withValues(alpha: 0.66) : tint,
+        gradient: blur
+            ? LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Color.lerp(tint, Colors.white, 0.05)!.withValues(alpha: 0.68),
+                  tint.withValues(alpha: 0.64),
+                ],
+              )
+            : null,
         borderRadius: borderRadius,
       ),
       child: child,
@@ -697,10 +698,7 @@ class FrostedGlass extends StatelessWidget {
       borderRadius: borderRadius,
       child: blur
           ? BackdropFilter(
-              filter: ImageFilter.compose(
-                outer: const ColorFilter.matrix(_kFrostSat135),
-                inner: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-              ),
+              filter: buildSmoothBlurFilter(sigma, boostSaturation: true),
               child: inner,
             )
           : inner,

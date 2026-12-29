@@ -335,7 +335,7 @@ class _SonivaShellState extends State<SonivaShell>
                       forward: inBrowse
                           ? store.browseDirection >= 0
                           : store.tabDirection >= 0,
-                      duration: const Duration(milliseconds: 300),
+                      duration: const Duration(milliseconds: 460),
                       child: activeScreen,
                     ),
                   ),

@@ -15,6 +15,80 @@ enum _PlayerPopup { output, bpm, quick, playlist }
 
 const double kDockHeight = 64.0;
 const double kDockBottomPad = 14.0;
+const double kPlayerCirclePivot = 0.36;
+
+/// Continuous 2-stage Player shell morph (`Full Screen <-> 64x64 Close Circle <-> Wide PlayBar Pill`, unit-tested):
+/// - `p ∈ [kPlayerCirclePivot .. 1.0]`: Full window morphs smoothly down into the exact 64x64 close circle.
+/// - `p ∈ [0.0 .. kPlayerCirclePivot]`: The 64x64 close circle stretches horizontally in lockstep into the full PlayBar pill!
+class PlayerShellMorph {
+  final Rect shellRect;
+  final double shellRadius;
+  final double dockBarW;
+  final double playbarTintMix;
+  final double dockGlassAlpha;
+  final double closeChevronAlpha;
+
+  const PlayerShellMorph({
+    required this.shellRect,
+    required this.shellRadius,
+    required this.dockBarW,
+    required this.playbarTintMix,
+    required this.dockGlassAlpha,
+    required this.closeChevronAlpha,
+  });
+}
+
+PlayerShellMorph computePlayerShellMorph(double pRaw, Rect origin, Size win) {
+  final p = pRaw.clamp(0.0, 1.0);
+  final full = Offset.zero & win;
+  final circleRect = Rect.fromCenter(
+    center: origin.center,
+    width: kDockHeight,
+    height: kDockHeight,
+  );
+  const halfH = kDockHeight * 0.5;
+
+  final Rect shellRect;
+  final double shellRadius;
+  final double dockBarW;
+
+  if (p <= kPlayerCirclePivot) {
+    final v = (p / kPlayerCirclePivot).clamp(0.0, 1.0);
+    final ve = Curves.easeInOutCubic.transform(v);
+    dockBarW = lerpDouble(origin.width, kDockHeight, ve)!;
+    shellRect = Rect.fromCenter(
+      center: origin.center,
+      width: dockBarW,
+      height: kDockHeight,
+    );
+    shellRadius = halfH;
+  } else {
+    final u =
+        ((p - kPlayerCirclePivot) / (1.0 - kPlayerCirclePivot)).clamp(0.0, 1.0);
+    final ue = Curves.easeInOutCubic.transform(u);
+    dockBarW = kDockHeight;
+    shellRect = Rect.lerp(circleRect, full, ue)!;
+    shellRadius = lerpDouble(halfH, 0.0, ue)!;
+  }
+
+  // Smoothly morph the Now Playing backdrop tint into the PlayBar glass color as it turns into circle -> bar!
+  final playbarTintMix = 1.0 - _smoothstep(0.06, 0.72, p);
+  // Show Dock frosted glass at rest (p=0) AND when the close circle stands proud over the full backdrop (p>0.44);
+  // during the Circle<->Bar stretch itself, shellRect IS the single unified pill surface (zero double-shadow seam!).
+  final atRestGlass = 1.0 - _smoothstep(0.0, 0.10, p);
+  final closePillGlass = _smoothstep(0.42, 0.76, p);
+  final dockGlassAlpha = math.max(atRestGlass, closePillGlass);
+  final closeChevronAlpha = _smoothstep(0.42, 0.84, p);
+
+  return PlayerShellMorph(
+    shellRect: shellRect,
+    shellRadius: shellRadius,
+    dockBarW: dockBarW,
+    playbarTintMix: playbarTintMix,
+    dockGlassAlpha: dockGlassAlpha,
+    closeChevronAlpha: closeChevronAlpha,
+  );
+}
 
 double _smoothstep(double edge0, double edge1, double x) {
   final t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -421,11 +495,12 @@ class _CachedBlurredBackdrop extends StatelessWidget {
           ColoredBox(color: baseBg),
           if (artUrl.isNotEmpty)
             ImageFiltered(
-              imageFilter: ImageFilter.blur(sigmaX: 38, sigmaY: 38),
+              imageFilter: buildSmoothBlurFilter(28.0),
               child: Image.network(
                 artUrl,
                 headers: headers,
                 fit: BoxFit.cover,
+                filterQuality: FilterQuality.high,
                 gaplessPlayback: true,
                 errorBuilder: (_, _, _) => const SizedBox.shrink(),
               ),
@@ -506,7 +581,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   // Smooth non-overlapping track-skip transition (PlayBar swipe & Prev/Next buttons!)
   late final AnimationController _trackCtrl = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 260),
+    duration: const Duration(milliseconds: 360),
     value: 1.0,
   );
   String _lastSongId = '';
@@ -690,11 +765,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         final size = MediaQuery.sizeOf(context);
         final dm = computeDockMetrics(size, prefs.desktopShowTabLabels);
         final origin = dm.playbarRect;
-        final full = Offset.zero & size;
-        final shellRect = Rect.lerp(origin, full, p)!;
-        final shellRadius = (kDockHeight * 0.5) * (1.0 - p);
-        final shellAlpha = _smoothstep(0.0, 0.12, p);
-        final chromeAlpha = _smoothstep(0.24, 0.86, p);
+        final shellMorph = computePlayerShellMorph(p, origin, size);
+        final shellRect = shellMorph.shellRect;
+        final shellRadius = shellMorph.shellRadius;
+        final chromeAlpha = _smoothstep(0.38, 0.88, p);
+        final pillShadowAlpha = 0.26 * (1.0 - _smoothstep(kPlayerCirclePivot, 0.72, p));
 
         final showWf = prefs.seekWaveform &&
             (widget.store.state.waveform?.isNotEmpty ?? false);
@@ -767,82 +842,101 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         final shownArt120 =
             shownSong != null ? widget.store.artUrl(shownSong.th, size: 120) : '';
 
-        // Shrinking PlayBar Glass Shell inside Dock (NO Tooltip popup; smooth chevron fade-in!)
-        final barW = lerpDouble(dm.barW, kDockHeight, p)!;
-        final collapseBtnAlpha = _smoothstep(0.46, 0.92, p);
-        final dockShadow = [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.26),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
-          ),
-        ];
+        // PlayBar Dock slot synchronized 1:1 with the 2-stage Full <-> 64x64 Circle <-> Wide PlayBar morph!
+        final barW = shellMorph.dockBarW;
+        final collapseBtnAlpha = shellMorph.closeChevronAlpha;
+        final dockGlassAlpha = shellMorph.dockGlassAlpha;
+        final dockShadow = dockGlassAlpha > 0.02
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.26 * dockGlassAlpha),
+                  blurRadius: 16,
+                  offset: const Offset(0, 6),
+                ),
+              ]
+            : const <BoxShadow>[];
 
-        final Widget playBarShell = FrostedGlass(
-          borderRadius: BorderRadius.circular(kDockHeight * 0.5),
-          tint: dockScheme.dockFill(isPlaybar: true),
-          blur: prefs.blur,
-          width: barW,
-          height: kDockHeight,
-          boxShadow: dockShadow,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // PlayBar tap-to-expand + horizontal swipe-to-skip hit target (active when resting!)
-              if (p < 0.20)
-                Padding(
-                  padding: const EdgeInsets.only(right: 118),
-                  child: MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: GestureDetector(
-                      key: const Key('playbar_expand_area'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: widget.onExpand,
-                      onHorizontalDragEnd: (det) {
-                        final vx = det.primaryVelocity ?? 0;
-                        if (vx < -200) {
-                          _triggerTrackSkip(1);
-                        } else if (vx > 200) {
-                          _triggerTrackSkip(-1);
-                        }
-                      },
-                      child: const SizedBox.expand(),
-                    ),
+        final Widget playBarInner = Stack(
+          fit: StackFit.expand,
+          children: [
+            // PlayBar tap-to-expand + horizontal swipe-to-skip hit target (active when resting!)
+            if (p < 0.20)
+              Padding(
+                padding: const EdgeInsets.only(right: 118),
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: GestureDetector(
+                    key: const Key('playbar_expand_area'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: widget.onExpand,
+                    onHorizontalDragEnd: (det) {
+                      final vx = det.primaryVelocity ?? 0;
+                      if (vx < -200) {
+                        _triggerTrackSkip(1);
+                      } else if (vx > 200) {
+                        _triggerTrackSkip(-1);
+                      }
+                    },
+                    child: const SizedBox.expand(),
                   ),
                 ),
+              ),
 
-              // 1-Icon Dock Collapse Pill when expanded (NO Tooltip hover box!)
-              if (collapseBtnAlpha > 0.01)
-                Opacity(
-                  opacity: collapseBtnAlpha,
-                  child: Transform.scale(
-                    scale: lerpDouble(0.76, 1.0, collapseBtnAlpha)!,
-                    child: Semantics(
-                      button: true,
-                      label: '再生バーへ戻す',
-                      child: SpringPress(
-                        key: const Key('dock_collapse_player'),
-                        scaleTo: 0.88,
-                        onTap: widget.onCollapse,
-                        child: Center(
-                          child: Container(
-                            width: 48,
-                            height: 48,
-                            decoration: BoxDecoration(
-                              color: dockScheme.secondaryContainer,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Icon(
-                              Icons.keyboard_arrow_down_rounded,
-                              size: 27,
-                              color: dockScheme.onSecondaryContainer,
-                            ),
+            // 1-Icon Dock Collapse Pill when expanded (NO Tooltip hover box!)
+            if (collapseBtnAlpha > 0.01)
+              Opacity(
+                opacity: collapseBtnAlpha,
+                child: Transform.scale(
+                  scale: lerpDouble(0.76, 1.0, collapseBtnAlpha)!,
+                  child: Semantics(
+                    button: true,
+                    label: '再生バーへ戻す',
+                    child: SpringPress(
+                      key: const Key('dock_collapse_player'),
+                      scaleTo: 0.88,
+                      onTap: widget.onCollapse,
+                      child: Center(
+                        child: Container(
+                          width: 48,
+                          height: 48,
+                          decoration: BoxDecoration(
+                            color: dockScheme.secondaryContainer,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            Icons.keyboard_arrow_down_rounded,
+                            size: 27,
+                            color: dockScheme.onSecondaryContainer,
                           ),
                         ),
                       ),
                     ),
                   ),
                 ),
+              ),
+          ],
+        );
+
+        final Widget playBarShell = SizedBox(
+          width: barW,
+          height: kDockHeight,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (dockGlassAlpha > 0.01)
+                Opacity(
+                  opacity: dockGlassAlpha,
+                  child: FrostedGlass(
+                    borderRadius: BorderRadius.circular(kDockHeight * 0.5),
+                    tint: dockScheme.dockFill(isPlaybar: true),
+                    blur: prefs.blur,
+                    width: barW,
+                    height: kDockHeight,
+                    boxShadow: dockShadow,
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              playBarInner,
             ],
           ),
         );
@@ -861,13 +955,25 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           fit: StackFit.expand,
           children: [
             // ================================================================
-            // LAYER 1: Expanding Full-Screen Backdrop Shell & Full-Only Chrome
+            // LAYER 1: Continuous Morphing Shell (Full Screen <-> 64x64 Circle <-> PlayBar Pill!)
             // ================================================================
             if (p > 0.001)
               Positioned.fromRect(
                 rect: shellRect,
-                child: Opacity(
-                  opacity: shellAlpha,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(shellRadius),
+                    boxShadow: pillShadowAlpha > 0.01
+                        ? [
+                            BoxShadow(
+                              color:
+                                  Colors.black.withValues(alpha: pillShadowAlpha),
+                              blurRadius: 16,
+                              offset: const Offset(0, 6),
+                            ),
+                          ]
+                        : const [],
+                  ),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(shellRadius),
                     child: IgnorePointer(
@@ -875,7 +981,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          // 1a) Cached full-window GPU blurred backdrop
+                          // 1a) Cached full-window smooth 2-pass blurred backdrop
                           Positioned(
                             left: -shellRect.left,
                             top: -shellRect.top,
@@ -883,6 +989,17 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                             height: size.height,
                             child: backdropChild!,
                           ),
+
+                          // 1a-2) Continuous tint morph: Now Playing backdrop seamlessly becomes PlayBar background!
+                          if (shellMorph.playbarTintMix > 0.005)
+                            ColoredBox(
+                              color: dockScheme
+                                  .dockFill(isPlaybar: true)
+                                  .withValues(
+                                      alpha: (shellMorph.playbarTintMix *
+                                              (prefs.blur ? 0.84 : 1.0))
+                                          .clamp(0.0, 1.0)),
+                            ),
 
                           // 1b) Smooth spring pause/scrub dark veil
                           if (pauseDim > 0.005)
@@ -1718,8 +1835,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     return SonivaTransitionSwitcher(
       pageKey: sub,
       forward: _subDir >= 0,
-      duration: const Duration(milliseconds: 270),
-      slidePx: 38.0,
+      duration: const Duration(milliseconds: 400),
+      slidePx: 42.0,
       maxBlur: 8.5,
       child: switch (sub) {
         PlayerSubTab.queue => _buildQueuePanel(ps),
