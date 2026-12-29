@@ -8,13 +8,17 @@ import app.soniva.Prefs
 import app.soniva.SonivaRuntime
 import app.soniva.desktop.ui.AppThemeWeights
 import app.soniva.desktop.ui.DesktopEqStudioLogic
+import app.soniva.desktop.ui.DesktopJacketSwipeMath
 import app.soniva.desktop.ui.DesktopMaterialThemeState
 import app.soniva.desktop.ui.DesktopOdometerMath
 import app.soniva.desktop.ui.DesktopOnboardingGate
 import app.soniva.desktop.ui.DesktopPlayerMorphMath
 import app.soniva.desktop.ui.DesktopPreviewMath
 import app.soniva.desktop.ui.DesktopSettingsCat
+import app.soniva.desktop.ui.DesktopSongMixColumnsMath
+import app.soniva.desktop.ui.DesktopSupernovaShakeMath
 import app.soniva.desktop.ui.DesktopTitleScrollMath
+import app.soniva.desktop.ui.DesktopWaveformDensityMath
 import app.soniva.desktop.ui.LaunchOverlayMode
 import app.soniva.desktop.ui.PlayerThemeWeights
 import app.soniva.desktop.ui.SONIVA_DESKTOP_VERSION
@@ -296,10 +300,11 @@ class DesktopMvpTest {
             DesktopMaterialThemeState.themeMode = 2
             val darkSch = DesktopMaterialThemeState.currentCoreScheme()
             assertTrue(darkSch.dark)
+            assertTrue("Player scheme must reflect Dark mode", DesktopMaterialThemeState.currentPlayerScheme().dark)
             DesktopMaterialThemeState.themeMode = 1
             val lightSch = DesktopMaterialThemeState.currentCoreScheme()
             assertFalse(lightSch.dark)
-            assertTrue("Player scheme must stay dark in Material mode", DesktopMaterialThemeState.currentPlayerScheme().dark)
+            assertFalse("Player scheme must reflect Light mode", DesktopMaterialThemeState.currentPlayerScheme().dark)
 
             listOf(AppTheme.MATERIAL, AppTheme.SOLID, AppTheme.GRAPHITE, AppTheme.EVERYTHING).forEach { th ->
                 Prefs.appTheme = th
@@ -513,7 +518,9 @@ class DesktopMvpTest {
         assertEquals(AppTheme.GRAPHITE, fresh.getInt("app_theme", -1))
         assertEquals(2, fresh.getInt("theme_mode", -1))
         assertEquals(0xFF6750A4.toInt(), fresh.getInt("seed", 0))
-        assertFalse(fresh.getBoolean("dyn_player", true))
+        assertTrue("Dynamic artwork accent must default to ON", fresh.getBoolean("dyn_player", false))
+        assertFalse("PC stream quality must default to highest (low_quality = false)", fresh.getBoolean("low_quality", true))
+        assertEquals("PC stream mode must lock to direct high quality (1)", 1, fresh.getInt("stream_mode", 0))
 
         // Verify Graphite dark scheme keeps dark neutral monochrome surface while preserving purple primary accent
         val dir = Files.createTempDirectory("soniva-graphite-test").toFile()
@@ -580,6 +587,100 @@ class DesktopMvpTest {
         )
         assertNotNull(picked)
         assertEquals("Soniva-00.01.000-beta.1-windows-x64-setup.exe", picked!!.name)
+    }
+
+    @Test
+    fun windowedSincResamplerPreserves15kHzTrebleAndUnityDc() {
+        // 1) Unity DC response across 44.1 kHz -> 48 kHz
+        val dcIn = FloatArray(2048) { 0.75f }
+        val dcOut = WindowedSincResampler.resampleMono(dcIn, 44100, 48000)
+        for (i in 128 until dcOut.size - 128) {
+            assertEquals("Polyphase Kaiser sinc must maintain exact unity DC gain", 0.75f, dcOut[i], 0.0015f)
+        }
+
+        // 2) 15 kHz high-treble sine wave (44.1 kHz -> 48 kHz): must preserve >97% amplitude (<0.25 dB loss vs linear's -3.5 dB!)
+        val nIn = 4410 // 100 ms @ 44.1 kHz
+        val freq = 15000.0
+        val sineIn = FloatArray(nIn) { i -> sin(2.0 * PI * freq * i / 44100.0).toFloat() }
+        val sineOut = WindowedSincResampler.resampleMono(sineIn, 44100, 48000)
+        var sumSqIn = 0.0
+        for (i in 200 until nIn - 200) sumSqIn += sineIn[i] * sineIn[i]
+        val rmsIn = sqrt(sumSqIn / (nIn - 400))
+
+        var sumSqOut = 0.0
+        val start = 240
+        val end = sineOut.size - 240
+        for (i in start until end) sumSqOut += sineOut[i] * sineOut[i]
+        val rmsOut = sqrt(sumSqOut / (end - start))
+        val gainRatio = rmsOut / rmsIn
+        assertTrue("Expected 15 kHz sinc resampler gain ratio > 0.97, got $gainRatio", gainRatio in 0.97..1.02)
+    }
+
+    @Test
+    fun winWmExemptionStylesPreviewLayoutDensityAndSwipeShakeMathHold() {
+        // 1) D:\MverseXR Win32 tiling-WM exemption style bitmasks
+        val rawStyle = DesktopWinWmStyleMath.WS_CAPTION or DesktopWinWmStyleMath.WS_THICKFRAME or DesktopWinWmStyleMath.WS_MAXIMIZEBOX or DesktopWinWmStyleMath.WS_BORDER
+        val rawEx = DesktopWinWmStyleMath.WS_EX_TOOLWINDOW or DesktopWinWmStyleMath.WS_EX_WINDOWEDGE
+        val (st, ex) = DesktopWinWmStyleMath.computeWmExemptStyles(rawStyle, rawEx)
+        assertEquals(0, st and DesktopWinWmStyleMath.WS_CAPTION)
+        assertEquals(0, st and DesktopWinWmStyleMath.WS_THICKFRAME)
+        assertEquals(0, st and DesktopWinWmStyleMath.WS_MAXIMIZEBOX)
+        assertTrue((st and DesktopWinWmStyleMath.WS_POPUP) != 0)
+        assertTrue((st and DesktopWinWmStyleMath.WS_MINIMIZEBOX) != 0)
+        assertEquals(0, ex and DesktopWinWmStyleMath.WS_EX_TOOLWINDOW)
+        assertTrue((ex and DesktopWinWmStyleMath.WS_EX_APPWINDOW) != 0)
+
+        // 2) Dual Preview Portrait <-> Landscape interpolation: strictly zero overlap across all t in [0, 1]
+        for ((aw, ah) in listOf(520f to 580f, 880f to 260f)) {
+            for (step in 0..50) {
+                val t = step / 50f
+                val boxes = DesktopPreviewMath.computePairLayout(aw, ah, t, gapPx = 14f)
+                val overlapX = minOf(boxes.home.right, boxes.player.right) - maxOf(boxes.home.left, boxes.player.left)
+                val overlapY = minOf(boxes.home.bottom, boxes.player.bottom) - maxOf(boxes.home.top, boxes.player.top)
+                assertFalse(
+                    "Preview cards must never overlap at t=$t (${aw}x$ah): home=${boxes.home}, player=${boxes.player}",
+                    overlapX > 0.5f && overlapY > 0.5f,
+                )
+            }
+        }
+        // Speed Dial preview height grows monotonically with row count 1..4 without squishing tiles
+        val h1 = DesktopPreviewMath.speedDialSectionHeightDp(34f, 1, 4f)
+        val h2 = DesktopPreviewMath.speedDialSectionHeightDp(34f, 2, 4f)
+        val h4 = DesktopPreviewMath.speedDialSectionHeightDp(34f, 4, 4f)
+        assertTrue(h1 < h2 && h2 < h4)
+
+        // 3) PC-calibrated Waveform & Audio Spectrum density + Multi-column Song Mix
+        val narrowBins = DesktopWaveformDensityMath.targetWaveformBins(260f, 1f)
+        val wideBins = DesktopWaveformDensityMath.targetWaveformBins(680f, 1f)
+        assertTrue("Wide PC seekbar must render denser waveform bins ($wideBins vs $narrowBins)", wideBins >= narrowBins * 2)
+        val wideSpec = DesktopWaveformDensityMath.targetSpectrumBars(1440f, 1f, 48)
+        assertTrue("Wide PC spectrum must scale above mobile 48-bar cap, got $wideSpec", wideSpec > 96)
+        assertEquals(1, DesktopSongMixColumnsMath.columnsForWidthDp(680f))
+        assertEquals(2, DesktopSongMixColumnsMath.columnsForWidthDp(960f))
+        assertEquals(3, DesktopSongMixColumnsMath.columnsForWidthDp(1400f))
+
+        // 4) Jacket mouse-drag swipe skip thresholds & pose
+        assertEquals(1, DesktopJacketSwipeMath.shouldCommitSkip(-120f, 420f))
+        assertEquals(-1, DesktopJacketSwipeMath.shouldCommitSkip(120f, 420f))
+        assertEquals(0, DesktopJacketSwipeMath.shouldCommitSkip(30f, 420f))
+        val pose = DesktopJacketSwipeMath.dragPose(-100f, 400f, tiltEnabled = true)
+        assertTrue(pose.translationX < -80f && pose.rotationDeg < 0f && pose.scale < 1f)
+
+        // 5) Supernova gradual monotonic shake curve peaking right before Black Hole birth (charge -> 0.98)
+        assertEquals(0f, DesktopSupernovaShakeMath.shakeAmplitudePx(0f, false, 0f, false, 6f), 0.001f)
+        var prevAmp = 0f
+        for (s in 10..98 step 4) {
+            val c = s / 100f
+            val amp = DesktopSupernovaShakeMath.shakeAmplitudePx(c, false, 0f, false, 6f)
+            assertTrue("Shake must grow monotonically toward Black Hole birth at c=$c ($amp >= $prevAmp)", amp >= prevAmp)
+            prevAmp = amp
+        }
+        assertTrue("Peak shake before Black Hole birth must reach near maxPx, got $prevAmp", prevAmp > 5.4f)
+        assertEquals("Shake must settle to 0 once Black Hole is born", 0f, DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 0f, false, 6f), 0.001f)
+        assertTrue("Core compression must gradually build shake before Act 3 supernova",
+            DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 0.95f, false, 6f) >
+                DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 0.35f, false, 6f))
+        assertEquals("Act 3 Home reassembly must have zero shake", 0f, DesktopSupernovaShakeMath.shakeAmplitudePx(1f, true, 1f, true, 6f), 0.001f)
     }
 
     private fun writeSineWav(file: File, sampleRate: Int, channels: Int, durationSec: Double, freqHz: Double) {

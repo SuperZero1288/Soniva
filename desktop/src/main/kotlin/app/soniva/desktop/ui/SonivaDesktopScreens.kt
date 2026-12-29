@@ -1,5 +1,6 @@
 package app.soniva.desktop.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -14,12 +15,17 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -27,13 +33,16 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -67,6 +76,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -76,6 +86,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -300,14 +311,28 @@ fun DesktopTrackRow(
     }
 }
 
+/** Pure-Kotlin multi-column Song Mix layout calculator (`曲のミックスは、場合によっては2列以上並べる`). */
+object DesktopSongMixColumnsMath {
+    const val TRACKS_PER_COLUMN = 4
+
+    fun columnsForWidthDp(widthDp: Float): Int = when {
+        widthDp >= 1320f -> 3
+        widthDp >= 820f -> 2
+        else -> 1
+    }
+
+    fun tracksPerPage(widthDp: Float): Int = columnsForWidthDp(widthDp) * TRACKS_PER_COLUMN
+}
+
 /**
- * Home Screen respecting mobile ServicePolicy, Speed Dial settings (speedDialRows / speedDialPaged / speedDialSquarePage),
- * HomeLayoutStore ordering & hidden flags, HomeCategoryBg card backgrounds, and SeasonStyle seasonal palettes.
+ * Home Screen respecting mobile ServicePolicy, Speed Dial settings, multi-column Song Mix,
+ * mouse click-drag horizontal & vertical scrolling with inertia, and Supernova Act 3 Big Bang reassembly!
  */
 @Composable
 fun DesktopHomeScreen(
     playerUi: SonivaPlayerUiState,
     refreshKey: Int,
+    reassembleProgress: Float = 1f,
     onBrowse: (BrowseRoute) -> Unit,
     onToast: (String) -> Unit,
 ) {
@@ -432,10 +457,42 @@ fun DesktopHomeScreen(
     }
 
     val homeListState = rememberLazyListState()
+    val reassembleT = reassembleProgress.coerceIn(0f, 1f)
+
+    /** Wraps each Home section so during Supernova Act 3 (`reassembleT < 1f`) scattered parts physically fly home from the Big Bang center! */
+    fun Modifier.homeSectionReassembly(sectionIdx: Int): Modifier {
+        if (reassembleT >= 0.999f) return this
+        val stagger = (sectionIdx * 0.085f).coerceAtMost(0.42f)
+        val localT = ((reassembleT - stagger) / (1f - stagger).coerceAtLeast(0.15f)).coerceIn(0f, 1f)
+        val eased = 1f - (1f - localT) * (1f - localT) * (1f - localT)
+        val inv = 1f - eased
+        val dirX = if (sectionIdx % 2 == 0) -1f else 1f
+        val dirY = when (sectionIdx) {
+            0 -> 260f
+            1 -> 120f
+            else -> -180f - sectionIdx * 55f
+        }
+        return this.graphicsLayer {
+            alpha = (localT * 1.35f).coerceIn(0f, 1f)
+            translationX = dirX * (220f + sectionIdx * 45f) * inv
+            translationY = dirY * inv
+            val sc = 0.28f + 0.72f * eased
+            scaleX = sc
+            scaleY = sc
+            rotationZ = dirX * 14f * inv
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val homeAvailWidthDp = (maxWidth - 64.dp).value.coerceAtLeast(320f)
+        val mixColsPerPage = DesktopSongMixColumnsMath.columnsForWidthDp(homeAvailWidthDp)
+        val mixSongsPerPage = mixColsPerPage * DesktopSongMixColumnsMath.TRACKS_PER_COLUMN
+
     LazyColumn(
         state = homeListState,
         modifier = Modifier
             .fillMaxSize()
+            .mouseDragScroll(homeListState, Orientation.Vertical)
             .lazyListVerticalFadeMask(
                 state = homeListState,
                 topMaskOffset = SONIVA_TITLEBAR_HEIGHT_DP.dp,
@@ -448,7 +505,7 @@ fun DesktopHomeScreen(
     ) {
         item {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().homeSectionReassembly(0),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Bottom,
             ) {
@@ -480,7 +537,15 @@ fun DesktopHomeScreen(
         val chips = homePage?.chips.orEmpty()
         if (chips.isNotEmpty()) {
             item {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val chipRowState = rememberLazyListState()
+                LazyRow(
+                    state = chipRowState,
+                    modifier = Modifier
+                        .homeSectionReassembly(1)
+                        .mouseDragScroll(chipRowState, Orientation.Horizontal)
+                        .lazyRowHorizontalFadeMask(chipRowState, edgeFade = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     items(chips) { ch ->
                         FilterPill(ch.title, false) {
                             onBrowse(BrowseRoute(ch.browseId, ch.params, ch.title, null))
@@ -501,7 +566,7 @@ fun DesktopHomeScreen(
                 )
             }
         } else {
-            items(rawSections, key = { it.first }) { (secId, shelf) ->
+            itemsIndexed(rawSections, key = { _, pair -> pair.first }) { secIdx, (secId, shelf) ->
                 val bgOverride = HomeLayoutStore.bgOverrideFor(secId)
                 val effBgMode = HomeCategoryBg.resolveEffective(bgOverride, Prefs.homeCategoryBg)
                 val season = SeasonStyle.detectSeason(shelf.title)
@@ -511,15 +576,17 @@ fun DesktopHomeScreen(
                 val cardMod = when {
                     seasonPal != null -> Modifier
                         .fillMaxWidth()
+                        .homeSectionReassembly(secIdx + 2)
                         .clip(RoundedCornerShape(M3.XL))
                         .background(Brush.linearGradient(listOf(Color(seasonPal.bgStart), Color(seasonPal.bgEnd))))
                         .padding(20.dp)
                     fillArgb != 0 -> Modifier
                         .fillMaxWidth()
+                        .homeSectionReassembly(secIdx + 2)
                         .clip(RoundedCornerShape(M3.XL))
                         .background(Color(fillArgb))
                         .padding(20.dp)
-                    else -> Modifier.fillMaxWidth()
+                    else -> Modifier.fillMaxWidth().homeSectionReassembly(secIdx + 2)
                 }
                 val titleCol = if (seasonPal != null) Color(seasonPal.titleColor) else cs.onSurface
 
@@ -544,7 +611,9 @@ fun DesktopHomeScreen(
                     } else {
                         val shelfSongs = shelf.items.filterIsInstance<Song>()
                         val isPagedSongMix = shelf.listStyle && shelf.isSongList && shelfSongs.size > 2
-                        val mixPages = remember(shelfSongs) { if (isPagedSongMix) shelfSongs.chunked(4) else emptyList() }
+                        val mixPages = remember(shelfSongs, mixSongsPerPage) {
+                            if (isPagedSongMix) shelfSongs.chunked(mixSongsPerPage) else emptyList()
+                        }
                         val pagerState = rememberPagerState(pageCount = { mixPages.size.coerceAtLeast(1) })
                         val scope = rememberCoroutineScope()
 
@@ -608,6 +677,7 @@ fun DesktopHomeScreen(
                         if (isPagedSongMix) {
                             PagedSongMixShelf(
                                 pages = mixPages,
+                                columnsPerPage = mixColsPerPage,
                                 allSongs = shelfSongs,
                                 shelfTitle = shelf.title,
                                 pagerState = pagerState,
@@ -635,6 +705,7 @@ fun DesktopHomeScreen(
                                 state = rowState,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 modifier = Modifier
+                                    .mouseDragScroll(rowState, Orientation.Horizontal)
                                     .lazyRowHorizontalFadeMask(rowState, edgeFade = 24.dp)
                                     .onPointerEvent(PointerEventType.Scroll) { ev ->
                                         val d = ev.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
@@ -651,6 +722,7 @@ fun DesktopHomeScreen(
                 }
             }
         }
+    }
     }
 }
 
@@ -712,6 +784,7 @@ private fun MobileSpeedDialSection(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .mouseDragScroll(rowState, Orientation.Horizontal)
             .lazyRowHorizontalFadeMask(rowState, edgeFade = 24.dp)
             .onPointerEvent(PointerEventType.Scroll) { ev ->
                 val d = ev.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
@@ -858,7 +931,10 @@ private fun SpeedDialDiceTile(
             }
             .clip(RoundedCornerShape(M3.M))
             .background(tileFill)
-            .border(1.dp, pipCol.copy(alpha = 0.28f), RoundedCornerShape(M3.M))
+            .then(
+                if (LocalAppThemeWeights.current.everything > 0.4f) Modifier.border(1.dp, pipCol.copy(alpha = 0.35f), RoundedCornerShape(M3.M))
+                else Modifier,
+            )
             .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(interactionSource = interaction, indication = null) {
@@ -883,14 +959,15 @@ private fun SpeedDialDiceTile(
 }
 
 /**
- * Paginated & Horizontally Scrollable `"曲のミックス"` / Song Mix Shelf (`Rows.kt:412-565`):
- *  - Chunks tracks into 4 songs per page inside a snapping [HorizontalPager]
- *  - Supports horizontal drag/swipe, mouse-wheel horizontal scroll, header prev/next buttons, and [ShelfPageDots]!
+ * Multi-Column Paginated & Mouse-Draggable `"曲のミックス"` / Song Mix Shelf (`Rows.kt:412-565` + PC multi-column):
+ *  - Displays 1, 2, or 3 side-by-side columns of 4 tracks per page depending on window width!
+ *  - Supports mouse click-drag horizontal swipe + inertia, horizontal wheel scroll, header prev/next buttons, and [ShelfPageDots]!
  */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun PagedSongMixShelf(
     pages: List<List<Song>>,
+    columnsPerPage: Int,
     allSongs: List<Song>,
     shelfTitle: String,
     pagerState: androidx.compose.foundation.pager.PagerState,
@@ -900,6 +977,7 @@ private fun PagedSongMixShelf(
 ) {
     val scope = rememberCoroutineScope()
     var lastWheelFlipMs by remember { mutableStateOf(0L) }
+    val songsPerPage = columnsPerPage.coerceAtLeast(1) * DesktopSongMixColumnsMath.TRACKS_PER_COLUMN
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         HorizontalPager(
@@ -908,6 +986,29 @@ private fun PagedSongMixShelf(
             beyondViewportPageCount = 1,
             modifier = Modifier
                 .fillMaxWidth()
+                .pointerInput(pagerState, pages.size) {
+                    var dragAccum = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { dragAccum = 0f },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            dragAccum += dragAmount
+                            scope.launch { pagerState.scrollBy(-dragAmount) }
+                        },
+                        onDragEnd = {
+                            val threshold = (size.width * 0.14f).coerceAtLeast(56f)
+                            val target = when {
+                                dragAccum < -threshold -> (pagerState.currentPage + 1).coerceAtMost(pages.lastIndex)
+                                dragAccum > threshold -> (pagerState.currentPage - 1).coerceAtLeast(0)
+                                else -> pagerState.currentPage
+                            }
+                            scope.launch { pagerState.animateScrollToPage(target, animationSpec = M3.spatialDefault()) }
+                        },
+                        onDragCancel = {
+                            scope.launch { pagerState.animateScrollToPage(pagerState.currentPage, animationSpec = M3.spatialDefault()) }
+                        },
+                    )
+                }
                 .onPointerEvent(PointerEventType.Scroll) { ev ->
                     val d = ev.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
                     if (abs(d.x) > 0.15f && abs(d.x) > abs(d.y)) {
@@ -922,21 +1023,33 @@ private fun PagedSongMixShelf(
                     }
                 },
         ) { pageIdx ->
-            val pageSongs = pages[pageIdx]
-            val baseIdx = pageIdx * 4
-            Column(
+            val pageSongs = pages.getOrElse(pageIdx) { emptyList() }
+            val pageBaseIdx = pageIdx * songsPerPage
+            val cols = pageSongs.chunked(DesktopSongMixColumnsMath.TRACKS_PER_COLUMN)
+
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.Top,
             ) {
-                pageSongs.forEachIndexed { localIdx, sg ->
-                    val absIdx = baseIdx + localIdx
-                    DesktopTrackRow(
-                        song = sg,
-                        index = absIdx,
-                        currentVideoId = currentVideoId,
-                        onPlay = { Player.playQueue(allSongs, absIdx, shelfTitle) },
-                        onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
-                    )
+                for (cIdx in 0 until columnsPerPage.coerceAtLeast(1)) {
+                    val colSongs = cols.getOrNull(cIdx).orEmpty()
+                    val colBaseIdx = pageBaseIdx + cIdx * DesktopSongMixColumnsMath.TRACKS_PER_COLUMN
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        colSongs.forEachIndexed { localIdx, sg ->
+                            val absIdx = colBaseIdx + localIdx
+                            DesktopTrackRow(
+                                song = sg,
+                                index = absIdx,
+                                currentVideoId = currentVideoId,
+                                onPlay = { Player.playQueue(allSongs, absIdx, shelfTitle) },
+                                onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1032,14 +1145,10 @@ fun FilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
         modifier = Modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(shape)
-            .background(bg)
+            .sonivaFrostedSurface(bg, if (tw.graphite > 0.5f) 11.dp else 99.dp, blurRadius = 12.dp, frostedAlpha = 0.80f)
             .then(
-                if (tw.graphite > 0.5f || tw.everything > 0.5f) {
-                    Modifier.border(
-                        width = 1.dp,
-                        color = if (selected && tw.graphite > 0.5f) cs.primary.copy(alpha = 0.45f) else cs.outlineVariant.copy(alpha = 0.6f),
-                        shape = shape,
-                    )
+                if (tw.everything > 0.5f) {
+                    Modifier.border(width = 1.dp, color = cs.outlineVariant.copy(alpha = 0.6f), shape = shape)
                 } else Modifier,
             )
             .hoverable(interaction)
@@ -1256,7 +1365,10 @@ fun DesktopSearchScreen(
                 .graphicsLayer { scaleX = barScale; scaleY = barScale }
                 .clip(barShape)
                 .background(barBg)
-                .border(if (searchFocused) 1.6.dp else 1.dp, barBorderCol, barShape)
+                .then(
+                    if (searchFocused || tw.everything > 0.4f) Modifier.border(if (searchFocused) 1.6.dp else 1.dp, barBorderCol, barShape)
+                    else Modifier,
+                )
                 .padding(start = 18.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1323,7 +1435,7 @@ fun DesktopSearchScreen(
                     .padding(top = 8.dp)
                     .clip(cardShape)
                     .background(cs.surfaceContainer)
-                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), cardShape)
+                    .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), cardShape) else Modifier)
                     .padding(vertical = 6.dp),
             ) {
                 suggestions.forEach { sug ->
@@ -1387,6 +1499,7 @@ fun DesktopSearchScreen(
             state = searchListState,
             modifier = Modifier
                 .fillMaxSize()
+                .mouseDragScroll(searchListState, Orientation.Vertical)
                 .lazyListVerticalFadeMask(
                     state = searchListState,
                     topFade = 24.dp,
@@ -1425,14 +1538,19 @@ fun DesktopSearchScreen(
                                             .padding(horizontal = 8.dp, vertical = 4.dp),
                                     )
                                 }
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val histRowState = rememberLazyListState()
+                                LazyRow(
+                                    state = histRowState,
+                                    modifier = Modifier.mouseDragScroll(histRowState, Orientation.Horizontal),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
                                     items(history, key = { it }) { item ->
                                         val pillShape = RoundedCornerShape(if (tw.graphite > 0.5f) 11.dp else 99.dp)
                                         Row(
                                             modifier = Modifier
                                                 .clip(pillShape)
                                                 .background(cs.surfaceContainerHigh)
-                                                .border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), pillShape)
+                                                .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), pillShape) else Modifier)
                                                 .pointerHoverIcon(PointerIcon.Hand)
                                                 .clickable { executeSearch(item) }
                                                 .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
@@ -1501,7 +1619,12 @@ fun DesktopSearchScreen(
                                     )
                                 }
                             } else {
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                val resRowState = rememberLazyListState()
+                                LazyRow(
+                                    state = resRowState,
+                                    modifier = Modifier.mouseDragScroll(resRowState, Orientation.Horizontal),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
                                     items(sh.items) { it -> DesktopMediaCard(it, songs, onBrowse) }
                                 }
                             }
@@ -1541,7 +1664,7 @@ private fun SearchMoodCard(
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(shape)
             .background(if (hovered) cs.surfaceContainerHigh else cs.surfaceContainer)
-            .border(1.dp, cs.outlineVariant.copy(alpha = 0.48f), shape)
+            .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.48f), shape) else Modifier)
             .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
@@ -1614,6 +1737,7 @@ fun DesktopBrowseScreen(
             state = browseListState,
             modifier = Modifier
                 .fillMaxSize()
+                .mouseDragScroll(browseListState, Orientation.Vertical)
                 .lazyListVerticalFadeMask(
                     state = browseListState,
                     topMaskOffset = SONIVA_TITLEBAR_HEIGHT_DP.dp,
@@ -1685,7 +1809,12 @@ fun DesktopBrowseScreen(
                         val songs = sh.items.filterIsInstance<Song>()
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(sh.title, style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            val brRowState = rememberLazyListState()
+                            LazyRow(
+                                state = brRowState,
+                                modifier = Modifier.mouseDragScroll(brRowState, Orientation.Horizontal),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
                                 items(sh.items) { it -> DesktopMediaCard(it, songs, onBrowse) }
                             }
                         }
@@ -1696,7 +1825,7 @@ fun DesktopBrowseScreen(
     }
 }
 
-/** Library Screen: YouTube Music / SoundCloud / Local Files & Folders / Listening History. */
+/** Library Screen: YouTube Music / SoundCloud / (Local Files & Folders when enabled!) / Listening History. */
 @Composable
 fun DesktopLibraryScreen(
     playerUi: SonivaPlayerUiState,
@@ -1706,7 +1835,23 @@ fun DesktopLibraryScreen(
 ) {
     val _rev = DesktopMaterialThemeState.prefsRev
     val cs = MaterialTheme.colorScheme
-    var tab by remember { mutableStateOf(0) } // 0 YTM, 1 SC, 2 Local, 3 History
+    val tw = LocalAppThemeWeights.current
+    val localEnabled = Prefs.localMediaEnabled
+    val libTabs = remember(localEnabled, Prefs.serviceMode, Prefs.singleService, _rev) {
+        buildList {
+            if (ServicePolicy.ytmEnabled()) add(0 to "YouTube Music")
+            if (ServicePolicy.scEnabled()) add(1 to "SoundCloud")
+            if (localEnabled) add(2 to "ローカル音楽")
+            add(3 to "再生履歴")
+        }
+    }
+    var tab by remember { mutableStateOf(libTabs.firstOrNull()?.first ?: 0) }
+    LaunchedEffect(libTabs) {
+        if (libTabs.none { it.first == tab }) {
+            tab = libTabs.firstOrNull()?.first ?: 0
+        }
+    }
+
     var ytmItems by remember { mutableStateOf<List<Item>>(emptyList()) }
     var scLikes by remember { mutableStateOf<List<Song>>(emptyList()) }
     var scPlaylists by remember { mutableStateOf<List<Playlist>>(emptyList()) }
@@ -1714,7 +1859,7 @@ fun DesktopLibraryScreen(
     var loading by remember { mutableStateOf(false) }
     var localTick by remember { mutableStateOf(0) }
 
-    LaunchedEffect(tab, playerUi.ytmLoggedIn, playerUi.scLoggedIn, localTick) {
+    LaunchedEffect(tab, playerUi.ytmLoggedIn, playerUi.scLoggedIn, localTick, localEnabled) {
         when (tab) {
             0 -> if (Prefs.loggedIn) {
                 loading = true
@@ -1737,120 +1882,212 @@ fun DesktopLibraryScreen(
                     scLikes = l; scPlaylists = p; loading = false
                 }
             }
-            2 -> { localSongs = DesktopLocalLibrary.scanAll() }
+            2 -> if (localEnabled) { localSongs = DesktopLocalLibrary.scanAll() } else { localSongs = emptyList() }
         }
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(start = 32.dp, end = 32.dp, top = TOP_CHROME_CLEARANCE, bottom = 18.dp)) {
         Text("ライブラリ", style = MaterialTheme.typography.displaySmall, color = cs.onSurface)
         Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(0 to "YouTube Music", 1 to "SoundCloud", 2 to "ローカル音楽", 3 to "再生履歴").forEach { (id, lbl) ->
-                FilterPill(lbl, tab == id) { tab = id }
+
+        // Animated Sliding Pill Sub-Tab Rail (`ライブラリのタブを移動させる時のアニメーションも追加`)
+        val selIdx = libTabs.indexOfFirst { it.first == tab }.coerceAtLeast(0)
+        var prevSelIdx by remember { mutableStateOf(selIdx) }
+        val movingRight = selIdx >= prevSelIdx
+        if (selIdx != prevSelIdx) prevSelIdx = selIdx
+        val slotW = 138.dp
+        val railPad = 4.dp
+        val railCorner = if (tw.graphite > 0.5f) 14.dp else 99.dp
+        val thumbCorner = if (tw.graphite > 0.5f) 11.dp else 99.dp
+        val targetLeft = railPad + slotW * selIdx
+        val targetRight = targetLeft + slotW
+        val animLeft by animateDpAsState(targetLeft, if (movingRight) M3.liquidSoft() else M3.spatialFast(), label = "libTabL")
+        val animRight by animateDpAsState(targetRight, if (movingRight) M3.spatialFast() else M3.liquidSoft(), label = "libTabR")
+
+        Box(
+            modifier = Modifier
+                .width(slotW * libTabs.size + railPad * 2)
+                .height(42.dp)
+                .clip(RoundedCornerShape(railCorner))
+                .sonivaFrostedSurface(cs.surfaceContainerHigh, railCorner, blurRadius = 14.dp)
+                .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, RoundedCornerShape(railCorner)) else Modifier),
+        ) {
+            val pillW = (animRight - animLeft).coerceAtLeast(28.dp)
+            Box(
+                modifier = Modifier
+                    .offset(x = animLeft)
+                    .align(Alignment.CenterStart)
+                    .width(pillW)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(thumbCorner))
+                    .background(
+                        when {
+                            tw.everything > 0.5f -> cs.inverseSurface
+                            tw.graphite > 0.5f -> lerp(cs.surfaceContainerHighest, cs.primary, 0.24f)
+                            else -> cs.secondaryContainer
+                        },
+                    ),
+            )
+            Row(
+                modifier = Modifier.fillMaxSize().padding(horizontal = railPad),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                libTabs.forEachIndexed { idx, (id, lbl) ->
+                    val selected = idx == selIdx
+                    val fg by animateColorAsState(
+                        targetValue = when {
+                            selected && tw.everything > 0.5f -> cs.inverseOnSurface
+                            selected && tw.graphite > 0.5f -> cs.primary
+                            selected -> cs.onSecondaryContainer
+                            else -> cs.onSurfaceVariant
+                        },
+                        animationSpec = tween(140),
+                        label = "libTabFg",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(slotW)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(thumbCorner))
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { tab = id },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = lbl,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium),
+                            color = fg,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
         Spacer(Modifier.height(18.dp))
 
-        val libListState = rememberLazyListState()
-        LazyColumn(
-            state = libListState,
-            modifier = Modifier
-                .fillMaxSize()
-                .lazyListVerticalFadeMask(
-                    state = libListState,
-                    topFade = 24.dp,
-                    bottomFade = 52.dp,
-                    persistentBottomFade = 34.dp,
-                ),
-            contentPadding = PaddingValues(bottom = FLOATING_BOTTOM_CLEARANCE),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            when (tab) {
-                0 -> {
-                    if (!Prefs.loggedIn) {
-                        item {
-                            SyncPromptCard("YouTube Music 未連携", "設定の「アカウント」から Google ログインまたは Cookie で同期できます。", onOpenSettings)
-                        }
-                    } else {
-                        item {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                SonivaPillButton("高く評価した曲", Ic.FAV, primary = false, tonal = true) {
-                                    onBrowse(BrowseRoute("FEmusic_liked_videos", null, "高く評価した曲", null))
-                                }
-                            }
-                        }
-                        if (loading) item { Text("読み込み中…", color = cs.onSurfaceVariant) }
-                        else {
-                            items(ytmItems.chunked(5)) { row ->
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    row.forEach { DesktopMediaCard(it, emptyList(), onBrowse) }
-                                }
-                            }
-                        }
-                    }
-                }
-                1 -> {
-                    if (!Prefs.scLoggedIn) {
-                        item { SyncPromptCard("SoundCloud 未連携", "設定の「アカウント」から SoundCloud OAuth トークンを連携できます。", onOpenSettings) }
-                    } else if (loading) {
-                        item { Text("読み込み中…", color = cs.onSurfaceVariant) }
-                    } else {
-                        if (scPlaylists.isNotEmpty()) {
+        // Directional slide + fade animation when switching Library tabs!
+        AnimatedContent(
+            targetState = tab,
+            transitionSpec = {
+                val oldPos = libTabs.indexOfFirst { it.first == initialState }
+                val newPos = libTabs.indexOfFirst { it.first == targetState }
+                val dir = if (newPos >= oldPos) 1 else -1
+                (slideInHorizontally(M3.spatialDefault()) { dir * (it / 16) } + fadeIn(tween(160)))
+                    .togetherWith(slideOutHorizontally(M3.spatialFast()) { -dir * (it / 22) } + fadeOut(tween(110)))
+            },
+            modifier = Modifier.fillMaxSize(),
+            label = "libraryTabContent",
+        ) { currentTab ->
+            val libListState = rememberLazyListState()
+            LazyColumn(
+                state = libListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .mouseDragScroll(libListState, Orientation.Vertical)
+                    .lazyListVerticalFadeMask(
+                        state = libListState,
+                        topFade = 24.dp,
+                        bottomFade = 52.dp,
+                        persistentBottomFade = 34.dp,
+                    ),
+                contentPadding = PaddingValues(bottom = FLOATING_BOTTOM_CLEARANCE),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                when (currentTab) {
+                    0 -> {
+                        if (!Prefs.loggedIn) {
                             item {
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    items(scPlaylists) { DesktopMediaCard(it, emptyList(), onBrowse) }
+                                SyncPromptCard("YouTube Music 未連携", "設定の「アカウント」から Google ログインまたは Cookie で同期できます。", onOpenSettings)
+                            }
+                        } else {
+                            item {
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    SonivaPillButton("高く評価した曲", Ic.FAV, primary = false, tonal = true) {
+                                        onBrowse(BrowseRoute("FEmusic_liked_videos", null, "高く評価した曲", null))
+                                    }
                                 }
                             }
-                        }
-                        itemsIndexed(scLikes) { idx, sg ->
-                            DesktopTrackRow(sg, idx, playerUi.current?.videoId,
-                                onPlay = { Player.playQueue(scLikes, idx, "SoundCloud いいね") },
-                                onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
-                            )
-                        }
-                    }
-                }
-                2 -> {
-                    item {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            SonivaPillButton("ファイルを開く", Ic.NOTE, primary = true) {
-                                val fd = FileDialog(null as Frame?, "音声ファイルを選択", FileDialog.LOAD).apply { isVisible = true }
-                                if (fd.file != null && fd.directory != null) {
-                                    Prefs.localMediaEnabled = true
-                                    DesktopMaterialThemeState.syncFromPrefs()
-                                    val song = DesktopLocalLibrary.registerFile(File(fd.directory, fd.file))
-                                    Player.playQueue(listOf(song), 0, song.title)
-                                    localTick++
-                                }
-                            }
-                            SonivaPillButton("フォルダを追加", Ic.FOLDER, primary = false, tonal = true) {
-                                val fc = JFileChooser().apply { fileSelectionMode = JFileChooser.DIRECTORIES_ONLY }
-                                if (fc.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
-                                    fc.selectedFile?.let {
-                                        Prefs.localMediaEnabled = true
-                                        DesktopMaterialThemeState.syncFromPrefs()
-                                        DesktopLocalLibrary.addDirectory(it)
-                                        localTick++
+                            if (loading) item { Text("読み込み中…", color = cs.onSurfaceVariant) }
+                            else {
+                                items(ytmItems.chunked(5)) { row ->
+                                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                        row.forEach { DesktopMediaCard(it, emptyList(), onBrowse) }
                                     }
                                 }
                             }
                         }
                     }
-                    itemsIndexed(localSongs) { idx, sg ->
-                        DesktopTrackRow(sg, idx, playerUi.current?.videoId,
-                            onPlay = { Player.playQueue(localSongs, idx, "ローカル音楽") },
-                            onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
-                        )
+                    1 -> {
+                        if (!Prefs.scLoggedIn) {
+                            item { SyncPromptCard("SoundCloud 未連携", "設定の「アカウント」から SoundCloud OAuth トークンを連携できます。", onOpenSettings) }
+                        } else if (loading) {
+                            item { Text("読み込み中…", color = cs.onSurfaceVariant) }
+                        } else {
+                            if (scPlaylists.isNotEmpty()) {
+                                item {
+                                    val scPlRowState = rememberLazyListState()
+                                    LazyRow(
+                                        state = scPlRowState,
+                                        modifier = Modifier.mouseDragScroll(scPlRowState, Orientation.Horizontal),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        items(scPlaylists) { DesktopMediaCard(it, emptyList(), onBrowse) }
+                                    }
+                                }
+                            }
+                            itemsIndexed(scLikes) { idx, sg ->
+                                DesktopTrackRow(
+                                    sg, idx, playerUi.current?.videoId,
+                                    onPlay = { Player.playQueue(scLikes, idx, "SoundCloud いいね") },
+                                    onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
+                                )
+                            }
+                        }
                     }
-                }
-                3 -> {
-                    val hist = History.list()
-                    if (hist.isEmpty()) item { Text("再生履歴がありません", color = cs.onSurfaceVariant) }
-                    else itemsIndexed(hist) { idx, sg ->
-                        DesktopTrackRow(sg, idx, playerUi.current?.videoId,
-                            onPlay = { Player.playQueue(hist, idx, "再生履歴") },
-                            onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
-                        )
+                    2 -> if (localEnabled) {
+                        item {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SonivaPillButton("ファイルを開く", Ic.NOTE, primary = true) {
+                                    val fd = FileDialog(null as Frame?, "音声ファイルを選択", FileDialog.LOAD).apply { isVisible = true }
+                                    if (fd.file != null && fd.directory != null) {
+                                        Prefs.localMediaEnabled = true
+                                        DesktopMaterialThemeState.syncFromPrefs()
+                                        val song = DesktopLocalLibrary.registerFile(File(fd.directory, fd.file))
+                                        Player.playQueue(listOf(song), 0, song.title)
+                                        localTick++
+                                    }
+                                }
+                                SonivaPillButton("フォルダを追加", Ic.FOLDER, primary = false, tonal = true) {
+                                    val fc = JFileChooser().apply { fileSelectionMode = JFileChooser.DIRECTORIES_ONLY }
+                                    if (fc.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
+                                        fc.selectedFile?.let {
+                                            Prefs.localMediaEnabled = true
+                                            DesktopMaterialThemeState.syncFromPrefs()
+                                            DesktopLocalLibrary.addDirectory(it)
+                                            localTick++
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        itemsIndexed(localSongs) { idx, sg ->
+                            DesktopTrackRow(
+                                sg, idx, playerUi.current?.videoId,
+                                onPlay = { Player.playQueue(localSongs, idx, "ローカル音楽") },
+                                onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
+                            )
+                        }
+                    }
+                    3 -> {
+                        val hist = History.list()
+                        if (hist.isEmpty()) item { Text("再生履歴がありません", color = cs.onSurfaceVariant) }
+                        else itemsIndexed(hist) { idx, sg ->
+                            DesktopTrackRow(
+                                sg, idx, playerUi.current?.videoId,
+                                onPlay = { Player.playQueue(hist, idx, "再生履歴") },
+                                onQueueNext = { Player.playNext(sg); onToast("次に再生へ追加") },
+                            )
+                        }
                     }
                 }
             }

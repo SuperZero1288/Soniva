@@ -109,14 +109,21 @@ namespace SonivaInstaller {
     internal static class NativeWin32 {
         public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
+        public const int GWLP_HWNDPARENT = -8;
         public const int WS_CAPTION = 0x00C00000;
+        public const int WS_BORDER = 0x00800000;
+        public const int WS_DLGFRAME = 0x00400000;
         public const int WS_THICKFRAME = 0x00040000;
         public const int WS_MAXIMIZEBOX = 0x00010000;
         public const int WS_MINIMIZEBOX = 0x00020000;
         public const int WS_SYSMENU = 0x00080000;
+        public const int WS_CLIPCHILDREN = 0x02000000;
+        public const int WS_CLIPSIBLINGS = 0x04000000;
         public const int WS_POPUP = unchecked((int)0x80000000);
         public const int WS_EX_DLGMODALFRAME = 0x00000001;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const int WS_EX_WINDOWEDGE = 0x00000100;
+        public const int WS_EX_CLIENTEDGE = 0x00000200;
         public const int WS_EX_APPWINDOW = 0x00040000;
 
         public const int WM_SIZE = 0x0005;
@@ -174,6 +181,21 @@ namespace SonivaInstaller {
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+        public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateWindowExW(
+            int dwExStyle, string lpClassName, string lpWindowName, int dwStyle,
+            int x, int y, int nWidth, int nHeight,
+            IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool DestroyWindow(IntPtr hWnd);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr GetModuleHandleW(string lpModuleName);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
@@ -871,6 +893,7 @@ namespace SonivaInstaller {
         private FrameworkElement closeButton;
 
         private IntPtr hwnd = IntPtr.Zero;
+        private IntPtr ownerHwnd = IntPtr.Zero;
         private int physW = (int)FULL_W;
         private int physH = (int)FULL_H;
         private int lastGoodX = int.MinValue;
@@ -918,22 +941,16 @@ namespace SonivaInstaller {
             content.Children.Add(stageHost);
             card.Child = content;
 
-            var hairline = new Border {
-                CornerRadius = new CornerRadius(RADIUS),
-                BorderThickness = new Thickness(1),
-                BorderBrush = M3.Br(M3.Alpha(M3.OutlineVariant, 0x7A)),
-                IsHitTestVisible = false,
-            };
             var root = new Grid {
                 Width = CARD_W,
                 Height = CARD_H,
                 Margin = new Thickness(SHADOW_PAD),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Top,
+                RenderTransformOrigin = new Point(0.5, 0.5),
             };
             root.Children.Add(shadow);
             root.Children.Add(card);
-            root.Children.Add(hairline);
             Content = root;
 
             Loaded += (s, e) => {
@@ -944,6 +961,10 @@ namespace SonivaInstaller {
             Closing += (s, e) => {
                 if (busy) { e.Cancel = true; return; }
                 StopGreetingTimer();
+                if (ownerHwnd != IntPtr.Zero) {
+                    try { NativeWin32.DestroyWindow(ownerHwnd); } catch { }
+                    ownerHwnd = IntPtr.Zero;
+                }
             };
         }
 
@@ -960,6 +981,23 @@ namespace SonivaInstaller {
         protected override void OnSourceInitialized(EventArgs e) {
             base.OnSourceInitialized(e);
             hwnd = new WindowInteropHelper(this).Handle;
+
+            // Attach hidden 0x0 STATIC WS_POPUP owner HWND (ported from D:\MverseXR):
+            // GlazeWM / komorebi / FancyZones skip owned popups 100%, while WS_EX_APPWINDOW keeps the Taskbar icon!
+            ownerHwnd = NativeWin32.CreateWindowExW(
+                NativeWin32.WS_EX_TOOLWINDOW,
+                "STATIC",
+                "",
+                NativeWin32.WS_POPUP,
+                0, 0, 0, 0,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                NativeWin32.GetModuleHandleW(null),
+                IntPtr.Zero
+            );
+            if (ownerHwnd != IntPtr.Zero) {
+                NativeWin32.SetWindowLongPtr(hwnd, NativeWin32.GWLP_HWNDPARENT, ownerHwnd);
+            }
 
             int style = NativeWin32.GetWindowLong(hwnd, NativeWin32.GWL_STYLE);
             NativeWin32.SetWindowLong(hwnd, NativeWin32.GWL_STYLE, LockStyle(style));
@@ -990,14 +1028,13 @@ namespace SonivaInstaller {
         }
 
         private static int LockStyle(int style) {
-            return (style & ~(NativeWin32.WS_CAPTION | NativeWin32.WS_THICKFRAME | NativeWin32.WS_MAXIMIZEBOX))
-                | NativeWin32.WS_POPUP | NativeWin32.WS_MINIMIZEBOX | NativeWin32.WS_SYSMENU;
+            return (style & ~(NativeWin32.WS_CAPTION | NativeWin32.WS_THICKFRAME | NativeWin32.WS_MAXIMIZEBOX | NativeWin32.WS_BORDER | NativeWin32.WS_DLGFRAME))
+                | NativeWin32.WS_POPUP | NativeWin32.WS_MINIMIZEBOX | NativeWin32.WS_SYSMENU | NativeWin32.WS_CLIPCHILDREN | NativeWin32.WS_CLIPSIBLINGS;
         }
 
         private static int LockExStyle(int ex) {
-            // Keep WS_EX_APPWINDOW and CLEAR WS_EX_TOOLWINDOW so Setup always appears on the Windows Taskbar!
-            // Tiling WMs remain blocked via LockStyle (~WS_THICKFRAME & ~WS_MAXIMIZEBOX) + WndProcHook!
-            return (ex & ~(NativeWin32.WS_EX_DLGMODALFRAME | NativeWin32.WS_EX_TOOLWINDOW)) | NativeWin32.WS_EX_APPWINDOW;
+            return (ex & ~(NativeWin32.WS_EX_DLGMODALFRAME | NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_WINDOWEDGE | NativeWin32.WS_EX_CLIENTEDGE))
+                | NativeWin32.WS_EX_APPWINDOW;
         }
 
         private IntPtr WndProcHook(IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) {

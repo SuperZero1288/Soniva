@@ -2,9 +2,9 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 
-// Zero-dependency Windows 10/11 Media Foundation (mfplat.dll + mfreadwrite.dll) PCM16LE audio decoder.
-// Allows Soniva Desktop on Windows to play YouTube Music (MP4/AAC, WebM/Opus), SoundCloud (MP3/AAC),
-// and local MP3/M4A/FLAC/OGG/Opus out of the box even when FFmpeg is not installed.
+// Zero-dependency Windows 10/11 Media Foundation (mfplat.dll + mfreadwrite.dll) 32-bit IEEE Float audio decoder.
+// Outputs full-precision 32-bit float ("SPCF") so YouTube Music (Opus/AAC), SoundCloud (AAC/MP3), and local
+// FLAC/MP3/M4A/OGG/Opus enter Soniva's 64-bit EQ / DSEE / Sinc resampler pipeline with zero 16-bit truncation.
 internal static class SonivaWinDecoder {
     private const int MF_VERSION = 0x00020070;
     private const uint MF_SOURCE_READER_ALL_STREAMS = 0xFFFFFFFE;
@@ -19,6 +19,7 @@ internal static class SonivaWinDecoder {
     private static readonly Guid MF_MT_AUDIO_BITS_PER_SAMPLE = new Guid("f2deb57f-40fa-4764-aa33-ed4f2d1ff669");
     private static readonly Guid MFMediaType_Audio = new Guid("73647561-0000-0010-8000-00AA00389B71");
     private static readonly Guid MFAudioFormat_PCM = new Guid("00000001-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MFAudioFormat_Float = new Guid("00000003-0000-0010-8000-00AA00389B71");
 
     [StructLayout(LayoutKind.Explicit, Size = 24)]
     private struct PROPVARIANT {
@@ -28,9 +29,6 @@ internal static class SonivaWinDecoder {
 
     [DllImport("mfplat.dll", ExactSpelling = true)]
     private static extern int MFStartup(int version, int flags);
-
-    [DllImport("mfplat.dll", ExactSpelling = true)]
-    private static extern int MFShutdown();
 
     [DllImport("mfplat.dll", ExactSpelling = true)]
     private static extern int MFCreateMediaType(out IMFMediaType ppMFType);
@@ -142,6 +140,21 @@ internal static class SonivaWinDecoder {
         if (hr < 0) throw new COMException(step + " failed: 0x" + hr.ToString("X8"), hr);
     }
 
+    private static bool TrySetAudioOutput(IMFSourceReader reader, Guid subtype, uint bits) {
+        IMFMediaType mt;
+        if (MFCreateMediaType(out mt) < 0 || mt == null) return false;
+        try {
+            Guid major = MFMediaType_Audio;
+            Guid kMajor = MF_MT_MAJOR_TYPE, kSub = MF_MT_SUBTYPE, kBits = MF_MT_AUDIO_BITS_PER_SAMPLE;
+            if (mt.SetGUID(ref kMajor, ref major) < 0) return false;
+            if (mt.SetGUID(ref kSub, ref subtype) < 0) return false;
+            if (mt.SetUINT32(ref kBits, bits) < 0) return false;
+            return reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, IntPtr.Zero, mt) >= 0;
+        } finally {
+            Marshal.ReleaseComObject(mt);
+        }
+    }
+
     [MTAThread]
     public static int Main(string[] args) {
         if (args.Length < 1) return 2;
@@ -156,17 +169,15 @@ internal static class SonivaWinDecoder {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, false);
             Check(reader.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, true), "SetStreamSelection");
 
-            IMFMediaType pcm;
-            Check(MFCreateMediaType(out pcm), "MFCreateMediaType");
-            Guid major = MFMediaType_Audio, sub = MFAudioFormat_PCM;
-            Guid kMajor = MF_MT_MAJOR_TYPE, kSub = MF_MT_SUBTYPE, kBits = MF_MT_AUDIO_BITS_PER_SAMPLE;
-            Guid kSr = MF_MT_AUDIO_SAMPLES_PER_SECOND, kCh = MF_MT_AUDIO_NUM_CHANNELS;
-            Check(pcm.SetGUID(ref kMajor, ref major), "SetMajor");
-            Check(pcm.SetGUID(ref kSub, ref sub), "SetSub");
-            Check(pcm.SetUINT32(ref kBits, 16), "SetBits");
-            Check(reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, IntPtr.Zero, pcm), "SetCurrentMediaType");
-            Marshal.ReleaseComObject(pcm);
+            // Prefer 32-bit IEEE Float ("SPCF") for full dynamic range & zero quantization before DSP; fallback to 16-bit PCM ("SPCM").
+            bool isFloat = TrySetAudioOutput(reader, MFAudioFormat_Float, 32);
+            if (!isFloat) {
+                if (!TrySetAudioOutput(reader, MFAudioFormat_PCM, 16)) {
+                    throw new COMException("Failed to negotiate Float32 or PCM16 output media type");
+                }
+            }
 
+            Guid kSr = MF_MT_AUDIO_SAMPLES_PER_SECOND, kCh = MF_MT_AUDIO_NUM_CHANNELS;
             IMFMediaType actual;
             Check(reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, out actual), "GetCurrentMediaType");
             uint sr = 48000, ch = 2;
@@ -180,11 +191,15 @@ internal static class SonivaWinDecoder {
                 reader.SetCurrentPosition(ref empty, ref pv);
             }
 
+            int bytesPerSample = isFloat ? 4 : 2;
+            short outCh = (short)Math.Min(2u, Math.Max(1u, ch));
+
             using (Stream stdout = Console.OpenStandardOutput()) {
                 byte[] hdr = new byte[12];
-                hdr[0] = (byte)'S'; hdr[1] = (byte)'P'; hdr[2] = (byte)'C'; hdr[3] = (byte)'M';
+                hdr[0] = (byte)'S'; hdr[1] = (byte)'P'; hdr[2] = (byte)'C'; hdr[3] = isFloat ? (byte)'F' : (byte)'M';
                 BitConverter.GetBytes((int)sr).CopyTo(hdr, 4);
-                BitConverter.GetBytes((short)Math.Min(2u, Math.Max(1u, ch))).CopyTo(hdr, 8);
+                BitConverter.GetBytes(outCh).CopyTo(hdr, 8);
+                BitConverter.GetBytes((short)(bytesPerSample * 8)).CopyTo(hdr, 10);
                 stdout.Write(hdr, 0, 12);
                 stdout.Flush();
 
@@ -218,17 +233,18 @@ internal static class SonivaWinDecoder {
                                             off += chunk;
                                         }
                                     } else {
-                                        int frameBytes = (int)ch * 2;
-                                        int frames = total / frameBytes;
+                                        // Downmix >2ch surround cleanly by extracting front L/R pair
+                                        int srcFrameBytes = (int)ch * bytesPerSample;
+                                        int dstFrameBytes = 2 * bytesPerSample;
+                                        int frames = total / srcFrameBytes;
                                         int outIdx = 0;
                                         for (int f = 0; f < frames; f++) {
-                                            short l = Marshal.ReadInt16(ptr, f * frameBytes);
-                                            short r = Marshal.ReadInt16(ptr, f * frameBytes + 2);
-                                            if (outIdx + 4 > managed.Length) { stdout.Write(managed, 0, outIdx); outIdx = 0; }
-                                            managed[outIdx++] = (byte)(l & 0xFF);
-                                            managed[outIdx++] = (byte)((l >> 8) & 0xFF);
-                                            managed[outIdx++] = (byte)(r & 0xFF);
-                                            managed[outIdx++] = (byte)((r >> 8) & 0xFF);
+                                            if (outIdx + dstFrameBytes > managed.Length) {
+                                                stdout.Write(managed, 0, outIdx);
+                                                outIdx = 0;
+                                            }
+                                            Marshal.Copy(IntPtr.Add(ptr, f * srcFrameBytes), managed, outIdx, dstFrameBytes);
+                                            outIdx += dstFrameBytes;
                                         }
                                         if (outIdx > 0) stdout.Write(managed, 0, outIdx);
                                     }

@@ -1,8 +1,10 @@
 package app.soniva.desktop.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,13 +46,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -57,13 +63,16 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.soniva.PlayerTheme
 import app.soniva.Prefs
 import app.soniva.WaveformPos
+import app.soniva.player.WaveformMath
 import app.soniva.ui.ColorMath
 import app.soniva.ui.HomeCategoryBg
 import app.soniva.ui.Ic
@@ -71,6 +80,7 @@ import app.soniva.ui.Scheme
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -86,26 +96,104 @@ enum class PreviewFocus {
     SPECTRUM,
 }
 
-/** Pure layout math helper for testing horizontal-first dual preview aspect ratio & focus camera framing. */
+/** Pure layout math helper for continuous non-overlapping Portrait <-> Landscape dual preview interpolation (unit-tested on JVM). */
 object DesktopPreviewMath {
     const val DEFAULT_LANDSCAPE_ASPECT = 1.66f
     const val PORTRAIT_ASPECT = 0.54f
+
+    data class PairBoxes(
+        val home: Rect,
+        val player: Rect,
+    )
 
     /** True when the dual horizontal windows should stack vertically (tall left pane) vs sit side-by-side (wide banner). */
     fun stackHorizontalsVertically(containerWidthPx: Float, containerHeightPx: Float): Boolean {
         if (containerHeightPx <= 1f) return false
         return (containerWidthPx / containerHeightPx) < 1.55f
     }
+
+    private fun sideBySidePair(availW: Float, availH: Float, aspect: Float, gap: Float): PairBoxes {
+        val aw = availW.coerceAtLeast(32f)
+        val ah = availH.coerceAtLeast(32f)
+        val maxCardW = ((aw - gap) * 0.5f).coerceAtLeast(16f)
+        val cardH = min(ah * 0.94f, maxCardW / aspect).coerceAtLeast(16f)
+        val cardW = cardH * aspect
+        val totalW = cardW * 2f + gap
+        val startX = (aw - totalW) * 0.5f
+        val topY = (ah - cardH) * 0.5f
+        return PairBoxes(
+            home = Rect(startX, topY, startX + cardW, topY + cardH),
+            player = Rect(startX + cardW + gap, topY, startX + cardW * 2f + gap, topY + cardH),
+        )
+    }
+
+    private fun stackedPair(availW: Float, availH: Float, aspect: Float, gap: Float): PairBoxes {
+        val aw = availW.coerceAtLeast(32f)
+        val ah = availH.coerceAtLeast(32f)
+        val maxCardH = ((ah - gap) * 0.5f).coerceAtLeast(16f)
+        val cardW = min(aw * 0.96f, maxCardH * aspect).coerceAtLeast(16f)
+        val cardH = cardW / aspect
+        val totalH = cardH * 2f + gap
+        val leftX = (aw - cardW) * 0.5f
+        val startY = (ah - totalH) * 0.5f
+        return PairBoxes(
+            home = Rect(leftX, startY, leftX + cardW, startY + cardH),
+            player = Rect(leftX, startY + cardH + gap, leftX + cardW, startY + cardH * 2f + gap),
+        )
+    }
+
+    /**
+     * Continuously interpolates Home & Player preview cards across `landFrac` (`0f = Portrait`, `1f = Landscape`)
+     * with smooth diagonal orbital separation (`s = min(ovX, ovY) * 0.54f`) guaranteeing ZERO overlap at every `t in [0, 1]`!
+     */
+    fun computePairLayout(availW: Float, availH: Float, landFrac: Float, gapPx: Float): PairBoxes {
+        val t = landFrac.coerceIn(0f, 1f)
+        val gap = gapPx.coerceAtLeast(4f)
+        val port = sideBySidePair(availW, availH, PORTRAIT_ASPECT, gap)
+        val land = if (stackHorizontalsVertically(availW, availH)) {
+            stackedPair(availW, availH, DEFAULT_LANDSCAPE_ASPECT, gap)
+        } else {
+            sideBySidePair(availW, availH, DEFAULT_LANDSCAPE_ASPECT, gap)
+        }
+        val rawHome = Rect(
+            left = port.home.left + (land.home.left - port.home.left) * t,
+            top = port.home.top + (land.home.top - port.home.top) * t,
+            right = port.home.right + (land.home.right - port.home.right) * t,
+            bottom = port.home.bottom + (land.home.bottom - port.home.bottom) * t,
+        )
+        val rawPlayer = Rect(
+            left = port.player.left + (land.player.left - port.player.left) * t,
+            top = port.player.top + (land.player.top - port.player.top) * t,
+            right = port.player.right + (land.player.right - port.player.right) * t,
+            bottom = port.player.bottom + (land.player.bottom - port.player.bottom) * t,
+        )
+        val ovX = (rawHome.right + gap) - rawPlayer.left
+        val ovY = (rawHome.bottom + gap) - rawPlayer.top
+        if (ovX > 0f && ovY > 0f) {
+            val sep = min(ovX, ovY) * 0.54f
+            return PairBoxes(
+                home = rawHome.translate(-sep, -sep),
+                player = rawPlayer.translate(sep, sep),
+            )
+        }
+        return PairBoxes(rawHome, rawPlayer)
+    }
+
+    /** Computes Speed Dial square tile size & growing grid height (`1..4` rows expand downward without squishing tiles!). */
+    fun speedDialSectionHeightDp(tileSizeDp: Float, rows: Int, gapDp: Float): Float {
+        val r = rows.coerceIn(1, 4)
+        return r * tileSizeDp + (r - 1) * gapDp
+    }
 }
 
 /**
  * Simultaneous Live Home + Now Playing Mini-Replicas (`設定のプレビューは基本横です`):
- *  - Defaults to **Horizontal / Landscape (`landscapeMode = true`)** so BOTH Home and Now Playing
- *    render as genuine `16:9.6` (`aspect = 1.66f`) horizontal PC windows!
- *  - Clicking `Ic.ROTATE` in the bottom-right smoothly toggles into Portrait (`9:16.7`) mobile layout preview.
- *  - Renders all 4 App Themes (`Material / Solid / Graphite / Everything`) and all 4 Jacket × 4 Control
- *    Player Themes (`NothingArtHalo` plinth, `Solid` full-bleed watercolor melt, `Lean` sharp sleeve & stroke rings,
- *    `Everything` Signal Red `#D71921` LED & playhead, waveform, and live spectrum) at locked 60–144fps!
+ *  - Driven by a continuous `landP` spring (`1f` = Horizontal PC Windows, `0f` = Portrait Mobile layout)
+ *    with orbital separation so orientation switches glide smoothly with ZERO overlap!
+ *  - Home Preview renders true `1:1` square Speed Dial jackets whose section height expands dynamically with `rows (1..4)`,
+ *    and a centered intrinsic-width floating dock (never stretched horizontally!).
+ *  - Player Preview reflects Light/Dark mode, real-time Seekbar Waveform, real-time Audio Spectrum, and Mobile's
+ *    `artFx` / `ctrlFx` micro-animations whenever Jacket or Control themes change!
  */
 @Composable
 fun AppearanceDualLivePreview(
@@ -117,7 +205,9 @@ fun AppearanceDualLivePreview(
     val _rev = DesktopMaterialThemeState.prefsRev
     val cs = MaterialTheme.colorScheme
     val tw = LocalAppThemeWeights.current
+    val density = LocalDensity.current
     var landscapeMode by remember { mutableStateOf(true) }
+    val landP by animateFloatAsState(if (landscapeMode) 1f else 0f, M3.liquid(), label = "pvLandP")
 
     var blurBmp by remember(playerUi.current?.thumb) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(playerUi.current?.thumb) {
@@ -140,133 +230,97 @@ fun AppearanceDualLivePreview(
             .fillMaxWidth()
             .clip(outerShape)
             .background(lerp(cs.surfaceContainerLow, cs.surfaceContainer, 0.5f))
-            .border(
-                width = 1.dp,
-                color = cs.outlineVariant.copy(alpha = if (tw.everything > 0.4f || tw.graphite > 0.4f) 0.75f else 0.34f),
-                shape = outerShape,
+            .then(
+                // Reserve outline border strictly for Everything; Graphite is clean & borderless!
+                if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.75f), outerShape)
+                else Modifier,
             ),
     ) {
         val stageW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val stageH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-        val stackVertically = landscapeMode && DesktopPreviewMath.stackHorizontalsVertically(stageW, stageH)
+        val padH = with(density) { 16.dp.toPx() }
+        val padV = with(density) { 14.dp.toPx() }
+        val availW = (stageW - padH * 2f).coerceAtLeast(32f)
+        val availH = (stageH - padV * 2f).coerceAtLeast(32f)
+        val gapPx = with(density) { 13.dp.toPx() }
 
-        // Camera zoom & pan fractions tailored to stacked-horizontal, side-by-side-horizontal, or portrait layout!
+        val pair = DesktopPreviewMath.computePairLayout(availW, availH, landP, gapPx)
+        val homeBox = pair.home.translate(padH, padV)
+        val playerBox = pair.player.translate(padH, padV)
+
+        // Focus camera target centered directly on the focused card or sub-region!
         val targetScale = when (focus) {
             PreviewFocus.FULL -> 1.00f
-            PreviewFocus.SPEED_DIAL -> if (stackVertically) 1.48f else 1.58f
-            PreviewFocus.ARTWORK -> if (landscapeMode) (if (stackVertically) 1.62f else 1.68f) else 1.58f
-            PreviewFocus.CONTROLS -> if (landscapeMode) (if (stackVertically) 1.66f else 1.72f) else 1.68f
-            PreviewFocus.SPECTRUM -> if (stackVertically) 1.52f else 1.60f
+            PreviewFocus.SPEED_DIAL -> 1.46f
+            PreviewFocus.ARTWORK -> 1.56f
+            PreviewFocus.CONTROLS -> 1.62f
+            PreviewFocus.SPECTRUM -> 1.48f
         }
-        val targetShiftXFrac = when (focus) {
-            PreviewFocus.FULL -> 0f
-            PreviewFocus.SPEED_DIAL -> if (stackVertically) 0.04f else 0.24f
-            PreviewFocus.ARTWORK -> if (landscapeMode) (if (stackVertically) 0.17f else -0.11f) else -0.22f
-            PreviewFocus.CONTROLS -> if (landscapeMode) (if (stackVertically) -0.17f else -0.30f) else -0.22f
-            PreviewFocus.SPECTRUM -> if (stackVertically) 0f else -0.24f
+        val focusAnchor: Offset = when (focus) {
+            PreviewFocus.FULL -> Offset(stageW * 0.5f, stageH * 0.5f)
+            PreviewFocus.SPEED_DIAL -> Offset(homeBox.center.x, homeBox.top + homeBox.height * 0.42f)
+            PreviewFocus.ARTWORK -> if (landP >= 0.5f) {
+                Offset(playerBox.left + playerBox.width * 0.27f, playerBox.center.y)
+            } else {
+                Offset(playerBox.center.x, playerBox.top + playerBox.height * 0.36f)
+            }
+            PreviewFocus.CONTROLS -> if (landP >= 0.5f) {
+                Offset(playerBox.left + playerBox.width * 0.74f, playerBox.center.y)
+            } else {
+                Offset(playerBox.center.x, playerBox.top + playerBox.height * 0.76f)
+            }
+            PreviewFocus.SPECTRUM -> Offset(playerBox.center.x, playerBox.top + playerBox.height * 0.66f)
         }
-        val targetShiftYFrac = when (focus) {
-            PreviewFocus.FULL -> 0f
-            PreviewFocus.SPEED_DIAL -> if (stackVertically) 0.22f else 0.04f
-            PreviewFocus.ARTWORK -> if (stackVertically) -0.22f else (if (landscapeMode) 0f else 0.10f)
-            PreviewFocus.CONTROLS -> if (stackVertically) -0.22f else (if (landscapeMode) -0.02f else -0.16f)
-            PreviewFocus.SPECTRUM -> if (stackVertically) -0.26f else -0.14f
-        }
+        val targetPanX = if (focus == PreviewFocus.FULL) 0f else (stageW * 0.5f - focusAnchor.x) * targetScale
+        val targetPanY = if (focus == PreviewFocus.FULL) 0f else (stageH * 0.5f - focusAnchor.y) * targetScale
 
         val camScale by animateFloatAsState(targetScale, M3.liquid(), label = "pvCamSc")
-        val camShiftX by animateFloatAsState(targetShiftXFrac, M3.liquid(), label = "pvCamX")
-        val camShiftY by animateFloatAsState(targetShiftYFrac, M3.liquid(), label = "pvCamY")
+        val camPanX by animateFloatAsState(targetPanX, M3.liquid(), label = "pvCamX")
+        val camPanY by animateFloatAsState(targetPanY, M3.liquid(), label = "pvCamY")
 
-        // Camera Stage (pure GPU matrix transform — zero offscreen blur FBO stalls!)
+        // Continuous Absolute Camera Stage (zero Row/Column swap, zero overlap!)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
                     scaleX = camScale
                     scaleY = camScale
-                    translationX = camShiftX * stageW * camScale
-                    translationY = camShiftY * stageH * camScale
-                }
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            contentAlignment = Alignment.Center,
+                    translationX = camPanX
+                    translationY = camPanY
+                },
         ) {
-            if (stackVertically) {
-                // Default Wide Settings Split: TWO HORIZONTAL 16:9.6 PC WINDOWS stacked Top (Home) + Bottom (Player)!
-                Column(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .aspectRatio(DesktopPreviewMath.DEFAULT_LANDSCAPE_ASPECT, matchHeightConstraintsFirst = true)
-                            .graphicsLayer { alpha = homeAlpha; scaleX = homeScale; scaleY = homeScale }
-                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                                if (focus != PreviewFocus.FULL) onResetFocus()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        MiniHomeReplicaCard(playerUi = playerUi, landscape = true)
-                    }
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(homeBox.left.roundToInt(), homeBox.top.roundToInt()) }
+                    .size(
+                        width = with(density) { homeBox.width.coerceAtLeast(16f).toDp() },
+                        height = with(density) { homeBox.height.coerceAtLeast(16f).toDp() },
+                    )
+                    .graphicsLayer { alpha = homeAlpha; scaleX = homeScale; scaleY = homeScale }
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                        if (focus != PreviewFocus.FULL) onResetFocus()
+                    },
+            ) {
+                MiniHomeReplicaCard(playerUi = playerUi, landP = landP)
+            }
 
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .aspectRatio(DesktopPreviewMath.DEFAULT_LANDSCAPE_ASPECT, matchHeightConstraintsFirst = true)
-                            .graphicsLayer { alpha = playerAlpha; scaleX = playerScale; scaleY = playerScale }
-                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                                if (focus != PreviewFocus.FULL) onResetFocus()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        MiniNowPlayingReplicaCard(
-                            playerUi = playerUi,
-                            blurBmp = blurBmp,
-                            landscape = true,
-                        )
-                    }
-                }
-            } else {
-                // Side-by-Side Horizontal (in top-banner narrow window) OR Side-by-Side Portrait (when toggled via Rotate!)
-                val cardAspect = if (landscapeMode) DesktopPreviewMath.DEFAULT_LANDSCAPE_ASPECT else DesktopPreviewMath.PORTRAIT_ASPECT
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .fillMaxHeight(if (landscapeMode) 0.94f else 0.90f)
-                            .aspectRatio(cardAspect, matchHeightConstraintsFirst = !landscapeMode)
-                            .graphicsLayer { alpha = homeAlpha; scaleX = homeScale; scaleY = homeScale }
-                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                                if (focus != PreviewFocus.FULL) onResetFocus()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        MiniHomeReplicaCard(playerUi = playerUi, landscape = landscapeMode)
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .fillMaxHeight(if (landscapeMode) 0.94f else 0.90f)
-                            .aspectRatio(cardAspect, matchHeightConstraintsFirst = !landscapeMode)
-                            .graphicsLayer { alpha = playerAlpha; scaleX = playerScale; scaleY = playerScale }
-                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                                if (focus != PreviewFocus.FULL) onResetFocus()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        MiniNowPlayingReplicaCard(
-                            playerUi = playerUi,
-                            blurBmp = blurBmp,
-                            landscape = landscapeMode,
-                        )
-                    }
-                }
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(playerBox.left.roundToInt(), playerBox.top.roundToInt()) }
+                    .size(
+                        width = with(density) { playerBox.width.coerceAtLeast(16f).toDp() },
+                        height = with(density) { playerBox.height.coerceAtLeast(16f).toDp() },
+                    )
+                    .graphicsLayer { alpha = playerAlpha; scaleX = playerScale; scaleY = playerScale }
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                        if (focus != PreviewFocus.FULL) onResetFocus()
+                    },
+            ) {
+                MiniNowPlayingReplicaCard(
+                    playerUi = playerUi,
+                    blurBmp = blurBmp,
+                    landP = landP,
+                )
             }
         }
 
@@ -288,8 +342,8 @@ fun AppearanceDualLivePreview(
                         .height(32.dp)
                         .shadow(6.dp, CircleShape)
                         .clip(CircleShape)
-                        .background(cs.secondaryContainer.copy(alpha = 0.95f))
-                        .border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), CircleShape)
+                        .sonivaFrostedSurface(cs.secondaryContainer, 99.dp)
+                        .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, CircleShape) else Modifier)
                         .pointerHoverIcon(PointerIcon.Hand)
                         .clickable(onClick = onResetFocus)
                         .padding(horizontal = 11.dp),
@@ -308,8 +362,8 @@ fun AppearanceDualLivePreview(
                     .height(32.dp)
                     .shadow(6.dp, CircleShape)
                     .clip(CircleShape)
-                    .background(if (rotHovered) cs.primaryContainer else cs.surfaceContainerHighest.copy(alpha = 0.94f))
-                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), CircleShape)
+                    .sonivaFrostedSurface(if (rotHovered) cs.primaryContainer else cs.surfaceContainerHighest, 99.dp)
+                    .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, CircleShape) else Modifier)
                     .hoverable(rotInteraction)
                     .pointerHoverIcon(PointerIcon.Hand)
                     .clickable(interactionSource = rotInteraction, indication = null) {
@@ -337,17 +391,19 @@ fun AppearanceDualLivePreview(
 @Composable
 private fun MiniHomeReplicaCard(
     playerUi: SonivaPlayerUiState,
-    landscape: Boolean,
+    landP: Float,
 ) {
+    val _rev = DesktopMaterialThemeState.prefsRev
     val cs = MaterialTheme.colorScheme
     val tw = LocalAppThemeWeights.current
     val core = DesktopMaterialThemeState.currentCoreScheme()
-    val rows = Prefs.speedDialRows.coerceIn(1, 4)
-    val catFillArgb = HomeCategoryBg.cardFillColor(Prefs.homeCategoryBg, core)
+    val rows = DesktopMaterialThemeState.speedDialRows.coerceIn(1, 4)
+    val catFillArgb = HomeCategoryBg.cardFillColor(DesktopMaterialThemeState.homeCategoryBg, core, isEverything = tw.everything > 0.5f, isGraphite = tw.graphite > 0.5f)
     val showLabels = DesktopMaterialThemeState.showTabLabels
     val isEv = tw.everything > 0.5f
     val isGr = tw.graphite > 0.5f
     val isSolid = tw.solid > 0.5f
+    val landscape = landP >= 0.5f
 
     val winCorner = when {
         isEv -> 12.dp
@@ -358,18 +414,19 @@ private fun MiniHomeReplicaCard(
     val winShape = RoundedCornerShape(winCorner)
     val secShape = RoundedCornerShape((tw.cardRadiusDp * 0.36f).dp)
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .shadow(8.dp, winShape)
             .clip(winShape)
             .background(cs.surface)
-            .border(
-                width = 1.dp,
-                color = if (isEv) cs.outline else cs.outlineVariant.copy(alpha = if (isGr) 0.85f else 0.45f),
-                shape = winShape,
+            .then(
+                if (isEv) Modifier.border(1.dp, cs.outline, winShape)
+                else if (!isGr) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.38f), winShape)
+                else Modifier,
             ),
     ) {
+        val innerAvailW = (maxWidth - 20.dp).coerceAtLeast(60.dp)
         // Nothing OS Dot-Matrix Canvas in Everything AppTheme (1-draw-call GPU ShaderBrush!)
         if (tw.everything > 0.05f) {
             val dotBrush = rememberEverythingDotBrush(
@@ -382,7 +439,6 @@ private fun MiniHomeReplicaCard(
 
         Column(
             modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
         ) {
             // 1) Mini Window Titlebar
             Row(
@@ -394,7 +450,7 @@ private fun MiniHomeReplicaCard(
                     SonivaAppIcon(size = 10.dp)
                     Text(
                         text = if (isEv) "SONIVA" else "Soniva",
-                        fontSize = 8.sp,
+                        fontSize = 7.5.sp,
                         fontFamily = if (isEv) SonivaFonts.mono else SonivaFonts.sans,
                         fontWeight = FontWeight.Bold,
                         color = cs.onSurface,
@@ -403,11 +459,11 @@ private fun MiniHomeReplicaCard(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(if (isEv) Color(Scheme.NOTHING_RED).copy(alpha = 0.18f) else cs.primaryContainer)
-                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                            .padding(horizontal = 4.dp, vertical = 0.8.dp),
                     ) {
                         Text(
                             text = "YTM",
-                            fontSize = 5.5.sp,
+                            fontSize = 5.sp,
                             fontFamily = SonivaFonts.mono,
                             fontWeight = FontWeight.Bold,
                             color = if (isEv) Color(Scheme.NOTHING_RED) else cs.onPrimaryContainer,
@@ -418,7 +474,7 @@ private fun MiniHomeReplicaCard(
                     repeat(3) { idx ->
                         Box(
                             modifier = Modifier
-                                .size(4.5.dp)
+                                .size(4.2.dp)
                                 .clip(CircleShape)
                                 .background(if (idx == 2 && isEv) Color(Scheme.NOTHING_RED) else cs.onSurfaceVariant.copy(alpha = 0.35f)),
                         )
@@ -426,97 +482,187 @@ private fun MiniHomeReplicaCard(
                 }
             }
 
-            // 2) Workspace Body: Horizontal PC layout shows Speed Dial + Paged Mix side-by-side or cleanly stacked!
-            val cols = if (landscape) 6 else 4
-            val targetTileH = when (rows) {
-                1 -> if (landscape) 34.dp else 30.dp
-                2 -> if (landscape) 20.dp else 20.dp
-                3 -> if (landscape) 14.dp else 15.dp
-                else -> if (landscape) 10.5.dp else 12.dp
-            }
-            val animTileH by animateDpAsState(targetTileH, M3.spatialFast(), label = "pvTileH")
+            Spacer(Modifier.height(4.dp))
 
-            Column(
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+            // 2) Scrollable-looking Home Body clipped cleanly above the centered Floating Dock:
+            //    Speed Dial renders TRUE 1:1 SQUARE tiles (`size(tileSide)`) and GROWS taller with `rows (1..4)`,
+            //    pushing "曲のミックス" naturally downward with a bottom surface fade!
+            val cols = if (landscape) 7 else 4
+            val gapDp = 3.dp
+            val sdPadDp = if (catFillArgb != 0) 10.dp else 0.dp
+            val tileSide = (((innerAvailW - sdPadDp - gapDp * (cols - 1)) / cols)).coerceIn(13.dp, 30.dp)
+            val targetGridH = DesktopPreviewMath.speedDialSectionHeightDp(tileSide.value, rows, gapDp.value).dp
+            val animGridH by animateDpAsState(targetGridH, M3.spatialDefault(), label = "pvSdGridH")
+            val fadeCol = cs.surface
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(4.dp))
+                    .drawWithContent {
+                        drawContent()
+                        val bBand = 14.dp.toPx().coerceAtMost(size.height * 0.3f)
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, fadeCol),
+                                startY = size.height - bBand,
+                                endY = size.height,
+                            ),
+                            topLeft = Offset(0f, size.height - bBand),
+                            size = Size(size.width, bBand),
+                        )
+                    },
             ) {
-                Text(
-                    text = if (Prefs.loggedIn && Prefs.ytName.isNotBlank()) Prefs.ytName else "ホーム",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = cs.onSurface,
-                    maxLines = 1,
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = if (Prefs.loggedIn && Prefs.ytName.isNotBlank()) Prefs.ytName else "ホーム",
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = cs.onSurface,
+                        maxLines = 1,
+                    )
 
-                val sdMod = if (catFillArgb != 0) {
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(secShape)
-                        .background(Color(catFillArgb))
-                        .then(if (isEv || isGr) Modifier.border(0.7.dp, cs.outlineVariant, secShape) else Modifier)
-                        .padding(5.dp)
-                } else Modifier.fillMaxWidth()
+                    val sdMod = if (catFillArgb != 0) {
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(secShape)
+                            .background(Color(catFillArgb))
+                            .then(if (isEv) Modifier.border(0.7.dp, cs.outlineVariant, secShape) else Modifier)
+                            .padding(5.dp)
+                    } else Modifier.fillMaxWidth()
 
-                Column(modifier = sdMod, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                    Column(modifier = sdMod, verticalArrangement = Arrangement.spacedBy(3.5.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "スピードダイヤル",
+                                fontSize = 6.8.sp,
+                                fontFamily = if (isEv) SonivaFonts.mono else SonivaFonts.sans,
+                                fontWeight = FontWeight.Bold,
+                                color = if (tw.material > 0.5f) cs.primary else cs.onSurface,
+                            )
+                            Text(
+                                text = "${rows}列",
+                                fontSize = 5.8.sp,
+                                fontFamily = SonivaFonts.mono,
+                                color = if (isEv) Color(Scheme.NOTHING_RED) else cs.primary,
+                            )
+                        }
+
+                        val palette = if (isEv) {
+                            listOf(cs.surfaceContainerHigh, cs.surfaceContainerHighest, cs.surfaceContainer)
+                        } else {
+                            listOf(cs.primaryContainer, cs.tertiaryContainer, cs.secondaryContainer, cs.surfaceContainerHighest)
+                        }
+                        val tileCorner = if (isEv || isGr) 3.2.dp else 5.dp
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(animGridH)
+                                .clip(RoundedCornerShape(tileCorner)),
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(gapDp)) {
+                                for (r in 0 until rows) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(gapDp)) {
+                                        for (c in 0 until cols) {
+                                            val isDice = r == rows - 1 && c == cols - 1
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(tileSide)
+                                                    .clip(RoundedCornerShape(tileCorner))
+                                                    .background(
+                                                        if (isDice) {
+                                                            if (isEv) Color(Scheme.NOTHING_RED).copy(alpha = 0.22f)
+                                                            else Color(ColorMath.blend(core.surfaceContainerHighest, core.primaryContainer, 0.5f))
+                                                        } else palette[(r * 3 + c) % palette.size],
+                                                    )
+                                                    .then(
+                                                        if (isEv) Modifier.border(0.6.dp, cs.outlineVariant, RoundedCornerShape(tileCorner)) else Modifier,
+                                                    ),
+                                            ) {
+                                                if (isDice) {
+                                                    val pip = if (isEv) Color(Scheme.NOTHING_RED) else cs.primary
+                                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                                        val pr = minOf(size.width, size.height) * 0.095f
+                                                        listOf(0.28f to 0.28f, 0.72f to 0.28f, 0.5f to 0.5f, 0.28f to 0.72f, 0.72f to 0.72f).forEach { (fx, fy) ->
+                                                            drawCircle(pip, pr, Offset(size.width * fx, size.height * fy))
+                                                        }
+                                                    }
+                                                } else if (r == 0 && c == 0 && playerUi.current?.thumb != null) {
+                                                    SonivaArtwork(url = playerUi.current?.thumb, modifier = Modifier.fillMaxSize(), cornerRadius = tileCorner, fetchSizePx = 96)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Mini "曲のミックス" section pushed downward naturally as Speed Dial rows grow!
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (catFillArgb != 0) {
+                                    Modifier.clip(secShape).background(Color(catFillArgb)).padding(5.dp)
+                                } else Modifier,
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         Text(
-                            text = "スピードダイヤル",
-                            fontSize = 7.sp,
-                            fontFamily = if (isEv) SonivaFonts.mono else SonivaFonts.sans,
+                            text = "曲のミックス",
+                            fontSize = 6.6.sp,
                             fontWeight = FontWeight.Bold,
                             color = cs.onSurface,
                         )
-                        Text(
-                            text = "${rows}列",
-                            fontSize = 6.sp,
-                            fontFamily = SonivaFonts.mono,
-                            color = if (isEv) Color(Scheme.NOTHING_RED) else cs.primary,
-                        )
-                    }
-
-                    val palette = if (isEv) {
-                        listOf(cs.surfaceContainerHigh, cs.surfaceContainerHighest, cs.surfaceContainer)
-                    } else {
-                        listOf(cs.primaryContainer, cs.tertiaryContainer, cs.secondaryContainer, cs.surfaceContainerHighest)
-                    }
-                    val tileCorner = if (isEv || isGr) 3.dp else 4.5.dp
-                    Column(verticalArrangement = Arrangement.spacedBy(2.5.dp)) {
-                        for (r in 0 until rows) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(2.5.dp),
-                            ) {
-                                for (c in 0 until cols) {
-                                    val isDice = r == rows - 1 && c == cols - 1
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(animTileH)
-                                            .clip(RoundedCornerShape(tileCorner))
-                                            .background(
-                                                if (isDice) {
-                                                    if (isEv) Color(Scheme.NOTHING_RED).copy(alpha = 0.22f)
-                                                    else Color(ColorMath.blend(core.surfaceContainerHighest, core.primaryContainer, 0.5f))
-                                                } else palette[(r * 3 + c) % palette.size],
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            repeat(if (landscape) 2 else 1) { colIdx ->
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.5.dp),
+                                ) {
+                                    repeat(2) { rIdx ->
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(9.dp)
+                                                    .clip(RoundedCornerShape(2.5.dp))
+                                                    .background(
+                                                        if (colIdx == 0 && rIdx == 0) (if (isEv) Color(Scheme.NOTHING_RED) else cs.primary)
+                                                        else cs.secondaryContainer,
+                                                    ),
                                             )
-                                            .then(
-                                                if (isEv) Modifier.border(0.6.dp, cs.outlineVariant, RoundedCornerShape(tileCorner)) else Modifier,
-                                            ),
-                                    ) {
-                                        if (isDice) {
-                                            val pip = if (isEv) Color(Scheme.NOTHING_RED) else cs.primary
-                                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                                val pr = minOf(size.width, size.height) * 0.10f
-                                                listOf(0.3f to 0.3f, 0.7f to 0.3f, 0.5f to 0.5f, 0.3f to 0.7f, 0.7f to 0.7f).forEach { (fx, fy) ->
-                                                    drawCircle(pip, pr, Offset(size.width * fx, size.height * fy))
-                                                }
+                                            Column(verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(if (rIdx == 0) 44.dp else 36.dp)
+                                                        .height(2.6.dp)
+                                                        .clip(CircleShape)
+                                                        .background(cs.onSurface.copy(alpha = 0.65f)),
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(26.dp)
+                                                        .height(2.dp)
+                                                        .clip(CircleShape)
+                                                        .background(cs.onSurfaceVariant.copy(alpha = 0.42f)),
+                                                )
                                             }
-                                        } else if (r == 0 && c == 0 && playerUi.current?.thumb != null) {
-                                            SonivaArtwork(url = playerUi.current?.thumb, modifier = Modifier.fillMaxSize(), cornerRadius = tileCorner, fetchSizePx = 96)
                                         }
                                     }
                                 }
@@ -524,52 +670,21 @@ private fun MiniHomeReplicaCard(
                         }
                     }
                 }
-
-                // Mini "曲のミックス" row when space allows (1..3 rows in landscape, or always in portrait)
-                if (!landscape || rows <= 3) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 1.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        repeat(if (landscape) 2 else 1) { colIdx ->
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(if (catFillArgb != 0) Color(catFillArgb) else cs.surfaceContainerLow)
-                                    .padding(horizontal = 5.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .background(if (colIdx == 0) (if (isEv) Color(Scheme.NOTHING_RED) else cs.primary) else cs.secondaryContainer),
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(3.dp)
-                                        .clip(CircleShape)
-                                        .background(cs.onSurface.copy(alpha = 0.45f)),
-                                )
-                            }
-                        }
-                    }
-                }
             }
 
-            // 3) Mini 4-Part Desktop Floating Dock ([Tabs] — [再生バー] — [Volume] — [Settings])
-            val dockCorner = if (isGr) 6.dp else 99.dp
+            Spacer(Modifier.height(4.dp))
+
+            // 3) Centered Intrinsic-Width Desktop Floating Dock (NEVER stretched horizontally!)
+            val dockCorner = if (isGr) 5.5.dp else 99.dp
             val dockShape = RoundedCornerShape(dockCorner)
+            val blurOn = DesktopMaterialThemeState.blurEnabled
+            val dockAlpha = if (blurOn) 0.78f else 1f
             val dockBg = when {
                 isEv -> cs.surfaceContainer
                 isGr -> cs.surfaceContainerHigh
-                isSolid -> cs.surfaceContainerLow.copy(alpha = 0.85f)
-                else -> cs.surfaceContainerHigh
-            }
+                isSolid -> cs.surfaceContainerLow
+                else -> lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.22f)
+            }.copy(alpha = dockAlpha)
             val activePillBg = when {
                 isEv -> cs.inverseSurface
                 isGr || isSolid -> lerp(cs.surfaceContainerHighest, cs.primary, 0.25f)
@@ -583,87 +698,89 @@ private fun MiniHomeReplicaCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(3.5.dp, Alignment.CenterHorizontally),
+                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // Compact Tab Pill (intrinsic width, zero stretch!)
                 Row(
                     modifier = Modifier
-                        .height(15.dp)
+                        .height(14.dp)
                         .clip(dockShape)
                         .background(dockBg)
-                        .then(if (isEv || isGr) Modifier.border(0.6.dp, cs.outlineVariant, dockShape) else Modifier)
-                        .padding(horizontal = 3.dp),
+                        .then(if (isEv) Modifier.border(0.6.dp, cs.outlineVariant, dockShape) else Modifier)
+                        .padding(horizontal = 2.5.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.5.dp),
                 ) {
                     Row(
                         modifier = Modifier
                             .clip(dockShape)
                             .background(activePillBg)
-                            .padding(horizontal = 3.5.dp, vertical = 1.5.dp),
+                            .padding(horizontal = 3.dp, vertical = 1.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(1.5.dp),
                     ) {
-                        SonivaIcon(Ic.HOME, modifier = Modifier.size(6.5.dp), tint = activePillFg)
-                        if (showLabels) {
-                            Text("ホーム", fontSize = 5.sp, fontWeight = FontWeight.Bold, color = activePillFg)
+                        SonivaIcon(Ic.HOME, modifier = Modifier.size(6.dp), tint = activePillFg)
+                        if (showLabels && landscape) {
+                            Text("ホーム", fontSize = 4.6.sp, fontWeight = FontWeight.Bold, color = activePillFg, maxLines = 1)
                         }
                     }
-                    SonivaIcon(Ic.SEARCH, modifier = Modifier.size(6.5.dp), tint = cs.onSurfaceVariant)
-                    SonivaIcon(Ic.LIBRARY_O, modifier = Modifier.size(6.5.dp), tint = cs.onSurfaceVariant)
+                    SonivaIcon(Ic.SEARCH, modifier = Modifier.size(6.dp), tint = cs.onSurfaceVariant)
+                    SonivaIcon(Ic.LIBRARY_O, modifier = Modifier.size(6.dp), tint = cs.onSurfaceVariant)
                 }
 
+                // Compact Fixed-Proportion PlayBar Pill (NEVER weight(1f)!)
                 Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .height(15.dp)
+                        .width(if (landscape) 54.dp else 40.dp)
+                        .height(14.dp)
                         .clip(dockShape)
-                        .background(if (isEv || isGr || isSolid) dockBg else lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.28f))
-                        .then(if (isEv || isGr) Modifier.border(0.6.dp, cs.outlineVariant, dockShape) else Modifier)
-                        .padding(horizontal = 3.5.dp),
+                        .background(if (isEv || isGr || isSolid) dockBg else lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.30f).copy(alpha = dockAlpha))
+                        .then(if (isEv) Modifier.border(0.6.dp, cs.outlineVariant, dockShape) else Modifier)
+                        .padding(horizontal = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.5.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
+                            .size(8.dp)
+                            .clip(if (isGr || isSolid) RoundedCornerShape(2.2.dp) else CircleShape)
                             .background(if (isEv) Color(Scheme.NOTHING_RED) else cs.primary),
                     )
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(3.dp)
+                            .height(2.4.dp)
                             .clip(CircleShape)
-                            .background(cs.onSurface.copy(alpha = 0.42f)),
+                            .background(cs.onSurface.copy(alpha = 0.45f)),
                     )
+                    SonivaIcon(Ic.PLAY, modifier = Modifier.size(5.5.dp), tint = cs.onSurface)
                 }
 
                 if (landscape) {
                     Row(
                         modifier = Modifier
-                            .width(30.dp)
-                            .height(15.dp)
+                            .width(22.dp)
+                            .height(14.dp)
                             .clip(dockShape)
                             .background(dockBg)
-                            .then(if (isEv || isGr) Modifier.border(0.6.dp, cs.outlineVariant, dockShape) else Modifier)
-                            .padding(horizontal = 3.5.dp),
+                            .then(if (isEv) Modifier.border(0.6.dp, cs.outlineVariant, dockShape) else Modifier)
+                            .padding(horizontal = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Box(modifier = Modifier.weight(1f).height(2.dp).clip(CircleShape).background(if (isEv) Color(Scheme.NOTHING_RED) else cs.primary))
+                        Box(modifier = Modifier.fillMaxWidth(0.72f).height(2.dp).clip(CircleShape).background(if (isEv) Color(Scheme.NOTHING_RED) else cs.primary))
                     }
                 }
 
                 Box(
                     modifier = Modifier
-                        .size(15.dp)
+                        .size(14.dp)
                         .clip(dockShape)
                         .background(dockBg)
-                        .then(if (isEv || isGr) Modifier.border(0.6.dp, cs.outlineVariant, dockShape) else Modifier),
+                        .then(if (isEv) Modifier.border(0.6.dp, cs.outlineVariant, dockShape) else Modifier),
                     contentAlignment = Alignment.Center,
                 ) {
-                    SonivaIcon(Ic.SETTINGS, modifier = Modifier.size(7.5.dp), tint = cs.onSurfaceVariant)
+                    SonivaIcon(Ic.SETTINGS, modifier = Modifier.size(7.dp), tint = cs.onSurfaceVariant)
                 }
             }
         }
@@ -674,68 +791,116 @@ private fun MiniHomeReplicaCard(
 private fun MiniNowPlayingReplicaCard(
     playerUi: SonivaPlayerUiState,
     blurBmp: ImageBitmap?,
-    landscape: Boolean,
+    landP: Float,
 ) {
+    val _rev = DesktopMaterialThemeState.prefsRev
     SonivaPlayerTheme {
         val cs = MaterialTheme.colorScheme
-        val artTheme = Prefs.playerArtTheme
-        val ctrlTheme = Prefs.playerCtrlTheme
+        val artTheme = DesktopMaterialThemeState.playerArtTheme
+        val ctrlTheme = DesktopMaterialThemeState.playerCtrlTheme
         val isSolidArt = PlayerTheme.isSolidArt(artTheme)
         val isLeanArt = PlayerTheme.isLeanArt(artTheme)
         val isEvArt = PlayerTheme.isEverythingArt(artTheme)
         val isEvCtrl = PlayerTheme.isEverythingCtrl(ctrlTheme)
         val isLeanCtrl = PlayerTheme.isLeanCtrl(ctrlTheme)
         val isEvStage = isEvArt || isEvCtrl
+        val landscape = landP >= 0.5f
+
+        // Mobile PlayerThemePreviewView artFx & ctrlFx micro-animations on theme switch!
+        val artFx = remember { Animatable(1f) }
+        val ctrlFx = remember { Animatable(1f) }
+        var seenArtTok by remember { mutableStateOf(DesktopMaterialThemeState.playerArtFxToken) }
+        var seenCtrlTok by remember { mutableStateOf(DesktopMaterialThemeState.playerCtrlFxToken) }
+        LaunchedEffect(DesktopMaterialThemeState.playerArtFxToken) {
+            val tok = DesktopMaterialThemeState.playerArtFxToken
+            if (tok != seenArtTok) {
+                seenArtTok = tok
+                artFx.snapTo(0f)
+                artFx.animateTo(1f, spring(dampingRatio = 0.84f, stiffness = 360f))
+            }
+        }
+        LaunchedEffect(DesktopMaterialThemeState.playerCtrlFxToken) {
+            val tok = DesktopMaterialThemeState.playerCtrlFxToken
+            if (tok != seenCtrlTok) {
+                seenCtrlTok = tok
+                ctrlFx.snapTo(0f)
+                ctrlFx.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = 420f))
+            }
+        }
 
         val solidFeather by animateFloatAsState(if (isSolidArt) 1f else 0f, M3.spatialDefault(), label = "pvSolF")
+        val specVis by animateFloatAsState(if (DesktopMaterialThemeState.spectrumEnabled) 1f else 0f, M3.spatialDefault(), label = "pvSpecVis")
         val shape = RoundedCornerShape(if (isEvStage) 12.dp else 16.dp)
+        val isDarkStage = DesktopMaterialThemeState.isDark()
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .shadow(8.dp, shape)
                 .clip(shape)
-                .background(if (isEvStage) cs.surface else lerp(cs.surface, cs.primaryContainer, 0.26f))
-                .border(1.dp, if (isEvStage) cs.outline else cs.outlineVariant.copy(alpha = 0.45f), shape),
+                .background(if (isEvStage) cs.surface else lerp(cs.surface, cs.primaryContainer, if (isDarkStage) 0.26f else 0.34f))
+                .then(
+                    if (isEvStage) Modifier.border(1.dp, cs.outline, shape)
+                    else Modifier,
+                ),
         ) {
             if (isEvStage) {
-                // Nothing OS Dot-Matrix Field (1-draw-call GPU ShaderBrush!)
+                // Frosted NothingAtmosphere + Dot-Matrix Field honoring Light & Dark mode!
+                if (blurBmp != null) {
+                    Image(
+                        bitmap = blurBmp,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (isDarkStage) 0.22f else 0.18f },
+                    )
+                }
                 val dotBrush = rememberEverythingDotBrush(
-                    dotColor = cs.onSurface.copy(alpha = 0.14f),
+                    dotColor = cs.onSurface.copy(alpha = if (isDarkStage) 0.15f else 0.13f),
                     stepDp = 10.dp,
                     radiusDp = 0.7.dp,
                 )
                 Box(modifier = Modifier.fillMaxSize().background(dotBrush))
             } else {
-                if ((DesktopMaterialThemeState.blurEnabled || isSolidArt) && blurBmp != null) {
+                // Now Playing artwork blur ALWAYS renders (independent of UI chrome Material Blur toggle!)
+                if (blurBmp != null) {
                     Image(
                         bitmap = blurBmp,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (isSolidArt) 0.94f else 0.72f },
+                        modifier = Modifier.fillMaxSize().graphicsLayer {
+                            alpha = if (isSolidArt) 0.92f else if (isDarkStage) 0.70f else 0.42f
+                        },
                     )
                 }
                 Box(
                     modifier = Modifier.fillMaxSize().background(
                         Brush.verticalGradient(
                             listOf(
-                                lerp(cs.surface, cs.primaryContainer, 0.34f).copy(alpha = if (isSolidArt) 0.26f else if (DesktopMaterialThemeState.blurEnabled) 0.46f else 0.94f),
-                                lerp(cs.surfaceContainerLowest, cs.primaryContainer, 0.16f).copy(alpha = if (isSolidArt) 0.78f else 0.92f),
+                                lerp(cs.surface, cs.primaryContainer, 0.34f).copy(alpha = if (isSolidArt) 0.32f else if (isDarkStage) 0.54f else 0.74f),
+                                lerp(cs.surfaceContainerLowest, cs.primaryContainer, 0.18f).copy(alpha = if (isSolidArt) 0.82f else 0.92f),
                             ),
                         ),
                     ),
                 )
             }
 
-            if (Prefs.spectrumEnabled) {
+            // Live Reactive Audio Spectrum in Preview (animates synthetic bands smoothly even when idle!)
+            if (specVis > 0.01f) {
                 PlayerBackdropSpectrum(
                     accentColor = if (isEvCtrl) cs.onSurface else cs.primary,
                     isPlaying = true,
                     syntheticPreview = !playerUi.isPlaying,
                     dotMatrixMode = isEvCtrl,
-                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.50f),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.54f)
+                        .graphicsLayer { alpha = specVis },
                 )
             }
+
+            val artPulseScale = 1f - 0.085f * sin(artFx.value.coerceIn(0f, 1f) * PI).toFloat()
+            val ctrlPulseScale = 1f - 0.065f * sin(ctrlFx.value.coerceIn(0f, 1f) * PI).toFloat()
 
             if (landscape) {
                 // 50% | 50% Horizontal PC Now Playing Replica
@@ -745,19 +910,23 @@ private fun MiniNowPlayingReplicaCard(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Box(
-                        modifier = Modifier.weight(0.5f).fillMaxHeight(),
+                        modifier = Modifier
+                            .weight(0.5f)
+                            .fillMaxHeight()
+                            .graphicsLayer { scaleX = artPulseScale; scaleY = artPulseScale },
                         contentAlignment = Alignment.Center,
                     ) {
                         MiniJacketPreviewUnit(
                             thumbUrl = playerUi.current?.thumb,
-                            isSolidArt = isSolidArt,
-                            isLeanArt = isLeanArt,
-                            isEvArt = isEvArt,
+                            artTheme = artTheme,
                             solidFeather = solidFeather,
+                            artFxP = artFx.value,
                         )
                     }
                     Column(
-                        modifier = Modifier.weight(0.5f),
+                        modifier = Modifier
+                            .weight(0.5f)
+                            .graphicsLayer { scaleX = ctrlPulseScale; scaleY = ctrlPulseScale },
                         verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Text(
@@ -776,7 +945,11 @@ private fun MiniNowPlayingReplicaCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        MiniSeekPreviewCanvas(ctrlTheme = ctrlTheme)
+                        MiniSeekPreviewCanvas(
+                            ctrlTheme = ctrlTheme,
+                            waveform = playerUi.currentWaveform,
+                            ctrlFxP = ctrlFx.value,
+                        )
                         MiniTransportPreviewRow(ctrlTheme = ctrlTheme)
                     }
                 }
@@ -788,19 +961,23 @@ private fun MiniNowPlayingReplicaCard(
                     verticalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Box(
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .graphicsLayer { scaleX = artPulseScale; scaleY = artPulseScale },
                         contentAlignment = Alignment.Center,
                     ) {
                         MiniJacketPreviewUnit(
                             thumbUrl = playerUi.current?.thumb,
-                            isSolidArt = isSolidArt,
-                            isLeanArt = isLeanArt,
-                            isEvArt = isEvArt,
+                            artTheme = artTheme,
                             solidFeather = solidFeather,
+                            artFxP = artFx.value,
                         )
                     }
                     Column(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer { scaleX = ctrlPulseScale; scaleY = ctrlPulseScale },
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
@@ -812,7 +989,11 @@ private fun MiniNowPlayingReplicaCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        MiniSeekPreviewCanvas(ctrlTheme = ctrlTheme)
+                        MiniSeekPreviewCanvas(
+                            ctrlTheme = ctrlTheme,
+                            waveform = playerUi.currentWaveform,
+                            ctrlFxP = ctrlFx.value,
+                        )
                         MiniTransportPreviewRow(ctrlTheme = ctrlTheme)
                     }
                 }
@@ -821,19 +1002,22 @@ private fun MiniNowPlayingReplicaCard(
     }
 }
 
-/** Authentically renders all 4 Jacket styles (`Material`, `Solid`, `Lean`, `Everything NothingArtHalo`) in the preview! */
+/** Authentically renders all 4 Jacket styles (`Material`, `Solid`, `Lean`, `Everything NothingArtHalo`) + `artFx` switch pulses! */
 @Composable
 private fun MiniJacketPreviewUnit(
     thumbUrl: String?,
-    isSolidArt: Boolean,
-    isLeanArt: Boolean,
-    isEvArt: Boolean,
+    artTheme: Int,
     solidFeather: Float,
+    artFxP: Float,
 ) {
     val cs = MaterialTheme.colorScheme
+    val isEvArt = PlayerTheme.isEverythingArt(artTheme)
+    val isLeanArt = PlayerTheme.isLeanArt(artTheme)
+    val isSolidArt = PlayerTheme.isSolidArt(artTheme)
+    val fxPulse = if (artFxP < 0.98f) sin(artFxP.coerceIn(0f, 1f) * PI).toFloat() else 0f
+
     when {
         isEvArt -> {
-            // Exact Miniature NothingArtHaloView Plinth (corner brackets + Signal Red live LED + 5-dot telemetry!)
             val plinthShape = RoundedCornerShape(9.dp)
             Box(
                 modifier = Modifier
@@ -841,10 +1025,10 @@ private fun MiniJacketPreviewUnit(
                     .aspectRatio(1f)
                     .clip(plinthShape)
                     .background(cs.surfaceContainer)
-                    .border(1.dp, cs.outline, plinthShape)
+                    .border(1.dp, lerp(cs.outline, cs.onSurface, fxPulse * 0.7f), plinthShape)
                     .padding(6.dp),
             ) {
-                val bracketCol = cs.outline
+                val bracketCol = lerp(cs.outline, cs.onSurface, fxPulse * 0.85f)
                 val redCol = Color(Scheme.NOTHING_RED)
                 val dotMuted = cs.onSurfaceVariant.copy(alpha = 0.45f)
                 Canvas(modifier = Modifier.fillMaxSize()) {
@@ -852,7 +1036,6 @@ private fun MiniJacketPreviewUnit(
                     val sw = 1.1.dp.toPx()
                     val w = size.width
                     val h = size.height
-                    // 4 Corner Registration L-Brackets
                     drawLine(bracketCol, Offset(0f, b), Offset(0f, 0f), sw)
                     drawLine(bracketCol, Offset(0f, 0f), Offset(b, 0f), sw)
                     drawLine(bracketCol, Offset(w - b, 0f), Offset(w, 0f), sw)
@@ -862,12 +1045,13 @@ private fun MiniJacketPreviewUnit(
                     drawLine(bracketCol, Offset(w - b, h), Offset(w, h), sw)
                     drawLine(bracketCol, Offset(w, h - b), Offset(w, h), sw)
 
-                    // Top-left 2 micro-dots + Top-right Signal Red live LED
                     drawCircle(dotMuted, 1.5.dp.toPx(), Offset(4.dp.toPx(), 4.dp.toPx()))
                     drawCircle(dotMuted, 1.5.dp.toPx(), Offset(8.5.dp.toPx(), 4.dp.toPx()))
+                    if (fxPulse > 0.05f) {
+                        drawCircle(redCol.copy(alpha = 0.35f * fxPulse), 4.6.dp.toPx(), Offset(w - 4.5.dp.toPx(), 4.dp.toPx()))
+                    }
                     drawCircle(redCol, 2.3.dp.toPx(), Offset(w - 4.5.dp.toPx(), 4.dp.toPx()))
 
-                    // Bottom 5-dot Glyph telemetry bar
                     val cy = h - 3.5.dp.toPx()
                     for (i in 0 until 5) {
                         val dx = w * 0.5f + (i - 2) * 5.dp.toPx()
@@ -892,12 +1076,11 @@ private fun MiniJacketPreviewUnit(
             }
         }
         isLeanArt -> {
-            // Crisp 0dp sharp studio vinyl sleeve + thin 1dp frame
             Box(
                 modifier = Modifier
                     .fillMaxHeight(0.84f)
                     .aspectRatio(1f)
-                    .border(0.8.dp, Color.White.copy(alpha = 0.24f)),
+                    .border(if (fxPulse > 0.05f) 1.3.dp else 0.8.dp, cs.onSurface.copy(alpha = 0.24f + 0.55f * fxPulse)),
             ) {
                 SonivaArtwork(
                     url = thumbUrl,
@@ -909,7 +1092,6 @@ private fun MiniJacketPreviewUnit(
             }
         }
         isSolidArt -> {
-            // Full-bleed feathered watercolor melt
             SonivaArtwork(
                 url = thumbUrl,
                 modifier = Modifier
@@ -922,16 +1104,15 @@ private fun MiniJacketPreviewUnit(
             )
         }
         else -> {
-            // Material 28dp proportional rounded jacket + soft radial primary bloom
             Box(
                 modifier = Modifier.fillMaxHeight(0.88f).aspectRatio(1f),
                 contentAlignment = Alignment.Center,
             ) {
-                val glow = cs.primary.copy(alpha = 0.24f)
+                val glow = cs.primary.copy(alpha = 0.24f + 0.28f * fxPulse)
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     drawCircle(
                         brush = Brush.radialGradient(listOf(glow, Color.Transparent)),
-                        radius = min(size.width, size.height) * 0.62f,
+                        radius = min(size.width, size.height) * (0.62f + 0.18f * fxPulse),
                     )
                 }
                 SonivaArtwork(
@@ -947,36 +1128,44 @@ private fun MiniJacketPreviewUnit(
 }
 
 @Composable
-private fun MiniSeekPreviewCanvas(ctrlTheme: Int) {
+private fun MiniSeekPreviewCanvas(
+    ctrlTheme: Int,
+    waveform: FloatArray?,
+    ctrlFxP: Float,
+) {
     val cs = MaterialTheme.colorScheme
-    val showWave = Prefs.seekWaveform
-    val wavePos = Prefs.seekWaveformPos
+    val showWave = DesktopMaterialThemeState.seekWaveform
+    val wavePos = DesktopMaterialThemeState.seekWaveformPos
+    val waveVis by animateFloatAsState(if (showWave) 1f else 0f, M3.spatialDefault(), label = "pvWaveVis")
     val isLean = PlayerTheme.isLeanCtrl(ctrlTheme)
     val isEv = PlayerTheme.isEverythingCtrl(ctrlTheme)
     val isSolid = PlayerTheme.isSolidCtrl(ctrlTheme)
     val activeCol = when {
-        isSolid -> Color.White
-        isLean || isEv -> cs.onSurface
+        isSolid || isLean || isEv -> cs.onSurface
         else -> cs.primary
     }
     val trackCol = cs.onSurface.copy(alpha = 0.22f)
     val redCol = Color(Scheme.NOTHING_RED)
+    val sampleWave = remember { WaveformMath.fallbackEnvelope("soniva_preview_waveform", 38) }
+    val wavePeaks = remember(waveform) {
+        if (waveform != null && waveform.isNotEmpty()) WaveformMath.resample(waveform, 38) else sampleWave
+    }
 
-    Canvas(modifier = Modifier.fillMaxWidth().height(16.dp)) {
+    Canvas(modifier = Modifier.fillMaxWidth().height(18.dp)) {
         val cy = size.height * 0.5f
         val w = size.width.coerceAtLeast(1f)
         val progX = w * 0.44f
-        if (showWave) {
-            val n = 20
+        if (waveVis > 0.02f) {
+            val n = wavePeaks.size
             val pitch = w / n
-            val maxAmp = size.height * 0.44f
+            val maxAmp = size.height * 0.45f * waveVis
             if (isEv) {
-                val dotR = 1.1.dp.toPx()
-                val stepY = dotR * 2.8f
+                val dotR = 1.0.dp.toPx()
+                val stepY = dotR * 2.5f
                 for (i in 0 until n) {
                     val bx = (i + 0.5f) * pitch
                     val played = bx <= progX
-                    val amp = (0.28f + 0.70f * abs(sin(i * 0.48f))) * maxAmp
+                    val amp = wavePeaks[i].coerceIn(0.16f, 1f) * maxAmp
                     val dots = (amp / stepY).toInt().coerceAtLeast(1)
                     for (d in 0 until dots) {
                         val c = if (played && d == dots - 1 && dots >= 2) redCol else if (played) activeCol else trackCol
@@ -986,10 +1175,10 @@ private fun MiniSeekPreviewCanvas(ctrlTheme: Int) {
                     }
                 }
             } else {
-                val bw = if (isLean) 1.1f else (pitch * 0.56f).coerceAtLeast(1.3f)
+                val bw = if (isLean) 1.1f else (pitch * 0.60f).coerceAtLeast(1.3f)
                 for (i in 0 until n) {
                     val bx = (i + 0.5f) * pitch
-                    val amp = (0.24f + 0.72f * abs(sin(i * 0.45f))) * maxAmp
+                    val amp = wavePeaks[i].coerceIn(0.14f, 1f) * maxAmp
                     val topY = if (wavePos == WaveformPos.LOWER) cy else cy - amp
                     val botY = if (wavePos == WaveformPos.UPPER) cy else cy + amp
                     val cr = if (isLean) 0f else bw
@@ -1007,6 +1196,10 @@ private fun MiniSeekPreviewCanvas(ctrlTheme: Int) {
                     val th = 4.2f
                     drawRoundRect(trackCol, Offset(0f, cy - th * 0.5f), Size(w, th), CornerRadius(th, th))
                     drawRoundRect(activeCol, Offset(0f, cy - th * 0.5f), Size(progX.coerceAtLeast(th), th), CornerRadius(th, th))
+                    if (ctrlFxP < 0.96f) {
+                        val sheenX = w * ctrlFxP
+                        drawCircle(cs.onSurface.copy(alpha = 0.45f * sin(ctrlFxP * PI).toFloat()), radius = 7f, center = Offset(sheenX, cy))
+                    }
                 }
                 isLean -> {
                     drawLine(trackCol, Offset(0f, cy), Offset(w, cy), strokeWidth = 1.2f, cap = StrokeCap.Butt)
@@ -1018,10 +1211,9 @@ private fun MiniSeekPreviewCanvas(ctrlTheme: Int) {
                     drawRoundRect(activeCol, Offset(0f, cy - th * 0.5f), Size(progX, th), CornerRadius(th, th))
                 }
                 else -> {
-                    // Material wavy sine preview!
                     val th = 2.4f
                     drawRoundRect(trackCol, Offset(progX + 3f, cy - th * 0.5f), Size((w - progX - 3f).coerceAtLeast(1f), th), CornerRadius(th, th))
-                    val p = androidx.compose.ui.graphics.Path()
+                    val p = Path()
                     var x = 0f
                     p.moveTo(0f, cy)
                     while (x <= progX - 2f) {
@@ -1055,7 +1247,6 @@ private fun MiniTransportPreviewRow(ctrlTheme: Int) {
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Prev
         Box(
             modifier = Modifier
                 .size(16.dp)
@@ -1075,8 +1266,7 @@ private fun MiniTransportPreviewRow(ctrlTheme: Int) {
                 modifier = Modifier.size(if (isSolid) 12.dp else 9.dp),
                 tint = when {
                     isEv -> cs.inverseOnSurface
-                    isSolid -> Color.White
-                    isLean -> cs.onSurface
+                    isSolid || isLean -> cs.onSurface
                     else -> cs.onSecondaryContainer
                 },
             )
@@ -1084,7 +1274,6 @@ private fun MiniTransportPreviewRow(ctrlTheme: Int) {
 
         Spacer(Modifier.width(8.dp))
 
-        // Play / Pause
         Box(
             modifier = Modifier
                 .size(22.dp)
@@ -1103,8 +1292,8 @@ private fun MiniTransportPreviewRow(ctrlTheme: Int) {
                 Ic.PAUSE,
                 modifier = Modifier.size(if (isSolid) 16.dp else 11.dp),
                 tint = when {
-                    isEv || isSolid -> Color.White
-                    isLean -> cs.onSurface
+                    isEv -> Color.White
+                    isSolid || isLean -> cs.onSurface
                     else -> cs.onPrimary
                 },
             )
@@ -1112,7 +1301,6 @@ private fun MiniTransportPreviewRow(ctrlTheme: Int) {
 
         Spacer(Modifier.width(8.dp))
 
-        // Next
         Box(
             modifier = Modifier
                 .size(16.dp)
@@ -1132,8 +1320,7 @@ private fun MiniTransportPreviewRow(ctrlTheme: Int) {
                 modifier = Modifier.size(if (isSolid) 12.dp else 9.dp),
                 tint = when {
                     isEv -> cs.inverseOnSurface
-                    isSolid -> Color.White
-                    isLean -> cs.onSurface
+                    isSolid || isLean -> cs.onSurface
                     else -> cs.onSecondaryContainer
                 },
             )

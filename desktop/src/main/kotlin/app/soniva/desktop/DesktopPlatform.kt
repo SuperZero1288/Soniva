@@ -212,7 +212,7 @@ object DesktopBootstrap {
     private val servicesLatch = java.util.concurrent.CountDownLatch(1)
     private var prefStore: FilePrefStore? = null
 
-    /** Applies PC-specific dark monochrome Graphite + purple accent defaults on a fresh desktop profile. */
+    /** Applies PC-specific dark monochrome Graphite + dynamic artwork accent + highest stream quality defaults. */
     fun ensureDesktopThemeDefaults(store: PrefStore) {
         if (!store.contains("app_theme")) {
             store.putInt("app_theme", AppTheme.GRAPHITE)
@@ -221,12 +221,15 @@ object DesktopBootstrap {
             store.putInt("theme_mode", 2) // Dark
         }
         if (!store.contains("seed")) {
-            store.putInt("seed", 0xFF6750A4.toInt()) // Soniva signature purple accent
+            store.putInt("seed", 0xFF6750A4.toInt()) // Soniva signature purple fallback accent
         }
         if (!store.contains("dyn_player")) {
-            // Keep default dark monochrome Graphite + purple palette stable unless user enables dynamic artwork colors
-            store.putBoolean("dyn_player", false)
+            // Default to artwork-based dynamic accent color (falls back to signature purple when no track art is active)
+            store.putBoolean("dyn_player", true)
         }
+        // PC edition always enforces highest stream quality & direct high-bitrate Opus/AAC stream mode
+        store.putBoolean("low_quality", false)
+        store.putInt("stream_mode", 1)
     }
 
     @Synchronized
@@ -273,6 +276,7 @@ object DesktopBootstrap {
             try { Player.stop() } catch (_: Throwable) { }
             try { DesktopDiscordIpc.disconnect() } catch (_: Throwable) { }
             try { DesktopMasterMixer.shared.shutdown() } catch (_: Throwable) { }
+            try { DesktopWinWmControl.shutdown() } catch (_: Throwable) { }
             try { store.flushSync() } catch (_: Throwable) { }
         })
         initialized = true
@@ -286,13 +290,47 @@ object DesktopBootstrap {
     fun flushPrefs() { prefStore?.flushSync() }
 }
 
+/** Pure bitmask helper mirroring D:\MverseXR's tiling-WM exemption style flags (unit-tested on JVM). */
+object DesktopWinWmStyleMath {
+    const val WS_CAPTION = 0x00C00000
+    const val WS_BORDER = 0x00800000
+    const val WS_DLGFRAME = 0x00400000
+    const val WS_THICKFRAME = 0x00040000
+    const val WS_MAXIMIZEBOX = 0x00010000
+    const val WS_MINIMIZEBOX = 0x00020000
+    const val WS_SYSMENU = 0x00080000
+    const val WS_CLIPCHILDREN = 0x02000000
+    const val WS_CLIPSIBLINGS = 0x04000000
+    const val WS_POPUP = 0x80000000.toInt()
+
+    const val WS_EX_DLGMODALFRAME = 0x00000001
+    const val WS_EX_TOOLWINDOW = 0x00000080
+    const val WS_EX_WINDOWEDGE = 0x00000100
+    const val WS_EX_CLIENTEDGE = 0x00000200
+    const val WS_EX_APPWINDOW = 0x00040000
+
+    fun computeWmExemptStyles(style: Int, exStyle: Int): Pair<Int, Int> {
+        val clearStyle = WS_CAPTION or WS_THICKFRAME or WS_MAXIMIZEBOX or WS_BORDER or WS_DLGFRAME
+        val addStyle = WS_POPUP or WS_MINIMIZEBOX or WS_SYSMENU or WS_CLIPCHILDREN or WS_CLIPSIBLINGS
+        val clearEx = WS_EX_TOOLWINDOW or WS_EX_WINDOWEDGE or WS_EX_CLIENTEDGE or WS_EX_DLGMODALFRAME
+        val nextStyle = (style and clearStyle.inv()) or addStyle
+        val nextEx = (exStyle and clearEx.inv()) or WS_EX_APPWINDOW
+        return nextStyle to nextEx
+    }
+}
+
 /**
- * Windows native HWND style & DWM corner switcher:
- *  - Preserves Windows Taskbar & Alt+Tab icon at all times (`WS_EX_APPWINDOW` without `WS_EX_TOOLWINDOW`).
- *  - Toggles tiling-WM management (`WS_THICKFRAME`) and applies Win11 hardware DWM rounded corners (`DWMWCP_ROUND`).
+ * Windows native HWND guardian & window-transition daemon bridge (`soniva-win-wm.exe --daemon`):
+ *  - Holds a live hidden `STATIC` `WS_POPUP` owner HWND (`GWLP_HWNDPARENT`) when `wmManaged == false`
+ *    so GlazeWM / komorebi / FancyZones skip Soniva 100%, while `WS_EX_APPWINDOW` preserves the Taskbar button.
+ *  - Drives smooth native Win32 Minimize, Restore, Maximize/Unmaximize, and Close animations.
  */
 object DesktopWinWmControl {
     @Volatile private var extracted: String? = null
+    private val procLock = Any()
+    private var daemonProc: Process? = null
+    private var daemonWriter: java.io.BufferedWriter? = null
+    private var daemonHwnd: Long = 0L
 
     val isWindows: Boolean
         get() = System.getProperty("os.name", "").lowercase().contains("win")
@@ -316,6 +354,36 @@ object DesktopWinWmControl {
         } catch (_: Throwable) { null }
     }
 
+    private fun ensureDaemonLocked(hwnd: Long, wmManaged: Boolean, logicalW: Int, logicalH: Int): java.io.BufferedWriter? {
+        val cur = daemonProc
+        if (cur != null && cur.isAlive && daemonHwnd == hwnd && daemonWriter != null) {
+            return daemonWriter
+        }
+        try { daemonProc?.destroyForcibly() } catch (_: Throwable) { }
+        daemonProc = null
+        daemonWriter = null
+        val exe = helperPath() ?: return null
+        val pid = ProcessHandle.current().pid()
+        return try {
+            val p = ProcessBuilder(
+                exe,
+                "--daemon",
+                pid.toString(),
+                hwnd.toString(),
+                if (wmManaged) "1" else "0",
+                logicalW.toString(),
+                logicalH.toString(),
+            ).start()
+            val w = p.outputStream.bufferedWriter(Charsets.UTF_8)
+            daemonProc = p
+            daemonWriter = w
+            daemonHwnd = hwnd
+            w
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun applyAsync(
         hwnd: Long,
         wmManaged: Boolean,
@@ -326,18 +394,84 @@ object DesktopWinWmControl {
     ) {
         if (!isWindows || hwnd == 0L) return
         SonivaRuntime.io.execute {
-            val exe = helperPath() ?: return@execute
+            synchronized(procLock) {
+                val existed = daemonProc?.isAlive == true && daemonHwnd == hwnd
+                val w = ensureDaemonLocked(hwnd, wmManaged, logicalW, logicalH) ?: return@execute
+                if (existed || recenter || maximized) {
+                    try {
+                        w.write("MODE ${if (wmManaged) 1 else 0} ${if (maximized) 1 else 0} ${if (recenter) 1 else 0} $logicalW $logicalH\n")
+                        w.flush()
+                    } catch (_: Throwable) { }
+                }
+            }
+        }
+    }
+
+    fun animateMinimizeAsync(hwnd: Long, onFallback: () -> Unit) {
+        if (!isWindows || hwnd == 0L) {
+            onFallback()
+            return
+        }
+        SonivaRuntime.io.execute {
+            var sent = false
+            synchronized(procLock) {
+                val w = ensureDaemonLocked(hwnd, false, 1360, 840)
+                if (w != null) {
+                    try {
+                        w.write("MINIMIZE\n")
+                        w.flush()
+                        sent = true
+                    } catch (_: Throwable) { }
+                }
+            }
+            if (!sent) SonivaRuntime.ui(onFallback)
+        }
+    }
+
+    fun animateBoundsAsync(hwnd: Long, x: Int, y: Int, width: Int, height: Int, maximized: Boolean, onDoneUi: () -> Unit) {
+        if (!isWindows || hwnd == 0L) {
+            onDoneUi()
+            return
+        }
+        SonivaRuntime.io.execute {
+            synchronized(procLock) {
+                val w = ensureDaemonLocked(hwnd, false, 1360, 840)
+                if (w != null) {
+                    try {
+                        w.write("BOUNDS $x $y $width $height ${if (maximized) 1 else 0}\n")
+                        w.flush()
+                    } catch (_: Throwable) { }
+                }
+            }
+            Thread.sleep(150L)
+            SonivaRuntime.ui(onDoneUi)
+        }
+    }
+
+    fun animateCloseAndWait(hwnd: Long) {
+        if (!isWindows || hwnd == 0L) return
+        synchronized(procLock) {
+            val p = daemonProc
+            val w = daemonWriter
+            if (p != null && p.isAlive && w != null) {
+                try {
+                    w.write("CLOSE\n")
+                    w.flush()
+                    p.waitFor(180, TimeUnit.MILLISECONDS)
+                } catch (_: Throwable) { }
+            }
+        }
+    }
+
+    fun shutdown() {
+        synchronized(procLock) {
             try {
-                ProcessBuilder(
-                    exe,
-                    hwnd.toString(),
-                    if (wmManaged) "1" else "0",
-                    logicalW.toString(),
-                    logicalH.toString(),
-                    if (maximized) "1" else "0",
-                    if (recenter) "1" else "0",
-                ).start().waitFor(1200, TimeUnit.MILLISECONDS)
+                daemonWriter?.write("QUIT\n")
+                daemonWriter?.flush()
             } catch (_: Throwable) { }
+            try { daemonProc?.destroyForcibly() } catch (_: Throwable) { }
+            daemonProc = null
+            daemonWriter = null
         }
     }
 }

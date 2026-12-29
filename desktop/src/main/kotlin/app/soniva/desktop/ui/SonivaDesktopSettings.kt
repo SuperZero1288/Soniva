@@ -17,6 +17,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -169,6 +170,7 @@ fun DesktopSettingsScreen(
     onConsumeRequestedCategory: () -> Unit = {},
     onSyncedChanged: () -> Unit,
     onReopenSetupWizard: () -> Unit = {},
+    supernovaActive: Boolean = false,
     onStartSupernova: () -> Unit = {},
     onReleaseSupernovaHold: () -> Unit = {},
 ) {
@@ -249,6 +251,7 @@ fun DesktopSettingsScreen(
                             stageGeo = stageGeo,
                             snack = snack,
                             updater = updater,
+                            supernovaActive = supernovaActive,
                             onReopenSetupWizard = onReopenSetupWizard,
                             onStartSupernova = onStartSupernova,
                             onReleaseSupernovaHold = onReleaseSupernovaHold,
@@ -645,6 +648,7 @@ private fun SettingsHubPage(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
+                .mouseDragScroll(listState, Orientation.Vertical)
                 .lazyListVerticalFadeMask(
                     state = listState,
                     topMaskOffset = SONIVA_TITLEBAR_HEIGHT_DP.dp,
@@ -741,7 +745,7 @@ private fun UnifiedAccountHubCard(
             .fillMaxWidth()
             .clip(hubShape)
             .background(cs.surfaceContainer)
-            .then(if (tw.everything > 0.4f || tw.graphite > 0.4f) Modifier.border(1.dp, cs.outlineVariant, hubShape) else Modifier)
+            .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, hubShape) else Modifier)
             .padding(vertical = 10.dp),
     ) {
         Row(
@@ -884,7 +888,7 @@ private fun CategoryHubTile(
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(tileShape)
             .background(bg)
-            .then(if (tw.everything > 0.4f || tw.graphite > 0.4f) Modifier.border(1.dp, cs.outlineVariant, tileShape) else Modifier)
+            .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, tileShape) else Modifier)
             .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -922,6 +926,7 @@ private fun SettingsSubPageScaffold(
         state = listState,
         modifier = Modifier
             .fillMaxSize()
+            .mouseDragScroll(listState, Orientation.Vertical)
             .lazyListVerticalFadeMask(
                 state = listState,
                 topMaskOffset = SONIVA_TITLEBAR_HEIGHT_DP.dp,
@@ -1404,6 +1409,7 @@ private fun AppearanceSplitScaffold(
                     modifier = Modifier
                         .weight(0.56f)
                         .fillMaxHeight()
+                        .mouseDragScroll(scrollState, Orientation.Vertical)
                         .lazyListVerticalFadeMask(
                             state = scrollState,
                             topMaskOffset = SONIVA_TITLEBAR_HEIGHT_DP.dp,
@@ -1450,6 +1456,7 @@ private fun AppearanceSplitScaffold(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
+                        .mouseDragScroll(scrollState, Orientation.Vertical)
                         .lazyListVerticalFadeMask(
                             state = scrollState,
                             topFade = 20.dp,
@@ -1472,9 +1479,9 @@ private fun AppearanceSplitScaffold(
 }
 
 @Composable
-private fun AppearanceControlsColumn(
+internal fun AppearanceControlsColumn(
     onFocus: (PreviewFocus) -> Unit,
-    onOpenHomeLayout: () -> Unit,
+    onOpenHomeLayout: (() -> Unit)?,
     snack: SonivaSnackController,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -1670,7 +1677,9 @@ private fun AppearanceControlsColumn(
             SettingsSegmentBlock("カテゴリの背景", listOf("なし", "アクセント", "グレー"), homeBg) {
                 homeBg = it; Prefs.homeCategoryBg = it; applyAppearance(PreviewFocus.FULL)
             }
-            SettingsClickRow(Ic.GRID, "ホームの並び替え・非表示", homeLayoutSub, showChevron = true, iconTint = cs.primary, onClick = onOpenHomeLayout)
+            if (onOpenHomeLayout != null) {
+                SettingsClickRow(Ic.GRID, "ホームの並び替え・非表示", homeLayoutSub, showChevron = true, iconTint = cs.primary, onClick = onOpenHomeLayout)
+            }
         }
 
         // Speed Dial Settings: ONLY row count (1..4), no paging toggle!
@@ -1747,7 +1756,7 @@ private fun AppearanceControlsColumn(
         }
 
         M3SettingsGroup("エフェクト") {
-            SettingsSwitchRow(Ic.BLUR, "マテリアルブラー", "オフにすると負荷を抑えて軽快に描画します", blurOn) {
+            SettingsSwitchRow(Ic.BLUR, "マテリアルブラー", "タブや再生バー・ボタンなどのUIにすりガラス透過ブラーを適用", blurOn) {
                 blurOn = it; Prefs.blur = it; applyAppearance(PreviewFocus.FULL)
             }
         }
@@ -1864,9 +1873,17 @@ private fun PlaybackSettingsPage(
     var lrcTick by remember { mutableStateOf(0) }
 
     var region by remember { mutableStateOf(Prefs.contentRegion) }
-    var dataSaver by remember { mutableStateOf(Prefs.lowQuality) }
-    var streamMode by remember { mutableStateOf(Prefs.streamMode) }
     val outputs = remember { DesktopAudioOutputs.listOutputNames() }
+
+    LaunchedEffect(Unit) {
+        // PC edition always enforces highest stream quality & direct Opus/AAC stream mode
+        if (Prefs.lowQuality || Prefs.streamMode != 1) {
+            Prefs.lowQuality = false
+            Prefs.streamMode = 1
+            Player.clearStreamCache()
+            DesktopBootstrap.flushPrefs()
+        }
+    }
 
     fun saveAndNotify() {
         DesktopBootstrap.flushPrefs()
@@ -2028,12 +2045,7 @@ private fun PlaybackSettingsPage(
             SettingsSegmentBlock("コンテンツの地域・言語", listOf("日本 (JP)", "米国 (US)", "端末設定"), region) {
                 region = it; Prefs.contentRegion = it; saveAndNotify(); onSyncedChanged()
             }
-            SettingsSwitchRow(Ic.QUALITY, "データセーバー", "低ビットレートで再生して通信量を節約", dataSaver) {
-                dataSaver = it; Prefs.lowQuality = it; Player.clearStreamCache(); saveAndNotify()
-            }
-            SettingsSegmentBlock("ストリーム方式", listOf("自動", "高音質", "AAC"), streamMode) {
-                streamMode = it; Prefs.streamMode = it; Player.clearStreamCache(); saveAndNotify()
-            }
+            SettingsInfoRow("音質・ストリーム方式", "最高音質ダイレクト固定（32-bit Float / 高精度 Sinc SRC）")
         }
     }
 }
@@ -2137,10 +2149,10 @@ private fun EqualizerSettingsPage(snack: SonivaSnackController) {
                 .fillMaxWidth()
                 .clip(rackShape)
                 .background(cs.surfaceContainer)
-                .border(
-                    width = 1.dp,
-                    color = if (eqOn) accentCol.copy(alpha = 0.48f) else cs.outlineVariant.copy(alpha = 0.45f),
-                    shape = rackShape,
+                .then(
+                    if (eqOn) Modifier.border(1.dp, accentCol.copy(alpha = 0.48f), rackShape)
+                    else if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), rackShape)
+                    else Modifier,
                 )
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -2859,6 +2871,7 @@ private fun AboutSonivaPage(
     stageGeo: DesktopStageGeometry,
     snack: SonivaSnackController,
     updater: DesktopUpdateController,
+    supernovaActive: Boolean,
     onReopenSetupWizard: () -> Unit,
     onStartSupernova: () -> Unit,
     onReleaseSupernovaHold: () -> Unit,
@@ -2903,18 +2916,23 @@ private fun AboutSonivaPage(
                     },
                 )
                 .then(
-                    if (tw.graphite > 0.4f || tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, heroShape)
+                    if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, heroShape)
                     else Modifier,
                 )
                 .padding(vertical = 32.dp, horizontal = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             // 88dp Monochrome Hero Logo — Holding >= 220ms triggers the SUPERNOVA Easter Egg!
+            // Hidden (`alpha = 0f`) while Supernova is active so the exact icon itself drops and glides to center!
             Box(
                 modifier = Modifier
                     .size(88.dp)
                     .onGloballyPositioned { stageGeo.aboutLogoRect = it.boundsInWindow() }
-                    .graphicsLayer { scaleX = logoPressScale; scaleY = logoPressScale }
+                    .graphicsLayer {
+                        scaleX = logoPressScale
+                        scaleY = logoPressScale
+                        alpha = if (supernovaActive) 0f else 1f
+                    }
                     .pointerHoverIcon(PointerIcon.Hand)
                     .pointerInput(Unit) {
                         awaitEachGesture {
@@ -2926,11 +2944,17 @@ private fun AboutSonivaPage(
                                 triggered = true
                                 onStartSupernova()
                             }
-                            waitForUpOrCancellation()
-                            gateJob.cancel()
-                            logoHolding = false
-                            if (triggered) {
-                                onReleaseSupernovaHold()
+                            try {
+                                // Pre-trigger 220ms gate: once triggered, SonivaSupernovaOverlay tracks physical AWT MOUSE_RELEASED directly
+                                // so mounting the full-window overlay never synthetically cancels the user's active mouse hold!
+                                do {
+                                    val ev = awaitPointerEvent()
+                                } while (!triggered && ev.changes.any { it.pressed })
+                            } finally {
+                                if (!triggered) {
+                                    gateJob.cancel()
+                                }
+                                logoHolding = false
                             }
                         }
                     },
@@ -2947,7 +2971,7 @@ private fun AboutSonivaPage(
                 modifier = Modifier
                     .clip(badgeShape)
                     .background(cs.surface.copy(alpha = 0.72f))
-                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), badgeShape)
+                    .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), badgeShape) else Modifier)
                     .padding(horizontal = 14.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2967,11 +2991,11 @@ private fun AboutSonivaPage(
             ) {
                 HeroStatItem("プラットフォーム", System.getProperty("os.name", "Desktop"))
                 HeroStatItem("デコード", when {
-                    ff != null -> "FFmpeg + 48kHz PCM"
-                    wmf != null -> "Media Foundation"
+                    ff != null -> "FFmpeg 32-bit Float"
+                    wmf != null -> "Media Foundation Float32"
                     else -> "WAV/AIFF 内蔵"
                 })
-                HeroStatItem("DSP", if (Prefs.dseeEnabled) "DSEE ${DseeMode.label(Prefs.dseeMode)}" else "32-bit Float")
+                HeroStatItem("DSP", if (Prefs.dseeEnabled) "DSEE ${DseeMode.label(Prefs.dseeMode)}" else "64-bit Master + Sinc")
             }
         }
 
@@ -2984,7 +3008,7 @@ private fun AboutSonivaPage(
                     .weight(1f)
                     .clip(tileShape)
                     .background(if (updHovered) cs.surfaceContainerHigh else cs.surfaceContainer)
-                    .then(if (tw.everything > 0.4f || tw.graphite > 0.4f) Modifier.border(1.dp, cs.outlineVariant, tileShape) else Modifier)
+                    .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, tileShape) else Modifier)
                     .hoverable(updInteraction)
                     .pointerHoverIcon(PointerIcon.Hand)
                     .clickable(interactionSource = updInteraction, indication = null) { updater.runManualCheck() }
@@ -3034,7 +3058,7 @@ private fun AboutSonivaPage(
             }
         }
 
-        M3SettingsGroup("アップデートと初期設定") {
+        M3SettingsGroup("自動アップデート") {
             SettingsSwitchRow(
                 icon = Ic.SPARKLE,
                 title = "起動時に更新を自動確認",
@@ -3046,14 +3070,6 @@ private fun AboutSonivaPage(
                 if (!on) Prefs.skippedUpdateTag = ""
                 DesktopBootstrap.flushPrefs()
             }
-            SettingsClickRow(
-                icon = Ic.PALETTE,
-                title = "初期設定ウィザードを開く",
-                sub = "外観・サービス統合・アカウント連携のガイドを再表示します",
-                showChevron = true,
-                iconTint = cs.primary,
-                onClick = onReopenSetupWizard,
-            )
         }
 
         M3SettingsGroup("環境と仕様") {
@@ -3070,7 +3086,7 @@ private fun AboutSonivaPage(
                 )
             }
             SettingsInfoRow("OS / アーキテクチャ", "${System.getProperty("os.name")} (${System.getProperty("os.arch")})")
-            SettingsInfoRow("音声デコーダー", ff ?: if (wmf != null) "Windows Media Foundation（内蔵 AAC / MP3 / Opus / FLAC）" else "WAV/AIFF 内蔵（FFmpeg 未検出）")
+            SettingsInfoRow("音声デコーダー", ff ?: if (wmf != null) "Windows Media Foundation（32-bit Float / Opus / AAC / MP3 / FLAC）" else "WAV/AIFF 内蔵（FFmpeg 未検出）")
             SettingsInfoRow("設定保存先", app.soniva.desktop.DesktopPaths.filesDir().absolutePath)
         }
 
@@ -3098,11 +3114,72 @@ private fun AboutSonivaPage(
             ).forEach { (name, kind) -> SettingsChipInfoRow(name, kind) }
         }
 
+        // Exact Mobile About Bottom Layout (`SettingsScreen.kt:3152-3202`):
+        // 1) Author Website & GitHub Links Card
+        val bottomCardShape = RoundedCornerShape(tw.cardRadiusDp.dp)
+        val linkIconCol = if (tw.everything > 0.5f) cs.onSurface else cs.primary
+        fun openExternalLink(url: String) {
+            try {
+                Desktop.getDesktop().browse(URI(url))
+            } catch (_: Throwable) {
+                snack.show("ブラウザを開けませんでした")
+            }
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(bottomCardShape)
+                .background(cs.surfaceContainer)
+                .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, bottomCardShape) else Modifier)
+                .padding(vertical = 4.dp),
+        ) {
+            SettingsClickRow(
+                icon = Ic.LANGUAGE,
+                title = "作者のウェブサイト",
+                sub = "zerrrrro.vercel.app/g/",
+                showChevron = true,
+                iconTint = linkIconCol,
+                onClick = { openExternalLink("https://zerrrrro.vercel.app/g/") },
+            )
+            HorizontalDivider(
+                color = cs.outlineVariant.copy(alpha = 0.25f),
+                modifier = Modifier.padding(start = 56.dp, end = 18.dp),
+            )
+            SettingsClickRow(
+                icon = Ic.OPEN_IN_NEW,
+                title = "作者のGithub",
+                sub = "github.com/SuperZero1288",
+                showChevron = true,
+                iconTint = linkIconCol,
+                onClick = { openExternalLink("https://github.com/SuperZero1288") },
+            )
+        }
+
+        // 2) Initial Setup Wizard Card at the very bottom with Mobile's `Ic.REFRESH` icon!
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(bottomCardShape)
+                .background(cs.surfaceContainer)
+                .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, bottomCardShape) else Modifier)
+                .padding(vertical = 4.dp),
+        ) {
+            SettingsClickRow(
+                icon = Ic.REFRESH,
+                title = "初期設定ウィザードを開く",
+                sub = "完了画面へのスキップも利用できます",
+                showChevron = true,
+                iconTint = linkIconCol,
+                onClick = onReopenSetupWizard,
+            )
+        }
+
         Text(
             text = "YouTube Music は Google LLC の商標です。Soniva は独立した非公式クライアントです。",
             style = MaterialTheme.typography.bodySmall,
             color = cs.onSurfaceVariant.copy(alpha = 0.72f),
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
         )
     }
 }
@@ -3134,7 +3211,7 @@ private fun BentoActionTile(icon: String, title: String, sub: String, modifier: 
         modifier = modifier
             .clip(tileShape)
             .background(if (hovered) cs.surfaceContainerHigh else cs.surfaceContainer)
-            .then(if (tw.everything > 0.4f || tw.graphite > 0.4f) Modifier.border(1.dp, cs.outlineVariant, tileShape) else Modifier)
+            .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant, tileShape) else Modifier)
             .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -3168,7 +3245,7 @@ private fun M3SettingsGroup(title: String, content: @Composable () -> Unit) {
                 .clip(groupShape)
                 .background(cs.surfaceContainer)
                 .then(
-                    if (tw.everything > 0.4f || tw.graphite > 0.4f) {
+                    if (tw.everything > 0.4f) {
                         Modifier.border(1.dp, cs.outlineVariant, groupShape)
                     } else Modifier,
                 )

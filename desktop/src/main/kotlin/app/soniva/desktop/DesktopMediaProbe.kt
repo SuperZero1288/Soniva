@@ -259,13 +259,17 @@ object DesktopMediaProbe {
                 if (n < 0) break
                 read += n
             }
-            if (read < 12 || hdr[0] != 'S'.code.toByte() || hdr[1] != 'P'.code.toByte() || hdr[2] != 'C'.code.toByte() || hdr[3] != 'M'.code.toByte()) {
+            val isSpc = read == 12 && hdr[0] == 'S'.code.toByte() && hdr[1] == 'P'.code.toByte() && hdr[2] == 'C'.code.toByte()
+            val isFloat = isSpc && hdr[3] == 'F'.code.toByte()
+            val isPcm16 = isSpc && hdr[3] == 'M'.code.toByte()
+            if (!isFloat && !isPcm16) {
                 return null
             }
             val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
             val srcSr = bb.getInt(4).coerceIn(8000, 192000)
             val ch = bb.getShort(8).toInt().coerceIn(1, 2)
-            val frameBytes = ch * 2
+            val bps = if (isFloat) 4 else 2
+            val frameBytes = ch * bps
             val maxSrcFrames = (maxDurationSec * srcSr).toLong().coerceAtLeast(1L)
             val step = (srcSr.toDouble() / targetSr.coerceAtLeast(1000)).coerceAtLeast(1.0)
             val estOut = ((maxDurationSec * targetSr).toInt() + 64).coerceIn(256, 8_000_000)
@@ -274,18 +278,31 @@ object DesktopMediaProbe {
             var srcFrameIdx = 0L
             var nextSampleAt = 0.0
             val buf = ByteArray(16384 - (16384 % frameBytes))
+            val bufBB = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
+            var rem = 0
             while (srcFrameIdx < maxSrcFrames) {
-                val n = bis.read(buf)
-                if (n <= 0) break
+                var n = rem
+                while (n < frameBytes) {
+                    val r = bis.read(buf, n, buf.size - n)
+                    if (r <= 0) break
+                    n += r
+                }
+                if (n < frameBytes) break
                 val frames = n / frameBytes
                 for (f in 0 until frames) {
                     if (srcFrameIdx.toDouble() >= nextSampleAt) {
                         val off = f * frameBytes
-                        val sL = ((buf[off + 1].toInt() shl 8) or (buf[off].toInt() and 0xFF)).toShort().toInt()
-                        val mono = if (ch >= 2) {
-                            val sR = ((buf[off + 3].toInt() shl 8) or (buf[off + 2].toInt() and 0xFF)).toShort().toInt()
-                            (sL + sR) / 2
-                        } else sL
+                        val mono = if (isFloat) {
+                            val fL = bufBB.getFloat(off).let { if (it.isFinite()) it else 0f }
+                            val fM = if (ch >= 2) {
+                                val fR = bufBB.getFloat(off + 4).let { if (it.isFinite()) it else 0f }
+                                (fL + fR) * 0.5f
+                            } else fL
+                            (fM.coerceIn(-1f, 1f) * 32767f).toInt()
+                        } else {
+                            val sL = bufBB.getShort(off).toInt()
+                            if (ch >= 2) (sL + bufBB.getShort(off + 2).toInt()) / 2 else sL
+                        }
                         if (outCount >= out.size) {
                             out = out.copyOf(out.size * 2)
                         }
@@ -295,6 +312,9 @@ object DesktopMediaProbe {
                     srcFrameIdx++
                     if (srcFrameIdx >= maxSrcFrames) break
                 }
+                val used = frames * frameBytes
+                rem = n - used
+                if (rem > 0) System.arraycopy(buf, used, buf, 0, rem)
             }
             if (outCount < 32) null else if (outCount == out.size) out else out.copyOf(outCount)
         } catch (_: Throwable) {

@@ -23,6 +23,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -63,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -125,6 +128,7 @@ import app.soniva.ui.ColorMath
 import app.soniva.ui.Ic
 import app.soniva.ui.Scheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.awt.Desktop
 import java.awt.FileDialog
 import java.awt.Frame
@@ -222,6 +226,40 @@ object DesktopPlayerMorphMath {
     }
 }
 
+/**
+ * Horizontal click-drag / swipe math for skipping tracks directly on the Now Playing jacket
+ * (ported from Mobile `PlayerView.JacketSwipeMath`).
+ */
+object DesktopJacketSwipeMath {
+    data class Pose(
+        val translationX: Float,
+        val rotationDeg: Float,
+        val scale: Float,
+        val alpha: Float,
+    )
+
+    fun shouldCommitSkip(dragDx: Float, jacketWidthPx: Float): Int {
+        val threshold = (jacketWidthPx * 0.19f).coerceAtLeast(48f)
+        return when {
+            dragDx <= -threshold -> 1  // swipe left -> Next track
+            dragDx >= threshold -> -1  // swipe right -> Previous track
+            else -> 0
+        }
+    }
+
+    fun dragPose(dragDx: Float, jacketWidthPx: Float, tiltEnabled: Boolean): Pose {
+        val w = jacketWidthPx.coerceAtLeast(1f)
+        val norm = (dragDx / w).coerceIn(-1.25f, 1.25f)
+        val absN = abs(norm).coerceIn(0f, 1f)
+        return Pose(
+            translationX = dragDx * 0.86f,
+            rotationDeg = if (tiltEnabled) norm * 5.5f else 0f,
+            scale = 1f - 0.055f * absN,
+            alpha = 1f - 0.28f * absN,
+        )
+    }
+}
+
 private class FullPlayerMeasuredRects {
     var jacket by mutableStateOf(Rect.Zero)
     var title by mutableStateOf(Rect.Zero)
@@ -293,6 +331,8 @@ fun MobilePlayerMorphLayer(
         }
 
         val density = LocalDensity.current
+        val scope = rememberCoroutineScope()
+        val isDarkStage = DesktopMaterialThemeState.currentPlayerScheme().dark
 
         // 0 = closed, 1 = 次に再生, 2 = 歌詞, 3 = 関連
         var stageTab by remember { mutableStateOf(0) }
@@ -303,6 +343,34 @@ fun MobilePlayerMorphLayer(
         var outputChipRect by remember { mutableStateOf(Rect.Zero) }
         var bpmChipRect by remember { mutableStateOf(Rect.Zero) }
         val fullRects = remember { FullPlayerMeasuredRects() }
+
+        // Non-global theme switch micro-animations (Player Jacket & Control themes)
+        val artFxAnim = remember { Animatable(1f) }
+        var seenArtFxToken by remember { mutableStateOf(DesktopMaterialThemeState.playerArtFxToken) }
+        LaunchedEffect(DesktopMaterialThemeState.playerArtFxToken) {
+            if (DesktopMaterialThemeState.playerArtFxToken != seenArtFxToken) {
+                seenArtFxToken = DesktopMaterialThemeState.playerArtFxToken
+                artFxAnim.snapTo(0f)
+                artFxAnim.animateTo(1f, M3.spatialDefault())
+            }
+        }
+        val ctrlFxAnim = remember { Animatable(1f) }
+        var seenCtrlFxToken by remember { mutableStateOf(DesktopMaterialThemeState.playerCtrlFxToken) }
+        LaunchedEffect(DesktopMaterialThemeState.playerCtrlFxToken) {
+            if (DesktopMaterialThemeState.playerCtrlFxToken != seenCtrlFxToken) {
+                seenCtrlFxToken = DesktopMaterialThemeState.playerCtrlFxToken
+                ctrlFxAnim.snapTo(0f)
+                ctrlFxAnim.animateTo(1f, M3.spatialFast())
+            }
+        }
+        val ctrlPulseScale = if (ctrlFxAnim.value < 0.99f) {
+            1f - 0.065f * sin(ctrlFxAnim.value.coerceIn(0f, 1f) * PI).toFloat()
+        } else 1f
+
+        // Interactive mouse click-drag horizontal swipe on Jacket + track-change directional glide
+        var isSwipingJacket by remember { mutableStateOf(false) }
+        var swipeDragDx by remember { mutableStateOf(0f) }
+        val swipeSettleAnim = remember { Animatable(0f) }
 
         // Track-change directional glide animation (`JacketSwipeMath` port)
         var lastSeenVideoId by remember { mutableStateOf(song.videoId) }
@@ -351,8 +419,9 @@ fun MobilePlayerMorphLayer(
             }
         }
 
-        // Pause OR active seekbar scrubbing shrinks jacket 1.000 -> 0.925 and dims backdrop 0.30f!
-        val shouldShrinkJacket = (!playerUi.isPlaying || scrubPosMs != null) && !(stageTab != 0 && fullRects.jacket.width < with(density) { 90.dp.toPx() })
+        // Pause, active seekbar scrubbing, OR active jacket swipe shrinks jacket 1.000 -> 0.925 and dims backdrop!
+        val shouldShrinkJacket = (!playerUi.isPlaying || scrubPosMs != null || isSwipingJacket) &&
+            !(stageTab != 0 && fullRects.jacket.width < with(density) { 90.dp.toPx() })
         val pauseDimP by animateFloatAsState(
             targetValue = if (shouldShrinkJacket) 1f else 0f,
             animationSpec = M3.spatialDefault(),
@@ -361,9 +430,10 @@ fun MobilePlayerMorphLayer(
         val jacketScale = 1f - 0.075f * (pauseDimP * p)
         val displayPosMs = scrubPosMs ?: playerUi.positionMs
 
+        // Now Playing always renders its blurred artwork atmosphere (Material Blur applies to UI chrome, not here!)
         val blurAlpha by animateFloatAsState(
-            targetValue = if (blurBmp != null && DesktopMaterialThemeState.blurEnabled) 0.74f else 0f,
-            animationSpec = tween(420),
+            targetValue = if (blurBmp != null) (if (isDarkStage) 0.78f else 0.36f) else 0f,
+            animationSpec = tween(320),
             label = "plBlurA",
         )
 
@@ -504,7 +574,9 @@ fun MobilePlayerMorphLayer(
             )
 
             val tc = p.coerceIn(0f, 1f)
-            val settled = p >= 0.997f
+            // Single persistent 7-part shared layer stays mounted across ALL p in 0..1 (ZERO end-of-animation swap!)
+            val settled = false
+            val interactiveFull = p >= 0.86f
             val extrasAlpha = ((tc - 0.36f) / 0.64f).coerceIn(0f, 1f)
             val extrasSlidePx = (1f - extrasAlpha) * with(density) { 12.dp.toPx() }
             val shellRect = shared.shell
@@ -517,7 +589,11 @@ fun MobilePlayerMorphLayer(
             val shellHDp = with(density) { shellRect.height.coerceAtLeast(1f).toDp() }
 
             // 1) Morphing Container Shell (expands from 再生バー bounds to 100% of window including y=0 titlebar!)
-            val stageBaseBg = if (isEvStage) cs.surface else lerp(cs.surface, cs.primaryContainer, 0.22f)
+            val stageBaseBg = if (isEvStage) {
+                cs.surface
+            } else {
+                lerp(cs.surface, cs.primaryContainer, if (isDarkStage) 0.22f else 0.16f)
+            }
             Box(
                 modifier = Modifier
                     .offset(x = shellLeftDp, y = shellTopDp)
@@ -532,30 +608,29 @@ fun MobilePlayerMorphLayer(
                     ),
             ) {
                 if (isEvStage) {
-                    // Nothing OS Industrial Dot-Matrix Backdrop (1-draw-call GPU ShaderBrush!)
+                    // Nothing OS Industrial Dot-Matrix Backdrop (adapts cleanly to both Light & Dark mode!)
                     val dotBrush = rememberEverythingDotBrush(
-                        dotColor = cs.onSurface.copy(alpha = 0.12f * tc),
+                        dotColor = cs.onSurface.copy(alpha = (if (isDarkStage) 0.12f else 0.10f) * tc),
                         stepDp = 20.dp,
                         radiusDp = 0.9.dp,
                     )
                     Box(modifier = Modifier.fillMaxSize().background(dotBrush))
                 } else {
-                    // Blurred Artwork Backdrop (smoothly crossfaded across track switches!) + Mobile 3-Stop Vertical Scrim
-                    if (DesktopMaterialThemeState.blurEnabled || isSolidJacket) {
-                        Crossfade(
-                            targetState = blurBmp,
-                            animationSpec = tween(480),
-                            label = "plBlurCrossfade",
-                        ) { bmp ->
-                            val effBlurA = (if (isSolidJacket) 0.94f else blurAlpha) * tc
-                            if (bmp != null && effBlurA > 0.01f) {
-                                Image(
-                                    bitmap = bmp,
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize().graphicsLayer { alpha = effBlurA },
-                                )
-                            }
+                    // Blurred Artwork Backdrop (always active in Now Playing!) + Light/Dark-Aware 3-Stop Vertical Scrim
+                    Crossfade(
+                        targetState = blurBmp,
+                        animationSpec = tween(360),
+                        label = "plBlurCrossfade",
+                    ) { bmp ->
+                        val baseA = if (isSolidJacket) (if (isDarkStage) 0.94f else 0.56f) else blurAlpha
+                        val effBlurA = baseA * tc
+                        if (bmp != null && effBlurA > 0.01f) {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = effBlurA },
+                            )
                         }
                     }
                     Box(
@@ -564,14 +639,18 @@ fun MobilePlayerMorphLayer(
                             .graphicsLayer { alpha = tc }
                             .background(
                                 Brush.verticalGradient(
-                                    0.00f to lerp(cs.surface, cs.primaryContainer, 0.36f).copy(alpha = if (isSolidJacket) 0.28f else if (DesktopMaterialThemeState.blurEnabled) 0.48f else 0.96f),
-                                    0.52f to lerp(cs.surface, cs.primaryContainer, 0.24f).copy(alpha = if (isSolidJacket) 0.52f else if (DesktopMaterialThemeState.blurEnabled) 0.72f else 0.98f),
-                                    1.00f to lerp(cs.surfaceContainerLowest, cs.primaryContainer, 0.16f).copy(alpha = if (isSolidJacket) 0.86f else 0.95f),
+                                    0.00f to lerp(cs.surface, cs.primaryContainer, if (isDarkStage) 0.36f else 0.24f)
+                                        .copy(alpha = if (isSolidJacket) (if (isDarkStage) 0.28f else 0.54f) else (if (isDarkStage) 0.48f else 0.68f)),
+                                    0.52f to lerp(cs.surface, cs.primaryContainer, if (isDarkStage) 0.24f else 0.16f)
+                                        .copy(alpha = if (isSolidJacket) (if (isDarkStage) 0.52f else 0.72f) else (if (isDarkStage) 0.72f else 0.84f)),
+                                    1.00f to lerp(cs.surfaceContainerLowest, cs.primaryContainer, if (isDarkStage) 0.16f else 0.12f)
+                                        .copy(alpha = if (isSolidJacket) (if (isDarkStage) 0.86f else 0.90f) else 0.94f),
                                 ),
                             ),
                     )
                 }
-                if (stageTab != 0 && p > 0.2f && !DesktopMaterialThemeState.isEverythingPlayerLight()) {
+                if (stageTab != 0 && p > 0.2f) {
+                    val drawerScrimCol = if (isDarkStage) Color.Black else cs.surface
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -579,19 +658,19 @@ fun MobilePlayerMorphLayer(
                             .background(
                                 Brush.verticalGradient(
                                     0.25f to Color.Transparent,
-                                    0.75f to Color.Black.copy(alpha = 0.32f),
-                                    1.00f to Color.Black.copy(alpha = 0.62f),
+                                    0.75f to drawerScrimCol.copy(alpha = if (isDarkStage) 0.32f else 0.38f),
+                                    1.00f to drawerScrimCol.copy(alpha = if (isDarkStage) 0.62f else 0.70f),
                                 ),
                             ),
                     )
                 }
-                val dimVeil = (if (DesktopMaterialThemeState.isEverythingPlayerLight()) 0.12f else 0.30f) * pauseDimP * tc
+                val dimVeil = (if (isDarkStage) 0.30f else 0.11f) * pauseDimP * tc
                 if (dimVeil > 0.004f) {
                     Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = dimVeil)))
                 }
 
-                // Live Real-time Audio Spectrum Backdrop
-                if (Prefs.spectrumEnabled && p > 0.15f) {
+                // Live Real-time Audio Spectrum Backdrop (PC-dense!)
+                if (DesktopMaterialThemeState.spectrumEnabled && p > 0.15f) {
                     PlayerBackdropSpectrum(
                         accentColor = if (isEvCtrl) cs.onSurface else cs.primary,
                         isPlaying = playerUi.isPlaying,
@@ -687,52 +766,125 @@ fun MobilePlayerMorphLayer(
                 }
             }
 
-            // 3) Single Shared 7-Part Flight Layer during Bar <-> Full Player morph (p < 0.997f):
-            //    Reuses the exact same visual parts (Artwork, Title, Artist, Seekbar, Prev, Play/Pause, Next) with ZERO crossfade duplication!
-            if (!settled) {
+            // 3) Single Persistent 7-Part Shared Layer across ALL p in 0f..1f:
+            //    Reuses the exact same 7 visual instances (Jacket, Title, Artist, Seekbar, Prev, Play/Pause, Next)
+            //    with in-place 180px -> 720px artwork swap, mouse-drag jacket swipe, and ZERO end-of-animation snap!
+            run {
                 val stageOpen = stageTab != 0
                 val isLeanCtrl = PlayerTheme.isLeanCtrl(ctrlTheme)
                 val isSolidCtrl = PlayerTheme.isSolidCtrl(ctrlTheme)
+                val isMatArt = !isSolidJacket && !isLeanJacket && !isEvJacket
                 val endCorner = if (isPortrait && stageOpen) 10.dp else baseArtCorner
                 val flyCorner = lerp(restingArtCorner, endCorner, tc)
 
-                // (a) Shared Artwork
+                val totalDragDx = if (isSwipingJacket) swipeDragDx else swipeSettleAnim.value
+                val swipePose = DesktopJacketSwipeMath.dragPose(
+                    dragDx = totalDragDx * tc,
+                    jacketWidthPx = shared.art.width.coerceAtLeast(80f),
+                    tiltEnabled = isMatArt && !(isPortrait && stageOpen),
+                )
+                val trackSlidePx = with(density) { 22.dp.toPx() } * trackChangeAnim.value * trackSlideDir * tc
+                val trackScale = 1f - 0.042f * trackChangeAnim.value * tc
+                val trackTilt = if (isMatArt && !(isPortrait && stageOpen)) 1.5f * trackChangeAnim.value * trackSlideDir * tc else 0f
+
+                // (a) Single Persistent Shared Jacket (morphs 40dp bar art <-> full themed jacket + swipe to skip!)
                 Box(
                     modifier = Modifier
                         .offset { IntOffset(shared.art.left.roundToInt(), shared.art.top.roundToInt()) }
                         .size(
                             width = with(density) { shared.art.width.coerceAtLeast(1f).toDp() },
                             height = with(density) { shared.art.height.coerceAtLeast(1f).toDp() },
+                        )
+                        .graphicsLayer {
+                            translationX = swipePose.translationX + trackSlidePx
+                            rotationZ = swipePose.rotationDeg + trackTilt
+                            scaleX = swipePose.scale * trackScale
+                            scaleY = swipePose.scale * trackScale
+                            alpha = (swipePose.alpha * (1f - 0.24f * trackChangeAnim.value * tc)).coerceIn(0.15f, 1f)
+                        }
+                        .then(
+                            if (interactiveFull) {
+                                Modifier
+                                    .pointerHoverIcon(if (isPortrait && stageOpen) PointerIcon.Hand else PointerIcon.Default)
+                                    .pointerInput(song.videoId, isPortrait, stageOpen) {
+                                        detectTapGestures(
+                                            onTap = {
+                                                if (isPortrait && stageOpen) stageTab = 0
+                                            },
+                                            onDoubleTap = { pos ->
+                                                if (!(isPortrait && stageOpen)) {
+                                                    val stepSec = Prefs.seekStepSec
+                                                    val stepMs = stepSec * 1000L
+                                                    when {
+                                                        pos.x < size.width * 0.35f -> {
+                                                            Player.seekTo((Player.position - stepMs).coerceAtLeast(0L))
+                                                            seekFlashText = "−${stepSec}秒"
+                                                        }
+                                                        pos.x > size.width * 0.65f -> {
+                                                            Player.seekTo((Player.position + stepMs).coerceAtMost(Player.duration.coerceAtLeast(0L)))
+                                                            seekFlashText = "+${stepSec}秒"
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    }
+                                    .pointerInput(song.videoId, isPortrait, stageOpen) {
+                                        if (isPortrait && stageOpen) return@pointerInput
+                                        detectHorizontalDragGestures(
+                                            onDragStart = {
+                                                scope.launch { swipeSettleAnim.stop() }
+                                                isSwipingJacket = true
+                                                swipeDragDx = 0f
+                                            },
+                                            onHorizontalDrag = { change, dragAmount ->
+                                                change.consume()
+                                                swipeDragDx = (swipeDragDx + dragAmount).coerceIn(-size.width * 0.72f, size.width * 0.72f)
+                                            },
+                                            onDragEnd = {
+                                                val endDx = swipeDragDx
+                                                val skipDir = DesktopJacketSwipeMath.shouldCommitSkip(endDx, size.width.toFloat())
+                                                isSwipingJacket = false
+                                                swipeDragDx = 0f
+                                                if (skipDir > 0) {
+                                                    Player.next()
+                                                } else if (skipDir < 0) {
+                                                    Player.previous()
+                                                } else {
+                                                    scope.launch {
+                                                        swipeSettleAnim.snapTo(endDx)
+                                                        swipeSettleAnim.animateTo(0f, M3.spatialDefault())
+                                                    }
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                val endDx = swipeDragDx
+                                                isSwipingJacket = false
+                                                swipeDragDx = 0f
+                                                scope.launch {
+                                                    swipeSettleAnim.snapTo(endDx)
+                                                    swipeSettleAnim.animateTo(0f, M3.spatialDefault())
+                                                }
+                                            },
+                                        )
+                                    }
+                            } else Modifier,
                         ),
                 ) {
-                    if (isEvJacket && tc > 0.25f && !(isPortrait && stageOpen)) {
-                        ThemedPlayerJacketStage(
-                            song = song,
-                            playerUi = playerUi,
-                            displayPosMs = displayPosMs,
-                            artCorner = flyCorner,
-                            solidFeather = solidFeatherStrength * tc,
-                            seekFlashText = null,
-                        )
-                    } else {
-                        SonivaArtwork(
-                            url = song.thumb,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .fourSidedFeatherMask(
-                                    strength = if (isSolidJacket && !(isPortrait && stageOpen)) solidFeatherStrength * tc else 0f,
-                                    horizontalSpanFrac = 0.19f,
-                                    verticalSpanFrac = 0.19f,
-                                ),
-                            cornerRadius = flyCorner,
-                            fetchSizePx = 680,
-                            extractSeed = true,
-                            onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
-                        )
-                    }
+                    ThemedPlayerJacketStage(
+                        song = song,
+                        playerUi = playerUi,
+                        displayPosMs = displayPosMs,
+                        artCorner = flyCorner,
+                        solidFeather = if (isPortrait && stageOpen) 0f else solidFeatherStrength * tc,
+                        morphProgress = if (isPortrait && stageOpen) 0f else tc,
+                        artFxP = artFxAnim.value,
+                        fetchFullRes = p > 0.12f,
+                        seekFlashText = if (interactiveFull && !(isPortrait && stageOpen)) seekFlashText else null,
+                    )
                 }
 
-                // (b) Shared Title & Shared Artist
+                // (b) Single Persistent Shared Title & Artist
                 val fullTitleSp = when {
                     isPortrait && stageOpen -> 17.5f
                     isPortrait -> 24f
@@ -748,58 +900,48 @@ fun MobilePlayerMorphLayer(
                 val liveTitleSp = (13.5f + (fullTitleSp - 13.5f) * tc).sp
                 val liveArtistSp = (11.5f + (fullArtistSp - 11.5f) * tc).sp
                 val liveTitleCol = lerp(appCs.onSurface, cs.onSurface, tc)
-                val subText = when {
-                    playerUi.state == PState.ERROR -> playerUi.errorMsg ?: "再生エラー"
-                    playerUi.state == PState.LOADING -> "読み込み中…"
-                    else -> song.artistText
-                }
                 val liveArtistCol = if (playerUi.state == PState.ERROR) {
                     lerp(appCs.error, cs.error, tc)
                 } else {
                     lerp(appCs.onSurfaceVariant, cs.onSurfaceVariant, tc)
                 }
-                // In Portrait with stage closed, title/artist stay visible all the way; in Portrait with stage open they fly to top mini-header!
+                val metaSlidePx = with(density) { 12.dp.toPx() } * trackChangeAnim.value * trackSlideDir * tc
+                val metaAlpha = 1f - 0.30f * trackChangeAnim.value * tc
+
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(shared.title.left.roundToInt(), shared.title.top.roundToInt()) }
-                        .width(with(density) { shared.title.width.coerceAtLeast(32f).toDp() }),
+                        .offset { IntOffset((shared.title.left + metaSlidePx).roundToInt(), shared.title.top.roundToInt()) }
+                        .width(with(density) { shared.title.width.coerceAtLeast(32f).toDp() })
+                        .graphicsLayer { alpha = metaAlpha },
                 ) {
-                    Text(
+                    SonivaDraggableMarqueeText(
                         text = song.title,
                         fontSize = liveTitleSp,
                         fontFamily = if (isEvCtrl && tc > 0.5f) SonivaFonts.mono else SonivaFonts.sans,
                         fontWeight = if (tc < 0.35f || isLeanCtrl) FontWeight.Medium else FontWeight.Bold,
                         color = liveTitleCol,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        marqueeActive = interactiveFull,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(shared.artist.left.roundToInt(), shared.artist.top.roundToInt()) }
-                        .width(with(density) { shared.artist.width.coerceAtLeast(32f).toDp() }),
+                        .offset { IntOffset((shared.artist.left + metaSlidePx).roundToInt(), shared.artist.top.roundToInt()) }
+                        .width(with(density) { shared.artist.width.coerceAtLeast(32f).toDp() })
+                        .graphicsLayer { alpha = metaAlpha },
                 ) {
-                    Text(
-                        text = subText,
+                    PlayerSubtitleArtistLine(
+                        song = song,
+                        playerUi = playerUi,
                         fontSize = liveArtistSp,
-                        color = liveArtistCol,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        colorOverride = liveArtistCol,
+                        interactive = interactiveFull,
+                        onBrowseAndCollapse = onBrowseAndCollapse,
                     )
                 }
 
-                // (c) Shared Progress Line <-> Wavy Seekbar
-                val progFrac = if (playerUi.durationMs > 0L) (displayPosMs.toFloat() / playerUi.durationMs).coerceIn(0f, 1f) else 0f
-                val bufFrac = playerUi.bufferedFraction.coerceIn(0f, 1f)
-                val barProgCol = if (appTw.everything > 0.5f) Color(Scheme.NOTHING_RED) else appCs.primary
-                val fullProgCol = when {
-                    isEvCtrl || isLeanCtrl -> cs.onSurface
-                    isSolidCtrl -> Color.White
-                    else -> cs.primary
-                }
-                val morphProgCol = lerp(barProgCol, fullProgCol, tc)
-                val morphTrackCol = lerp(appCs.onSurface.copy(alpha = 0.14f), cs.onSurface.copy(alpha = 0.18f), tc)
-                Canvas(
+                // (c) Single Persistent Shared Progress Line <-> PC-Dense Wavy / Waveform Seekbar
+                Box(
                     modifier = Modifier
                         .offset { IntOffset(shared.seek.left.roundToInt(), shared.seek.top.roundToInt()) }
                         .size(
@@ -807,61 +949,31 @@ fun MobilePlayerMorphLayer(
                             height = with(density) { shared.seek.height.coerceAtLeast(3f).toDp() },
                         ),
                 ) {
-                    val pad = 8.dp.toPx() * tc
-                    val x0 = pad
-                    val x1 = (size.width - pad).coerceAtLeast(x0 + 2f)
-                    val span = x1 - x0
-                    val cy = size.height * 0.5f
-                    val fullTrackPx = when {
-                        isSolidCtrl -> 5.5.dp.toPx()
-                        isLeanCtrl -> 1.5.dp.toPx()
-                        isEvCtrl -> 2.2.dp.toPx()
-                        else -> 4.dp.toPx()
-                    }
-                    val trackH = 2.4.dp.toPx() + (fullTrackPx - 2.4.dp.toPx()) * tc
-                    val thumbX = x0 + span * progFrac
-                    drawRoundRect(morphTrackCol, Offset(x0, cy - trackH * 0.5f), Size(span, trackH), CornerRadius(trackH, trackH))
-                    if (bufFrac > 0.01f) {
-                        drawRoundRect(
-                            morphProgCol.copy(alpha = 0.32f),
-                            Offset(x0, cy - trackH * 0.5f),
-                            Size((span * bufFrac).coerceAtLeast(trackH), trackH),
-                            CornerRadius(trackH, trackH),
-                        )
-                    }
-                    if (progFrac > 0.003f) {
-                        drawRoundRect(
-                            morphProgCol,
-                            Offset(x0, cy - trackH * 0.5f),
-                            Size((thumbX - x0).coerceAtLeast(trackH), trackH),
-                            CornerRadius(trackH, trackH),
-                        )
-                    }
-                    if (tc > 0.12f && !isSolidCtrl) {
-                        when {
-                            isEvCtrl -> drawCircle(Color(Scheme.NOTHING_RED), radius = 5.5.dp.toPx() * tc, center = Offset(thumbX, cy))
-                            isLeanCtrl -> {
-                                val th = 18.dp.toPx() * tc
-                                drawRect(morphProgCol, Offset(thumbX - 0.8.dp.toPx(), cy - th * 0.5f), Size(1.6.dp.toPx(), th))
-                            }
-                            else -> {
-                                val tw = 4.dp.toPx() * tc
-                                val th = 22.dp.toPx() * tc
-                                drawRoundRect(morphProgCol, Offset(thumbX - tw * 0.5f, cy - th * 0.5f), Size(tw, th), CornerRadius(tw, tw))
-                            }
-                        }
-                    }
+                    SonivaWavySeekBar(
+                        positionMs = playerUi.positionMs,
+                        durationMs = playerUi.durationMs,
+                        bufferedFraction = playerUi.bufferedFraction,
+                        isPlaying = playerUi.isPlaying,
+                        waveform = playerUi.currentWaveform,
+                        showWaveform = DesktopMaterialThemeState.seekWaveform && !stageOpen && tc > 0.45f,
+                        waveformPos = DesktopMaterialThemeState.seekWaveformPos,
+                        ctrlTheme = ctrlTheme,
+                        morphProgress = tc,
+                        interactive = interactiveFull,
+                        onSeekMs = { Player.seekTo(it) },
+                        onScrubStateChange = { scrubPosMs = it },
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
 
-                // (d) Shared Prev / Play-Pause / Next Transport Buttons
+                // (d) Single Persistent Shared Prev / Play-Pause / Next Transport Buttons
                 val fullSkipBg = when {
                     isSolidCtrl || isLeanCtrl -> Color.Transparent
                     isEvCtrl -> cs.inverseSurface
                     else -> cs.secondaryContainer
                 }
                 val fullSkipFg = when {
-                    isSolidCtrl -> Color.White
-                    isLeanCtrl -> cs.onSurface
+                    isSolidCtrl || isLeanCtrl -> cs.onSurface
                     isEvCtrl -> cs.inverseOnSurface
                     else -> cs.onSecondaryContainer
                 }
@@ -871,8 +983,8 @@ fun MobilePlayerMorphLayer(
                     else -> cs.primary
                 }
                 val fullPlayFg = when {
-                    isSolidCtrl || isEvCtrl -> Color.White
-                    isLeanCtrl -> cs.onSurface
+                    isEvCtrl -> Color.White
+                    isSolidCtrl || isLeanCtrl -> cs.onSurface
                     else -> cs.onPrimary
                 }
                 val morphSkipBg = lerp(Color.Transparent, fullSkipBg, tc)
@@ -889,6 +1001,8 @@ fun MobilePlayerMorphLayer(
                     fg = morphSkipFg,
                     corner = with(density) { (shared.prev.width * 0.5f).toDp() },
                     ringColor = cs.onSurface.copy(alpha = leanRingAlpha * 0.85f),
+                    pulseScale = ctrlPulseScale,
+                    onClick = if (interactiveFull) ({ Player.previous() }) else null,
                 )
                 val endPlayCorner = if (!isSolidCtrl && !isLeanCtrl && !isEvCtrl && playerUi.isPlaying) {
                     with(density) { (shared.play.width * 0.34f).toDp() }
@@ -903,6 +1017,9 @@ fun MobilePlayerMorphLayer(
                     fg = morphPlayFg,
                     corner = lerp(restingPlayCorner, endPlayCorner, tc),
                     ringColor = cs.onSurface.copy(alpha = leanRingAlpha),
+                    pulseScale = ctrlPulseScale,
+                    animateIconSwap = true,
+                    onClick = if (interactiveFull) ({ Player.toggle() }) else null,
                 )
                 SharedFlyingTransportUnit(
                     rect = shared.next,
@@ -912,6 +1029,8 @@ fun MobilePlayerMorphLayer(
                     fg = morphSkipFg,
                     corner = with(density) { (shared.next.width * 0.5f).toDp() },
                     ringColor = cs.onSurface.copy(alpha = leanRingAlpha * 0.85f),
+                    pulseScale = ctrlPulseScale,
+                    onClick = if (interactiveFull) ({ Player.next() }) else null,
                 )
             }
 
@@ -1176,7 +1295,7 @@ private fun LandscapeFiftyFiftyPlayerContent(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // LEFT 50%: Full-size 1:1 Square Jacket filling available half generously!
+            // LEFT 50%: Measurement anchor for the single persistent shared Jacket in Layer #3!
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(0.5f)
@@ -1185,49 +1304,11 @@ private fun LandscapeFiftyFiftyPlayerContent(
                 contentAlignment = Alignment.Center,
             ) {
                 val jacketSide = minOf(maxWidth, maxHeight)
-                val trackSlidePx = with(density) { 22.dp.toPx() } * trackChangeP * trackSlideDir
-                val trackScale = 1f - 0.042f * trackChangeP
-                val trackTilt = if (isMatArt) 1.5f * trackChangeP * trackSlideDir else 0f
-                Box(
+                Spacer(
                     modifier = Modifier
                         .size(jacketSide)
-                        .onGloballyPositioned { fullRects.jacket = it.boundsInWindow() }
-                        .graphicsLayer {
-                            scaleX = jacketScale * trackScale
-                            scaleY = jacketScale * trackScale
-                            translationX = if (settled) trackSlidePx else 0f
-                            rotationZ = if (settled) trackTilt else 0f
-                            alpha = if (settled) (1f - 0.25f * trackChangeP) else 0f
-                        }
-                        .pointerInput(song.videoId) {
-                            detectTapGestures(
-                                onDoubleTap = { pos ->
-                                    val stepSec = Prefs.seekStepSec
-                                    val stepMs = stepSec * 1000L
-                                    when {
-                                        pos.x < size.width * 0.35f -> {
-                                            Player.seekTo((Player.position - stepMs).coerceAtLeast(0L))
-                                            onSeekFlash("−${stepSec}秒")
-                                        }
-                                        pos.x > size.width * 0.65f -> {
-                                            Player.seekTo((Player.position + stepMs).coerceAtMost(Player.duration.coerceAtLeast(0L)))
-                                            onSeekFlash("+${stepSec}秒")
-                                        }
-                                    }
-                                },
-                            )
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    ThemedPlayerJacketStage(
-                        song = song,
-                        playerUi = playerUi,
-                        displayPosMs = displayPosMs,
-                        artCorner = artCorner,
-                        solidFeather = solidFeather,
-                        seekFlashText = seekFlashText,
-                    )
-                }
+                        .onGloballyPositioned { fullRects.jacket = it.boundsInWindow() },
+                )
             }
 
             // RIGHT 50%: Always displays controls (+ inline Queue/Lyrics/Related stage when stageTab != 0)
@@ -1358,27 +1439,14 @@ private fun LandscapeFiftyFiftyPlayerContent(
 
                     Spacer(Modifier.height(if (stageOpen) 4.dp else 8.dp))
 
-                    // Wavy / Waveform Seekbar (shared!) + Live Scrubbing Timestamps (full-player extra!)
+                    // Measurement anchor for the single persistent shared Wavy / Waveform Seekbar in Layer #3 + Live Scrubbing Timestamps
                     Column {
-                        Box(
+                        Spacer(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .onGloballyPositioned { fullRects.seek = it.boundsInWindow() }
-                                .graphicsLayer { alpha = if (settled) 1f else 0f },
-                        ) {
-                            SonivaWavySeekBar(
-                                positionMs = playerUi.positionMs,
-                                durationMs = playerUi.durationMs,
-                                bufferedFraction = playerUi.bufferedFraction,
-                                isPlaying = playerUi.isPlaying,
-                                waveform = playerUi.currentWaveform,
-                                showWaveform = Prefs.seekWaveform && !stageOpen,
-                                waveformPos = Prefs.seekWaveformPos,
-                                onSeekMs = { Player.seekTo(it) },
-                                onScrubStateChange = onScrubChange,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                                .height(36.dp)
+                                .onGloballyPositioned { fullRects.seek = it.boundsInWindow() },
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp).then(extrasMod),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1496,21 +1564,11 @@ private fun PortraitMobilePlayerContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Box(
+                    Spacer(
                         modifier = Modifier
                             .size(50.dp)
-                            .onGloballyPositioned { fullRects.jacket = it.boundsInWindow() }
-                            .graphicsLayer { alpha = if (settled) 1f else 0f }
-                            .pointerHoverIcon(PointerIcon.Hand)
-                            .clickable(onClick = onCloseStage),
-                    ) {
-                        SonivaArtwork(
-                            url = song.thumb,
-                            modifier = Modifier.fillMaxSize(),
-                            cornerRadius = 10.dp,
-                            fetchSizePx = 220,
-                        )
-                    }
+                            .onGloballyPositioned { fullRects.jacket = it.boundsInWindow() },
+                    )
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -1560,47 +1618,11 @@ private fun PortraitMobilePlayerContent(
         ) {
             if (!stageOpen) {
                 val side = minOf(maxWidth - 16.dp, maxHeight)
-                val trackSlidePx = with(density) { 20.dp.toPx() } * trackChangeP * trackSlideDir
-                val trackScale = 1f - 0.04f * trackChangeP
-                Box(
+                Spacer(
                     modifier = Modifier
                         .size(side.coerceAtLeast(140.dp))
-                        .onGloballyPositioned { fullRects.jacket = it.boundsInWindow() }
-                        .graphicsLayer {
-                            scaleX = jacketScale * trackScale
-                            scaleY = jacketScale * trackScale
-                            translationX = if (settled) trackSlidePx else 0f
-                            alpha = if (settled) (1f - 0.25f * trackChangeP) else 0f
-                        }
-                        .pointerInput(song.videoId) {
-                            detectTapGestures(
-                                onDoubleTap = { pos ->
-                                    val stepSec = Prefs.seekStepSec
-                                    val stepMs = stepSec * 1000L
-                                    when {
-                                        pos.x < size.width * 0.35f -> {
-                                            Player.seekTo((Player.position - stepMs).coerceAtLeast(0L))
-                                            onSeekFlash("−${stepSec}秒")
-                                        }
-                                        pos.x > size.width * 0.65f -> {
-                                            Player.seekTo((Player.position + stepMs).coerceAtMost(Player.duration.coerceAtLeast(0L)))
-                                            onSeekFlash("+${stepSec}秒")
-                                        }
-                                    }
-                                },
-                            )
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    ThemedPlayerJacketStage(
-                        song = song,
-                        playerUi = playerUi,
-                        displayPosMs = displayPosMs,
-                        artCorner = artCorner,
-                        solidFeather = solidFeather,
-                        seekFlashText = seekFlashText,
-                    )
-                }
+                        .onGloballyPositioned { fullRects.jacket = it.boundsInWindow() },
+                )
             } else {
                 Box(modifier = Modifier.fillMaxSize().then(extrasMod)) {
                     PlayerInlineStageContent(
@@ -1695,30 +1717,17 @@ private fun PortraitMobilePlayerContent(
 
         Spacer(Modifier.height(6.dp))
 
-        // Stationary Bottom Seekbar + Timestamps + Mobile Portrait 74/54/42dp Transport + Tab Strip!
+        // Stationary Bottom Seekbar Anchor + Timestamps + Mobile Portrait 74/54/42dp Transport + Tab Strip!
         Column(
             modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(
+            Spacer(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .onGloballyPositioned { fullRects.seek = it.boundsInWindow() }
-                    .graphicsLayer { alpha = if (settled) 1f else 0f },
-            ) {
-                SonivaWavySeekBar(
-                    positionMs = playerUi.positionMs,
-                    durationMs = playerUi.durationMs,
-                    bufferedFraction = playerUi.bufferedFraction,
-                    isPlaying = playerUi.isPlaying,
-                    waveform = playerUi.currentWaveform,
-                    showWaveform = Prefs.seekWaveform && !stageOpen,
-                    waveformPos = Prefs.seekWaveformPos,
-                    onSeekMs = { Player.seekTo(it) },
-                    onScrubStateChange = onScrubChange,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+                    .height(36.dp)
+                    .onGloballyPositioned { fullRects.seek = it.boundsInWindow() },
+            )
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp).then(extrasMod),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1763,25 +1772,63 @@ private fun SharedFlyingTransportUnit(
     fg: Color,
     corner: Dp,
     ringColor: Color,
+    pulseScale: Float = 1f,
+    animateIconSwap: Boolean = false,
+    onClick: (() -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val wDp = with(density) { rect.width.coerceAtLeast(1f).toDp() }
     val hDp = with(density) { rect.height.coerceAtLeast(1f).toDp() }
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val hoverScale by animateFloatAsState(
+        targetValue = when {
+            onClick == null -> 1f
+            pressed -> 0.89f
+            hovered -> 1.05f
+            else -> 1f
+        },
+        animationSpec = M3.spatialFast(),
+        label = "shTrSc",
+    )
     val shape = RoundedCornerShape(corner)
     Box(
         modifier = Modifier
             .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
             .size(width = wDp, height = hDp)
+            .graphicsLayer {
+                scaleX = hoverScale * pulseScale
+                scaleY = hoverScale * pulseScale
+            }
             .clip(shape)
-            .background(bg)
-            .then(if (ringColor.alpha > 0.01f) Modifier.border(1.5.dp, ringColor, shape) else Modifier),
+            .background(if (hovered && bg == Color.Transparent && onClick != null) fg.copy(alpha = 0.10f) else bg)
+            .then(if (ringColor.alpha > 0.01f) Modifier.border(1.5.dp, ringColor, shape) else Modifier)
+            .then(
+                if (onClick != null) {
+                    Modifier
+                        .hoverable(interaction)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                } else Modifier,
+            ),
         contentAlignment = Alignment.Center,
     ) {
-        SonivaIcon(
-            pathData = iconPath,
-            modifier = Modifier.size((wDp * iconFrac).coerceAtLeast(12.dp)),
-            tint = fg,
-        )
+        val iconSz = (wDp * iconFrac).coerceAtLeast(12.dp)
+        if (animateIconSwap) {
+            AnimatedContent(
+                targetState = iconPath,
+                transitionSpec = {
+                    (scaleIn(M3.spatialFast(), initialScale = 0.68f) + fadeIn(tween(95)))
+                        .togetherWith(scaleOut(tween(80), targetScale = 0.68f) + fadeOut(tween(80)))
+                },
+                label = "sharedPlayIconMorph",
+            ) { ic ->
+                SonivaIcon(pathData = ic, modifier = Modifier.size(iconSz), tint = fg)
+            }
+        } else {
+            SonivaIcon(pathData = iconPath, modifier = Modifier.size(iconSz), tint = fg)
+        }
     }
 }
 
@@ -1862,6 +1909,8 @@ private fun PlayerSubtitleArtistLine(
     song: Song,
     playerUi: SonivaPlayerUiState,
     fontSize: androidx.compose.ui.unit.TextUnit,
+    colorOverride: Color? = null,
+    interactive: Boolean = true,
     onBrowseAndCollapse: (BrowseRoute) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -1874,10 +1923,10 @@ private fun PlayerSubtitleArtistLine(
     Text(
         text = subTxt,
         fontSize = fontSize,
-        color = if (playerUi.state == PState.ERROR) cs.error else cs.onSurfaceVariant,
+        color = colorOverride ?: if (playerUi.state == PState.ERROR) cs.error else cs.onSurfaceVariant,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = if (!firstArtistId.isNullOrBlank()) {
+        modifier = if (interactive && !firstArtistId.isNullOrBlank()) {
             Modifier
                 .pointerHoverIcon(PointerIcon.Hand)
                 .clickable { onBrowseAndCollapse(BrowseRoute(firstArtistId, null, song.artists.first().name, null)) }
@@ -1947,72 +1996,76 @@ private fun ThemedPlayerJacketStage(
     displayPosMs: Long,
     artCorner: Dp,
     solidFeather: Float,
+    morphProgress: Float = 1f,
+    artFxP: Float = 1f,
+    fetchFullRes: Boolean = true,
     seekFlashText: String?,
 ) {
     val cs = MaterialTheme.colorScheme
+    val mp = morphProgress.coerceIn(0f, 1f)
+    val fxPulse = if (artFxP < 0.98f) sin(artFxP.coerceIn(0f, 1f) * PI).toFloat() else 0f
     val artTheme = DesktopMaterialThemeState.playerArtTheme
     val isEv = PlayerTheme.isEverythingArt(artTheme)
     val isLean = PlayerTheme.isLeanArt(artTheme)
     val isSolid = PlayerTheme.isSolidArt(artTheme)
+    val targetFetchPx = if (fetchFullRes) 720 else 180
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         when {
-            isEv -> {
-                // Exact Mobile `NothingArtHaloView` Hardware Plinth (`PlayerThemePreviewView.kt:1730-1855`):
-                // #0E0E0E (dark) / #FFFFFF (light) plinth + 4 outer corner registration L-brackets +
-                // top-left 2 micro-dots + top-right Signal Red #D71921 live LED + bottom 5-dot Glyph telemetry bar!
-                val plinthShape = RoundedCornerShape(24.dp)
+            isEv && mp > 0.04f -> {
+                val plinthShape = RoundedCornerShape(lerp(artCorner, 24.dp, mp))
                 val progFrac = if (playerUi.durationMs > 0L) (displayPosMs.toFloat() / playerUi.durationMs).coerceIn(0f, 1f) else 0f
                 val activeDot = (progFrac * 4.99f).toInt().coerceIn(0, 4)
+                val plinthFillFrac = 1f - 0.04f * mp
+                val innerArtFrac = 1f - 0.18f * mp
 
                 Box(
                     modifier = Modifier
-                        .fillMaxSize(0.96f)
-                        .shadow(14.dp, plinthShape, ambientColor = Color.Black.copy(alpha = 0.28f))
+                        .fillMaxSize(plinthFillFrac)
+                        .shadow((14f * mp).dp, plinthShape, ambientColor = Color.Black.copy(alpha = 0.28f * mp))
                         .clip(plinthShape)
-                        .background(cs.surfaceContainer)
-                        .border(1.2.dp, cs.outline, plinthShape)
-                        .padding(18.dp),
+                        .background(cs.surfaceContainer.copy(alpha = mp))
+                        .border(1.2.dp, lerp(cs.outline, cs.onSurface, fxPulse * 0.7f).copy(alpha = mp), plinthShape)
+                        .padding((18f * mp).dp),
                 ) {
-                    val bracketCol = cs.outline
-                    val redCol = Color(Scheme.NOTHING_RED)
-                    val dotMuted = cs.onSurfaceVariant.copy(alpha = 0.42f)
-                    val onSurf = cs.onSurface
+                    val bracketCol = lerp(cs.outline, cs.onSurface, fxPulse * 0.85f).copy(alpha = mp)
+                    val redCol = Color(Scheme.NOTHING_RED).copy(alpha = mp)
+                    val dotMuted = cs.onSurfaceVariant.copy(alpha = 0.42f * mp)
+                    val onSurf = cs.onSurface.copy(alpha = mp)
                     val playing = playerUi.isPlaying
 
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val b = 14.dp.toPx()
-                        val sw = 1.6.dp.toPx()
-                        val w = size.width
-                        val h = size.height
-                        // 4 Corner Registration L-Brackets
-                        drawLine(bracketCol, Offset(0f, b), Offset(0f, 0f), sw)
-                        drawLine(bracketCol, Offset(0f, 0f), Offset(b, 0f), sw)
-                        drawLine(bracketCol, Offset(w - b, 0f), Offset(w, 0f), sw)
-                        drawLine(bracketCol, Offset(w, 0f), Offset(w, b), sw)
-                        drawLine(bracketCol, Offset(0f, h - b), Offset(0f, h), sw)
-                        drawLine(bracketCol, Offset(0f, h), Offset(b, h), sw)
-                        drawLine(bracketCol, Offset(w - b, h), Offset(w, h), sw)
-                        drawLine(bracketCol, Offset(w, h - b), Offset(w, h), sw)
+                    if (mp > 0.18f) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val b = 14.dp.toPx() * mp
+                            val sw = 1.6.dp.toPx()
+                            val w = size.width
+                            val h = size.height
+                            drawLine(bracketCol, Offset(0f, b), Offset(0f, 0f), sw)
+                            drawLine(bracketCol, Offset(0f, 0f), Offset(b, 0f), sw)
+                            drawLine(bracketCol, Offset(w - b, 0f), Offset(w, 0f), sw)
+                            drawLine(bracketCol, Offset(w, 0f), Offset(w, b), sw)
+                            drawLine(bracketCol, Offset(0f, h - b), Offset(0f, h), sw)
+                            drawLine(bracketCol, Offset(0f, h), Offset(b, h), sw)
+                            drawLine(bracketCol, Offset(w - b, h), Offset(w, h), sw)
+                            drawLine(bracketCol, Offset(w, h - b), Offset(w, h), sw)
 
-                        // Top-left 2 micro-dots + Top-right Signal Red live LED
-                        drawCircle(dotMuted, 3.dp.toPx(), Offset(10.dp.toPx(), 10.dp.toPx()))
-                        drawCircle(dotMuted, 3.dp.toPx(), Offset(20.dp.toPx(), 10.dp.toPx()))
-                        if (playing) {
-                            drawCircle(redCol.copy(alpha = 0.26f), 8.dp.toPx(), Offset(w - 12.dp.toPx(), 10.dp.toPx()))
-                        }
-                        drawCircle(if (playing) redCol else dotMuted, 4.5.dp.toPx(), Offset(w - 12.dp.toPx(), 10.dp.toPx()))
-
-                        // Bottom 5-dot Glyph telemetry bar
-                        val cy = h - 9.dp.toPx()
-                        for (i in 0 until 5) {
-                            val dx = w * 0.5f + (i - 2) * 14.dp.toPx()
-                            val col = when {
-                                i == activeDot -> redCol
-                                i < activeDot -> onSurf
-                                else -> dotMuted
+                            drawCircle(dotMuted, 3.dp.toPx() * mp, Offset(10.dp.toPx(), 10.dp.toPx()))
+                            drawCircle(dotMuted, 3.dp.toPx() * mp, Offset(20.dp.toPx(), 10.dp.toPx()))
+                            if (playing || fxPulse > 0.05f) {
+                                drawCircle(redCol.copy(alpha = 0.28f + 0.30f * fxPulse), 8.dp.toPx() * mp, Offset(w - 12.dp.toPx(), 10.dp.toPx()))
                             }
-                            drawCircle(col, if (i == activeDot) 3.4.dp.toPx() else 2.6.dp.toPx(), Offset(dx, cy))
+                            drawCircle(if (playing) redCol else dotMuted, 4.5.dp.toPx() * mp, Offset(w - 12.dp.toPx(), 10.dp.toPx()))
+
+                            val cy = h - 9.dp.toPx()
+                            for (i in 0 until 5) {
+                                val dx = w * 0.5f + (i - 2) * 14.dp.toPx()
+                                val col = when {
+                                    i == activeDot -> redCol
+                                    i < activeDot -> onSurf
+                                    else -> dotMuted
+                                }
+                                drawCircle(col, (if (i == activeDot) 3.4.dp.toPx() else 2.6.dp.toPx()) * mp, Offset(dx, cy))
+                            }
                         }
                     }
 
@@ -2020,62 +2073,64 @@ private fun ThemedPlayerJacketStage(
                         url = song.thumb,
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .fillMaxSize(0.82f)
-                            .border(1.dp, cs.outlineVariant, RoundedCornerShape(14.dp)),
-                        cornerRadius = 14.dp,
-                        fetchSizePx = 720,
+                            .fillMaxSize(innerArtFrac)
+                            .border(1.dp, cs.outlineVariant.copy(alpha = mp), RoundedCornerShape(lerp(artCorner, 14.dp, mp))),
+                        cornerRadius = lerp(artCorner, 14.dp, mp),
+                        fetchSizePx = targetFetchPx,
                         extractSeed = true,
                         onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
                     )
                 }
             }
             isLean -> {
-                // Crisp 0dp sharp studio vinyl sleeve (0.94x clean framing + razor-thin 1dp sleeve frame)
+                val sleeveFrac = 1f - 0.06f * mp
+                val leanCorner = lerp(artCorner, 0.dp, mp)
                 Box(
                     modifier = Modifier
-                        .fillMaxSize(0.94f)
-                        .shadow(16.dp, RoundedCornerShape(0.dp), ambientColor = Color.Black.copy(alpha = 0.36f))
-                        .border(1.dp, Color.White.copy(alpha = 0.22f)),
+                        .fillMaxSize(sleeveFrac)
+                        .shadow((16f * mp).dp, RoundedCornerShape(leanCorner), ambientColor = Color.Black.copy(alpha = 0.34f * mp))
+                        .border(if (fxPulse > 0.05f) 1.6.dp else 1.dp, cs.onSurface.copy(alpha = (0.24f + 0.52f * fxPulse) * mp), RoundedCornerShape(leanCorner)),
                 ) {
                     SonivaArtwork(
                         url = song.thumb,
                         modifier = Modifier.fillMaxSize(),
-                        cornerRadius = 0.dp,
-                        fetchSizePx = 720,
+                        cornerRadius = leanCorner,
+                        fetchSizePx = targetFetchPx,
                         extractSeed = true,
                         onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
                     )
                 }
             }
             isSolid -> {
-                // Full-bleed edge-stretched watercolor melt (no hard box border!)
                 SonivaArtwork(
                     url = song.thumb,
                     modifier = Modifier
                         .fillMaxSize()
-                        .fourSidedFeatherMask(strength = solidFeather.coerceAtLeast(0.95f), horizontalSpanFrac = 0.19f, verticalSpanFrac = 0.19f),
-                    cornerRadius = 0.dp,
-                    fetchSizePx = 720,
+                        .fourSidedFeatherMask(strength = solidFeather, horizontalSpanFrac = 0.19f, verticalSpanFrac = 0.19f),
+                    cornerRadius = lerp(artCorner, 0.dp, mp),
+                    fetchSizePx = targetFetchPx,
                     extractSeed = true,
                     onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
                 )
             }
             else -> {
-                // Material 28dp rounded 1:1 jacket + soft ambient primary glow
-                val glow = cs.primary.copy(alpha = 0.22f)
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    drawCircle(
-                        brush = Brush.radialGradient(listOf(glow, Color.Transparent)),
-                        radius = min(size.width, size.height) * 0.56f,
-                    )
+                val matFrac = 1f - 0.04f * mp
+                if (mp > 0.05f) {
+                    val glow = cs.primary.copy(alpha = (0.22f + 0.26f * fxPulse) * mp)
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            brush = Brush.radialGradient(listOf(glow, Color.Transparent)),
+                            radius = min(size.width, size.height) * (0.56f + 0.18f * fxPulse),
+                        )
+                    }
                 }
                 SonivaArtwork(
                     url = song.thumb,
                     modifier = Modifier
-                        .fillMaxSize(0.96f)
-                        .shadow(18.dp, RoundedCornerShape(artCorner), ambientColor = Color.Black.copy(alpha = 0.34f)),
+                        .fillMaxSize(matFrac)
+                        .shadow((18f * mp).dp, RoundedCornerShape(artCorner), ambientColor = Color.Black.copy(alpha = 0.34f * mp)),
                     cornerRadius = artCorner,
-                    fetchSizePx = 720,
+                    fetchSizePx = targetFetchPx,
                     extractSeed = true,
                     onSeedExtracted = { seed -> DesktopMaterialThemeState.adaptiveSeed = seed },
                 )
@@ -2136,10 +2191,11 @@ private fun PlayerInlineStageContent(
 }
 
 /**
- * Exact Mobile `ChipMorphPopup` Container-Transform Animation & UI (`PlayerView.kt:5475-6503`):
- *  - Opens with `M3.liquid()` (`stiffness=140, damping=0.88`) and closes with critically-damped `spring(1f, 250f)`.
- *  - Interpolates `curRect = lerp(anchorChipRect, targetCardRect, morphP)` and corner radius `14.dp -> 28.dp`,
- *    crossfades chip glass fill into opaque popup card surface, and flies the leading icon into the popup header!
+ * True Single-Instance Shared-Part `ChipMorphPopup` (`PlayerView.kt:5725-6503` port):
+ *  - Opens with `M3.liquid()` and closes with critically-damped `spring(1f, 420f)` (zero close bounce!).
+ *  - Physically reuses ONE single leading icon and ONE single label / BPM odometer across `morphP in 0f..1f`,
+ *    flying and scaling them smoothly from their exact chip coordinates & `12.sp` chip size into the popup's
+ *    `48.sp` BPM hero odometer / `16.5.sp` Output Device header (and shrinking right back into the chip on close!).
  */
 @Composable
 private fun PlayerChipMorphPopupOverlay(
@@ -2158,7 +2214,7 @@ private fun PlayerChipMorphPopupOverlay(
     DesktopModalDepthState.TrackOpen(isOpen)
     val morphP by animateFloatAsState(
         targetValue = if (isOpen) 1f else 0f,
-        animationSpec = if (isOpen) M3.liquid() else spring(dampingRatio = 1f, stiffness = 250f),
+        animationSpec = if (isOpen) M3.liquid() else spring(dampingRatio = 1f, stiffness = 420f),
         label = "chipMorphP",
     )
     if (!isOpen && morphP <= 0.002f) return
@@ -2168,12 +2224,14 @@ private fun PlayerChipMorphPopupOverlay(
 
     val cs = MaterialTheme.colorScheme
     val plSch = DesktopMaterialThemeState.currentPlayerScheme()
+    val isEv = PlayerTheme.isEverythingCtrl(DesktopMaterialThemeState.playerCtrlTheme) ||
+        PlayerTheme.isEverythingArt(DesktopMaterialThemeState.playerArtTheme)
     val density = LocalDensity.current
     val tc = morphP.coerceIn(0f, 1f)
 
     val anchor = when (kind) {
-        ChipPopupKind.OUTPUT -> if (!outputAnchorRect.isEmpty) outputAnchorRect else Rect(winW * 0.55f, winH * 0.45f, winW * 0.55f + 120f, winH * 0.45f + 32f)
-        ChipPopupKind.BPM -> if (!bpmAnchorRect.isEmpty) bpmAnchorRect else Rect(winW * 0.80f, winH * 0.45f, winW * 0.80f + 98f, winH * 0.45f + 32f)
+        ChipPopupKind.OUTPUT -> if (!outputAnchorRect.isEmpty) outputAnchorRect else Rect(winW * 0.55f, winH * 0.45f, winW * 0.55f + 120f, winH * 0.45f + 28f)
+        ChipPopupKind.BPM -> if (!bpmAnchorRect.isEmpty) bpmAnchorRect else Rect(winW * 0.80f, winH * 0.45f, winW * 0.80f + 98f, winH * 0.45f + 28f)
     }
 
     val outputs = remember(isOpen, kind) {
@@ -2181,15 +2239,15 @@ private fun PlayerChipMorphPopupOverlay(
     }
     val devCount = (outputs.size + 1).coerceAtMost(7)
 
-    val targetW = with(density) { (if (kind == ChipPopupKind.OUTPUT) 368.dp else 326.dp).toPx() }.coerceAtMost(winW - 32f)
+    val targetW = with(density) { (if (kind == ChipPopupKind.OUTPUT) 372.dp else 334.dp).toPx() }.coerceAtMost(winW - 32f)
     val targetH = with(density) {
-        if (kind == ChipPopupKind.OUTPUT) (176 + devCount * 46).dp.toPx()
+        if (kind == ChipPopupKind.OUTPUT) (184 + devCount * 46).dp.toPx()
         else {
             val b = playerUi.currentBpm
-            val extra = (if (b?.rangeSummary() != null) 34 else 0) +
-                (if (!b?.key.isNullOrBlank()) 40 else 0) +
+            val extra = (if (b?.rangeSummary() != null) 36 else 0) +
+                (if (!b?.key.isNullOrBlank()) 42 else 0) +
                 (if (b?.source?.isLocal == true) 58 else 0)
-            (218 + extra).dp.toPx()
+            (224 + extra).dp.toPx()
         }
     }.coerceAtMost(winH - 110f)
 
@@ -2202,17 +2260,17 @@ private fun PlayerChipMorphPopupOverlay(
 
     val curRect = lerpRect(anchor, targetRect, morphP)
     val curCorner = lerp(14.dp, M3.XL, tc)
-    val chipFill = cs.onSurface.copy(alpha = 0.14f)
-    val cardFill = Color(ColorMath.blend(plSch.surfaceContainerHigh, plSch.primaryContainer, 0.22f))
+    val chipFill = cs.surfaceContainerHigh.copy(alpha = 0.55f)
+    val cardFill = Color(ColorMath.blend(plSch.surfaceContainerHigh, plSch.primaryContainer, 0.20f))
     val curBg = lerp(chipFill, cardFill, tc)
-    val detailAlpha = ((tc - 0.30f) / 0.70f).coerceIn(0f, 1f)
-    val chipTextAlpha = (1f - tc * 2.8f).coerceIn(0f, 1f)
+    val detailAlpha = ((tc - 0.34f) / 0.66f).coerceIn(0f, 1f)
+    val cardWdp = with(density) { curRect.width.coerceAtLeast(1f).toDp() }
+    val cardHdp = with(density) { curRect.height.coerceAtLeast(1f).toDp() }
 
-    // Exterior scrim (click outside dismisses)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.56f * tc))
+            .background(Color.Black.copy(alpha = 0.54f * tc))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -2222,77 +2280,78 @@ private fun PlayerChipMorphPopupOverlay(
         Box(
             modifier = Modifier
                 .offset { IntOffset(curRect.left.roundToInt(), curRect.top.roundToInt()) }
-                .size(
-                    width = with(density) { curRect.width.coerceAtLeast(1f).toDp() },
-                    height = with(density) { curRect.height.coerceAtLeast(1f).toDp() },
-                )
+                .size(width = cardWdp, height = cardHdp)
                 .shadow((18f * tc).dp, RoundedCornerShape(curCorner), ambientColor = Color.Black.copy(alpha = 0.35f * tc))
                 .clip(RoundedCornerShape(curCorner))
-                .background(curBg)
-                .border(1.dp, cs.outlineVariant.copy(alpha = 0.18f + 0.24f * tc), RoundedCornerShape(curCorner))
+                .sonivaFrostedSurface(curBg, curCorner, blurRadius = 22.dp, frostedAlpha = 0.88f)
+                .then(
+                    if (isEv) Modifier.border(1.dp, cs.outline, RoundedCornerShape(curCorner))
+                    else Modifier,
+                )
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = {},
                 ),
         ) {
-            // Early chip-text ghost for the first 35% of expansion
-            if (chipTextAlpha > 0.01f) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = chipTextAlpha }
-                        .padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val ic = when (kind) {
-                        ChipPopupKind.OUTPUT -> if (playerUi.outputName != null) Ic.HEADPHONES else Ic.SPEAKER
-                        ChipPopupKind.BPM -> if (playerUi.currentBpm?.source?.isLocal == true) Ic.WARNING else Ic.DOUBLE_NOTE
-                    }
-                    val icTint = if (kind == ChipPopupKind.BPM && playerUi.currentBpm?.source?.isLocal == true) Color(0xFFFFC145) else cs.primary
-                    SonivaIcon(ic, modifier = Modifier.size(14.dp), tint = icTint)
-                    val lbl = when (kind) {
-                        ChipPopupKind.OUTPUT -> (playerUi.outputName ?: "システム出力").take(20)
-                        ChipPopupKind.BPM -> "${playerUi.currentBpm?.bpmAt(displayPosMs)?.roundToInt() ?: 0} BPM"
-                    }
-                    Text(lbl, style = MaterialTheme.typography.labelMedium, color = cs.onSurface, maxLines = 1)
-                }
-            }
+            when (kind) {
+                ChipPopupKind.OUTPUT -> {
+                    val badgeSz = lerp(14.dp, 34.dp, tc)
+                    val iconSz = lerp(14.dp, 18.dp, tc)
+                    val badgeLeft = lerp(11.dp, 20.dp, tc)
+                    val badgeTop = lerp((cardHdp - 14.dp) * 0.5f, 18.dp, tc)
+                    val labelLeft = lerp(31.dp, 64.dp, tc)
+                    val labelTop = lerp((cardHdp - 16.dp) * 0.5f, 24.dp, tc)
+                    val labelSp = (12f + (16.5f - 12f) * tc).sp
+                    val curDevLabel = (playerUi.outputName ?: "システム出力").take(22)
 
-            // Expanded Mobile Popup Content
-            if (detailAlpha > 0.01f) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = detailAlpha }
-                        .padding(horizontal = 20.dp, vertical = 18.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    when (kind) {
-                        ChipPopupKind.OUTPUT -> {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        Box(
-                                            modifier = Modifier.size(34.dp).clip(CircleShape).background(cs.primaryContainer),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            SonivaIcon(
-                                                if (playerUi.outputName != null) Ic.HEADPHONES else Ic.SPEAKER,
-                                                modifier = Modifier.size(18.dp),
-                                                tint = cs.onPrimaryContainer,
-                                            )
-                                        }
-                                        Text("出力機器を選択", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = cs.onSurface)
-                                    }
-                                    SonivaIconBtn(Ic.CLOSE, size = 32.dp, iconSize = 16.dp, onClick = onDismiss)
-                                }
+                    Box(
+                        modifier = Modifier
+                            .offset(x = badgeLeft, y = badgeTop)
+                            .size(badgeSz)
+                            .clip(CircleShape)
+                            .background(cs.primaryContainer.copy(alpha = tc)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        SonivaIcon(
+                            pathData = if (playerUi.outputName != null) Ic.HEADPHONES else Ic.SPEAKER,
+                            modifier = Modifier.size(iconSz),
+                            tint = lerp(if (isEv) Color(Scheme.NOTHING_RED) else cs.primary, cs.onPrimaryContainer, tc),
+                        )
+                    }
 
+                    Text(
+                        text = curDevLabel,
+                        fontSize = labelSp,
+                        fontWeight = FontWeight.Bold,
+                        color = cs.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .offset(x = labelLeft, y = labelTop)
+                            .widthIn(max = (cardWdp - labelLeft - 48.dp).coerceAtLeast(40.dp)),
+                    )
+
+                    if (detailAlpha > 0.01f) {
+                        SonivaIconBtn(
+                            iconPath = Ic.CLOSE,
+                            size = 32.dp,
+                            iconSize = 16.dp,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 18.dp, end = 16.dp)
+                                .graphicsLayer { alpha = detailAlpha },
+                            onClick = onDismiss,
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(start = 20.dp, end = 20.dp, top = 62.dp, bottom = 18.dp)
+                                .graphicsLayer { alpha = detailAlpha },
+                            verticalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     SonivaIcon(Ic.SPEAKER, modifier = Modifier.size(18.dp), tint = cs.primary)
                                     Slider(
@@ -2367,48 +2426,86 @@ private fun PlayerChipMorphPopupOverlay(
                                 SonivaPillButton("閉じる", primary = true, onClick = onDismiss)
                             }
                         }
+                    }
+                }
 
-                        ChipPopupKind.BPM -> {
-                            val b = playerUi.currentBpm ?: return@Column
-                            val exactBpm = b.bpmAt(displayPosMs)
-                            val hasFraction = abs(exactBpm - exactBpm.roundToInt()) >= 0.05f
-                            val camelot = CamelotKey.toCamelot(b.key)
-                            val amber = Color(0xFFFFC145)
+                ChipPopupKind.BPM -> {
+                    val b = playerUi.currentBpm
+                    if (b != null) {
+                        val exactBpm = b.bpmAt(displayPosMs)
+                        val hasFraction = abs(exactBpm - exactBpm.roundToInt()) >= 0.05f
+                        val camelot = CamelotKey.toCamelot(b.key)
+                        val amber = Color(0xFFFFC145)
+                        val iconCol = when {
+                            b.source.isLocal -> amber
+                            isEv -> Color(Scheme.NOTHING_RED)
+                            else -> cs.primary
+                        }
 
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        SonivaIcon(
-                                            if (b.source.isLocal) Ic.WARNING else Ic.DOUBLE_NOTE,
-                                            modifier = Modifier.size(18.dp),
-                                            tint = if (b.source.isLocal) amber else cs.primary,
-                                        )
-                                        Text("テンポ・キー解析", style = MaterialTheme.typography.titleSmall, color = cs.onSurfaceVariant)
-                                    }
-                                    SonivaIconBtn(Ic.CLOSE, size = 30.dp, iconSize = 15.dp, onClick = onDismiss)
-                                }
+                        val iconLeft = lerp(9.dp, 20.dp, tc)
+                        val iconTop = lerp((cardHdp - 14.dp) * 0.5f, 22.dp, tc)
+                        val iconSz = lerp(14.dp, 18.dp, tc)
+                        SonivaIcon(
+                            pathData = if (b.source.isLocal) Ic.WARNING else Ic.DOUBLE_NOTE,
+                            modifier = Modifier
+                                .offset(x = iconLeft, y = iconTop)
+                                .size(iconSz),
+                            tint = iconCol,
+                        )
 
-                                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    DesktopOdometerText(
-                                        targetValue = if (hasFraction) exactBpm else exactBpm.roundToInt().toFloat(),
-                                        tenthsReveal = if (hasFraction) detailAlpha else 0f,
-                                        fontSize = 50.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (b.source.isLocal) amber else cs.onSurface,
-                                    )
-                                    Text(
-                                        text = "BPM",
-                                        fontSize = 17.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = cs.primary,
-                                        modifier = Modifier.padding(bottom = 8.dp),
-                                    )
-                                }
+                        val odoLeft = lerp(28.dp, 20.dp, tc)
+                        val odoTop = lerp((cardHdp - 16.dp) * 0.5f, 48.dp, tc)
+                        val odoSp = (12f + (48f - 12f) * tc).sp
+                        val unitSp = (12f + (17f - 12f) * tc).sp
 
+                        Row(
+                            modifier = Modifier.offset(x = odoLeft, y = odoTop),
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(lerp(2.dp, 7.dp, tc)),
+                        ) {
+                            DesktopOdometerText(
+                                targetValue = if (hasFraction && tc > 0.25f) exactBpm else exactBpm.roundToInt().toFloat(),
+                                tenthsReveal = if (hasFraction) tc else 0f,
+                                fontSize = odoSp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (b.source.isLocal) amber else cs.onSurface,
+                            )
+                            Text(
+                                text = "BPM",
+                                fontSize = unitSp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = lerp(if (b.source.isLocal) amber else cs.onSurface.copy(alpha = 0.88f), cs.primary, tc),
+                                modifier = Modifier.padding(bottom = lerp(0.dp, 8.dp, tc)),
+                            )
+                        }
+
+                        if (detailAlpha > 0.01f) {
+                            Text(
+                                text = "テンポ・キー解析",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = cs.onSurfaceVariant,
+                                modifier = Modifier
+                                    .offset(x = 46.dp, y = 21.dp)
+                                    .graphicsLayer { alpha = detailAlpha },
+                            )
+                            SonivaIconBtn(
+                                iconPath = Ic.CLOSE,
+                                size = 30.dp,
+                                iconSize = 15.dp,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 16.dp, end = 16.dp)
+                                    .graphicsLayer { alpha = detailAlpha },
+                                onClick = onDismiss,
+                            )
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(start = 20.dp, end = 20.dp, top = 114.dp, bottom = 18.dp)
+                                    .graphicsLayer { alpha = detailAlpha },
+                                verticalArrangement = Arrangement.spacedBy(9.dp),
+                            ) {
                                 b.rangeSummary()?.let { rng ->
                                     Box(
                                         modifier = Modifier
@@ -2579,7 +2676,7 @@ private fun PlayerMetaChip(
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .height(28.dp)
             .clip(CircleShape)
-            .background(if (isEv) cs.surfaceContainer else cs.onSurface.copy(alpha = 0.11f))
+            .sonivaFrostedSurface(if (isEv) cs.surfaceContainer else cs.surfaceContainerHigh.copy(alpha = 0.55f), 99.dp, blurRadius = 14.dp)
             .then(if (isEv) Modifier.border(1.dp, cs.outline, CircleShape) else Modifier)
             .then(
                 if (onClick != null) {
@@ -2649,8 +2746,7 @@ private fun PlayerTransportRow(
                 else -> cs.secondaryContainer
             }
             val skipFg = when {
-                isSolid -> Color.White
-                isLean -> cs.onSurface
+                isSolid || isLean -> cs.onSurface
                 isEv -> cs.inverseOnSurface
                 else -> cs.onSecondaryContainer
             }
@@ -2677,8 +2773,8 @@ private fun PlayerTransportRow(
                 else -> cs.primary
             }
             val playFg = when {
-                isSolid || isEv -> Color.White
-                isLean -> cs.onSurface
+                isEv -> Color.White
+                isSolid || isLean -> cs.onSurface
                 else -> cs.onPrimary
             }
             val playBorder = if (isLean) cs.onSurface.copy(alpha = 0.85f) else Color.Transparent
@@ -2796,7 +2892,11 @@ private fun PlayerBottomTabStrip(
             .width(slotW * items.size + pad * 2)
             .height(42.dp)
             .clip(CircleShape)
-            .background(if (isEv) cs.surfaceContainer else cs.onSurface.copy(alpha = if (activeStage != 0) 0.10f else 0.14f))
+            .sonivaFrostedSurface(
+                fillColor = if (isEv) cs.surfaceContainer else cs.surfaceContainerHigh.copy(alpha = 0.62f),
+                cornerRadius = 99.dp,
+                blurRadius = 16.dp,
+            )
             .then(if (isEv) Modifier.border(1.dp, cs.outline, CircleShape) else Modifier),
     ) {
         if (indAlpha > 0.01f) {
@@ -2870,6 +2970,7 @@ private fun PlayerQueueStage(playerUi: SonivaPlayerUiState) {
         state = listState,
         modifier = Modifier
             .fillMaxSize()
+            .mouseDragScroll(listState, Orientation.Vertical)
             .playerStageVerticalFadeMask(state = listState, topFade = 24.dp, bottomFade = 36.dp),
         contentPadding = PaddingValues(vertical = 8.dp, horizontal = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -2884,8 +2985,8 @@ private fun PlayerQueueStage(playerUi: SonivaPlayerUiState) {
                     .clip(RoundedCornerShape(M3.L))
                     .background(
                         when {
-                            isCur -> Color.White.copy(alpha = 0.14f)
-                            hovered -> Color.White.copy(alpha = 0.07f)
+                            isCur -> cs.onSurface.copy(alpha = 0.13f)
+                            hovered -> cs.onSurface.copy(alpha = 0.07f)
                             else -> Color.Transparent
                         },
                     )
@@ -2998,6 +3099,7 @@ fun SyncedLyricsStage(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
+                .mouseDragScroll(listState, Orientation.Vertical)
                 .playerStageVerticalFadeMask(state = listState, topFade = 28.dp, bottomFade = 42.dp)
                 .then(
                     if (revealP < 0.992f) {
@@ -3030,7 +3132,7 @@ fun SyncedLyricsStage(
                 Row(
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.11f))
+                        .sonivaFrostedSurface(cs.surfaceContainerHigh.copy(alpha = 0.58f), 99.dp, blurRadius = 12.dp)
                         .padding(horizontal = 12.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3050,7 +3152,7 @@ fun SyncedLyricsStage(
                         isPast -> if (dist == 1) 0.30f else 0.22f
                         else -> if (dist == 1) 0.48f else 0.34f
                     }
-                    val alpha by animateFloatAsState(targetAlpha, tween(240), label = "lyrA")
+                    val alpha by animateFloatAsState(targetAlpha, tween(210), label = "lyrA")
                     val scale by animateFloatAsState(
                         targetValue = if (isActive) 1f else 0.86f,
                         animationSpec = M3.liquid(),
@@ -3063,7 +3165,7 @@ fun SyncedLyricsStage(
                         lineHeight = syncedSp * 1.34f,
                         fontWeight = FontWeight.Bold,
                         textAlign = textAlign,
-                        color = Color.White.copy(alpha = alpha),
+                        color = cs.onSurface.copy(alpha = alpha),
                         modifier = Modifier
                             .fillMaxWidth()
                             .graphicsLayer {
@@ -3085,7 +3187,7 @@ fun SyncedLyricsStage(
                         fontSize = plainSp,
                         lineHeight = plainSp * 1.48f,
                         textAlign = textAlign,
-                        color = Color.White.copy(alpha = 0.90f),
+                        color = cs.onSurface.copy(alpha = 0.90f),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -3094,7 +3196,7 @@ fun SyncedLyricsStage(
             if (lyr.footer.isNotBlank()) {
                 item {
                     Spacer(Modifier.height(8.dp))
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
+                    HorizontalDivider(color = cs.onSurface.copy(alpha = 0.14f))
                     Spacer(Modifier.height(6.dp))
                     Text(lyr.footer, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant.copy(alpha = 0.7f))
                 }
@@ -3160,6 +3262,7 @@ private fun PlayerRelatedStage(
         state = relListState,
         modifier = Modifier
             .fillMaxSize()
+            .mouseDragScroll(relListState, Orientation.Vertical)
             .playerStageVerticalFadeMask(state = relListState, topFade = 24.dp, bottomFade = 36.dp),
         contentPadding = PaddingValues(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -3179,7 +3282,12 @@ private fun PlayerRelatedStage(
                         )
                     }
                 } else {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val relRowState = rememberLazyListState()
+                    LazyRow(
+                        state = relRowState,
+                        modifier = Modifier.mouseDragScroll(relRowState, Orientation.Horizontal),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         items(sh.items) { it -> DesktopMediaCard(it, emptyList(), onBrowse) }
                     }
                 }
@@ -3188,7 +3296,7 @@ private fun PlayerRelatedStage(
     }
 }
 
-/** Real-time 60fps GPU Audio Spectrum backdrop powered by :core [SpectrumTap] & [SpectrumMath]. */
+/** Real-time 60fps PC-Dense GPU Audio Spectrum backdrop powered by :core [SpectrumTap] & [SpectrumMath]. */
 @Composable
 fun PlayerBackdropSpectrum(
     accentColor: Color,
@@ -3198,7 +3306,10 @@ fun PlayerBackdropSpectrum(
     modifier: Modifier = Modifier,
 ) {
     val _rev = DesktopMaterialThemeState.prefsRev
+    val density = LocalDensity.current
     var frameTick by remember { mutableStateOf(0L) }
+    var canvasWidthPx by remember { mutableStateOf(0f) }
+    var activeBars by remember { mutableStateOf(DesktopMaterialThemeState.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_RENDER_BARS)) }
     val pcmBuf = remember { FloatArray(SpectrumMath.FFT_SIZE) }
     val reBuf = remember { FloatArray(SpectrumMath.FFT_SIZE) }
     val imBuf = remember { FloatArray(SpectrumMath.FFT_SIZE) }
@@ -3221,7 +3332,19 @@ fun PlayerBackdropSpectrum(
     LaunchedEffect(isPlaying, syntheticPreview) {
         var lastNs = System.nanoTime()
         while (true) {
-            val nCur = Prefs.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_BARS)
+            val baseDensity = DesktopMaterialThemeState.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_BARS)
+            val desired = if (canvasWidthPx > 16f) {
+                DesktopWaveformDensityMath.targetSpectrumBars(canvasWidthPx, density.density, baseDensity)
+            } else baseDensity
+            if (desired != activeBars) {
+                val old = activeBars
+                activeBars = desired
+                SpectrumParams.resampleBands(liveBands, old, liveBands, desired, scratch)
+                SpectrumParams.resampleBands(trail1, old, trail1, desired, scratch)
+                SpectrumParams.resampleBands(trail2, old, trail2, desired, scratch)
+                SpectrumParams.resampleBands(trail3, old, trail3, desired, scratch)
+            }
+            val nCur = activeBars.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_RENDER_BARS)
             var peak = 0f
             for (i in 0 until nCur) if (liveBands[i] > peak) peak = liveBands[i]
             if (!isPlaying && !syntheticPreview && peak < 0.003f) {
@@ -3232,7 +3355,7 @@ fun PlayerBackdropSpectrum(
             withFrameNanos { nowNs ->
                 val dt = ((nowNs - lastNs) / 1_000_000_000f).coerceIn(0.004f, 0.08f)
                 lastNs = nowNs
-                val n = Prefs.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_BARS)
+                val n = activeBars.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_RENDER_BARS)
                 if (syntheticPreview) {
                     SpectrumMath.syntheticLogBands(nowNs / 1_000_000_000f, 0.82f, logBands, n)
                 } else {
@@ -3240,9 +3363,9 @@ fun PlayerBackdropSpectrum(
                     if (sr > 0) SpectrumMath.fftLogBands(pcmBuf, sr, reBuf, imBuf, logBands, n, agcRef)
                     else logBands.fill(0f, 0, n)
                 }
-                SpectrumMath.arrangeLayout(logBands, Prefs.spectrumLayout, targetBands, n)
-                SpectrumMath.smoothStep(liveBands, targetBands, dt, Prefs.spectrumSmoothPct, n, scratch)
-                if (Prefs.spectrumMotionBlur) {
+                SpectrumMath.arrangeLayout(logBands, DesktopMaterialThemeState.spectrumLayout, targetBands, n)
+                SpectrumMath.smoothStep(liveBands, targetBands, dt, DesktopMaterialThemeState.spectrumSmoothPct, n, scratch)
+                if (DesktopMaterialThemeState.spectrumMotionBlur) {
                     SpectrumMath.stepMotionTrails(liveBands, trail1, trail2, trail3, dt, n)
                 }
                 frameTick = nowNs
@@ -3253,13 +3376,14 @@ fun PlayerBackdropSpectrum(
     val redCol = Color(Scheme.NOTHING_RED)
     Canvas(modifier = modifier) {
         val _t = frameTick
-        val n = Prefs.spectrumDensity.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_BARS)
+        if (abs(size.width - canvasWidthPx) > 8f) canvasWidthPx = size.width
+        val n = activeBars.coerceIn(SpectrumParams.MIN_BARS, SpectrumParams.MAX_RENDER_BARS)
         if (n <= 0 || size.width <= 1f || size.height <= 1f) return@Canvas
         val pitch = size.width / n
-        val bw = (pitch * SpectrumParams.barWidthRatio(Prefs.spectrumGap)).coerceAtLeast(1.5f)
-        val maxH = size.height * SpectrumParams.heightScale(Prefs.spectrumHeight)
-        val baseAlpha = SpectrumParams.opacityScale(Prefs.spectrumOpacity)
-        val motionBlur = Prefs.spectrumMotionBlur
+        val bw = (pitch * SpectrumParams.barWidthRatio(DesktopMaterialThemeState.spectrumGap)).coerceAtLeast(1.5f)
+        val maxH = size.height * SpectrumParams.heightScale(DesktopMaterialThemeState.spectrumHeight)
+        val baseAlpha = SpectrumParams.opacityScale(DesktopMaterialThemeState.spectrumOpacity)
+        val motionBlur = DesktopMaterialThemeState.spectrumMotionBlur
 
         if (dotMatrixMode) {
             val dotR = (bw * 0.42f).coerceIn(1.5f, 4.2f)

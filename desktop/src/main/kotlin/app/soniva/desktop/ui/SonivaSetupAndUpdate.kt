@@ -39,9 +39,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -381,7 +383,7 @@ fun SonivaUpdateDialogOverlay(
                 .shadow(22.dp, cardShape, ambientColor = Color.Black.copy(alpha = 0.45f))
                 .clip(cardShape)
                 .background(cs.surfaceContainerHigh)
-                .border(1.dp, cs.outlineVariant.copy(alpha = 0.65f), cardShape)
+                .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.65f), cardShape) else Modifier)
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {})
                 .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -422,7 +424,10 @@ fun SonivaUpdateDialogOverlay(
                         modifier = Modifier
                             .clip(RoundedCornerShape(if (tw.graphite > 0.5f) 11.dp else 99.dp))
                             .background(cs.surfaceContainer)
-                            .border(1.dp, cs.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(if (tw.graphite > 0.5f) 11.dp else 99.dp))
+                            .then(
+                                if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(99.dp))
+                                else Modifier,
+                            )
                             .padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -946,7 +951,7 @@ private fun UpdateCompleteHeroStage(
                 modifier = Modifier
                     .clip(pillShape)
                     .background(cs.surfaceContainerHigh)
-                    .border(1.dp, cs.outlineVariant.copy(alpha = 0.65f), pillShape)
+                    .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.65f), pillShape) else Modifier)
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1032,13 +1037,8 @@ private fun SetupAppearanceStage(
     onNext: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    val tw = LocalAppThemeWeights.current
     var focus by remember { mutableStateOf(PreviewFocus.FULL) }
-    var appThemeIdx by remember { mutableStateOf(AppTheme.pickerIndex(Prefs.appTheme)) }
-    var scaleIdx by remember { mutableStateOf(DesktopMaterialThemeState.uiScaleIndex) }
-    var modeUi by remember { mutableStateOf(when (Prefs.themeMode) { 1 -> 0; 2 -> 1; else -> 2 }) }
-    var seedCol by remember { mutableStateOf(Prefs.seedColor) }
-    var wmManaged by remember { mutableStateOf(DesktopMaterialThemeState.wmManaged) }
+    val listState = rememberLazyListState()
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val wide = maxWidth >= 880.dp
@@ -1049,7 +1049,7 @@ private fun SetupAppearanceStage(
         ) {
             if (wide) {
                 Column(
-                    modifier = Modifier.weight(0.46f).fillMaxHeight(),
+                    modifier = Modifier.weight(0.45f).fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text("外観とテーマ", style = MaterialTheme.typography.headlineMedium, color = cs.onSurface)
@@ -1062,118 +1062,44 @@ private fun SetupAppearanceStage(
                 }
             }
 
-            val cardShape = RoundedCornerShape(tw.cardRadiusDp.dp)
             Column(
-                modifier = Modifier.weight(if (wide) 0.54f else 1f).fillMaxHeight(),
+                modifier = Modifier.weight(if (wide) 0.55f else 1f).fillMaxHeight(),
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 LazyColumn(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .mouseDragScroll(listState, Orientation.Vertical)
+                        .lazyListVerticalFadeMask(
+                            state = listState,
+                            topFade = 20.dp,
+                            bottomFade = 36.dp,
+                        ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(vertical = 4.dp),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 18.dp),
                 ) {
                     if (!wide) {
                         item {
-                            Text("外観とテーマ", style = MaterialTheme.typography.headlineMedium, color = cs.onSurface)
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("外観とテーマ", style = MaterialTheme.typography.headlineMedium, color = cs.onSurface)
+                                AppearanceDualLivePreview(
+                                    playerUi = playerUi,
+                                    focus = focus,
+                                    onResetFocus = { focus = PreviewFocus.FULL },
+                                    modifier = Modifier.fillMaxWidth().height(232.dp),
+                                )
+                            }
                         }
                     }
                     item {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(cardShape)
-                                .background(cs.surfaceContainer)
-                                .border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), cardShape)
-                                .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Text("デザインスタイル（PC既定: Graphite モノクローム）", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
-                            M3ConnectedGroup(
-                                options = listOf("Material", "Solid", "Graphite", "Everything"),
-                                icons = listOf(Ic.PALETTE, Ic.FULLSCREEN, Ic.SQUARE, Ic.DOT_GRID),
-                                selectedIndex = appThemeIdx,
-                                onSelect = { idx ->
-                                    appThemeIdx = idx
-                                    Prefs.appTheme = AppTheme.fromPickerIndex(idx)
-                                    DesktopBootstrap.flushPrefs()
-                                    DesktopMaterialThemeState.syncFromPrefs(triggerThemePulse = true)
-                                },
-                            )
-
-                            Text("UIスケール（FHDモニター最適化）", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
-                            M3ConnectedGroup(
-                                options = listOf("コンパクト", "標準 (推奨)", "大きめ"),
-                                selectedIndex = scaleIdx,
-                                onSelect = { idx ->
-                                    scaleIdx = idx
-                                    DesktopMaterialThemeState.setUiScaleIndexPref(idx)
-                                    DesktopBootstrap.flushPrefs()
-                                },
-                            )
-
-                            Text("テーマモード", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
-                            M3ConnectedGroup(
-                                options = listOf("ライト", "ダーク", "自動"),
-                                icons = listOf(Ic.LIGHT, Ic.DARK, Ic.AUTO),
-                                selectedIndex = modeUi,
-                                onSelect = { idx ->
-                                    modeUi = idx
-                                    Prefs.themeMode = when (idx) { 0 -> 1; 1 -> 2; else -> 0 }
-                                    DesktopBootstrap.flushPrefs()
-                                    DesktopMaterialThemeState.syncFromPrefs(triggerThemePulse = true)
-                                },
-                            )
-
-                            if (!AppTheme.isEverything(Prefs.appTheme)) {
-                                Text("アクセントカラー（既定: Soniva パープル）", style = MaterialTheme.typography.labelLarge, color = cs.onSurfaceVariant)
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    items(DesktopMaterialThemeState.seedPalette.toList()) { argb ->
-                                        val sel = seedCol == argb
-                                        val swCorner by animateFloatAsState(if (sel) 11f else 18f, M3.spatialFast(), label = "setupSw")
-                                        Box(
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .clip(RoundedCornerShape(swCorner.dp))
-                                                .background(Color(argb))
-                                                .then(if (sel) Modifier.border(2.5.dp, cs.onSurface, RoundedCornerShape(swCorner.dp)) else Modifier)
-                                                .pointerHoverIcon(PointerIcon.Hand)
-                                                .clickable {
-                                                    seedCol = argb
-                                                    Prefs.seedColor = argb
-                                                    DesktopBootstrap.flushPrefs()
-                                                    DesktopMaterialThemeState.syncFromPrefs(triggerThemePulse = true)
-                                                },
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            if (sel) SonivaIcon(Ic.CHECK, modifier = Modifier.size(17.dp), tint = Color.White)
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (DesktopWinWmControl.isWindows) {
-                                HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.35f))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("ウィンドウマネージャーの影響を受ける", style = MaterialTheme.typography.bodyLarge, color = cs.onSurface)
-                                        Text("オフ（推奨）で起動時の強制フルサイズ化を防止", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                                    }
-                                    M3Switch(
-                                        checked = wmManaged,
-                                        onCheckedChange = { on ->
-                                            wmManaged = on
-                                            DesktopMaterialThemeState.setWmManagedPref(on)
-                                            DesktopBootstrap.flushPrefs()
-                                            snack.show(if (on) "WM連携をオンにしました" else "WMの影響をオフにしました")
-                                        },
-                                    )
-                                }
-                            }
-                        }
+                        // Exact full Appearance & Theme controls ported directly from Settings -> 外観とテーマ!
+                        AppearanceControlsColumn(
+                            onFocus = { focus = it },
+                            onOpenHomeLayout = null,
+                            snack = snack,
+                        )
                     }
                 }
 
@@ -1228,7 +1154,7 @@ private fun SetupServicesAndAudioStage(onNext: () -> Unit) {
                         .fillMaxWidth()
                         .clip(cardShape)
                         .background(cs.surfaceContainer)
-                        .border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), cardShape)
+                        .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), cardShape) else Modifier)
                         .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -1280,7 +1206,7 @@ private fun SetupServicesAndAudioStage(onNext: () -> Unit) {
                         .fillMaxWidth()
                         .clip(cardShape)
                         .background(cs.surfaceContainer)
-                        .border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), cardShape)
+                        .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), cardShape) else Modifier)
                         .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -1401,7 +1327,7 @@ private fun SetupAccountsAndDiscordStage(
                         .fillMaxWidth()
                         .clip(cardShape)
                         .background(cs.surfaceContainer)
-                        .border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), cardShape)
+                        .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), cardShape) else Modifier)
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -1555,7 +1481,7 @@ private fun SetupAccountsAndDiscordStage(
                         .fillMaxWidth()
                         .clip(cardShape)
                         .background(cs.surfaceContainer)
-                        .border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), cardShape)
+                        .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.55f), cardShape) else Modifier)
                         .padding(18.dp),
                 ) {
                     SetupToggleLine(

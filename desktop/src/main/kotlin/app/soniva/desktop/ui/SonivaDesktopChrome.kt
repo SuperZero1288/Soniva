@@ -4,9 +4,11 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -25,8 +27,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.ScrollableState
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -59,6 +65,9 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.animation.core.animateDecay
+import androidx.compose.animation.splineBasedDecay
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -82,13 +91,16 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -110,11 +122,16 @@ import app.soniva.WaveformPos
 import app.soniva.net.GitHubUpdater
 import app.soniva.player.PState
 import app.soniva.player.Player
+import app.soniva.player.WaveformMath
 import app.soniva.ui.ColorMath
 import app.soniva.ui.Ic
 import app.soniva.ui.QrCode
 import app.soniva.ui.Scheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.jetbrains.skia.FilterTileMode
+import org.jetbrains.skia.ImageFilter
+import org.jetbrains.skia.RRect
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.floor
@@ -339,9 +356,10 @@ fun SonivaMobileNoticeChip(
             .height(42.dp)
             .shadow(8.dp, CircleShape)
             .clip(CircleShape)
-            .background(chipBg)
+            .sonivaFrostedSurface(chipBg, 99.dp)
             .then(
-                if (tw.everything > 0.4f || tw.graphite > 0.4f) {
+                // Graphite is strictly borderless (like mobile); reserve 1.dp rim strictly for Everything!
+                if (tw.everything > 0.4f) {
                     Modifier.border(1.dp, Color(sch.outlineVariant), CircleShape)
                 } else Modifier,
             )
@@ -395,21 +413,119 @@ fun SonivaMobileNoticeChip(
     }
 }
 
+/**
+ * Live Hardware GPU Frosted Backdrop Blur (`GlassLayout` / `Prefs.blur` port for UI Chrome — Tabs, PlayBar, Buttons, Chips):
+ *  - When `DesktopMaterialThemeState.blurEnabled == true`, executes a single clipped Skia `Canvas.SaveLayerRec`
+ *    `ImageFilter.makeBlur` pass on the D3D12/Metal/GL framebuffer strictly under this UI pill and tints it with
+ *    creamy translucent Material 3 Expressive frost (`alpha = frostedAlpha`).
+ *  - When `blurEnabled == false`, skips `saveLayer` completely (`0` blur cost!) and draws an opaque solid surface.
+ */
+fun Modifier.sonivaFrostedSurface(
+    fillColor: Color,
+    cornerRadius: Dp,
+    blurRadius: Dp = 20.dp,
+    frostedAlpha: Float = 0.66f,
+): Modifier = composed {
+    val blurOn = DesktopMaterialThemeState.blurEnabled
+    if (!blurOn) {
+        this.background(fillColor.copy(alpha = 1f))
+    } else {
+        val density = LocalDensity.current
+        val sigmaPx = with(density) { blurRadius.toPx().coerceAtLeast(1f) }
+        val filter = remember(sigmaPx) { ImageFilter.makeBlur(sigmaPx, sigmaPx, FilterTileMode.CLAMP) }
+        val tinted = fillColor.copy(alpha = (fillColor.alpha * frostedAlpha).coerceIn(0.48f, 0.86f))
+        this.drawWithContent {
+            val w = size.width
+            val h = size.height
+            if (w > 1f && h > 1f) {
+                val rad = cornerRadius.toPx().coerceIn(0f, min(w, h) * 0.5f)
+                drawIntoCanvas { canvas ->
+                    val sk = canvas.nativeCanvas
+                    val sv = sk.save()
+                    sk.clipRRect(RRect.makeLTRB(0f, 0f, w, h, rad), true)
+                    sk.saveLayer(
+                        org.jetbrains.skia.Canvas.SaveLayerRec(
+                            bounds = org.jetbrains.skia.Rect.makeWH(w, h),
+                            paint = null,
+                            backdrop = filter,
+                        ),
+                    )
+                    sk.restore()
+                    sk.restoreToCount(sv)
+                }
+                drawRoundRect(
+                    color = tinted,
+                    size = size,
+                    cornerRadius = CornerRadius(rad, rad),
+                )
+            }
+            drawContent()
+        }
+    }
+}
+
+/**
+ * Reusable Mouse Click-Drag Scroll + Fling Inertia Modifier (`ホームタブの横スクロール` & `縦方向スクロール`):
+ *  - Activates only after Compose drag touch-slop so normal item clicks/hovers are never stolen!
+ *  - Feeds pointer velocity into `splineBasedDecay` on release for silky trackpad-like momentum scrolling with a mouse!
+ */
+fun Modifier.mouseDragScroll(
+    state: ScrollableState,
+    orientation: Orientation = Orientation.Vertical,
+    enabled: Boolean = true,
+): Modifier = composed {
+    if (!enabled) return@composed this
+    val scope = rememberCoroutineScope()
+    val decay = splineBasedDecay<Float>(LocalDensity.current)
+    this.pointerInput(state, orientation) {
+        val tracker = VelocityTracker()
+        detectDragGestures(
+            onDragStart = { offset ->
+                tracker.resetTracking()
+                tracker.addPosition(System.currentTimeMillis(), offset)
+            },
+            onDrag = { change, dragAmount ->
+                change.consume()
+                tracker.addPosition(change.uptimeMillis, change.position)
+                val delta = if (orientation == Orientation.Horizontal) dragAmount.x else dragAmount.y
+                if (abs(delta) > 0.1f) {
+                    scope.launch {
+                        state.scrollBy(-delta)
+                    }
+                }
+            },
+            onDragEnd = {
+                val vel = tracker.calculateVelocity()
+                val v0 = -(if (orientation == Orientation.Horizontal) vel.x else vel.y)
+                if (abs(v0) > 140f) {
+                    scope.launch {
+                        var lastVal = 0f
+                        state.scroll {
+                            AnimationState(0f, v0.coerceIn(-9000f, 9000f)).animateDecay(decay) {
+                                val step = value - lastVal
+                                lastVal = value
+                                val consumed = scrollBy(step)
+                                if (abs(step - consumed) > 0.5f) cancelAnimation()
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    }
+}
+
 /** Shared helper computing theme-specific floating dock surface, border, and active pill colors. */
 @Composable
 private fun rememberDockSurfaceStyle(darkBackdropOverride: Boolean?): Triple<Color, Color, Dp> {
     val cs = MaterialTheme.colorScheme
     val tw = LocalAppThemeWeights.current
     val dark = darkBackdropOverride ?: DesktopMaterialThemeState.isDark()
-    val blurOn = DesktopMaterialThemeState.blurEnabled
 
-    val matFill = lerp(cs.surfaceContainerHigh, cs.surfaceContainer, 0.28f)
-        .copy(alpha = if (blurOn) (if (dark) 0.90f else 0.94f) else 1f)
-    val solidFill = (if (dark) Color(0xFF1C1C20) else Color(0xFFF6F6FA))
-        .copy(alpha = if (blurOn) (if (dark) 0.78f else 0.84f) else 0.96f)
-    val grFill = (if (dark) Color(0xFF151517) else Color(0xFFF0F0F2))
-        .copy(alpha = if (blurOn) 0.94f else 1f)
-    val evFill = cs.surfaceContainer.copy(alpha = 0.96f)
+    val matFill = lerp(cs.surfaceContainerHigh, cs.primaryContainer, if (dark) 0.24f else 0.14f)
+    val solidFill = if (dark) Color(0xFF1C1C20) else Color(0xFFF6F6FA)
+    val grFill = if (dark) Color(0xFF161616) else Color(0xFFFFFFFF)
+    val evFill = cs.surfaceContainer
 
     val fill = when {
         tw.everything > 0.5f -> evFill
@@ -419,9 +535,9 @@ private fun rememberDockSurfaceStyle(darkBackdropOverride: Boolean?): Triple<Col
     }
     val border = when {
         tw.everything > 0.5f -> cs.outline.copy(alpha = 0.85f)
-        tw.graphite > 0.5f -> cs.outlineVariant.copy(alpha = 0.80f)
-        tw.solid > 0.5f -> (if (dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f))
-        else -> cs.outlineVariant.copy(alpha = 0.30f)
+        tw.graphite > 0.5f -> Color.Transparent // Graphite has ZERO outline (matches Mobile SettingsScreen.cardBg)
+        tw.solid > 0.5f -> if (dark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.07f)
+        else -> Color.Transparent
     }
     val corner = when {
         tw.graphite > 0.5f -> 20.dp
@@ -514,7 +630,7 @@ fun SonivaFloatingBottomDock(
                     FloatingTabBar(
                         activeTab = if (onFullPlayer) null else activeTab,
                         forceCompactLabels = compactWindow,
-                        darkBackdropOverride = if (onFullPlayer) !DesktopMaterialThemeState.isEverythingPlayerLight() else null,
+                        darkBackdropOverride = if (onFullPlayer) !DesktopMaterialThemeState.isPlayerLight() else null,
                         onSelectTab = onSelectTab,
                     )
                 }
@@ -627,8 +743,8 @@ fun FloatingTabBar(
             .height(58.dp)
             .shadow(10.dp, dockShape, ambientColor = Color.Black.copy(alpha = 0.24f), spotColor = Color.Black.copy(alpha = 0.28f))
             .clip(dockShape)
-            .background(dockFill)
-            .border(1.dp, dockBorder, dockShape),
+            .sonivaFrostedSurface(dockFill, dockCorner)
+            .then(if (dockBorder != Color.Transparent) Modifier.border(1.dp, dockBorder, dockShape) else Modifier),
     ) {
         val pillW = (animRight - animLeft).coerceAtLeast(24.dp)
         val stretchDp = (pillW - slotW).value.coerceAtLeast(0f)
@@ -645,10 +761,7 @@ fun FloatingTabBar(
                     .graphicsLayer { alpha = indAlpha }
                     .then(if (tw.solid > 0.5f && !dark) Modifier.shadow(3.dp, pillShape) else Modifier)
                     .clip(pillShape)
-                    .background(pillFill)
-                    .then(
-                        if (tw.graphite > 0.5f) Modifier.border(1.dp, cs.primary.copy(alpha = 0.35f), pillShape) else Modifier,
-                    ),
+                    .background(pillFill),
             )
         }
 
@@ -760,7 +873,28 @@ fun FloatingPlayBar(
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
     var dragDx by remember { mutableStateOf(0f) }
-    val dragAnimX by animateFloatAsState(dragDx, M3.liquid(), label = "mpDragX")
+    val dragAnimX by animateFloatAsState(dragDx, M3.spatialFast(), label = "mpDragX")
+
+    // Smooth directional track-skip slide inside 再生バー (`再生バーでの曲送りも滑らかなアニメーションにする`)
+    var lastBarVid by remember { mutableStateOf(song?.videoId) }
+    var lastBarIdx by remember { mutableStateOf(playerUi.queueIndex) }
+    var barSkipDir by remember { mutableStateOf(1f) }
+    val barSkipSlide = remember { Animatable(0f) }
+    LaunchedEffect(song?.videoId) {
+        val vid = song?.videoId
+        if (vid != null && vid != lastBarVid && lastBarVid != null) {
+            val dir = if (playerUi.queueIndex >= lastBarIdx) 1f else -1f
+            barSkipDir = dir
+            lastBarVid = vid
+            lastBarIdx = playerUi.queueIndex
+            barSkipSlide.snapTo(1f)
+            barSkipSlide.animateTo(0f, M3.spatialDefault())
+        } else {
+            lastBarVid = vid
+            lastBarIdx = playerUi.queueIndex
+        }
+    }
+
     val pillScale by animateFloatAsState(
         targetValue = when {
             !interactive || !hasSong -> 1f
@@ -776,7 +910,6 @@ fun FloatingPlayBar(
     val pillFill = when {
         isEv || isGr || isSolid -> baseDockFill
         else -> lerp(cs.surfaceContainerHigh, cs.primaryContainer, if (dark) 0.30f else 0.18f)
-            .copy(alpha = if (DesktopMaterialThemeState.blurEnabled) 0.92f else 0.98f)
     }
     val barShape = RoundedCornerShape(dockCorner)
 
@@ -817,8 +950,8 @@ fun FloatingPlayBar(
             }
             .shadow(10.dp, barShape, ambientColor = Color.Black.copy(alpha = 0.24f), spotColor = Color.Black.copy(alpha = 0.28f))
             .clip(barShape)
-            .background(pillFill)
-            .border(1.dp, dockBorder, barShape)
+            .sonivaFrostedSurface(pillFill, dockCorner)
+            .then(if (dockBorder != Color.Transparent) Modifier.border(1.dp, dockBorder, barShape) else Modifier)
             .then(
                 if (interactive && hasSong) {
                     Modifier
@@ -860,6 +993,8 @@ fun FloatingPlayBar(
             .padding(horizontal = 9.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
+        val barTrackOffsetPx = with(density) { 18.dp.toPx() } * barSkipSlide.value * barSkipDir + dragAnimX * 0.45f
+        val barTrackAlpha = (1f - 0.45f * barSkipSlide.value).coerceIn(0f, 1f)
         Row(
             modifier = Modifier.fillMaxSize(),
             verticalAlignment = Alignment.CenterVertically,
@@ -868,7 +1003,11 @@ fun FloatingPlayBar(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .onGloballyPositioned { if (recordRestingBounds) stageGeo.playBarArtRect = it.boundsInWindow() },
+                    .onGloballyPositioned { if (recordRestingBounds) stageGeo.playBarArtRect = it.boundsInWindow() }
+                    .graphicsLayer {
+                        translationX = barTrackOffsetPx * 0.6f
+                        alpha = barTrackAlpha
+                    },
             ) {
                 SonivaArtwork(
                     url = song?.thumb,
@@ -883,7 +1022,12 @@ fun FloatingPlayBar(
             }
 
             Column(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .graphicsLayer {
+                        translationX = barTrackOffsetPx
+                        alpha = barTrackAlpha
+                    },
                 verticalArrangement = Arrangement.Center,
             ) {
                 if (song != null) {
@@ -1044,11 +1188,11 @@ fun FloatingVolumePill(
                 .fillMaxSize()
                 .shadow(10.dp, pillShape, ambientColor = Color.Black.copy(alpha = 0.24f), spotColor = Color.Black.copy(alpha = 0.28f))
                 .clip(pillShape)
-                .background(dockFill)
-                .border(
-                    width = 1.dp,
-                    color = if (showChip) activeCol.copy(alpha = 0.55f) else dockBorder,
-                    shape = pillShape,
+                .sonivaFrostedSurface(dockFill, dockCorner)
+                .then(
+                    if (showChip) Modifier.border(1.dp, activeCol.copy(alpha = 0.55f), pillShape)
+                    else if (dockBorder != Color.Transparent) Modifier.border(1.dp, dockBorder, pillShape)
+                    else Modifier,
                 )
                 .hoverable(pillInteraction)
                 .onFocusChanged { focused = it.hasFocus }
@@ -1161,11 +1305,15 @@ fun FloatingVolumePill(
                     .height(31.dp)
                     .shadow(8.dp, floatShape, ambientColor = Color.Black.copy(alpha = 0.28f))
                     .clip(floatShape)
-                    .background(cs.surfaceContainerHighest)
-                    .border(
-                        width = 1.dp,
-                        color = if (isZeroOrMuted) cs.error.copy(alpha = 0.55f) else activeCol.copy(alpha = 0.55f),
-                        shape = floatShape,
+                    .sonivaFrostedSurface(cs.surfaceContainerHighest, if (isGr) 11.dp else 99.dp)
+                    .then(
+                        if (!isGr) {
+                            Modifier.border(
+                                width = 1.dp,
+                                color = if (isZeroOrMuted) cs.error.copy(alpha = 0.55f) else activeCol.copy(alpha = 0.55f),
+                                shape = floatShape,
+                            )
+                        } else Modifier,
                     )
                     .padding(horizontal = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1234,8 +1382,8 @@ private fun FloatingSettingsButton(
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .shadow(10.dp, btnShape, ambientColor = Color.Black.copy(alpha = 0.24f), spotColor = Color.Black.copy(alpha = 0.28f))
             .clip(btnShape)
-            .background(dockFill)
-            .border(1.dp, dockBorder, btnShape)
+            .sonivaFrostedSurface(dockFill, dockCorner)
+            .then(if (dockBorder != Color.Transparent) Modifier.border(1.dp, dockBorder, btnShape) else Modifier)
             .hoverable(interaction)
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
@@ -1329,8 +1477,8 @@ fun M3Switch(
             .background(trackBg)
             .then(
                 when {
-                    isSolid -> Modifier
-                    isEv || isGr -> Modifier.border(1.dp, trackBorder, CircleShape)
+                    isSolid || isGr -> Modifier // Graphite & Solid switches have clean borderless tracks
+                    isEv -> Modifier.border(1.dp, trackBorder, CircleShape)
                     else -> Modifier.border(2.dp, trackBorder, CircleShape)
                 },
             )
@@ -1419,8 +1567,7 @@ fun M3ConnectedGroup(
                 .then(
                     when {
                         isEv -> Modifier.border(1.dp, cs.outline, railShape)
-                        isGr -> Modifier.border(1.dp, cs.outlineVariant, railShape)
-                        else -> Modifier
+                        else -> Modifier // Graphite & Solid rails have zero outer outline
                     },
                 )
                 .padding(inset),
@@ -1451,10 +1598,7 @@ fun M3ConnectedGroup(
                     .fillMaxHeight()
                     .then(if (isSolid) Modifier.shadow(3.dp, thumbShape) else Modifier)
                     .clip(thumbShape)
-                    .background(thumbBg)
-                    .then(
-                        if (isGr) Modifier.border(1.dp, cs.primary.copy(alpha = 0.42f), thumbShape) else Modifier,
-                    ),
+                    .background(thumbBg),
             )
 
             Row(modifier = Modifier.fillMaxSize()) {
@@ -1593,7 +1737,7 @@ fun M3StepCounter(
         modifier = Modifier
             .clip(shape)
             .background(cs.surfaceContainerHigh)
-            .then(if (tw.everything > 0.5f || tw.graphite > 0.5f) Modifier.border(1.dp, cs.outlineVariant, shape) else Modifier)
+            .then(if (tw.everything > 0.5f) Modifier.border(1.dp, cs.outlineVariant, shape) else Modifier)
             .padding(4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1732,7 +1876,7 @@ fun SonivaPillButton(
             .clip(shape)
             .background(bg)
             .then(
-                if (!primary && (!tonal || isEv || isGr)) {
+                if (!primary && !isGr && (!tonal || isEv)) {
                     Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.7f), shape)
                 } else Modifier,
             )
@@ -1748,8 +1892,26 @@ fun SonivaPillButton(
     }
 }
 
+/** PC-calibrated waveform & spectrum bar density helper matching Mobile's ~3.3dp visual pitch across wide PC windows. */
+object DesktopWaveformDensityMath {
+    const val MOBILE_REF_WIDTH_DP = 336f
+    const val TARGET_BAR_PITCH_DP = 3.35f
+    const val MIN_WAVE_BINS = 56
+    const val MAX_WAVE_BINS = 280
+
+    fun targetWaveformBins(spanPx: Float, densityScale: Float): Int {
+        val dpSpan = (spanPx / densityScale.coerceAtLeast(0.5f)).coerceAtLeast(64f)
+        return (dpSpan / TARGET_BAR_PITCH_DP).roundToInt().coerceIn(MIN_WAVE_BINS, MAX_WAVE_BINS)
+    }
+
+    fun targetSpectrumBars(canvasWidthPx: Float, densityScale: Float, baseDensity: Int): Int {
+        val refPx = (MOBILE_REF_WIDTH_DP * densityScale.coerceAtLeast(0.5f)).coerceAtLeast(120f)
+        return app.soniva.SpectrumParams.effectiveBarCount(canvasWidthPx, refPx, baseDensity)
+    }
+}
+
 /**
- * Multi-Theme Seekbar + Loudness Waveform (`WavySeek` / `SeekWaveformRenderer` / `PlayerThemePreviewView.kt` port):
+ * Multi-Theme Seekbar + PC-Dense Loudness Waveform (`WavySeek` / `SeekWaveformRenderer` / `PlayerThemePreviewView.kt` port):
  *  - `Material (0)`: Wavy sine active line + vertical stick thumb (4dp -> 2.2dp on drag) + stop dot.
  *  - `Solid (1)`: Thick straight rounded capsule bar (5.5dp -> 8.5dp on drag/hover), soft sheen + drag glow, NO stick thumb!
  *  - `Lean (2)`: Ultra-minimal `1.5.dp` butt-capped hairline track + tall thin `1.5.dp x 19.dp` hairline playhead!
@@ -1764,11 +1926,14 @@ fun SonivaWavySeekBar(
     onSeekMs: (Long) -> Unit,
     onScrubStateChange: ((Long?) -> Unit)? = null,
     waveform: FloatArray? = null,
-    showWaveform: Boolean = Prefs.seekWaveform,
-    waveformPos: Int = Prefs.seekWaveformPos,
+    showWaveform: Boolean = DesktopMaterialThemeState.seekWaveform,
+    waveformPos: Int = DesktopMaterialThemeState.seekWaveformPos,
     ctrlTheme: Int = DesktopMaterialThemeState.playerCtrlTheme,
+    morphProgress: Float = 1f,
+    interactive: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
+    val mp = morphProgress.coerceIn(0f, 1f)
     val cs = MaterialTheme.colorScheme
     var dragging by remember { mutableStateOf(false) }
     var dragFrac by remember { mutableStateOf(0f) }
@@ -1817,73 +1982,87 @@ fun SonivaWavySeekBar(
     val rawFrac = if (dragging) dragFrac else if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
     val activeCol = when {
         isEv -> cs.onSurface
-        isSolid -> Color.White
+        isSolid -> cs.onSurface
         isLean -> cs.onSurface
         else -> cs.primary
     }
     val trackCol = cs.onSurface.copy(alpha = if (isSolid) 0.22f else 0.17f)
     val bufCol = activeCol.copy(alpha = if (isLean) 0.28f else 0.36f)
     val redCol = Color(Scheme.NOTHING_RED)
+    val density = LocalDensity.current
+    var canvasSpanPx by remember { mutableStateOf(0f) }
+    val targetWaveBins = remember(canvasSpanPx, density.density) {
+        if (canvasSpanPx > 16f) DesktopWaveformDensityMath.targetWaveformBins(canvasSpanPx, density.density) else 144
+    }
+    val denseWaveform = remember(waveform, targetWaveBins) {
+        if (waveform == null || waveform.isEmpty()) null else WaveformMath.resample(waveform, targetWaveBins)
+    }
 
     Canvas(
         modifier = modifier
-            .height(if (hasWaveBars) 46.dp else 38.dp)
-            .hoverable(interaction)
-            .pointerHoverIcon(PointerIcon.Hand)
-            .pointerInput(durationMs) {
-                detectTapGestures(
-                    onPress = { off ->
-                        if (durationMs <= 0L) return@detectTapGestures
-                        val f = (off.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        dragging = true
-                        dragFrac = f
-                        onScrubStateChange?.invoke((durationMs * f).toLong())
-                        val released = tryAwaitRelease()
-                        dragging = false
-                        onScrubStateChange?.invoke(null)
-                        if (released) onSeekMs((durationMs * dragFrac).toLong())
-                    },
-                )
-            }
-            .pointerInput(durationMs) {
-                detectHorizontalDragGestures(
-                    onDragStart = { off ->
-                        if (durationMs <= 0L) return@detectHorizontalDragGestures
-                        dragging = true
-                        dragFrac = (off.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        onScrubStateChange?.invoke((durationMs * dragFrac).toLong())
-                    },
-                    onHorizontalDrag = { change, _ ->
-                        if (!dragging) return@detectHorizontalDragGestures
-                        change.consume()
-                        dragFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        if (durationMs > 0L) onScrubStateChange?.invoke((durationMs * dragFrac).toLong())
-                    },
-                    onDragEnd = {
-                        val target = (durationMs * dragFrac).toLong()
-                        val wasDragging = dragging
-                        dragging = false
-                        onScrubStateChange?.invoke(null)
-                        if (wasDragging && durationMs > 0L) onSeekMs(target)
-                    },
-                    onDragCancel = {
-                        dragging = false
-                        onScrubStateChange?.invoke(null)
-                    },
-                )
-            },
+            .height(lerp(3.dp, if (hasWaveBars) 46.dp else 38.dp, mp))
+            .then(
+                if (interactive) {
+                    Modifier
+                        .hoverable(interaction)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .pointerInput(durationMs) {
+                            detectTapGestures(
+                                onPress = { off ->
+                                    if (durationMs <= 0L) return@detectTapGestures
+                                    val f = (off.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    dragging = true
+                                    dragFrac = f
+                                    onScrubStateChange?.invoke((durationMs * f).toLong())
+                                    val released = tryAwaitRelease()
+                                    dragging = false
+                                    onScrubStateChange?.invoke(null)
+                                    if (released) onSeekMs((durationMs * dragFrac).toLong())
+                                },
+                            )
+                        }
+                        .pointerInput(durationMs) {
+                            detectHorizontalDragGestures(
+                                onDragStart = { off ->
+                                    if (durationMs <= 0L) return@detectHorizontalDragGestures
+                                    dragging = true
+                                    dragFrac = (off.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    onScrubStateChange?.invoke((durationMs * dragFrac).toLong())
+                                },
+                                onHorizontalDrag = { change, _ ->
+                                    if (!dragging) return@detectHorizontalDragGestures
+                                    change.consume()
+                                    dragFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    if (durationMs > 0L) onScrubStateChange?.invoke((durationMs * dragFrac).toLong())
+                                },
+                                onDragEnd = {
+                                    val target = (durationMs * dragFrac).toLong()
+                                    val wasDragging = dragging
+                                    dragging = false
+                                    onScrubStateChange?.invoke(null)
+                                    if (wasDragging && durationMs > 0L) onSeekMs(target)
+                                },
+                                onDragCancel = {
+                                    dragging = false
+                                    onScrubStateChange?.invoke(null)
+                                },
+                            )
+                        }
+                } else Modifier,
+            ),
     ) {
-        val pad = 8.dp.toPx()
+        val pad = 8.dp.toPx() * mp
         val left = pad
         val right = (size.width - pad).coerceAtLeast(left + 1f)
         val span = right - left
+        if (abs(span - canvasSpanPx) > 6f) canvasSpanPx = span
         val cy = size.height * 0.5f
         val thumbX = left + span * rawFrac
 
-        if (hasWaveBars && waveform != null) {
-            val n = waveform.size
+        if (hasWaveBars && denseWaveform != null && mp > 0.08f) {
+            val n = denseWaveform.size
             val pitch = span / n
-            val maxBar = (size.height * 0.44f).coerceAtLeast(6f)
+            val maxBar = (size.height * 0.44f * mp).coerceAtLeast(2f)
             if (isEv) {
                 // Nothing OS Dot-Matrix LED Waveform Columns with Signal Red peak LEDs!
                 val dotSz = (pitch * 0.52f).coerceIn(2f, 4.2f)
@@ -1891,7 +2070,7 @@ fun SonivaWavySeekBar(
                 for (i in 0 until n) {
                     val bx = left + (i + 0.5f) * pitch
                     val played = bx <= thumbX
-                    val ampPx = waveform[i].coerceIn(0.10f, 1f) * maxBar
+                    val ampPx = denseWaveform[i].coerceIn(0.10f, 1f) * maxBar
                     val dots = (ampPx / stepY).toInt().coerceAtLeast(1)
                     for (d in 0 until dots) {
                         val isPeak = d == dots - 1 && dots >= 2
@@ -1910,12 +2089,12 @@ fun SonivaWavySeekBar(
                     }
                 }
             } else {
-                val bw = if (isLean) (pitch * 0.34f).coerceIn(1.1f, 2.2f) else (pitch * 0.58f).coerceIn(1.5f, 5f)
+                val bw = if (isLean) (pitch * 0.38f).coerceIn(1.2f, 2.4f) else (pitch * 0.62f).coerceIn(1.6f, 4.8f)
                 val thumbGap = if (isSolid) 0f else 5.dp.toPx()
                 for (i in 0 until n) {
                     val bx = left + (i + 0.5f) * pitch
                     if (thumbGap > 0f && abs(bx - thumbX) < thumbGap * 0.7f) continue
-                    val amp = waveform[i].coerceIn(0.08f, 1f) * maxBar
+                    val amp = denseWaveform[i].coerceIn(0.08f, 1f) * maxBar
                     val col = when {
                         bx <= thumbX -> activeCol
                         bx <= left + span * bufferedFraction -> bufCol
@@ -1970,8 +2149,8 @@ fun SonivaWavySeekBar(
                     }
                 }
                 else -> {
-                    val trackH = 4.dp.toPx()
-                    val thumbGap = 6.dp.toPx()
+                    val trackH = lerp(2.4.dp, 4.dp, mp).toPx()
+                    val thumbGap = 6.dp.toPx() * mp
                     val rightStart = (thumbX + thumbGap).coerceAtLeast(left)
                     if (right > rightStart + 2f) {
                         drawRoundRect(trackCol, Offset(rightStart, cy - trackH * 0.5f), Size(right - rightStart, trackH), CornerRadius(trackH, trackH))
@@ -1981,7 +2160,8 @@ fun SonivaWavySeekBar(
                         drawRoundRect(bufCol, Offset(rightStart, cy - trackH * 0.5f), Size((bufEnd - rightStart).coerceAtMost(right - rightStart), trackH), CornerRadius(trackH, trackH))
                     }
                     val activeEnd = (thumbX - thumbGap).coerceAtMost(right)
-                    if (waveAmp > 0.12f && activeEnd > left + 8f) {
+                    val effWaveAmp = waveAmp * mp
+                    if (effWaveAmp > 0.12f && activeEnd > left + 8f) {
                         val wavelength = 36.dp.toPx()
                         val k = (2.0 * PI / wavelength).toFloat()
                         val p = Path()
@@ -1989,7 +2169,7 @@ fun SonivaWavySeekBar(
                         p.moveTo(x, cy)
                         while (x <= activeEnd) {
                             val edge = min((x - left) / 14f, (activeEnd - x) / 12f).coerceIn(0f, 1f)
-                            val y = cy + sin((x - left) * k - phase) * waveAmp.dp.toPx() * edge
+                            val y = cy + sin((x - left) * k - phase) * effWaveAmp.dp.toPx() * edge
                             p.lineTo(x, y)
                             x += 2.2f
                         }
@@ -1997,43 +2177,45 @@ fun SonivaWavySeekBar(
                     } else if (activeEnd > left + 1f) {
                         drawRoundRect(activeCol, Offset(left, cy - trackH * 0.5f), Size((activeEnd - left).coerceAtLeast(trackH), trackH), CornerRadius(trackH, trackH))
                     }
-                    if (right - thumbX > 10.dp.toPx()) {
-                        drawCircle(color = activeCol, radius = 2.dp.toPx(), center = Offset(right - 2.dp.toPx(), cy))
+                    if (mp > 0.25f && right - thumbX > 10.dp.toPx()) {
+                        drawCircle(color = activeCol.copy(alpha = mp), radius = 2.dp.toPx() * mp, center = Offset(right - 2.dp.toPx(), cy))
                     }
                 }
             }
         }
 
-        // Theme-specific Playhead Thumb
-        when {
-            isSolid -> {
-                if (dragging || hovered) {
-                    val r = if (dragging) 7.5.dp.toPx() else 5.5.dp.toPx()
-                    drawCircle(Color.White.copy(alpha = 0.28f), radius = r * 1.65f, center = Offset(thumbX, cy))
-                    drawCircle(Color.White, radius = r, center = Offset(thumbX, cy))
+        // Theme-specific Playhead Thumb (grows smoothly with morphProgress `0 -> 1`)
+        if (mp > 0.08f) {
+            when {
+                isSolid -> {
+                    if (dragging || hovered) {
+                        val r = (if (dragging) 7.5.dp.toPx() else 5.5.dp.toPx()) * mp
+                        drawCircle(activeCol.copy(alpha = 0.28f * mp), radius = r * 1.65f, center = Offset(thumbX, cy))
+                        drawCircle(activeCol, radius = r, center = Offset(thumbX, cy))
+                    }
                 }
-            }
-            isLean -> {
-                val w = if (dragging) 2.2.dp.toPx() else 1.5.dp.toPx()
-                val h = if (dragging) 23.dp.toPx() else 18.dp.toPx()
-                drawRect(activeCol, Offset(thumbX - w * 0.5f, cy - h * 0.5f), Size(w, h))
-            }
-            isEv -> {
-                val r = if (dragging) 7.5.dp.toPx() else if (hovered) 6.5.dp.toPx() else 5.5.dp.toPx()
-                if (dragging || hovered) {
-                    drawCircle(redCol.copy(alpha = 0.26f), radius = r * 1.75f, center = Offset(thumbX, cy))
+                isLean -> {
+                    val w = (if (dragging) 2.2.dp.toPx() else 1.5.dp.toPx()) * mp
+                    val h = (if (dragging) 23.dp.toPx() else 18.dp.toPx()) * mp
+                    drawRect(activeCol, Offset(thumbX - w * 0.5f, cy - h * 0.5f), Size(w, h))
                 }
-                drawCircle(redCol, radius = r, center = Offset(thumbX, cy))
-            }
-            else -> {
-                val tw = thumbW.dp.toPx()
-                val th = thumbH.dp.toPx()
-                drawRoundRect(
-                    color = activeCol,
-                    topLeft = Offset(thumbX - tw * 0.5f, cy - th * 0.5f),
-                    size = Size(tw, th),
-                    cornerRadius = CornerRadius(tw, tw),
-                )
+                isEv -> {
+                    val r = (if (dragging) 7.5.dp.toPx() else if (hovered) 6.5.dp.toPx() else 5.5.dp.toPx()) * mp
+                    if (dragging || hovered) {
+                        drawCircle(redCol.copy(alpha = 0.26f * mp), radius = r * 1.75f, center = Offset(thumbX, cy))
+                    }
+                    drawCircle(redCol, radius = r, center = Offset(thumbX, cy))
+                }
+                else -> {
+                    val tw = (thumbW.dp.toPx() * mp).coerceAtLeast(1.5f)
+                    val th = (thumbH.dp.toPx() * mp).coerceAtLeast(2.5f)
+                    drawRoundRect(
+                        color = activeCol,
+                        topLeft = Offset(thumbX - tw * 0.5f, cy - th * 0.5f),
+                        size = Size(tw, th),
+                        cornerRadius = CornerRadius(tw, tw),
+                    )
+                }
             }
         }
     }
@@ -2326,7 +2508,7 @@ fun RollingBpmPill(
             .graphicsLayer { scaleX = effScale; scaleY = effScale }
             .height(28.dp)
             .clip(CircleShape)
-            .background(if (isEv) cs.surfaceContainer else cs.onSurface.copy(alpha = 0.11f))
+            .sonivaFrostedSurface(if (isEv) cs.surfaceContainer else cs.surfaceContainerHigh.copy(alpha = 0.55f), 99.dp, blurRadius = 14.dp)
             .then(if (isEv) Modifier.border(1.dp, cs.outline, CircleShape) else Modifier)
             .then(
                 if (onClick != null) {
@@ -2397,17 +2579,17 @@ fun SonivaVersionChannelChip(
         ch == "rc" -> Triple(
             cs.secondaryContainer,
             cs.onSecondaryContainer,
-            if (isGr) cs.outlineVariant else Color.Transparent,
+            Color.Transparent,
         )
         ch == "alpha" || ch == "dev" -> Triple(
             cs.tertiaryContainer,
             cs.onTertiaryContainer,
-            if (isGr) cs.tertiary.copy(alpha = 0.35f) else Color.Transparent,
+            Color.Transparent,
         )
         else -> Triple(
             if (isGr) lerp(cs.surfaceContainerHighest, cs.primary, 0.24f) else cs.primaryContainer,
             if (isGr) cs.primary else cs.onPrimaryContainer,
-            if (isGr) cs.primary.copy(alpha = 0.38f) else Color.Transparent,
+            Color.Transparent,
         )
     }
     val shape = RoundedCornerShape(if (isGr) 6.dp else 99.dp)
@@ -2549,7 +2731,7 @@ fun SonivaBottomSheet(
                 .offset(y = slideOffset)
                 .clip(shape)
                 .background(cs.surfaceContainerHigh)
-                .border(1.dp, cs.outlineVariant.copy(alpha = 0.45f), shape)
+                .then(if (tw.everything > 0.4f) Modifier.border(1.dp, cs.outlineVariant.copy(alpha = 0.65f), shape) else Modifier)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -2619,12 +2801,12 @@ fun SonivaDraggableMarqueeText(
 ) {
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
-    val style = remember(fontSize, fontWeight, fontFamily, color) {
+    // Omit color from TextStyle key so color animations NEVER re-measure Skia text layout!
+    val style = remember(fontSize, fontWeight, fontFamily) {
         TextStyle(
             fontFamily = fontFamily,
             fontSize = fontSize,
             fontWeight = fontWeight,
-            color = color,
         )
     }
     val measured = remember(text, style) {

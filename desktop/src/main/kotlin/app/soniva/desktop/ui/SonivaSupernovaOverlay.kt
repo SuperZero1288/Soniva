@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,9 +38,11 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
@@ -59,6 +62,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.jetbrains.skia.Image as SkiaImage
+import java.awt.AWTEvent
+import java.awt.Toolkit
+import java.awt.event.AWTEventListener
+import java.awt.event.InputEvent
+import java.awt.event.MouseEvent
+import javax.swing.SwingUtilities
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -69,6 +78,34 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+/**
+ * Pure testable screen-shake envelope for the Desktop SUPERNOVA Easter Egg:
+ *  - Starts at `0f`, grows smoothly and monotonically (`u^2.35`), and reaches its gentle peak (`maxPx`, default `5.2f`)
+ *    right before the Black Hole birth explosion (`charge -> 0.98f`), then settles cleanly to `0f` once `born`.
+ *  - In Act 2 core compression (`born && !exploding`), grows monotonically (`compression^2.2`) right up to the
+ *    Act 3 supernova ignition, then stays `0f` during Home reassembly.
+ */
+object DesktopSupernovaShakeMath {
+    fun shakeAmplitudePx(
+        charge: Float,
+        born: Boolean,
+        compression: Float,
+        exploding: Boolean,
+        maxPx: Float = 5.2f,
+    ): Float {
+        if (exploding) return 0f
+        if (born) {
+            val c = compression.coerceIn(0f, 1f)
+            return if (c <= 0.01f) 0f else (maxPx * 0.95f) * c.pow(2.2f)
+        }
+        val ch = charge.coerceIn(0f, 1f)
+        if (ch <= 0.06f) return 0f
+        val u = ((ch - 0.06f) / 0.92f).coerceIn(0f, 1f)
+        val settle = 1f - ramp(0.988f, 1.0f, ch)
+        return maxPx * u.pow(2.35f) * settle
+    }
+}
 
 private sealed class DesktopSupernovaBody(
     val widthPx: Float,
@@ -112,22 +149,43 @@ private sealed class DesktopSupernovaBody(
     ) : DesktopSupernovaBody(w, h, exactX, exactY, fromDocked, if (fromDocked) 1.75f else 1f)
 }
 
+private sealed class DesktopHomeReturnPart(
+    val targetRect: Rect,
+    val flight: HomeReturnFlight,
+) {
+    class DockPill(
+        target: Rect,
+        flight: HomeReturnFlight,
+        val fill: Color,
+        val cornerPx: Float,
+        val kind: Int, // 0=tabs, 1=playBar, 2=volume, 3=settings
+    ) : DesktopHomeReturnPart(target, flight)
+
+    class SpeedDialTile(
+        target: Rect,
+        flight: HomeReturnFlight,
+        val bitmap: ImageBitmap?,
+        val fallbackFill: Color,
+    ) : DesktopHomeReturnPart(target, flight)
+
+    class SongMixCard(
+        target: Rect,
+        flight: HomeReturnFlight,
+        val bitmap: ImageBitmap?,
+        val pillFill: Color,
+        val barFill: Color,
+    ) : DesktopHomeReturnPart(target, flight)
+}
+
 /**
  * Faithful 120 Hz Sub-Stepped Desktop Port of Mobile's `SUPERNOVA` Easter Egg (`SupernovaEasterEgg.kt` + `SupernovaArt.kt`):
- *  - Act 1 (reversible 4.6s hold):
- *    - Elastic pointer pull (`dragWeight = 0.12f`) on the singularity focal center!
- *    - Hollowing bottom `再生バー` & `FloatingTabBar` shells shrinking (`collapse = ramp(0.40f, 0.64f, charge)`)
- *      toward `(focusX, focusY)` while EVERY still-docked real vector `Ic.*` button, circular artwork, and individual
- *      character glyph sits in its exact slot until `charge >= seed.detachCharge` rips it loose into orbit!
- *    - Velocity-proportional 5-sample motion-exposure ghost trails (`motion.exposure`) behind fast-orbiting items!
- *    - Authentic Soniva logo (`COOKIE_PATH` + inner `PLAY_PATH` triangle cutout, `210°` quadratic spin + tremor)
- *      converging into the singularity core, plus full `ColorMatrix` silhouette (`INK`) inversion at whiteout!
- *  - Act 2 (singularity born): concentric shockwaves, 92-star parallax sky steered by cursor X, 512-unit lensed
- *    accretion disk + `soniva_supernova.png` wordmark + `WINE`/`PEACH` animated arrival close button + `220ms`
- *    core long-press gate!
- *  - Act 3 (2.35s core hold): 8-ray flower supernova burst -> 3-layer chromatic CRT phosphor fold (`PINK`, `CORAL`,
- *    `WHITE`) -> 190ms pitch-black Home switch -> `3×5` offset-seam (`±0.17f` row stagger) `HomeReturnFlight`
- *    surface fragments + foreground flying jacket/pill return flights!
+ *  - Physical AWT `MOUSE_RELEASED` tracking ensures Act 1 NEVER stops early while the user holds the mouse button!
+ *  - Moves the exact `Soniva について` monochrome squircle `SonivaAppIcon` (`stageGeo.aboutLogoRect`) seamlessly to center!
+ *  - Matches Mobile draw & phase order 1:1 (`SPACE` dim -> hollowing dock shells & docked items -> centering Soniva icon ->
+ *    emerging core ON TOP of absorbing icon -> whiteout flash -> `INK` silhouette orbiting debris!).
+ *  - Gradual monotonic screen shake (`DesktopSupernovaShakeMath`) peaking right before Black Hole birth!
+ *  - Act 3 Big Bang locks out all other user inputs (`onInputLockedChanged(true)` + full pointer consumption) and flies the
+ *    scattered UI parts (Speed Dial jackets, Song Mix rows, and Bottom Dock pills) directly back into their Home seats!
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -138,12 +196,15 @@ fun SonivaSupernovaOverlay(
     playerUi: SonivaPlayerUiState,
     onTremorOffset: (Offset) -> Unit,
     onHideDockChanged: (Boolean) -> Unit,
+    onInputLockedChanged: (Boolean) -> Unit = {},
+    onHomeReassembleProgress: (Float) -> Unit = {},
     onSwitchToHome: () -> Unit,
     onFinished: () -> Unit,
 ) {
     if (!active) return
 
     val cs = MaterialTheme.colorScheme
+    val density = LocalDensity.current
     val measurer = rememberTextMeasurer()
     val scope = rememberCoroutineScope()
 
@@ -165,10 +226,71 @@ fun SonivaSupernovaOverlay(
         val motion = remember { SupernovaMotion() }
         var frameTick by remember { mutableStateOf(0L) }
         var switchedToHome by remember { mutableStateOf(false) }
-        var pointerPos by remember {
-            mutableStateOf(
-                if (!stageGeo.aboutLogoRect.isEmpty) stageGeo.aboutLogoRect.center else Offset(winW * 0.5f, winH * 0.5f),
-            )
+        val startLogoRect = remember {
+            if (!stageGeo.aboutLogoRect.isEmpty) {
+                stageGeo.aboutLogoRect
+            } else {
+                val sz = with(density) { 88.dp.toPx() }
+                val cx = winW * 0.5f
+                val cy = winH * 0.28f
+                Rect(cx - sz * 0.5f, cy - sz * 0.5f, cx + sz * 0.5f, cy + sz * 0.5f)
+            }
+        }
+        var pointerPos by remember { mutableStateOf(startLogoRect.center) }
+        var startTouchPos by remember { mutableStateOf(startLogoRect.center) }
+        var startTouchCaptured by remember { mutableStateOf(false) }
+
+        // Global AWT physical mouse-button tracker: immune to Compose hit-test / Z-order / scroll cancellations!
+        DisposableEffect(Unit) {
+            val awtListener = AWTEventListener { event ->
+                val me = event as? MouseEvent ?: return@AWTEventListener
+                when (me.id) {
+                    MouseEvent.MOUSE_DRAGGED, MouseEvent.MOUSE_MOVED -> {
+                        val comp = me.component
+                        if (comp != null) {
+                            val root = SwingUtilities.getRoot(comp) ?: comp
+                            val pt = SwingUtilities.convertPoint(comp, me.point, root)
+                            val scaleX = if (root.width > 0) winW / root.width.toFloat() else 1f
+                            val scaleY = if (root.height > 0) winH / root.height.toFloat() else 1f
+                            val mapped = Offset(pt.x * scaleX, pt.y * scaleY)
+                            if (!startTouchCaptured) {
+                                startTouchPos = mapped
+                                startTouchCaptured = true
+                            }
+                            pointerPos = mapped
+                            if (motion.born && !motion.exploding) {
+                                motion.steer((mapped.x / winW).coerceIn(0f, 1f))
+                            }
+                        }
+                        // Failsafe: if button 1 was released outside the window while unfocused, release cleanly on next move
+                        if (me.id == MouseEvent.MOUSE_MOVED &&
+                            (me.modifiersEx and InputEvent.BUTTON1_DOWN_MASK) == 0 &&
+                            !motion.born
+                        ) {
+                            motion.release()
+                        }
+                    }
+                    MouseEvent.MOUSE_RELEASED -> {
+                        if (me.button == MouseEvent.BUTTON1 || (me.modifiersEx and InputEvent.BUTTON1_DOWN_MASK) == 0) {
+                            motion.release()
+                        }
+                    }
+                }
+            }
+            try {
+                Toolkit.getDefaultToolkit().addAWTEventListener(
+                    awtListener,
+                    AWTEvent.MOUSE_EVENT_MASK or AWTEvent.MOUSE_MOTION_EVENT_MASK,
+                )
+            } catch (_: Throwable) { }
+
+            onDispose {
+                try { Toolkit.getDefaultToolkit().removeAWTEventListener(awtListener) } catch (_: Throwable) { }
+                onTremorOffset(Offset.Zero)
+                onHideDockChanged(false)
+                onInputLockedChanged(false)
+                onHomeReassembleProgress(1f)
+            }
         }
 
         LaunchedEffect(initialHoldReleased) {
@@ -187,19 +309,34 @@ fun SonivaSupernovaOverlay(
                 "home" to PathParser().parsePathString(Ic.HOME_O).toPath(),
                 "search" to PathParser().parsePathString(Ic.SEARCH).toPath(),
                 "lib" to PathParser().parsePathString(Ic.LIBRARY_O).toPath(),
+                "vol" to PathParser().parsePathString(Ic.SPEAKER).toPath(),
                 "settings" to PathParser().parsePathString(Ic.SETTINGS).toPath(),
             )
         }
 
-        // Build flying bodies (exact docked controls/glyphs + real cached jackets + Home glyphs)
+        // Real cached album jackets for Act 1 orbit + Act 3 Home Speed Dial / Song Mix return!
+        val cachedJackets = remember {
+            val urls = buildList {
+                playerUi.current?.thumb?.takeIf { it.isNotBlank() }?.let(::add)
+                History.list().take(16).forEach { sg -> sg.thumb?.takeIf { it.isNotBlank() }?.let(::add) }
+            }.distinct()
+            val out = ArrayList<ImageBitmap>()
+            for (u in urls) {
+                if (out.size >= 12) break
+                val bmp = DesktopArtCache.getBestCached(u, 280)?.first?.bitmap
+                if (bmp != null) out.add(bmp)
+            }
+            out
+        }
+
+        // Build Act 1 flying bodies (exact docked controls/glyphs + real cached jackets + Home glyphs)
         val bodiesAndItems = remember(winW.roundToInt(), winH.roundToInt()) {
             val bodies = ArrayList<DesktopSupernovaBody>()
 
             val pb = stageGeo.playBarRect
             val pa = stageGeo.playBarArtRect
             if (!pb.isEmpty) {
-                val curBmp = DesktopArtCache.getCached(playerUi.current?.thumb, 180)?.bitmap
-                    ?: DesktopArtCache.getCached(playerUi.current?.thumb, 640)?.bitmap
+                val curBmp = DesktopArtCache.getBestCached(playerUi.current?.thumb, 180)?.first?.bitmap
                 if (!pa.isEmpty) {
                     bodies.add(
                         DesktopSupernovaBody.Jacket(
@@ -214,8 +351,9 @@ fun SonivaSupernovaOverlay(
                         ),
                     )
                 }
-                val btnY = pb.center.y
-                val rightX = pb.right - 24f
+                val playC = if (!stageGeo.playBarPlayRect.isEmpty) stageGeo.playBarPlayRect.center else Offset(pb.right - 56f, pb.center.y)
+                val prevC = if (!stageGeo.playBarPrevRect.isEmpty) stageGeo.playBarPrevRect.center else Offset(playC.x - 34f, pb.center.y)
+                val nextC = if (!stageGeo.playBarNextRect.isEmpty) stageGeo.playBarNextRect.center else Offset(playC.x + 34f, pb.center.y)
                 bodies.add(
                     DesktopSupernovaBody.IconControl(
                         iconPath = parsedIcons[if (playerUi.isPlaying) "pause" else "play"]!!,
@@ -224,8 +362,8 @@ fun SonivaSupernovaOverlay(
                         hasCircleBg = true,
                         w = 36f,
                         h = 36f,
-                        exactX = rightX - 32f,
-                        exactY = btnY,
+                        exactX = playC.x,
+                        exactY = playC.y,
                     ),
                 )
                 bodies.add(
@@ -236,8 +374,8 @@ fun SonivaSupernovaOverlay(
                         hasCircleBg = false,
                         w = 28f,
                         h = 28f,
-                        exactX = rightX - 66f,
-                        exactY = btnY,
+                        exactX = prevC.x,
+                        exactY = prevC.y,
                     ),
                 )
                 bodies.add(
@@ -248,8 +386,8 @@ fun SonivaSupernovaOverlay(
                         hasCircleBg = false,
                         w = 28f,
                         h = 28f,
-                        exactX = rightX,
-                        exactY = btnY,
+                        exactX = nextC.x,
+                        exactY = nextC.y,
                     ),
                 )
 
@@ -265,7 +403,7 @@ fun SonivaSupernovaOverlay(
                                 w = 18f,
                                 h = 22f,
                                 exactX = tx,
-                                exactY = btnY - 5f,
+                                exactY = pb.center.y - 5f,
                                 fromDocked = true,
                             ),
                         )
@@ -318,22 +456,12 @@ fun SonivaSupernovaOverlay(
             }
 
             // Big real album jackets flying in from off-left!
-            val urls = buildList {
-                playerUi.current?.thumb?.takeIf { it.isNotBlank() }?.let(::add)
-                History.list().take(14).forEach { sg -> sg.thumb?.takeIf { it.isNotBlank() }?.let(::add) }
-            }.distinct()
             var jacketCount = 0
-            for (u in urls) {
+            for (bmp in cachedJackets) {
                 if (jacketCount >= 10) break
-                val bmp = DesktopArtCache.getCached(u, 280)?.bitmap
-                    ?: DesktopArtCache.getCached(u, 300)?.bitmap
-                    ?: DesktopArtCache.getCached(u, 180)?.bitmap
-                    ?: DesktopArtCache.getCached(u, 128)?.bitmap
-                if (bmp != null) {
-                    val side = 82f + (jacketCount % 3) * 12f
-                    bodies.add(DesktopSupernovaBody.Jacket(bmp, cs.surfaceContainerHigh, false, side, side))
-                    jacketCount++
-                }
+                val side = 82f + (jacketCount % 3) * 12f
+                bodies.add(DesktopSupernovaBody.Jacket(bmp, cs.surfaceContainerHigh, false, side, side))
+                jacketCount++
             }
             while (jacketCount < 6) {
                 val side = 80f + (jacketCount % 2) * 14f
@@ -364,44 +492,128 @@ fun SonivaSupernovaOverlay(
             bodies to items
         }
 
-        // Exact Mobile `SupernovaEasterEgg.kt:406-435` 3x5 offset-seam paper fragments + foreground return flights!
-        val returnSurfaceFragments = remember {
-            val cols = 3
-            val rows = 5
+        // Act 3 Scattered-Parts-to-Home Flights:
+        //  1) 3x5 offset-seam surface tiles (Mobile `SupernovaHomeReturn.pieces`)
+        //  2) Real Speed Dial square album tiles, Song Mix rows, and Bottom Dock pills (`Tabs`, `再生バー`, `Volume`, `Settings`)
+        //     flying outward from `(0.5, 0.5)` directly into their exact resting Home screen coordinates!
+        val returnSurfaceFragments = remember(winW.roundToInt(), winH.roundToInt()) {
+            val rows = if (winH > winW) 5 else 3
+            val cols = if (winH > winW) 3 else 5
             buildList {
                 var idx = 0
                 for (r in 0 until rows) {
-                    val seamShift = if (r % 2 == 0) -0.17f / cols else 0.17f / cols
+                    val shift = if (r % 2 == 0) 0.17f else -0.17f
+                    fun edgeX(c: Int) = if (c == 0) 0f else if (c == cols) winW else winW * (c + shift) / cols
                     for (c in 0 until cols) {
-                        val tx = ((c + 0.5f) / cols + seamShift).coerceIn(0.08f, 0.92f)
-                        val ty = (r + 0.5f) / rows
-                        add(Triple(tx, ty, HomeReturnFlight(tx, ty, idx++, paper = true)))
+                        val rect = Rect(edgeX(c), winH * r / rows, edgeX(c + 1), winH * (r + 1) / rows)
+                        add(rect to HomeReturnFlight(rect.center.x / winW, rect.center.y / winH, idx++, paper = true))
                     }
                 }
             }
         }
-        val returnForegroundItems = remember(bodiesAndItems) {
-            val jackets = bodiesAndItems.first.filterIsInstance<DesktopSupernovaBody.Jacket>().take(8)
-            jackets.mapIndexed { idx, jk ->
-                val tx = 0.16f + (idx % 4) * 0.22f
-                val ty = 0.24f + (idx / 4) * 0.26f
-                jk to HomeReturnFlight(tx, ty, idx + 15, paper = false)
+
+        val returnHomeParts = remember(winW.roundToInt(), winH.roundToInt(), cachedJackets) {
+            val parts = ArrayList<DesktopHomeReturnPart>()
+            var fIdx = 20
+            val padX = with(density) { 36.dp.toPx() }.coerceAtMost(winW * 0.08f)
+            val topY = with(density) { 108.dp.toPx() }
+
+            // (a) Speed Dial square tiles landing directly into the Home Speed Dial grid!
+            val sdRows = DesktopMaterialThemeState.speedDialRows.coerceIn(1, 3)
+            val sdTile = with(density) { 112.dp.toPx() }.coerceAtMost((winW - padX * 2f) / 6f)
+            val sdGap = with(density) { 10.dp.toPx() }
+            val sdCols = (((winW - padX * 2f) / (sdTile + sdGap)).toInt()).coerceIn(4, 7)
+            for (r in 0 until sdRows) {
+                for (c in 0 until sdCols) {
+                    val k = r * sdCols + c
+                    val l = padX + c * (sdTile + sdGap)
+                    val t = topY + r * (sdTile + sdGap)
+                    val rect = Rect(l, t, l + sdTile, t + sdTile)
+                    val bmp = cachedJackets.getOrNull(k % cachedJackets.size.coerceAtLeast(1))
+                    val fb = if (k % 2 == 0) cs.primaryContainer else cs.secondaryContainer
+                    parts.add(
+                        DesktopHomeReturnPart.SpeedDialTile(
+                            target = rect,
+                            flight = HomeReturnFlight(rect.center.x / winW, rect.center.y / winH, fIdx++, paper = false),
+                            bitmap = bmp,
+                            fallbackFill = fb,
+                        ),
+                    )
+                }
             }
+
+            // (b) Multi-column Song Mix cards landing directly into the middle Home Song Mix section!
+            val mixTop = topY + sdRows * (sdTile + sdGap) + with(density) { 54.dp.toPx() }
+            if (mixTop + 120f < winH - 110f) {
+                val mixCols = if (winW >= with(density) { 880.dp.toPx() }) 2 else 1
+                val colGap = with(density) { 16.dp.toPx() }
+                val colW = ((winW - padX * 2f - colGap * (mixCols - 1)) / mixCols).coerceAtLeast(160f)
+                val rowH = with(density) { 52.dp.toPx() }
+                for (mc in 0 until mixCols) {
+                    for (mr in 0 until 3) {
+                        val ry = mixTop + mr * (rowH + with(density) { 8.dp.toPx() })
+                        if (ry + rowH > winH - 104f) break
+                        val rx = padX + mc * (colW + colGap)
+                        val rect = Rect(rx, ry, rx + colW, ry + rowH)
+                        val bmp = cachedJackets.getOrNull((mc * 3 + mr) % cachedJackets.size.coerceAtLeast(1))
+                        parts.add(
+                            DesktopHomeReturnPart.SongMixCard(
+                                target = rect,
+                                flight = HomeReturnFlight(rect.center.x / winW, rect.center.y / winH, fIdx++, paper = false),
+                                bitmap = bmp,
+                                pillFill = cs.surfaceContainer,
+                                barFill = cs.onSurface.copy(alpha = 0.24f),
+                            ),
+                        )
+                    }
+                }
+            }
+
+            // (c) The 4 Bottom Dock pills flying straight into their exact resting `stageGeo` seats!
+            val dockH = with(density) { 58.dp.toPx() }
+            val dockBottom = winH - with(density) { 16.dp.toPx() }
+            val tabRect = if (!stageGeo.tabBarRect.isEmpty) {
+                stageGeo.tabBarRect
+            } else {
+                Rect(winW * 0.5f - 360f, dockBottom - dockH, winW * 0.5f - 100f, dockBottom)
+            }
+            val playRect = if (!stageGeo.playBarRect.isEmpty) {
+                stageGeo.playBarRect
+            } else {
+                Rect(tabRect.right + 12f, dockBottom - dockH, tabRect.right + 332f, dockBottom)
+            }
+            val volRect = Rect(playRect.right + 12f, dockBottom - dockH, (playRect.right + 180f).coerceAtMost(winW - 82f), dockBottom)
+            val setRect = Rect(volRect.right + 12f, dockBottom - dockH, volRect.right + 12f + dockH, dockBottom)
+            val dockCorner = if (DesktopMaterialThemeState.appTheme == 2) with(density) { 20.dp.toPx() } else dockH * 0.5f
+
+            parts.add(DesktopHomeReturnPart.DockPill(tabRect, HomeReturnFlight(tabRect.center.x / winW, tabRect.center.y / winH, fIdx++, paper = false), cs.surfaceContainerHigh, dockCorner, 0))
+            parts.add(DesktopHomeReturnPart.DockPill(playRect, HomeReturnFlight(playRect.center.x / winW, playRect.center.y / winH, fIdx++, paper = false), lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.24f), dockCorner, 1))
+            parts.add(DesktopHomeReturnPart.DockPill(volRect, HomeReturnFlight(volRect.center.x / winW, volRect.center.y / winH, fIdx++, paper = false), cs.surfaceContainerHigh, dockCorner, 2))
+            parts.add(DesktopHomeReturnPart.DockPill(setRect, HomeReturnFlight(setRect.center.x / winW, setRect.center.y / winH, fIdx++, paper = false), cs.surfaceContainerHigh, dockCorner, 3))
+            parts
         }
 
-        // Elastic pointer pull focal center (`dragWeight = 0.12f` decaying as `converge` approaches 1)
+        // Exact Mobile `SupernovaStageOverlay.advance` focal trajectory:
+        // Starts at `startLogoRect.center`, glides smoothly to `(winW * 0.5f, winH * 0.5f)` along `motion.logoToCenter`,
+        // with subtle clamped elastic pull (`dragWeight = 0.12f`) decaying to dead-center on convergence!
         fun currentFocalPoint(): Offset {
-            val cx = winW * 0.5f
-            val cy = winH * 0.5f
-            if (motion.born) return Offset(cx, cy)
-            val pull = 0.12f * (1f - motion.converge) * motion.logoToCenter
+            val screenCX = winW * 0.5f
+            val screenCY = winH * 0.5f
+            if (motion.born) return Offset(screenCX, screenCY)
+            val moveT = motion.logoToCenter
+            val dragWeight = 0.12f * ramp(0.02f, 0.20f, motion.charge) * (1f - motion.converge)
+            val maxPull = with(density) { 28.dp.toPx() }
+            val dragDX = ((pointerPos.x - startTouchPos.x) * dragWeight).coerceIn(-maxPull, maxPull)
+            val dragDY = ((pointerPos.y - startTouchPos.y) * dragWeight).coerceIn(-maxPull, maxPull)
+            val baseX = startLogoRect.center.x + (screenCX - startLogoRect.center.x) * moveT
+            val baseY = startLogoRect.center.y + (screenCY - startLogoRect.center.y) * moveT
             return Offset(
-                x = cx + (pointerPos.x - cx) * pull,
-                y = cy + (pointerPos.y - cy) * pull,
+                x = (baseX + dragDX).coerceIn(winW * 0.12f, winW * 0.88f),
+                y = (baseY + dragDY).coerceIn(winH * 0.12f, winH * 0.88f),
             )
         }
 
-        // 120 Hz fixed-timestep physics loop — zero animation drift across any monitor Hz!
+        // 120 Hz fixed-timestep physics loop — zero animation drift across any monitor refresh rate!
         LaunchedEffect(winW, winH) {
             var lastNs = System.nanoTime()
             while (true) {
@@ -411,12 +623,13 @@ fun SonivaSupernovaOverlay(
                     lastNs = nowNs
                     val steps = ceil(rawDt * 120f).toInt().coerceAtLeast(1)
                     val subDt = rawDt / steps
-                    val focal = currentFocalPoint()
                     val (_, items) = bodiesAndItems
 
                     repeat(steps) {
                         motion.advance(subDt)
                         if (!motion.born) {
+                            val focal = currentFocalPoint()
+                            val gap = 5.5f * (1f - ramp(0.88f, 0.99f, motion.charge))
                             for (it in items) {
                                 val s = it.seed
                                 it.step(
@@ -434,7 +647,7 @@ fun SonivaSupernovaOverlay(
                                     if (!motion.returning) {
                                         it.confineToViewport(winW, winH)
                                     }
-                                    it.shake(motion, 2.4f * motion.tremble)
+                                    it.shake(motion, 2.2f * motion.tremble)
                                 }
                             }
                             if (!motion.returning) {
@@ -444,29 +657,48 @@ fun SonivaSupernovaOverlay(
                                     for (j in i + 1 until items.size) {
                                         val b = items[j]
                                         if (!b.detached || b.state.absorbed) continue
-                                        SupernovaMath.collide(a.state, b.state, gap = 6f, dt = subDt)
+                                        SupernovaMath.collide(a.state, b.state, gap = gap, dt = subDt, contactScale = 0.96f)
                                     }
                                 }
                             }
                         }
                     }
 
-                    val tr = motion.tremor
-                    if (!motion.born && tr > 0.005f) {
+                    // Gradual monotonic screen shake: starts at 0, peaks right before Black Hole birth (and right before Act 3 explosion)!
+                    val shakeAmp = DesktopSupernovaShakeMath.shakeAmplitudePx(
+                        charge = motion.charge,
+                        born = motion.born,
+                        compression = motion.compression,
+                        exploding = motion.exploding,
+                        maxPx = with(density) { 4.8.dp.toPx() },
+                    )
+                    if (shakeAmp > 0.02f) {
                         val t = motion.elapsed
-                        onTremorOffset(Offset(sin(t * 67f) * 3.8f * tr, cos(t * 59f) * 3.2f * tr))
+                        val sx = shakeAmp * (0.72f * sin(t * 63f) + 0.28f * sin(t * 101f))
+                        val sy = shakeAmp * (0.68f * cos(t * 57f) + 0.32f * sin(t * 89f))
+                        onTremorOffset(Offset(sx, sy))
                     } else {
                         onTremorOffset(Offset.Zero)
                     }
 
-                    // Hide real bottom dock as soon as Act 1 starts lifting (we draw the hollowing shells + docked items here!)
+                    // Lock out all user inputs during Act 3 supernova explosion & Home reassembly!
+                    onInputLockedChanged(motion.exploding)
+
+                    // Hide real bottom dock during Act 1 lift/Act 2/early Act 3 until flying dock pills land at BARS_RETURN!
                     val hideDock = (motion.charge >= SupernovaMath.FIRST_LIFT * 0.6f && !motion.finished) &&
                         !(motion.exploding && motion.homeProgress >= HomeReturnFlight.BARS_RETURN)
                     onHideDockChanged(hideDock)
 
-                    if (motion.empty && !switchedToHome) {
-                        switchedToHome = true
-                        onSwitchToHome()
+                    // Behind the pitch-black CRT collapse beat (`NOVA_END..BANG`), switch silently to Home with reassembleP = 0f!
+                    if (motion.exploding && motion.novaAge >= SupernovaMotion.NOVA_END) {
+                        if (!switchedToHome) {
+                            switchedToHome = true
+                            onHomeReassembleProgress(0f)
+                            onSwitchToHome()
+                        }
+                        if (motion.novaAge >= SupernovaMotion.BANG) {
+                            onHomeReassembleProgress(motion.homeProgress)
+                        }
                     }
 
                     if (motion.finished || (motion.exploding && motion.novaAge >= SupernovaMotion.HOME_END)) {
@@ -477,6 +709,8 @@ fun SonivaSupernovaOverlay(
                 if (done) {
                     onTremorOffset(Offset.Zero)
                     onHideDockChanged(false)
+                    onInputLockedChanged(false)
+                    onHomeReassembleProgress(1f)
                     onFinished()
                     break
                 }
@@ -486,7 +720,19 @@ fun SonivaSupernovaOverlay(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                // Consume ALL pointer & scroll wheel events at Initial pass while Act 3 explosion / Home return is running!
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                            if (motion.exploding) {
+                                ev.changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                }
                 .onPointerEvent(PointerEventType.Move) { ev ->
+                    if (motion.exploding) return@onPointerEvent
                     val pos = ev.changes.firstOrNull()?.position ?: return@onPointerEvent
                     pointerPos = pos
                     motion.steer(pos.x / winW)
@@ -494,13 +740,17 @@ fun SonivaSupernovaOverlay(
                 .pointerInput(winW, winH) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        if (motion.exploding) {
+                            down.consume()
+                            return@awaitEachGesture
+                        }
                         pointerPos = down.position
                         var coreGateJob: Job? = null
-                        if (motion.born && !motion.exploding) {
+                        // Mobile 0.42s post-birth reveal gate + 220ms hold gate before core compression begins!
+                        if (motion.born && !motion.exploding && motion.age >= 0.42f) {
                             val dist = hypot(down.position.x - winW * 0.5f, down.position.y - winH * 0.5f)
-                            val hitR = min(winW, winH) * 0.25f
+                            val hitR = min(winW, winH) * 0.26f
                             if (dist <= hitR) {
-                                // Mobile 220ms hold gate before core compression begins!
                                 coreGateJob = scope.launch {
                                     delay(220L)
                                     if (motion.born && !motion.exploding) motion.pressCore()
@@ -521,83 +771,102 @@ fun SonivaSupernovaOverlay(
                 val focal = currentFocalPoint()
 
                 if (!motion.born) {
-                    // ================= ACT 1: SINGULARITY IMPLOSION =================
-                    val dimA = (motion.dim * 0.90f).coerceIn(0f, 1f)
-                    if (dimA > 0.005f) {
-                        drawRect(Color(DesktopSupernovaArtGeometry.SPACE).copy(alpha = dimA))
+                    // ================= ACT 1: EXACT MOBILE DRAW & PHASE ORDER =================
+                    // 1) SPACE dim background (drawn only while whiteout < 1f)
+                    if (motion.whiteout < 1f) {
+                        val dimA = motion.dim.coerceIn(0f, 1f)
+                        if (dimA > 0.004f) {
+                            drawRect(Color(DesktopSupernovaArtGeometry.SPACE).copy(alpha = dimA))
+                        }
+
+                        // 2) Hollowing Bottom Dock Shells + Still-Docked Items (sitting in their exact slots until ripped free!)
+                        if (motion.charge >= SupernovaMath.FIRST_LIFT * 0.6f && motion.charge < 0.66f) {
+                            val shellCollapse = ramp(0.40f, 0.64f, motion.charge)
+                            val shellAlpha = (1f - shellCollapse).coerceIn(0f, 1f)
+                            if (shellAlpha > 0.01f) {
+                                fun drawCollapsingPill(r: Rect, baseFill: Color) {
+                                    if (r.isEmpty) return
+                                    val cx = r.center.x + (focal.x - r.center.x) * shellCollapse * 0.42f
+                                    val cy = r.center.y + (focal.y - r.center.y) * shellCollapse * 0.42f
+                                    val sc = (1f - 0.52f * shellCollapse).coerceAtLeast(0.06f)
+                                    val rw = r.width * sc
+                                    val rh = r.height * sc
+                                    drawRoundRect(
+                                        color = baseFill.copy(alpha = shellAlpha),
+                                        topLeft = Offset(cx - rw * 0.5f, cy - rh * 0.5f),
+                                        size = Size(rw, rh),
+                                        cornerRadius = CornerRadius(rh * 0.5f, rh * 0.5f),
+                                    )
+                                }
+                                drawCollapsingPill(stageGeo.tabBarRect, cs.surfaceContainerHigh)
+                                drawCollapsingPill(stageGeo.playBarRect, lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.28f))
+                            }
+                        }
+
+                        val (bodies, items) = bodiesAndItems
+                        for (item in items) {
+                            if (item.detached) continue
+                            val body = bodies.getOrNull(item.seed.id) ?: continue
+                            if (body.fromDocked && body.exactX != null && body.exactY != null && motion.charge >= SupernovaMath.FIRST_LIFT * 0.6f) {
+                                val preTremble = motion.tremble * 1.4f
+                                val jx = sin(motion.elapsed * 83f + item.seed.id) * preTremble
+                                val jy = cos(motion.elapsed * 71f + item.seed.id) * preTremble
+                                drawSingleSupernovaBody(body, body.exactX + jx, body.exactY + jy, 0f, 1f, 1f, 0f, null, measurer)
+                            }
+                        }
+
+                        // 3) Exact `Soniva について` Monochrome Squircle Icon (`SonivaAppIcon`) dropping & gliding from `startLogoRect` to `focal`!
+                        val c = motion.charge
+                        val absorb = ramp(0.56f, 0.80f, c)
+                        if (absorb < 1f) {
+                            val iconShake = DesktopSupernovaShakeMath.shakeAmplitudePx(c, false, 0f, false, 3.2f)
+                            val jx = iconShake * (0.72f * sin(motion.elapsed * 55f) + 0.28f * sin(motion.elapsed * 89f))
+                            val jy = iconShake * (0.59f * cos(motion.elapsed * 67f) + 0.21f * sin(motion.elapsed * 97f))
+                            val swell = 1f + 0.14f * motion.logoToCenter
+                            val logoScale = swell * (1f - absorb * 0.74f)
+                            val spinTrigger = ramp(0.28f, 0.82f, c)
+                            val spinDeg = 210f * spinTrigger * spinTrigger
+                            val logoAlpha = (1f - absorb).coerceIn(0f, 1f)
+                            val baseIconSide = min(startLogoRect.width, startLogoRect.height) * (86f / 88f)
+                            val drawSide = baseIconSide * logoScale
+                            // Squircle morphs gently into a circle as it merges into the circular singularity core
+                            val cornerFrac = 0.25f + 0.25f * absorb
+
+                            withTransform({
+                                translate(focal.x + jx, focal.y + jy)
+                                rotate(spinDeg, Offset.Zero)
+                            }) {
+                                drawRoundRect(
+                                    color = SonivaBrandIcon.BG.copy(alpha = logoAlpha),
+                                    topLeft = Offset(-drawSide * 0.5f, -drawSide * 0.5f),
+                                    size = Size(drawSide, drawSide),
+                                    cornerRadius = CornerRadius(drawSide * cornerFrac, drawSide * cornerFrac),
+                                )
+                                val pathScale = (drawSide * (56f / 72f)) / 56f
+                                withTransform({
+                                    scale(pathScale, pathScale, Offset.Zero)
+                                    translate(-54f, -54f)
+                                }) {
+                                    drawPath(artGeo.brandCookiePath, color = SonivaBrandIcon.FG.copy(alpha = logoAlpha))
+                                    drawPath(artGeo.brandPlayPath, color = SonivaBrandIcon.BG.copy(alpha = logoAlpha))
+                                }
+                            }
+                        }
+
+                        // 4) Emerging Singularity Core drawn ON TOP of the absorbing Soniva icon (`SupernovaEasterEgg.kt:1508`)!
+                        artGeo.drawCore(this, focal.x, focal.y, side, motion.charge)
                     }
+
+                    // 5) Whiteout Flash (`SupernovaEasterEgg.kt:1512-1514`)
                     val whiteA = motion.whiteout.coerceIn(0f, 1f)
-                    if (whiteA > 0.005f) {
+                    if (whiteA > 0.004f) {
                         drawRect(Color.White.copy(alpha = whiteA))
                     }
 
-                    val sil = motion.silhouette
-                    val inkCol = Color(DesktopSupernovaArtGeometry.INK)
-
-                    // 1) Hollowing Bottom Dock Shells (`SupernovaEasterEgg.kt:650-735`):
-                    //    Collapse & fly into focal center over charge 0.40..0.64 as their buttons/glyphs rip free!
-                    if (motion.charge >= SupernovaMath.FIRST_LIFT * 0.6f && motion.charge < 0.66f) {
-                        val shellCollapse = ramp(0.40f, 0.64f, motion.charge)
-                        val shellAlpha = (1f - shellCollapse) * (1f - sil * 0.5f)
-                        if (shellAlpha > 0.01f) {
-                            fun drawCollapsingPill(r: Rect, baseFill: Color) {
-                                if (r.isEmpty) return
-                                val cx = r.center.x + (focal.x - r.center.x) * shellCollapse
-                                val cy = r.center.y + (focal.y - r.center.y) * shellCollapse
-                                val sc = (1f - 0.86f * shellCollapse).coerceAtLeast(0.04f)
-                                val rw = r.width * sc
-                                val rh = r.height * sc
-                                val fill = lerp(baseFill, inkCol, sil).copy(alpha = shellAlpha)
-                                drawRoundRect(
-                                    color = fill,
-                                    topLeft = Offset(cx - rw * 0.5f, cy - rh * 0.5f),
-                                    size = Size(rw, rh),
-                                    cornerRadius = CornerRadius(rh * 0.5f, rh * 0.5f),
-                                )
-                            }
-                            drawCollapsingPill(stageGeo.tabBarRect, cs.surfaceContainerHigh)
-                            drawCollapsingPill(stageGeo.playBarRect, lerp(cs.surfaceContainerHigh, cs.primaryContainer, 0.28f))
-                        }
-                    }
-
-                    // 2) Emerging Singularity Core at Focal Center
-                    artGeo.drawCore(this, focal.x, focal.y, side, motion.charge)
-
-                    // 3) Flying About Hero Soniva Logo (`COOKIE_PATH` + inner `PLAY_PATH` triangle cutout + 210° quadratic spin + tremor!)
-                    val startLogoCenter = if (!stageGeo.aboutLogoRect.isEmpty) {
-                        stageGeo.aboutLogoRect.center
-                    } else Offset(w * 0.5f, h * 0.28f)
-                    val toC = motion.logoToCenter
-                    val conv = motion.converge
-                    val trLogo = motion.tremor * 4.2f
-                    val lx = startLogoCenter.x + (focal.x - startLogoCenter.x) * toC + sin(motion.elapsed * 83f) * trLogo
-                    val ly = startLogoCenter.y + (focal.y - startLogoCenter.y) * toC + cos(motion.elapsed * 71f) * trLogo
-                    val logoScale = (1f + 0.16f * toC) * (1f - 0.82f * conv)
-                    val logoAlpha = (1f - ramp(0.74f, 0.90f, motion.charge)).coerceIn(0f, 1f)
-                    if (logoAlpha > 0.01f && logoScale > 0.02f) {
-                        val rad = 43.dp.toPx() * logoScale
-                        val circleCol = lerp(cs.primaryContainer, inkCol, sil)
-                        val cookieCol = lerp(SonivaBrandIcon.FG, inkCol, sil)
-                        val playCol = lerp(SonivaBrandIcon.BG, Color.White, sil)
-                        val spinDeg = 210f * motion.charge * motion.charge
-                        drawCircle(circleCol.copy(alpha = logoAlpha), radius = rad, center = Offset(lx, ly))
-                        withTransform({
-                            translate(lx, ly)
-                            rotate(spinDeg, Offset.Zero)
-                            val s = rad / 36f
-                            scale(s, s, Offset.Zero)
-                            translate(-54f, -54f)
-                        }) {
-                            drawPath(artGeo.brandCookiePath, color = cookieCol.copy(alpha = logoAlpha))
-                            drawPath(artGeo.brandPlayPath, color = playCol.copy(alpha = logoAlpha))
-                        }
-                    }
-
-                    // 4) Still-Docked Items (sitting in their exact slots!) + Orbiting Items with Motion-Exposure Trails!
+                    // 6) Detached Orbiting Bodies + Motion-Exposure Trails + Crisp INK Silhouette Inversion over Whiteout!
                     val (bodies, items) = bodiesAndItems
+                    val sil = motion.silhouette
                     val exposure = motion.exposure
-
-                    // ColorFilter turning bitmap jackets into crisp INK silhouettes during whiteout (`sil -> 1f`)
                     val silFilter = if (sil > 0.04f) {
                         val inv = 1f - sil
                         val rInk = ((DesktopSupernovaArtGeometry.INK ushr 16) and 0xFF) * sil
@@ -615,109 +884,36 @@ fun SonivaSupernovaOverlay(
                         )
                     } else null
 
-                    fun drawSingleBody(
-                        body: DesktopSupernovaBody,
-                        px: Float,
-                        py: Float,
-                        rotDeg: Float,
-                        sc: Float,
-                        alpha: Float,
-                    ) {
-                        if (alpha <= 0.008f || sc <= 0.015f) return
-                        withTransform({
-                            translate(px, py)
-                            if (abs(rotDeg) > 0.05f) rotate(rotDeg, Offset.Zero)
-                            scale(sc, sc, Offset.Zero)
-                        }) {
-                            val hw = body.widthPx * 0.5f
-                            val hh = body.heightPx * 0.5f
-                            when (body) {
-                                is DesktopSupernovaBody.Jacket -> {
-                                    val cr = if (body.circle) min(hw, hh) else 14f
-                                    if (body.bitmap != null) {
-                                        drawImage(
-                                            image = body.bitmap,
-                                            dstOffset = IntOffset((-hw).roundToInt(), (-hh).roundToInt()),
-                                            dstSize = IntSize((hw * 2f).roundToInt().coerceAtLeast(2), (hh * 2f).roundToInt().coerceAtLeast(2)),
-                                            alpha = alpha,
-                                            colorFilter = silFilter,
-                                        )
-                                    } else {
-                                        val fill = lerp(body.fallbackBg, inkCol, sil)
-                                        drawRoundRect(fill.copy(alpha = alpha), Offset(-hw, -hh), Size(hw * 2f, hh * 2f), CornerRadius(cr, cr))
-                                    }
-                                }
-                                is DesktopSupernovaBody.IconControl -> {
-                                    if (body.hasCircleBg) {
-                                        val bgCol = lerp(body.bg, inkCol, sil)
-                                        drawCircle(bgCol.copy(alpha = alpha), radius = min(hw, hh), center = Offset.Zero)
-                                    }
-                                    val fgCol = lerp(body.fg, if (body.hasCircleBg && sil > 0.5f) Color.White else inkCol, sil)
-                                    val icScale = (min(body.widthPx, body.heightPx) * (if (body.hasCircleBg) 0.52f else 0.78f)) / 24f
-                                    withTransform({
-                                        scale(icScale, icScale, Offset.Zero)
-                                        translate(-12f, -12f)
-                                    }) {
-                                        drawPath(body.iconPath, color = fgCol.copy(alpha = alpha))
-                                    }
-                                }
-                                is DesktopSupernovaBody.Glyph -> {
-                                    val gCol = lerp(body.color, inkCol, sil).copy(alpha = alpha)
-                                    val res = measurer.measure(
-                                        text = body.ch,
-                                        style = TextStyle(
-                                            fontFamily = SonivaFonts.sans,
-                                            fontSize = body.sizeSp.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = gCol,
-                                        ),
-                                    )
-                                    drawText(res, color = gCol, topLeft = Offset(-res.size.width * 0.5f, -res.size.height * 0.5f))
-                                }
-                            }
-                        }
-                    }
-
                     for (item in items) {
+                        if (!item.detached || item.state.absorbed || item.state.alpha <= 0.01f) continue
                         val body = bodies.getOrNull(item.seed.id) ?: continue
-                        if (!item.detached) {
-                            // Still-docked item: draw right in its exact resting slot with subtle pre-detach tremble!
-                            if (body.fromDocked && body.exactX != null && body.exactY != null && motion.charge >= SupernovaMath.FIRST_LIFT * 0.6f) {
-                                val preTremble = motion.tremble * 1.8f
-                                val jx = sin(motion.elapsed * 91f + item.seed.id) * preTremble
-                                val jy = cos(motion.elapsed * 77f + item.seed.id) * preTremble
-                                drawSingleBody(body, body.exactX + jx, body.exactY + jy, 0f, 1f, 1f)
-                            }
-                            continue
-                        }
-                        if (item.state.absorbed || item.state.alpha <= 0.01f) continue
-
                         val st = item.state
-                        val sc = (st.scale * body.scaleBoost).coerceAtLeast(0.02f)
+                        val rampBoost = ramp(item.seed.detachCharge, item.seed.detachCharge + 0.06f, motion.charge)
+                        val boost = 1f + (body.scaleBoost - 1f) * rampBoost
+                        val sc = (st.scale * boost).coerceAtLeast(0.02f)
                         val a = st.alpha.coerceIn(0f, 1f)
                         val curX = st.x + item.jitterX
                         val curY = st.y + item.jitterY
 
-                        // Motion-exposure ghost trails behind fast-moving bodies (`SupernovaEasterEgg.kt:940-1015`)
-                        if (exposure > 0.06f) {
-                            val speed = hypot(st.vx, st.vy)
-                            if (speed > 140f) {
-                                val trailSpan = (exposure * 0.030f).coerceAtMost(0.028f)
+                        if (exposure > 0.004f) {
+                            val speed = item.edgeSpeed()
+                            if (speed > 130f) {
+                                val trailSpan = (exposure * 1.15f).coerceAtMost(0.030f)
                                 for (g in 4 downTo 1) {
                                     val lag = trailSpan * (g / 4f)
                                     val gx = curX - st.vx * lag
                                     val gy = curY - st.vy * lag
                                     val gRot = st.rotationDeg - st.spin * lag
-                                    val ga = a * exposure * (0.24f * (5 - g) / 4f)
-                                    drawSingleBody(body, gx, gy, gRot, sc * (1f - 0.03f * g), ga)
+                                    val ga = a * (0.24f * (5 - g) / 4f)
+                                    drawSingleSupernovaBody(body, gx, gy, gRot, sc * (1f - 0.025f * g), ga, sil, silFilter, measurer)
                                 }
                             }
                         }
 
-                        drawSingleBody(body, curX, curY, st.rotationDeg, sc, a)
+                        drawSingleSupernovaBody(body, curX, curY, st.rotationDeg, sc, a, sil, silFilter, measurer)
                     }
                 } else {
-                    // ================= ACT 2 & ACT 3: BLACK HOLE -> SUPERNOVA -> CRT -> BIG BANG =================
+                    // ================= ACT 2 & ACT 3: BLACK HOLE -> SUPERNOVA -> CRT -> SCATTERED PARTS FLY HOME =================
                     if (motion.novaAge < SupernovaMotion.BANG) {
                         artGeo.drawBlackHoleAndNova(
                             scope = this,
@@ -731,75 +927,185 @@ fun SonivaSupernovaOverlay(
                             wordmark = wordmarkBmp,
                         )
                     } else {
-                        // Act 3 Big Bang + Offset-Seam 3x5 HomeReturnFlight + Foreground Jacket Flights over live Home!
                         val t = motion.homeProgress
-                        val fadeVeil = (1f - SupernovaMotion.ease(0.24f, 0.86f, t)).coerceIn(0f, 1f)
-                        if (fadeVeil > 0.004f) {
-                            drawRect(Color(DesktopSupernovaArtGeometry.SPACE).copy(alpha = fadeVeil * 0.86f))
+                        // Space backdrop dissolves away as the 3x5 surface fragments & live Home screen join together!
+                        val spaceVeil = (1f - SupernovaMotion.ease(0.18f, HomeReturnFlight.PAPER_JOINED, t)).coerceIn(0f, 1f)
+                        if (spaceVeil > 0.004f) {
+                            drawRect(Color(DesktopSupernovaArtGeometry.SPACE).copy(alpha = spaceVeil * 0.92f))
                         }
 
-                        // 3x5 Offset-Seam Surface Fragments erupting & settling onto Home
-                        val tileW = w / 2.75f
-                        val tileH = h / 4.6f
-                        for ((_, _, flight) in returnSurfaceFragments) {
-                            flight.sample(t)
-                            val tileAlpha = ((1f - flight.settled) * 0.88f).coerceIn(0f, 1f)
-                            if (tileAlpha > 0.01f && flight.size > 0.01f) {
-                                withTransform({
-                                    translate(flight.x * w, flight.y * h)
-                                    rotate(flight.rotation, Offset.Zero)
-                                    scale(flight.size, flight.size, Offset.Zero)
-                                }) {
-                                    drawRoundRect(
-                                        color = cs.surfaceContainerHigh.copy(alpha = tileAlpha),
-                                        topLeft = Offset(-tileW * 0.48f, -tileH * 0.48f),
-                                        size = Size(tileW * 0.96f, tileH * 0.96f),
-                                        cornerRadius = CornerRadius(24f, 24f),
-                                    )
-                                }
-                            }
-                        }
-
-                        // Foreground Album Jackets flying out at golden angles onto Home Speed Dial!
-                        for ((jk, flight) in returnForegroundItems) {
-                            flight.sample(t)
-                            val fgAlpha = ((1f - flight.settled) * 0.92f).coerceIn(0f, 1f)
-                            if (fgAlpha > 0.01f && flight.size > 0.01f) {
-                                withTransform({
-                                    translate(flight.x * w, flight.y * h)
-                                    rotate(flight.rotation, Offset.Zero)
-                                    scale(flight.size, flight.size, Offset.Zero)
-                                }) {
-                                    val sidePx = 92f
-                                    if (jk.bitmap != null) {
-                                        drawImage(
-                                            image = jk.bitmap,
-                                            dstOffset = IntOffset((-sidePx * 0.5f).roundToInt(), (-sidePx * 0.5f).roundToInt()),
-                                            dstSize = IntSize(sidePx.roundToInt(), sidePx.roundToInt()),
-                                            alpha = fgAlpha,
-                                        )
-                                    } else {
+                        // 1) 3x5 Offset-Seam Surface Fragments erupting & joining into the Home canvas
+                        if (t < HomeReturnFlight.PAPER_JOINED + 0.10f) {
+                            for ((bounds, flight) in returnSurfaceFragments) {
+                                flight.sample(t)
+                                val fragAlpha = ((1f - ramp(HomeReturnFlight.PAPER_JOINED - 0.14f, HomeReturnFlight.PAPER_JOINED + 0.08f, t)) * 0.90f)
+                                    .coerceIn(0f, 1f)
+                                if (fragAlpha > 0.01f && flight.size > 0.01f) {
+                                    val rad = min(bounds.width, bounds.height) * 0.40f * (1f - flight.settled)
+                                    withTransform({
+                                        translate(flight.x * w, flight.y * h)
+                                        rotate(flight.rotation, Offset.Zero)
+                                        scale(flight.size, flight.size, Offset.Zero)
+                                    }) {
                                         drawRoundRect(
-                                            color = jk.fallbackBg.copy(alpha = fgAlpha),
-                                            topLeft = Offset(-sidePx * 0.5f, -sidePx * 0.5f),
-                                            size = Size(sidePx, sidePx),
-                                            cornerRadius = CornerRadius(16f, 16f),
+                                            color = cs.surface.copy(alpha = fragAlpha),
+                                            topLeft = Offset(-bounds.width * 0.5f, -bounds.height * 0.5f),
+                                            size = Size(bounds.width, bounds.height),
+                                            cornerRadius = CornerRadius(rad, rad),
                                         )
                                     }
                                 }
                             }
                         }
 
-                        // Central Big Bang clover -> squircle bloom
-                        if (t < 0.78f) {
-                            val bloomA = (1f - ramp(0.45f, 0.76f, t)).coerceIn(0f, 1f)
+                        // 2) Scattered Home UI Parts (Speed Dial album tiles, Song Mix rows, and Bottom Dock pills)
+                        //    flying outward from `(w/2, h/2)` directly into their exact resting Home screen coordinates!
+                        val curArtBmp = DesktopArtCache.getBestCached(playerUi.current?.thumb, 180)?.first?.bitmap
+                        for (part in returnHomeParts) {
+                            val fl = part.flight
+                            fl.sample(t)
+                            if (fl.size <= 0.01f) continue
+                            // Cross-dissolve smoothly into the real live Home / Dock widgets right as each part settles into its seat!
+                            val handoffFade = 1f - ramp(0.86f, 1.0f, fl.settled)
+                            if (handoffFade <= 0.01f) continue
+                            val tr = part.targetRect
+                            val hw = tr.width * 0.5f
+                            val hh = tr.height * 0.5f
+
+                            withTransform({
+                                translate(fl.x * w, fl.y * h)
+                                rotate(fl.rotation, Offset.Zero)
+                                scale(fl.size, fl.size, Offset.Zero)
+                            }) {
+                                when (part) {
+                                    is DesktopHomeReturnPart.SpeedDialTile -> {
+                                        val cr = 18.dp.toPx()
+                                        drawRoundRect(
+                                            color = part.fallbackFill.copy(alpha = handoffFade),
+                                            topLeft = Offset(-hw, -hh),
+                                            size = Size(tr.width, tr.height),
+                                            cornerRadius = CornerRadius(cr, cr),
+                                        )
+                                        if (part.bitmap != null) {
+                                            val inset = 2f
+                                            drawImage(
+                                                image = part.bitmap,
+                                                dstOffset = IntOffset((-hw + inset).roundToInt(), (-hh + inset).roundToInt()),
+                                                dstSize = IntSize((tr.width - inset * 2f).roundToInt().coerceAtLeast(2), (tr.height - inset * 2f).roundToInt().coerceAtLeast(2)),
+                                                alpha = handoffFade,
+                                            )
+                                        }
+                                    }
+                                    is DesktopHomeReturnPart.SongMixCard -> {
+                                        val cr = 14.dp.toPx()
+                                        drawRoundRect(
+                                            color = part.pillFill.copy(alpha = handoffFade * 0.94f),
+                                            topLeft = Offset(-hw, -hh),
+                                            size = Size(tr.width, tr.height),
+                                            cornerRadius = CornerRadius(cr, cr),
+                                        )
+                                        val thumbSz = (tr.height - 12f).coerceAtLeast(20f)
+                                        if (part.bitmap != null) {
+                                            drawImage(
+                                                image = part.bitmap,
+                                                dstOffset = IntOffset((-hw + 8f).roundToInt(), (-thumbSz * 0.5f).roundToInt()),
+                                                dstSize = IntSize(thumbSz.roundToInt(), thumbSz.roundToInt()),
+                                                alpha = handoffFade,
+                                            )
+                                        } else {
+                                            drawRoundRect(
+                                                color = cs.primaryContainer.copy(alpha = handoffFade),
+                                                topLeft = Offset(-hw + 8f, -thumbSz * 0.5f),
+                                                size = Size(thumbSz, thumbSz),
+                                                cornerRadius = CornerRadius(8f, 8f),
+                                            )
+                                        }
+                                        val lineStart = -hw + 18f + thumbSz
+                                        val titleW = (tr.width * 0.48f).coerceAtMost(hw - lineStart - 16f).coerceAtLeast(24f)
+                                        val subW = (titleW * 0.65f).coerceAtLeast(18f)
+                                        drawRoundRect(part.barFill.copy(alpha = handoffFade * 0.52f), Offset(lineStart, -9f), Size(titleW, 7f), CornerRadius(4f, 4f))
+                                        drawRoundRect(part.barFill.copy(alpha = handoffFade * 0.30f), Offset(lineStart, 4f), Size(subW, 6f), CornerRadius(3f, 3f))
+                                    }
+                                    is DesktopHomeReturnPart.DockPill -> {
+                                        drawRoundRect(
+                                            color = part.fill.copy(alpha = handoffFade * 0.96f),
+                                            topLeft = Offset(-hw, -hh),
+                                            size = Size(tr.width, tr.height),
+                                            cornerRadius = CornerRadius(part.cornerPx, part.cornerPx),
+                                        )
+                                        when (part.kind) {
+                                            0 -> { // Tabs pill: Home / Search / Library icons
+                                                val icons = listOf(parsedIcons["home"]!!, parsedIcons["search"]!!, parsedIcons["lib"]!!)
+                                                val step = tr.width / 3f
+                                                icons.forEachIndexed { idx, ic ->
+                                                    val ix = -hw + step * (idx + 0.5f)
+                                                    val col = if (idx == 0) cs.primary else cs.onSurfaceVariant
+                                                    withTransform({
+                                                        translate(ix, 0f)
+                                                        scale(0.85f, 0.85f, Offset.Zero)
+                                                        translate(-12f, -12f)
+                                                    }) {
+                                                        drawPath(ic, color = col.copy(alpha = handoffFade))
+                                                    }
+                                                }
+                                            }
+                                            1 -> { // Play bar pill: art + title bar + play circle
+                                                val aSz = (tr.height - 16f).coerceAtLeast(24f)
+                                                if (curArtBmp != null) {
+                                                    drawImage(
+                                                        image = curArtBmp,
+                                                        dstOffset = IntOffset((-hw + 10f).roundToInt(), (-aSz * 0.5f).roundToInt()),
+                                                        dstSize = IntSize(aSz.roundToInt(), aSz.roundToInt()),
+                                                        alpha = handoffFade,
+                                                    )
+                                                } else {
+                                                    drawCircle(cs.primaryContainer.copy(alpha = handoffFade), aSz * 0.5f, Offset(-hw + 10f + aSz * 0.5f, 0f))
+                                                }
+                                                drawCircle(cs.primary.copy(alpha = handoffFade), 16f, Offset(hw - 42f, 0f))
+                                                withTransform({
+                                                    translate(hw - 42f, 0f)
+                                                    scale(0.72f, 0.72f, Offset.Zero)
+                                                    translate(-12f, -12f)
+                                                }) {
+                                                    drawPath(parsedIcons[if (playerUi.isPlaying) "pause" else "play"]!!, color = cs.onPrimary.copy(alpha = handoffFade))
+                                                }
+                                            }
+                                            2 -> { // Volume pill
+                                                withTransform({
+                                                    translate(-hw + 24f, 0f)
+                                                    scale(0.8f, 0.8f, Offset.Zero)
+                                                    translate(-12f, -12f)
+                                                }) {
+                                                    drawPath(parsedIcons["vol"]!!, color = cs.onSurface.copy(alpha = handoffFade))
+                                                }
+                                                val barL = -hw + 44f
+                                                val barR = (hw - 18f).coerceAtLeast(barL + 12f)
+                                                drawLine(cs.primary.copy(alpha = handoffFade), Offset(barL, 0f), Offset(barL + (barR - barL) * playerUi.masterVolume.coerceIn(0.15f, 1f), 0f), strokeWidth = 4f, cap = StrokeCap.Round)
+                                            }
+                                            3 -> { // Settings circle
+                                                withTransform({
+                                                    scale(0.88f, 0.88f, Offset.Zero)
+                                                    translate(-12f, -12f)
+                                                }) {
+                                                    drawPath(parsedIcons["settings"]!!, color = cs.onSurface.copy(alpha = handoffFade))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3) Central Big Bang clover -> squircle bloom
+                        if (t < 0.76f) {
+                            val bloomA = (1f - ramp(0.42f, 0.74f, t)).coerceIn(0f, 1f)
                             artGeo.drawBigBangBloom(this, w, h, t, bloomA)
                         }
                     }
                 }
             }
 
-            // Mobile WINE circle / PEACH 'x' animated arrival exit button (`arrival(age - 0.72f)`) in Act 2!
+            // Mobile WINE circle / PEACH 'x' animated arrival exit button (`arrival(age - 0.72f)`) in Act 2 only!
             if (motion.born && !motion.exploding && motion.age > 0.72f) {
                 val btnArr = arrival(motion.age - 0.72f).coerceIn(0f, 1.15f)
                 if (btnArr > 0.02f) {
@@ -815,9 +1121,78 @@ fun SonivaSupernovaOverlay(
                     ) {
                         onTremorOffset(Offset.Zero)
                         onHideDockChanged(false)
+                        onInputLockedChanged(false)
+                        onHomeReassembleProgress(1f)
                         onFinished()
                     }
                 }
+            }
+        }
+    }
+}
+
+private fun DrawScope.drawSingleSupernovaBody(
+    body: DesktopSupernovaBody,
+    px: Float,
+    py: Float,
+    rotDeg: Float,
+    sc: Float,
+    alpha: Float,
+    sil: Float,
+    silFilter: ColorFilter?,
+    measurer: androidx.compose.ui.text.TextMeasurer,
+) {
+    if (alpha <= 0.008f || sc <= 0.015f) return
+    val inkCol = Color(DesktopSupernovaArtGeometry.INK)
+    withTransform({
+        translate(px, py)
+        if (abs(rotDeg) > 0.05f) rotate(rotDeg, Offset.Zero)
+        scale(sc, sc, Offset.Zero)
+    }) {
+        val hw = body.widthPx * 0.5f
+        val hh = body.heightPx * 0.5f
+        when (body) {
+            is DesktopSupernovaBody.Jacket -> {
+                val cr = if (body.circle) min(hw, hh) else 14f
+                if (body.bitmap != null) {
+                    drawImage(
+                        image = body.bitmap,
+                        dstOffset = IntOffset((-hw).roundToInt(), (-hh).roundToInt()),
+                        dstSize = IntSize((hw * 2f).roundToInt().coerceAtLeast(2), (hh * 2f).roundToInt().coerceAtLeast(2)),
+                        alpha = alpha,
+                        colorFilter = silFilter,
+                    )
+                } else {
+                    val fill = lerp(body.fallbackBg, inkCol, sil)
+                    drawRoundRect(fill.copy(alpha = alpha), Offset(-hw, -hh), Size(hw * 2f, hh * 2f), CornerRadius(cr, cr))
+                }
+            }
+            is DesktopSupernovaBody.IconControl -> {
+                if (body.hasCircleBg) {
+                    val bgCol = lerp(body.bg, inkCol, sil)
+                    drawCircle(bgCol.copy(alpha = alpha), radius = min(hw, hh), center = Offset.Zero)
+                }
+                val fgCol = lerp(body.fg, if (body.hasCircleBg && sil > 0.5f) Color.White else inkCol, sil)
+                val icScale = (min(body.widthPx, body.heightPx) * (if (body.hasCircleBg) 0.52f else 0.78f)) / 24f
+                withTransform({
+                    scale(icScale, icScale, Offset.Zero)
+                    translate(-12f, -12f)
+                }) {
+                    drawPath(body.iconPath, color = fgCol.copy(alpha = alpha))
+                }
+            }
+            is DesktopSupernovaBody.Glyph -> {
+                val gCol = lerp(body.color, inkCol, sil).copy(alpha = alpha)
+                val res = measurer.measure(
+                    text = body.ch,
+                    style = TextStyle(
+                        fontFamily = SonivaFonts.sans,
+                        fontSize = body.sizeSp.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = gCol,
+                    ),
+                )
+                drawText(res, color = gCol, topLeft = Offset(-res.size.width * 0.5f, -res.size.height * 0.5f))
             }
         }
     }
@@ -925,7 +1300,7 @@ private class DesktopSupernovaArtGeometry {
                     drawSky(this, w, h, side, age, tilt, compression, travel)
                     val open = arrival(age - 0.19f)
                     if (open > 0f) {
-                        val shake = side * compression * compression * 0.022f
+                        val shake = side * compression * compression * 0.016f
                         val sx = shake * (0.7f * sin(age * 71f) + 0.3f * sin(age * 103f))
                         val sy = shake * (0.7f * cos(age * 79f) + 0.3f * sin(age * 93f))
                         val unit = (side / 512f * (1f - 0.14f * compression)).coerceAtLeast(0.001f)

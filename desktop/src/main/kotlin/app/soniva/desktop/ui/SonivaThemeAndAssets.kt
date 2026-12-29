@@ -1,6 +1,7 @@
 package app.soniva.desktop.ui
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -181,13 +182,31 @@ object DesktopMaterialThemeState {
     var uiScaleIndex by mutableStateOf(1)
     var themeMode by mutableStateOf(2) // 0=System, 1=Light, 2=Dark
     var seedColor by mutableStateOf(0xFF6750A4.toInt())
-    var dynamicPlayer by mutableStateOf(false)
+    var dynamicPlayer by mutableStateOf(true)
     var blurEnabled by mutableStateOf(Prefs.blur)
+    var seekWaveform by mutableStateOf(Prefs.seekWaveform)
+    var seekWaveformPos by mutableStateOf(Prefs.seekWaveformPos)
+    var spectrumEnabled by mutableStateOf(Prefs.spectrumEnabled)
+    var spectrumLayout by mutableStateOf(Prefs.spectrumLayout)
+    var spectrumMotionBlur by mutableStateOf(Prefs.spectrumMotionBlur)
+    var spectrumDensity by mutableStateOf(Prefs.spectrumDensity)
+    var spectrumGap by mutableStateOf(Prefs.spectrumGap)
+    var spectrumHeight by mutableStateOf(Prefs.spectrumHeight)
+    var spectrumOpacity by mutableStateOf(Prefs.spectrumOpacity)
+    var spectrumSmoothPct by mutableStateOf(Prefs.spectrumSmoothPct)
+    var homeCategoryBg by mutableStateOf(Prefs.homeCategoryBg)
+    var speedDialRows by mutableStateOf(Prefs.speedDialRows)
     var adaptiveSeed by mutableStateOf<Int?>(null)
     var monochromeAdaptive by mutableStateOf(false)
     var prefsRev by mutableStateOf(0)
-    /** Incremented ONLY when the user explicitly switches theme/mode/seed to trigger Mobile's 0.986->1.0 pulse! */
+    /** Incremented ONLY when the user explicitly switches app theme/mode/seed to trigger Mobile's 0.986->1.0 pulse! */
     var themeTransitionToken by mutableStateOf(0)
+        private set
+    /** Incremented whenever playerArtTheme changes so Jacket stage & Preview trigger Mobile's artFx micro-animation! */
+    var playerArtFxToken by mutableStateOf(0)
+        private set
+    /** Incremented whenever playerCtrlTheme changes so Controls & Preview trigger Mobile's ctrlFx micro-animation! */
+    var playerCtrlFxToken by mutableStateOf(0)
         private set
 
     val uiScaleFactor: Float
@@ -214,6 +233,8 @@ object DesktopMaterialThemeState {
         val prevTheme = appTheme
         val prevMode = themeMode
         val prevSeed = seedColor
+        val prevArt = playerArtTheme
+        val prevCtrl = playerCtrlTheme
         appTheme = if (Prefs.prefStore.contains("app_theme")) Prefs.appTheme else AppTheme.GRAPHITE
         playerArtTheme = Prefs.playerArtTheme
         playerCtrlTheme = Prefs.playerCtrlTheme
@@ -223,9 +244,25 @@ object DesktopMaterialThemeState {
         uiScaleIndex = Prefs.prefStore.getInt(KEY_UI_SCALE_IDX, 1).coerceIn(0, UI_SCALE_LEVELS.lastIndex)
         themeMode = Prefs.themeMode
         seedColor = Prefs.seedColor
-        dynamicPlayer = if (Prefs.prefStore.contains("dyn_player")) Prefs.dynamicPlayer else false
+        dynamicPlayer = if (Prefs.prefStore.contains("dyn_player")) Prefs.dynamicPlayer else true
         blurEnabled = Prefs.blur
+        seekWaveform = Prefs.seekWaveform
+        seekWaveformPos = Prefs.seekWaveformPos
+        spectrumEnabled = Prefs.spectrumEnabled
+        spectrumLayout = Prefs.spectrumLayout
+        spectrumMotionBlur = Prefs.spectrumMotionBlur
+        spectrumDensity = Prefs.spectrumDensity
+        spectrumGap = Prefs.spectrumGap
+        spectrumHeight = Prefs.spectrumHeight
+        spectrumOpacity = Prefs.spectrumOpacity
+        spectrumSmoothPct = Prefs.spectrumSmoothPct
+        homeCategoryBg = Prefs.homeCategoryBg
+        speedDialRows = Prefs.speedDialRows
         if (themeMode == 0 && !systemDarkProbed) probeOsDarkModeAsync()
+        if (prefsRev > 0) {
+            if (prevArt != playerArtTheme) playerArtFxToken++
+            if (prevCtrl != playerCtrlTheme) playerCtrlFxToken++
+        }
         if (triggerThemePulse || (prefsRev > 0 && (prevTheme != appTheme || prevMode != themeMode || prevSeed != seedColor))) {
             themeTransitionToken++
         }
@@ -283,16 +320,18 @@ object DesktopMaterialThemeState {
     }
 
     /**
-     * Exact mobile `Theme.buildActivePlayerScheme` (`Theme.kt:94-103`):
-     *  - `Everything` Jacket respects Light/Dark mode (`!isDark()` -> crisp white `#FFFFFF` hardware plinth on `#F2F2F2`).
-     *  - When `AppTheme` is `Graphite` and Player Jacket/Ctrl are default `Material` with `dynamicPlayer == false`,
-     *    uses `Scheme.graphite(effectiveSeed(), true)` so the player also honors the dark monochrome + purple Graphite aesthetic!
+     * Exact mobile `Theme.buildActivePlayerScheme` (`Theme.kt:86-103`) + Light/Dark parity:
+     *  - `Everything` (Jacket or Controls) respects Light/Dark mode (`!isDark()` -> crisp white `#FFFFFF` hardware plinth on `#F2F2F2`).
+     *  - Material / Solid / Lean also honor Light/Dark mode on PC so switching `"テーマモード"` between Light & Dark
+     *    visibly transforms Now Playing surfaces, frosted backdrops, lyrics, and controls cleanly!
      */
-    fun isEverythingPlayerLight(): Boolean = PlayerTheme.isEverythingArt(playerArtTheme) && !isDark()
+    fun isPlayerLight(): Boolean = !isDark()
+    fun isEverythingPlayerLight(): Boolean =
+        (PlayerTheme.isEverythingArt(playerArtTheme) || PlayerTheme.isEverythingCtrl(playerCtrlTheme)) && !isDark()
 
     fun currentPlayerScheme(): Scheme {
         val _r = prefsRev
-        val dark = !isEverythingPlayerLight()
+        val dark = isDark()
         return when {
             PlayerTheme.isEverythingArt(playerArtTheme) || PlayerTheme.isEverythingCtrl(playerCtrlTheme) -> Scheme.everything(dark)
             isMonochromeActive() -> Scheme.monochrome(dark)
@@ -439,9 +478,10 @@ fun Scheme.toComposeColorScheme(): ColorScheme {
 }
 
 /**
- * Single-spring App Theme Transition (`Theme.kt:52-64` + `MainActivity.refreshAppTheme` port):
- *  - Applies FHD-calibrated [LocalDensity] scaling (`1.16x` default) so text, jackets & controls are crisp and generous!
- *  - Drives `Scheme.lerp` + [AppThemeWeights] from a single spring!
+ * Fast Zero-Churn App Theme Provider:
+ *  - Applies FHD-calibrated [LocalDensity] scaling (`1.16x` default).
+ *  - Updates [MaterialTheme] `ColorScheme` in ONE single state commit (eliminating 60-144 Hz full-tree `ColorScheme`
+ *    recomposition lag during theme switches!) while GPU scale/pulse handles the transition at 0% CPU cost!
  */
 @Composable
 fun SonivaMaterialTheme(content: @Composable () -> Unit) {
@@ -452,93 +492,64 @@ fun SonivaMaterialTheme(content: @Composable () -> Unit) {
     }
 
     val targetScheme = DesktopMaterialThemeState.currentCoreScheme()
-    val targetWeights = AppThemeWeights.targetFor(DesktopMaterialThemeState.appTheme)
-    val targetKey = Triple(
-        DesktopMaterialThemeState.appTheme,
-        targetScheme.seed xor (if (targetScheme.dark) 0x55AA else 0),
-        targetScheme.primary xor targetScheme.surface,
-    )
-
-    var fromScheme by remember { mutableStateOf(targetScheme) }
-    var toScheme by remember { mutableStateOf(targetScheme) }
-    var fromWeights by remember { mutableStateOf(targetWeights) }
-    var toWeights by remember { mutableStateOf(targetWeights) }
-    val progress = remember { Animatable(1f) }
-
-    LaunchedEffect(targetKey) {
-        val curT = progress.value.coerceIn(0f, 1f)
-        fromScheme = Scheme.lerp(fromScheme, toScheme, curT)
-        fromWeights = AppThemeWeights.lerp(fromWeights, toWeights, curT)
-        toScheme = targetScheme
-        toWeights = targetWeights
-        if (fromScheme === toScheme && fromWeights == toWeights) return@LaunchedEffect
-        progress.snapTo(0f)
-        progress.animateTo(1f, spring(dampingRatio = 0.96f, stiffness = 155f))
+    val targetWeights = remember(DesktopMaterialThemeState.appTheme) {
+        AppThemeWeights.targetFor(DesktopMaterialThemeState.appTheme)
     }
-
-    val t = progress.value.coerceIn(0f, 1f)
-    val liveScheme = remember(fromScheme, toScheme, t) { Scheme.lerp(fromScheme, toScheme, t).toComposeColorScheme() }
-    val liveWeights = remember(fromWeights, toWeights, t) { AppThemeWeights.lerp(fromWeights, toWeights, t) }
+    val composeScheme = remember(
+        targetScheme.seed,
+        targetScheme.dark,
+        targetScheme.primary,
+        targetScheme.surface,
+        targetScheme.surfaceContainer,
+    ) {
+        targetScheme.toComposeColorScheme()
+    }
     val typo = when {
-        liveWeights.everything > 0.55f -> SonivaFonts.everythingTypography
-        liveWeights.graphite > 0.55f -> SonivaFonts.graphiteTypography
+        targetWeights.everything > 0.55f -> SonivaFonts.everythingTypography
+        targetWeights.graphite > 0.55f -> SonivaFonts.graphiteTypography
         else -> SonivaFonts.typography
     }
 
     CompositionLocalProvider(
         LocalDensity provides scaledDensity,
-        LocalAppThemeWeights provides liveWeights,
+        LocalAppThemeWeights provides targetWeights,
     ) {
         MaterialTheme(
-            colorScheme = liveScheme,
+            colorScheme = composeScheme,
             typography = typo,
             content = content,
         )
     }
 }
 
-/** Single-spring Player Theme Transition (`Theme.kt:94-103` port). */
+/** Fast Zero-Churn Player Theme Provider (`Theme.kt:94-103` port). */
 @Composable
 fun SonivaPlayerTheme(content: @Composable () -> Unit) {
     val targetScheme = DesktopMaterialThemeState.currentPlayerScheme()
-    val targetWeights = PlayerThemeWeights.targetFor(
-        artId = DesktopMaterialThemeState.playerArtTheme,
-        ctrlId = DesktopMaterialThemeState.playerCtrlTheme,
-    )
-    val targetKey = Triple(
-        (DesktopMaterialThemeState.playerArtTheme shl 8) or DesktopMaterialThemeState.playerCtrlTheme,
-        targetScheme.seed xor (if (targetScheme.dark) 0x55AA else 0),
-        targetScheme.primary xor targetScheme.surface,
-    )
-
-    var fromScheme by remember { mutableStateOf(targetScheme) }
-    var toScheme by remember { mutableStateOf(targetScheme) }
-    var fromWeights by remember { mutableStateOf(targetWeights) }
-    var toWeights by remember { mutableStateOf(targetWeights) }
-    val progress = remember { Animatable(1f) }
-
-    LaunchedEffect(targetKey) {
-        val curT = progress.value.coerceIn(0f, 1f)
-        fromScheme = Scheme.lerp(fromScheme, toScheme, curT)
-        fromWeights = PlayerThemeWeights.lerp(fromWeights, toWeights, curT)
-        toScheme = targetScheme
-        toWeights = targetWeights
-        progress.snapTo(0f)
-        progress.animateTo(1f, spring(dampingRatio = 0.96f, stiffness = 165f))
+    val targetWeights = remember(DesktopMaterialThemeState.playerArtTheme, DesktopMaterialThemeState.playerCtrlTheme) {
+        PlayerThemeWeights.targetFor(
+            artId = DesktopMaterialThemeState.playerArtTheme,
+            ctrlId = DesktopMaterialThemeState.playerCtrlTheme,
+        )
     }
-
-    val t = progress.value.coerceIn(0f, 1f)
-    val liveScheme = remember(fromScheme, toScheme, t) { Scheme.lerp(fromScheme, toScheme, t).toComposeColorScheme() }
-    val liveWeights = remember(fromWeights, toWeights, t) { PlayerThemeWeights.lerp(fromWeights, toWeights, t) }
-    val typo = if (liveWeights.evArt > 0.5f || liveWeights.evCtrl > 0.5f) {
+    val composeScheme = remember(
+        targetScheme.seed,
+        targetScheme.dark,
+        targetScheme.primary,
+        targetScheme.surface,
+        targetScheme.surfaceContainer,
+    ) {
+        targetScheme.toComposeColorScheme()
+    }
+    val typo = if (targetWeights.evArt > 0.5f || targetWeights.evCtrl > 0.5f) {
         SonivaFonts.everythingTypography
     } else {
         SonivaFonts.typography
     }
 
-    CompositionLocalProvider(LocalPlayerThemeWeights provides liveWeights) {
+    CompositionLocalProvider(LocalPlayerThemeWeights provides targetWeights) {
         MaterialTheme(
-            colorScheme = liveScheme,
+            colorScheme = composeScheme,
             typography = typo,
             content = content,
         )
@@ -565,17 +576,22 @@ fun rememberEverythingDotBrush(dotColor: Color, stepDp: Dp = 20.dp, radiusDp: Dp
     }
 }
 
-/** Material 3 shape scale + spring tokens mirrored from the mobile app (core SpringsCore / Theme.Shape). */
+/**
+ * Material 3 shape scale + steeper PC-calibrated spring/easing tokens:
+ *  - Significantly steeper initial velocity & crisp near-critical damping than mobile so desktop mouse/keyboard
+ *    interactions snap off the line immediately and settle cleanly with zero sluggish tail!
+ */
 object M3 {
     val XS = 4.dp; val S = 8.dp; val M = 12.dp; val L = 16.dp; val LI = 20.dp; val XL = 28.dp; val XXL = 48.dp
-    fun <T> spatialFast() = spring<T>(dampingRatio = 0.90f, stiffness = 300f)
-    fun <T> spatialDefault() = spring<T>(dampingRatio = 0.92f, stiffness = 170f)
-    fun <T> spatialSlow() = spring<T>(dampingRatio = 0.95f, stiffness = 105f)
-    fun <T> effectsFast() = spring<T>(dampingRatio = 1f, stiffness = 900f)
-    fun <T> effectsDefault() = spring<T>(dampingRatio = 1f, stiffness = 380f)
-    fun <T> effectsSlow() = spring<T>(dampingRatio = 1f, stiffness = 170f)
-    fun <T> liquid() = spring<T>(dampingRatio = 0.88f, stiffness = 140f)
-    fun <T> liquidSoft() = spring<T>(dampingRatio = 0.92f, stiffness = 100f)
+    val SteepOutEasing = CubicBezierEasing(0.12f, 1.0f, 0.22f, 1.0f)
+    fun <T> spatialFast() = spring<T>(dampingRatio = 0.95f, stiffness = 620f)
+    fun <T> spatialDefault() = spring<T>(dampingRatio = 0.95f, stiffness = 410f)
+    fun <T> spatialSlow() = spring<T>(dampingRatio = 0.96f, stiffness = 240f)
+    fun <T> effectsFast() = spring<T>(dampingRatio = 1f, stiffness = 1350f)
+    fun <T> effectsDefault() = spring<T>(dampingRatio = 1f, stiffness = 640f)
+    fun <T> effectsSlow() = spring<T>(dampingRatio = 1f, stiffness = 320f)
+    fun <T> liquid() = spring<T>(dampingRatio = 0.92f, stiffness = 320f)
+    fun <T> liquidSoft() = spring<T>(dampingRatio = 0.94f, stiffness = 230f)
 }
 
 /** Zero-dependency SVG path bridge rendering :core [Ic] 24x24 icons crisply on GPU via Skia. */
@@ -682,6 +698,31 @@ object DesktopArtCache {
     fun getCached(url: String?, sizePx: Int): LoadedArt? {
         if (url.isNullOrBlank()) return null
         return mem["$sizePx|$url"]
+    }
+
+    /**
+     * Returns an exact-size cached [LoadedArt] if present, or the best already-decoded size for [url]
+     * (e.g. `180px` thumbnail while `720px` full jacket decodes) so shared artwork parts NEVER blink blank!
+     */
+    fun getBestCached(url: String?, preferredSizePx: Int): Pair<LoadedArt, Int>? {
+        if (url.isNullOrBlank()) return null
+        mem["$preferredSizePx|$url"]?.let { return it to preferredSizePx }
+        val suffix = "|$url"
+        var bestArt: LoadedArt? = null
+        var bestSz = -1
+        synchronized(mem) {
+            for ((k, v) in mem) {
+                if (k.endsWith(suffix)) {
+                    val bar = k.indexOf('|')
+                    val sz = if (bar > 0) k.substring(0, bar).toIntOrNull() ?: 0 else 0
+                    if (sz > bestSz) {
+                        bestSz = sz
+                        bestArt = v
+                    }
+                }
+            }
+        }
+        return bestArt?.let { it to bestSz }
     }
 
     fun clearCache() {
@@ -803,7 +844,11 @@ object DesktopArtCache {
         MessageDigest.getInstance("MD5").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 }
 
-/** Smoothly cross-fading rounded/circular GPU artwork component. */
+/**
+ * Seamless In-Place Upgrading GPU Artwork Component:
+ *  - Displays any already-cached thumbnail immediately (`alpha = 1f`) when [fetchSizePx] increases (e.g. `180 -> 720`
+ *    during `再生バー ⇔ 再生画面` morph) and swaps only the internal [ImageBitmap] in-place once full-res decoding finishes!
+ */
 @Composable
 fun SonivaArtwork(
     url: String?,
@@ -815,20 +860,32 @@ fun SonivaArtwork(
     extractSeed: Boolean = false,
     onSeedExtracted: ((Int?) -> Unit)? = null,
 ) {
-    var art by remember(url) { mutableStateOf(DesktopArtCache.getCached(url, fetchSizePx)) }
+    val initial = remember(url) { DesktopArtCache.getBestCached(url, fetchSizePx) }
+    var art by remember(url) { mutableStateOf(initial?.first) }
+    var loadedSizePx by remember(url) { mutableStateOf(initial?.second ?: 0) }
+    val hadImmediateHit = remember(url) { initial != null }
+
     LaunchedEffect(url, fetchSizePx, extractSeed) {
-        if (art != null && (!extractSeed || art?.seed != null)) {
+        if (url.isNullOrBlank()) {
+            art = null
+            loadedSizePx = 0
+            return@LaunchedEffect
+        }
+        if (art != null && loadedSizePx >= fetchSizePx && (!extractSeed || art?.seed != null)) {
             if (extractSeed) onSeedExtracted?.invoke(art?.seed)
             return@LaunchedEffect
         }
         DesktopArtCache.loadAsync(url, fetchSizePx, extractSeed) { loaded ->
-            art = loaded
-            if (extractSeed) onSeedExtracted?.invoke(loaded?.seed)
+            if (loaded != null) {
+                art = loaded
+                loadedSizePx = fetchSizePx
+                if (extractSeed) onSeedExtracted?.invoke(loaded.seed)
+            }
         }
     }
     val alpha by animateFloatAsState(
         targetValue = if (art != null) 1f else 0f,
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        animationSpec = if (hadImmediateHit) tween(0) else tween(170, easing = M3.SteepOutEasing),
         label = "artAlpha",
     )
     val shape = if (circle) CircleShape else RoundedCornerShape(cornerRadius)
@@ -848,7 +905,7 @@ fun SonivaArtwork(
                 bitmap = loaded.bitmap,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha },
+                modifier = Modifier.fillMaxSize().graphicsLayer { this.alpha = if (hadImmediateHit) 1f else alpha },
             )
         }
     }
