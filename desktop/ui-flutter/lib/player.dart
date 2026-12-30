@@ -387,9 +387,10 @@ bool canLikeSong(Song? song, AuthInfo auth) {
   return song.isSoundCloud ? auth.scLoggedIn : auth.ytmLoggedIn;
 }
 
-/// Pure active synced-lyric line resolver matching mobile `LyricsView` (unit-tested).
+/// Pure active synced-lyric line resolver matching mobile `LrcParser.activeIndex` (unit-tested):
+/// returns -1 before the first lyric starts so line 0 never highlights prematurely during the intro.
 int findActiveLyricIndex(List<LyricLine> lines, int posMs) {
-  if (lines.isEmpty) return -1;
+  if (lines.isEmpty || posMs < lines.first.s) return -1;
   int idx = 0;
   for (int i = lines.length - 1; i >= 0; i--) {
     if (posMs >= lines[i].s) {
@@ -504,19 +505,19 @@ DockMetrics _buildDockMetrics({
   final tabW = tabSlotW * 3.0 + 16.0;
 
   // Resting Right Zone width in narrow mode = PlayBar(64) + gap + Vol(64) + gap + Set(64) = 204px!
+  // Both hovered PlayBar and hovered Volume stay STRICTLY inside [rightZoneLeft .. rightZoneLeft + narrowRightRestW]
+  // so PlayBar NEVER sticks out past the right edge of the Settings icon!
   final narrowRightRestW = kDockHeight * 3.0 + gap * 2.0;
   final restNarrowTotal = tabW + zoneGap + narrowRightRestW;
   final restNarrowStartX = math.max(margin, (win.width - restNarrowTotal) * 0.5);
-  final rightZoneLeftNarrow = restNarrowStartX + tabW + zoneGap;
-  final rightAvailW = math.max(narrowRightRestW, (win.width - margin) - rightZoneLeftNarrow);
 
   final normalBarW = lerpDouble(368.0, 276.0, cp)!;
-  final expNarrowBarW = math.min(248.0, rightAvailW);
-  final narrowBarW = lerpDouble(kDockHeight, expNarrowBarW, bh)!;
+  final expNarrowBarW = narrowRightRestW;
+  final narrowBarW = lerpDouble(kDockHeight, expNarrowBarW, bh * (1.0 - ep))!;
   final barWAtRest = lerpDouble(normalBarW, narrowBarW, np)!;
   final barW = lerpDouble(barWAtRest, kDockHeight, ep)!;
 
-  final expNarrowVolW = math.min(196.0, narrowRightRestW);
+  final expNarrowVolW = narrowRightRestW;
   final narrowVolW = lerpDouble(kDockHeight, expNarrowVolW, vh)!;
   final volW = lerpDouble(164.0, narrowVolW, np)!;
 
@@ -541,28 +542,31 @@ DockMetrics _buildDockMetrics({
 
   // Strictly Right-Zone-only hover expansion in narrow mode (`Left Zone` NEVER moves,
   // and hidden Right-Zone neighbors stay stationary and simply blur+fade out in place -> ZERO sliding shift!):
-  final activeHover = (np * (1.0 - ep)).clamp(0.0, 1.0);
-  if (activeHover > 0.005 && (bh > 0.005 || vh > 0.005)) {
+  // - PlayBar hover is active only outside Now Playing (`1 - ep`).
+  // - Volume hover stays active on BOTH normal tabs AND Now Playing (`ep = 1.0`)!
+  final effBarH = (bh * np * (1.0 - ep)).clamp(0.0, 1.0);
+  final effVolH = (vh * np).clamp(0.0, 1.0);
+  if (effBarH > 0.005 || effVolH > 0.005) {
     final restBarX = rightZoneLeft;
     final restVolX = restBarX + kDockHeight + gap;
     final restSetX = restVolX + kDockHeight + gap;
 
-    if (bh >= vh) {
-      // Hovering PlayBar: expands rightward over stationary Volume & Settings which simply blur-fade in place!
+    if (effBarH >= effVolH) {
+      // Hovering PlayBar: expands rightward up to Settings right edge while Volume & Settings blur-fade in place!
       barX = restBarX;
-      volX = lerpDouble(volX, restVolX, activeHover)!;
-      setX = lerpDouble(setX, restSetX, activeHover)!;
-      final fade = (1.0 - bh * activeHover).clamp(0.0, 1.0);
+      volX = lerpDouble(volX, restVolX, np)!;
+      setX = lerpDouble(setX, restSetX, np)!;
+      final fade = (1.0 - effBarH).clamp(0.0, 1.0);
       volPushVis = fade;
       setPushVis = fade;
     } else {
-      // Hovering Volume: expands cleanly inside Right Zone over stationary PlayBar & Settings which blur-fade in place!
+      // Hovering Volume (on normal tabs OR Player screen): expands across Right Zone while PlayBar/Collapse & Settings blur-fade in place!
       final targetVolX = rightZoneLeft +
           ((narrowRightRestW - expNarrowVolW) * 0.5).clamp(0.0, kDockHeight + gap);
-      barX = lerpDouble(barX, restBarX, activeHover)!;
-      volX = lerpDouble(volX, lerpDouble(restVolX, targetVolX, vh)!, activeHover)!;
-      setX = lerpDouble(setX, restSetX, activeHover)!;
-      final fade = (1.0 - vh * activeHover).clamp(0.0, 1.0);
+      barX = lerpDouble(barX, restBarX, np)!;
+      volX = lerpDouble(volX, lerpDouble(restVolX, targetVolX, vh)!, np)!;
+      setX = lerpDouble(setX, restSetX, np)!;
+      final fade = (1.0 - effVolH).clamp(0.0, 1.0);
       barPushVis = fade;
       setPushVis = fade;
     }
@@ -574,7 +578,7 @@ DockMetrics _buildDockMetrics({
   final volRect = Rect.fromLTWH(volX, topY, volW, kDockHeight);
   final setRect = Rect.fromLTWH(setX, topY, setW, kDockHeight);
 
-  final barReveal = lerpDouble(1.0, bh, np)!.clamp(0.0, 1.0);
+  final barReveal = lerpDouble(1.0, bh * (1.0 - ep), np)!.clamp(0.0, 1.0);
   final volReveal = lerpDouble(1.0, vh, np)!.clamp(0.0, 1.0);
 
   return DockMetrics(
@@ -1971,6 +1975,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   final GlobalKey _headerOutputBtnKey = GlobalKey();
   final GlobalKey _headerQuickBtnKey = GlobalKey();
   final GlobalKey _playlistBtnKey = GlobalKey();
+  final GlobalKey _dockLayerKey = GlobalKey();
 
   // Exact mobile ChipMorphPopup spring (`Motion.liquid` open, critically-damped `250/1.0` close!)
   static final SpringDescription _popupCloseSpring =
@@ -2057,7 +2062,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
   void _onDockPointerHover(Offset pos) {
     final dm = _lastDm;
-    if (dm == null || !dm.narrow || widget.expandAnim.value >= 0.20) {
+    if (dm == null || !dm.narrow) {
       _setDockHover(bar: false, vol: false);
       return;
     }
@@ -2066,7 +2071,9 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       _setDockHover(bar: false, vol: false);
       return;
     }
-    final inBar = dm.barPushVis > 0.35 && dm.playbarRect.inflate(6.0).contains(pos);
+    // On Now Playing (`expandAnim >= 0.20`), PlayBar is the collapse circle button, while Volume hover stays active!
+    final allowBar = widget.expandAnim.value < 0.20;
+    final inBar = allowBar && dm.barPushVis > 0.35 && dm.playbarRect.inflate(6.0).contains(pos);
     final inVol = dm.volPushVis > 0.35 && dm.volRect.inflate(6.0).contains(pos);
     if (inBar && !inVol) {
       _setDockHover(bar: true, vol: false);
@@ -2177,9 +2184,13 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     driveSpring(_dockNarrowCtrl, _lastDockNarrow, wantNarrow,
         (v) => _lastDockNarrow = v);
 
-    if ((!wantNarrow || expandP >= 0.20) && (_dockBarHovered || _dockVolHovered)) {
+    if (!wantNarrow && (_dockBarHovered || _dockVolHovered)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _setDockHover(bar: false, vol: false);
+      });
+    } else if (expandP >= 0.20 && _dockBarHovered) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _setDockHover(bar: false, vol: _dockVolHovered);
       });
     }
   }
@@ -2623,17 +2634,25 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             }
 
             // Exact PlayBar resting coordinates at p = 0!
-            // In narrow collapsed mode (`barW == 64`), 44x44 art sits centered inside the 64x64 circle!
-            final miniArtRect =
-                Rect.fromLTWH(origin.left + 10, origin.top + 10, 44, 44);
-            final miniTransW = lerpDouble(112.0, 100.0, dm.narrowP)!;
+            // In narrow mode (expanded 204px == Settings right edge), fit Art(44) + Title + Transport(82) with zero overflow!
+            final miniArtRect = Rect.fromLTWH(
+                origin.left + lerpDouble(10.0, 9.0, dm.narrowP)!,
+                origin.top + 10,
+                44,
+                44);
+            final miniTransW = lerpDouble(112.0, 82.0, dm.narrowP)!;
+            final miniTransPadR = lerpDouble(8.0, 6.0, dm.narrowP)!;
             final miniTransportRect = Rect.fromLTWH(
-                origin.right - miniTransW - 8.0, origin.top + 10, miniTransW, 42);
-            final miniTitleLeft = origin.left + lerpDouble(64.0, 60.0, dm.narrowP)!;
+                origin.right - miniTransW - miniTransPadR,
+                origin.top + 10,
+                miniTransW,
+                42);
+            final miniTitleLeft =
+                origin.left + lerpDouble(64.0, 57.0, dm.narrowP)!;
             final miniTitleRect = Rect.fromLTWH(
               miniTitleLeft,
               origin.top + 10,
-              math.max(40.0, miniTransportRect.left - miniTitleLeft - 4.0),
+              math.max(36.0, miniTransportRect.left - miniTitleLeft - 4.0),
               40,
             );
             final miniSeekRect = Rect.fromLTWH(
@@ -2733,7 +2752,11 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   if (p < 0.20)
                     Padding(
                       padding: EdgeInsets.only(
-                        right: lerpDouble(0.0, 118.0, dm.barContentReveal)!,
+                        right: lerpDouble(
+                          0.0,
+                          lerpDouble(118.0, 88.0, dm.narrowP)!,
+                          dm.barContentReveal,
+                        )!,
                       ),
                       child: MouseRegion(
                         cursor: SystemMouseCursors.click,
@@ -2840,6 +2863,17 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       )
                     : null;
 
+            final bool dockAboveStage = p > 0.40;
+            final Widget dockLayerWidget = Positioned(
+              key: _dockLayerKey,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: kDockHeight + kDockBottomPad + 48.0,
+              child: widget.dockBuilder(
+                  context, p, dockScheme, dm, playBarShell),
+            );
+
             return Stack(
               fit: StackFit.expand,
               children: [
@@ -2850,7 +2884,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   Positioned.fromRect(
                     rect: full,
                     child: IgnorePointer(
-                      ignoring: p < 0.35,
+                      ignoring: p <= 0.40,
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
@@ -2876,17 +2910,9 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   ),
 
                 // ================================================================
-                // LAYER 2: Always-Visible Bottom Dock (full-width bounded Stack!)
+                // LAYER 2 (p <= 0.40): Always-Visible Bottom Dock beneath morphing PlayBar parts
                 // ================================================================
-                if (widget.showDock)
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: kDockHeight + kDockBottomPad + 48.0,
-                    child: widget.dockBuilder(
-                        context, p, dockScheme, dm, playBarShell),
-                  ),
+                if (widget.showDock && !dockAboveStage) dockLayerWidget,
 
                 // ================================================================
                 // LAYER 3: TRUE SINGLE-INSTANCE SHARED PARTS (ZERO DUPLICATES!)
@@ -2932,7 +2958,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   Positioned.fromRect(
                     rect: full,
                     child: IgnorePointer(
-                      ignoring: p < 0.35,
+                      ignoring: p <= 0.40,
                       child: Opacity(
                         opacity: chromeAlpha,
                         child: Transform.translate(
@@ -3007,6 +3033,12 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       ),
                     ),
                   ),
+
+                // ================================================================
+                // LAYER 3.7 (p > 0.40): Bottom Dock ALWAYS above Player Stage & Chrome
+                //                       so Tabs / Collapse / Volume / Settings ALWAYS win hit-testing!
+                // ================================================================
+                if (widget.showDock && dockAboveStage) dockLayerWidget,
 
                 // ================================================================
                 // LAYER 3.8: Floating Dock Overlays (Volume % Frosted Pill ABOVE 3-Tab Strip
@@ -3521,15 +3553,19 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final skipVis = st.portrait ? (1.0 - _smoothstep(0.0, 0.36, d)) : 1.0;
 
     final fullSkipSz = st.portrait ? 54.0 : st.skipBtnSz;
-    final skipSz = lerpDouble(32.0, fullSkipSz, p)!;
+    final miniSkipSz = lerpDouble(32.0, 24.0, dm.narrowP)!;
+    final miniSkipIconSz = lerpDouble(19.0, 16.0, dm.narrowP)!;
+    final miniPlaySz = lerpDouble(40.0, 34.0, dm.narrowP)!;
+    final miniPlayIconSz = lerpDouble(22.0, 19.0, dm.narrowP)!;
+    final skipSz = lerpDouble(miniSkipSz, fullSkipSz, p)!;
     final skipIconSz = lerpDouble(
-      19.0,
+      miniSkipIconSz,
       st.portrait ? 28.0 : lerpDouble(28.0, 23.0, d)!,
       p,
     )!;
-    final playSz = lerpDouble(40.0, st.playBtnSz, p)!;
+    final playSz = lerpDouble(miniPlaySz, st.playBtnSz, p)!;
     final playIconSz = lerpDouble(
-      22.0,
+      miniPlayIconSz,
       st.portrait
           ? lerpDouble(36.0, 24.0, d)!
           : lerpDouble(36.0, 29.0, d)!,

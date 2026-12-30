@@ -11,6 +11,7 @@ import app.soniva.model.Album
 import app.soniva.model.Artist
 import app.soniva.model.CamelotKey
 import app.soniva.model.Category
+import app.soniva.model.HomePage
 import app.soniva.model.Item
 import app.soniva.model.Playlist
 import app.soniva.model.SetlistStore
@@ -176,6 +177,68 @@ class DesktopEngineServer(
                 2 -> 1.26f
                 else -> 1.15f
             }
+        }
+
+        private val IGNORED_LIBRARY_BROWSE_IDS = setOf(
+            "FEhistory",
+            "FEmy_youtube",
+            "FElibrary",
+            "VLLM",
+            "VLLL",
+            "VLYS",
+        )
+
+        /**
+         * Pure-Kotlin sanitizer for YTM/TVHTML5 `FElibrary` playlist results (unit-tested):
+         * drops non-playlist watch-history `Song` tiles, TV nav stubs (`FEhistory`, `FEmy_youtube`, `VLYS`),
+         * and duplicates while preserving real user playlists in order.
+         */
+        fun extractLibraryPlaylists(rawItems: List<Item>): List<Playlist> {
+            val seen = LinkedHashSet<String>()
+            val out = ArrayList<Playlist>()
+            for (item in rawItems) {
+                if (item !is Playlist) continue
+                val id = item.browseId.trim()
+                val title = item.title.trim()
+                if (id.isEmpty() || title.isEmpty()) continue
+                if (id in IGNORED_LIBRARY_BROWSE_IDS || id.startsWith("FE")) continue
+                if (seen.add(id)) out.add(item)
+            }
+            return out
+        }
+
+        /**
+         * Derives unique clickable YTM Albums (`MPRE...`) and Artists (`UC...`) from the user's liked songs
+         * & playback history when TV OAuth cannot hit WEB_REMIX-only `FEmusic_liked_albums` endpoints (unit-tested).
+         */
+        fun deriveLibraryAlbumsAndArtists(songs: List<Song>): Pair<List<Album>, List<Artist>> {
+            val albums = LinkedHashMap<String, Album>()
+            val artists = LinkedHashMap<String, Artist>()
+            for (s in songs) {
+                if (s.videoId.startsWith("local:") || s.videoId.startsWith("sc:")) continue
+                val al = s.album
+                val alId = al?.id?.trim().orEmpty()
+                if (al != null && alId.startsWith("MPRE") && al.name.isNotBlank() && !albums.containsKey(alId)) {
+                    albums[alId] = Album(
+                        browseId = alId,
+                        title = al.name.trim(),
+                        subtitle = s.artistText,
+                        thumb = s.thumb,
+                    )
+                }
+                for (ar in s.artists) {
+                    val arId = ar.id?.trim().orEmpty()
+                    if (arId.startsWith("UC") && ar.name.isNotBlank() && !artists.containsKey(arId)) {
+                        artists[arId] = Artist(
+                            browseId = arId,
+                            title = ar.name.trim(),
+                            subtitle = "アーティスト",
+                            thumb = s.thumb,
+                        )
+                    }
+                }
+            }
+            return albums.values.take(24) to artists.values.take(24)
         }
 
         fun generateToken(): String {
@@ -458,12 +521,40 @@ class DesktopEngineServer(
         val moodParams = q["mood"]?.takeIf { it.isNotBlank() }
         // Fetch YTM, SoundCloud, and Local in parallel instead of sequentially!
         val ytmF = java.util.concurrent.CompletableFuture.supplyAsync({
-            try {
+            if (!ServicePolicy.ytmEnabled()) return@supplyAsync null
+            fun fetchPage(): HomePage? = try {
                 YTM.home(moodParams)
             } catch (t: Throwable) {
                 SonivaRuntime.logW("Home", "YTM.home failed: ${t.message}", t)
                 null
             }
+            if (Prefs.visitorData.isEmpty()) {
+                try { YTM.warmup() } catch (_: Throwable) { }
+            }
+            var page = fetchPage()
+            if (page == null || page.shelves.isEmpty()) {
+                try { YTM.warmup() } catch (_: Throwable) { }
+                page = fetchPage() ?: page
+            }
+            if (page != null && moodParams == null) {
+                val merged = ArrayList<Shelf>(page.shelves)
+                var cont = page.continuation
+                var rounds = 0
+                while (cont != null && merged.size < 6 && rounds < 2) {
+                    rounds++
+                    val next = try {
+                        YTM.homeContinuation(cont)
+                    } catch (t: Throwable) {
+                        SonivaRuntime.logW("Home", "YTM.homeContinuation($rounds) failed: ${t.message}")
+                        null
+                    }
+                    if (next == null || next.shelves.isEmpty()) break
+                    merged.addAll(next.shelves)
+                    cont = next.continuation
+                }
+                page = HomePage(page.chips, merged, cont)
+            }
+            page
         }, SonivaRuntime.io)
         val scF = java.util.concurrent.CompletableFuture.supplyAsync({
             if (ServicePolicy.scEnabled() && moodParams == null) {
@@ -572,7 +663,11 @@ class DesktopEngineServer(
         val q = parseQuery(ex.requestURI.rawQuery)
         val id = q["id"].orEmpty()
         val params = q["params"]?.takeIf { it.isNotBlank() }
-        val page = YTM.browse(id, params)
+        val page = if (SoundCloud.isPlaylist(id)) {
+            SoundCloud.playlist(SoundCloud.playlistId(id))
+        } else {
+            YTM.browse(id, params)
+        }
         val root = JSONObject().apply {
             put("title", page.title)
             put("subtitle", page.subtitle)
@@ -614,25 +709,51 @@ class DesktopEngineServer(
                 try { YTM.browse("VLLM", null).songs } catch (_: Throwable) { emptyList() }
             } else emptyList()
         }, SonivaRuntime.io)
+        val albF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
+                try { YTM.library("FEmusic_liked_albums").first.filterIsInstance<Album>() } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+        }, SonivaRuntime.io)
+        val artF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
+                try { YTM.library("FEmusic_library_corpus_track_artists").first.filterIsInstance<Artist>() } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+        }, SonivaRuntime.io)
         val scF = java.util.concurrent.CompletableFuture.supplyAsync({
             if (Prefs.scLoggedIn && ServicePolicy.scEnabled()) {
                 try { SoundCloud.likedTracks(limit = 50) } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+        }, SonivaRuntime.io)
+        val scPlF = java.util.concurrent.CompletableFuture.supplyAsync({
+            if (Prefs.scLoggedIn && ServicePolicy.scEnabled()) {
+                try { SoundCloud.userPlaylists(limit = 30) } catch (_: Throwable) { emptyList() }
             } else emptyList()
         }, SonivaRuntime.io)
         val locF = java.util.concurrent.CompletableFuture.supplyAsync({
             if (Prefs.localMediaEnabled) DesktopLocalLibrary.scanAll() else emptyList()
         }, SonivaRuntime.io)
 
-        val ytmItems = plF.join()
+        val rawYtmItems = plF.join()
         val ytmLiked = likeF.join()
+        val rawAlbums = albF.join()
+        val rawArtists = artF.join()
         val scLiked = scF.join()
+        val scPlaylists = scPlF.join()
         val localSongs = locF.join()
         val setlists = SetlistStore.list()
         val hist = History.list().take(40)
 
+        val ytmPlaylists = extractLibraryPlaylists(rawYtmItems)
+        val (derivedAlbums, derivedArtists) = deriveLibraryAlbumsAndArtists(ytmLiked + hist)
+        val ytmAlbums = if (rawAlbums.isNotEmpty()) rawAlbums else derivedAlbums
+        val ytmArtists = if (rawArtists.isNotEmpty()) rawArtists else derivedArtists
+
         val root = JSONObject().apply {
-            put("ytmPlaylists", JSONArray().apply { ytmItems.forEach { put(itemToJson(it)) } })
+            put("ytmPlaylists", JSONArray().apply { ytmPlaylists.forEach { put(itemToJson(it)) } })
+            put("ytmAlbums", JSONArray().apply { ytmAlbums.forEach { put(itemToJson(it)) } })
+            put("ytmArtists", JSONArray().apply { ytmArtists.forEach { put(itemToJson(it)) } })
             put("ytmLiked", JSONArray().apply { ytmLiked.forEach { put(songToJson(it)) } })
+            put("scPlaylists", JSONArray().apply { scPlaylists.forEach { put(itemToJson(it)) } })
             put("scLiked", JSONArray().apply { scLiked.forEach { put(songToJson(it)) } })
             put("localSongs", JSONArray().apply { localSongs.forEach { put(songToJson(it)) } })
             put("history", JSONArray().apply { hist.forEach { put(songToJson(it)) } })

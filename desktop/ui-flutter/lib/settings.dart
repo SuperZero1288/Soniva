@@ -167,9 +167,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _previewLandscape = true;
   PreviewFocus _previewFocus = PreviewFocus.full;
 
-  // Settings Hub inline collapsible account section (never pushes to another page!)
-  bool _accountsExpanded = false;
-
   final _eqNameCtrl = TextEditingController();
   late final _dcNameCtrl =
       TextEditingController(text: widget.store.state.prefs.dcActName);
@@ -280,8 +277,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   SpringPress(
                     scaleTo: 0.99,
-                    onTap: () =>
-                        setState(() => _accountsExpanded = !_accountsExpanded),
+                    onTap: store.toggleSettingsAccountsExpanded,
                     child: Padding(
                       padding: const EdgeInsets.all(20),
                       child: Row(
@@ -323,7 +319,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                           ),
                           CollapsibleChevron(
-                            expanded: _accountsExpanded,
+                            expanded: store.settingsAccountsExpanded,
                             icon: Icons.expand_more_rounded,
                             size: 26,
                             color: cs.onSurfaceVariant,
@@ -334,7 +330,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                   CollapsibleSection(
-                    expanded: _accountsExpanded,
+                    expanded: store.settingsAccountsExpanded,
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
                       child: _buildInlineAccountsBody(store, cs),

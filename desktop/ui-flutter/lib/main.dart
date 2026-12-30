@@ -730,22 +730,25 @@ class _SonivaShellState extends State<SonivaShell>
     final volPadL = lerpDouble(14.0, 8.0, volRev)!;
     final volPadR = lerpDouble(14.0, 14.0, volRev)!;
 
-    // Claims exclusive PointerScrollEvent ownership on EVERY dock pill via PointerSignalResolver
-    // so hovering/scrolling on Tabs, PlayBar, Volume, or Settings NEVER scrolls background content!
+    // Claims exclusive pointer & PointerScrollEvent ownership on EVERY dock pill so hovering,
+    // clicking, dragging, or scrolling on Tabs, PlayBar, Volume, or Settings NEVER leaks underneath!
     Widget absorbDockWheel(
       Widget child, {
       void Function(PointerScrollEvent)? onScroll,
     }) {
-      return Listener(
-        behavior: HitTestBehavior.opaque,
-        onPointerSignal: (ev) {
-          if (ev is PointerScrollEvent) {
-            GestureBinding.instance.pointerSignalResolver.register(ev, (e) {
-              onScroll?.call(e as PointerScrollEvent);
-            });
-          }
-        },
-        child: child,
+      return MouseRegion(
+        opaque: true,
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerSignal: (ev) {
+            if (ev is PointerScrollEvent) {
+              GestureBinding.instance.pointerSignalResolver.register(ev, (e) {
+                onScroll?.call(e as PointerScrollEvent);
+              });
+            }
+          },
+          child: child,
+        ),
       );
     }
 
@@ -892,11 +895,37 @@ class _SonivaShellState extends State<SonivaShell>
             ? [setItem, playItem, volItem]
             : [setItem, volItem, playItem];
 
+        // Opaque dock-strip hit shield covering Tab..Settings (+ small inter-pill gaps & corners)
+        // so background cards / song rows / Player controls NEVER steal clicks, hovers, or wheel events!
+        final dockShieldLeft = dm.tabRect.left;
+        final dockShieldRight = math.max(
+          dm.setRect.right,
+          math.max(dm.playbarRect.right, dm.volRect.right),
+        );
+        final dockShieldW = math.max(1.0, dockShieldRight - dockShieldLeft);
+
         return RepaintBoundary(
           child: BackdropGroup(
             child: Stack(
               clipBehavior: Clip.none,
               children: [
+                Positioned(
+                  key: const Key('dock_hit_shield'),
+                  left: dockShieldLeft,
+                  bottom: kDockBottomPad,
+                  width: dockShieldW,
+                  height: kDockHeight,
+                  child: absorbDockWheel(
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {},
+                      onDoubleTap: () {},
+                      onLongPress: () {},
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                ),
+
                 // LEFT ZONE: Home / Search / Library (strictly untouched + wheel-isolated!)
                 Positioned(
                   left: dm.tabRect.left,

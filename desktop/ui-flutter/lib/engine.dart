@@ -144,6 +144,7 @@ class SonivaStore extends ChangeNotifier {
   int libraryDirection = 1;
   SettingsPage? settingsPage;
   int settingsDirection = 1;
+  bool settingsAccountsExpanded = false;
   int browseDirection = 1;
   final List<_NavSnapshot> _backStack = [];
   final List<_NavSnapshot> _forwardStack = [];
@@ -187,6 +188,7 @@ class SonivaStore extends ChangeNotifier {
   final List<String> recentSearches = [];
 
   LibraryData library = const LibraryData();
+  bool libraryLoading = false;
 
   List<Shelf> relatedShelves = const [];
   String relatedForId = '';
@@ -359,6 +361,7 @@ class SonivaStore extends ChangeNotifier {
     _notify();
     unawaited(refreshHome());
     unawaited(refreshLibrary());
+    unawaited(refreshLibrary());
   }
 
   Future<(String, String)?> _locateEngineRuntime() async {
@@ -527,6 +530,7 @@ class SonivaStore extends ChangeNotifier {
     final prevSongId = state.current?.v;
     final prevYtmIn = state.auth.ytmLoggedIn;
     final prevYtmName = state.auth.ytmName;
+    final prevYtmHandle = state.auth.ytmHandle;
     final prevScIn = state.auth.scLoggedIn;
     final prevScName = state.auth.scName;
     final wasChecked = _setupChecked;
@@ -562,16 +566,20 @@ class SonivaStore extends ChangeNotifier {
     }
 
     if (wasChecked) {
-      final ytmChanged = (!prevYtmIn && state.auth.ytmLoggedIn) ||
-          (state.auth.ytmLoggedIn && prevYtmName != state.auth.ytmName);
-      final scChanged = (!prevScIn && state.auth.scLoggedIn) ||
+      final ytmSignedIn = (!prevYtmIn && state.auth.ytmLoggedIn) ||
+          (state.auth.ytmLoggedIn &&
+              (prevYtmName != state.auth.ytmName ||
+                  prevYtmHandle != state.auth.ytmHandle));
+      final ytmSignedOut = prevYtmIn && !state.auth.ytmLoggedIn;
+      final scSignedIn = (!prevScIn && state.auth.scLoggedIn) ||
           (state.auth.scLoggedIn && prevScName != state.auth.scName);
-      if (ytmChanged) {
+      final scSignedOut = prevScIn && !state.auth.scLoggedIn;
+      if (ytmSignedIn) {
         showSnack('YouTube Music にログインしました');
-        unawaited(refreshHome());
-        unawaited(refreshLibrary());
-      } else if (scChanged) {
+      } else if (scSignedIn) {
         showSnack('SoundCloud にログインしました');
+      }
+      if (ytmSignedIn || ytmSignedOut || scSignedIn || scSignedOut) {
         unawaited(refreshHome());
         unawaited(refreshLibrary());
       }
@@ -808,6 +816,21 @@ class SonivaStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  void openSettingsAccounts() {
+    _pushHistory();
+    activeTab = DesktopTab.settings;
+    browse = null;
+    settingsDirection = -1;
+    settingsPage = null;
+    settingsAccountsExpanded = true;
+    notifyListeners();
+  }
+
+  void toggleSettingsAccountsExpanded() {
+    settingsAccountsExpanded = !settingsAccountsExpanded;
+    notifyListeners();
+  }
+
   // Content loaders
   Future<void> refreshHome({String? mood}) async {
     if (mood != null || activeMood == null) {
@@ -967,10 +990,15 @@ class SonivaStore extends ChangeNotifier {
   }
 
   Future<void> refreshLibrary() async {
+    libraryLoading = true;
+    _notify();
     try {
       library = LibraryData.fromJson(await getJson('/api/library'));
-      notifyListeners();
-    } catch (_) {}
+    } catch (e) {
+      showSnack('ライブラリ取得エラー: $e');
+    }
+    libraryLoading = false;
+    _notify();
   }
 
   Future<void> loadRelatedForCurrent() async {
@@ -1049,7 +1077,10 @@ class SonivaStore extends ChangeNotifier {
       'cmd': 'set_prefs',
       'prefs': {key: value},
     });
-    if (key == 'local_media_enabled' || key == 'speed_dial_mask') {
+    if (key == 'local_media_enabled' ||
+        key == 'speed_dial_mask' ||
+        key == 'service_mode' ||
+        key == 'single_service') {
       unawaited(refreshHome());
       unawaited(refreshLibrary());
     }

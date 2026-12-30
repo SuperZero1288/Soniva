@@ -573,7 +573,7 @@ object WinMediaFoundationLocator {
             val out = File(SonivaRuntime.cacheDir, "bin/soniva-win-dec.exe")
             out.parentFile?.mkdirs()
             val bytes = res.use { it.readBytes() }
-            if (!out.isFile || out.length() != bytes.size.toLong()) {
+            if (!out.isFile || out.length() != bytes.size.toLong() || !out.readBytes().contentEquals(bytes)) {
                 out.writeBytes(bytes)
             }
             extracted = out.absolutePath
@@ -1205,6 +1205,7 @@ class JvmPcmDseeDeck(
 
     @Volatile private var prepared = false
     @Volatile private var playing = false
+    @Volatile private var pausingFade = false
     @Volatile private var stopped = false
     @Volatile private var released = false
     @Volatile private var streamEof = false
@@ -1213,6 +1214,7 @@ class JvmPcmDseeDeck(
     @Volatile private var targetVolR = 1f
     private var curVolL = 1f
     private var curVolR = 1f
+    private val playPauseFade = PlayPauseFadeEnvelope()
 
     @Volatile private var curPosMs = 0
     @Volatile private var durMs = 0
@@ -1284,6 +1286,9 @@ class JvmPcmDseeDeck(
     override fun start() {
         if (released || !prepared) return
         synchronized(decLock) {
+            val fromSilence = !playing && !pausingFade
+            playPauseFade.beginPlay(fromSilence = fromSilence)
+            pausingFade = false
             playing = true
             completionDispatched = false
             decLock.notifyAll()
@@ -1293,6 +1298,12 @@ class JvmPcmDseeDeck(
 
     override fun pause() {
         synchronized(decLock) {
+            if (playing && !stopped && !released && prepared) {
+                playPauseFade.beginPause(DesktopMasterMixer.MASTER_SR, masterMixer.queuedFrames)
+                pausingFade = true
+            } else if (!pausingFade) {
+                playPauseFade.snapSilent()
+            }
             playing = false
             decLock.notifyAll()
         }
@@ -1302,6 +1313,8 @@ class JvmPcmDseeDeck(
     override fun stop() {
         synchronized(decLock) {
             playing = false
+            pausingFade = false
+            playPauseFade.snapSilent()
             stopped = true
             killActiveProcess()
             decLock.notifyAll()
@@ -1340,6 +1353,10 @@ class JvmPcmDseeDeck(
             curPosMs = clamped.toInt()
             streamEof = false
             completionDispatched = false
+            if (pausingFade) {
+                pausingFade = false
+                playPauseFade.snapSilent()
+            }
             killActiveProcess()
             clearRing()
             mixEq.reset()
@@ -1357,14 +1374,20 @@ class JvmPcmDseeDeck(
         currentSpeed = 1f
     }
 
-    internal fun isMixActive(): Boolean = prepared && playing && !stopped && !released && !completionDispatched
+    internal fun isMixActive(): Boolean =
+        prepared && (playing || pausingFade) && !stopped && !released && !completionDispatched
 
-    internal fun hasRenderableFramesOrEof(): Boolean = synchronized(ringLock) {
-        val avail = ringWrite - ringRead
-        val step = (srcSampleRate.toDouble() / DesktopMasterMixer.MASTER_SR.toDouble()) * currentSpeed.toDouble()
-        val unitPassthrough = abs(step - 1.0) <= 1e-6 && resampFrac <= 1e-5
-        val need = if (unitPassthrough) 1L else (WindowedSincResampler.HALF_TAPS + 1).toLong()
-        avail >= need || streamEof
+    internal fun hasRenderableFramesOrEof(): Boolean {
+        if (pausingFade && !playing && playPauseFade.progress <= 0f && playPauseFade.drainRemaining > 0) {
+            return true
+        }
+        return synchronized(ringLock) {
+            val avail = ringWrite - ringRead
+            val step = (srcSampleRate.toDouble() / DesktopMasterMixer.MASTER_SR.toDouble()) * currentSpeed.toDouble()
+            val unitPassthrough = abs(step - 1.0) <= 1e-6 && resampFrac <= 1e-5
+            val need = if (unitPassthrough) 1L else (WindowedSincResampler.HALF_TAPS + 1).toLong()
+            avail >= need || streamEof
+        }
     }
 
     internal fun notifyRouteChanged() {
@@ -1378,6 +1401,22 @@ class JvmPcmDseeDeck(
 
     /** Called strictly from [DesktopMasterMixer]'s single mixer thread. Renders up to [maxFrames] stereo samples at [masterSr]. */
     internal fun renderBlock(outStereo: FloatArray, maxFrames: Int, masterSr: Int, sinkQueuedFrames: Long): Int {
+        // After pause fade-out reaches silence, emit trailing zeros WITHOUT consuming source frames
+        // so the hardware audio buffer finishes playing the full fade-out before the sink pauses.
+        if (pausingFade && !playing && playPauseFade.progress <= 0f) {
+            val rem = playPauseFade.drainRemaining
+            if (rem <= 0) {
+                pausingFade = false
+                return 0
+            }
+            val n = min(maxFrames, rem)
+            outStereo.fill(0f, 0, n * 2)
+            if (playPauseFade.processStereoInPlace(outStereo, n, masterSr)) {
+                pausingFade = false
+            }
+            return n
+        }
+
         val step = (srcSampleRate.toDouble() / masterSr.toDouble()) * currentSpeed.toDouble()
         val unitPassthrough = abs(step - 1.0) <= 1e-6 && resampFrac <= 1e-5
         var produced = 0
@@ -1423,7 +1462,7 @@ class JvmPcmDseeDeck(
             if (mixEq.isActive()) {
                 mixEq.processStereoInPlace(outStereo, produced)
             }
-            // Smooth per-sample linear volume ramp across block (click-free crossfades & pause fades)
+            // Smooth per-sample linear volume ramp across block (click-free crossfades & volume drags)
             val tL = targetVolL; val tR = targetVolR
             var gL = curVolL; var gR = curVolR
             val dL = (tL - gL) / produced
@@ -1437,14 +1476,24 @@ class JvmPcmDseeDeck(
             }
             curVolL = tL; curVolR = tR
 
+            // Smooth C1 S-curve play/pause fade envelope (85ms fade-in, 105ms fade-out + silence tail)
+            if (playPauseFade.processStereoInPlace(outStereo, produced, masterSr)) {
+                pausingFade = false
+            }
+
             val queuedSrcEquiv = sinkQueuedFrames.toDouble() * step
             val playedSrc = (consumedSrcFrames - queuedSrcEquiv).coerceAtLeast(0.0)
             curPosMs = (baseTimeMs + ((playedSrc * 1000.0) / srcSampleRate.coerceAtLeast(8000))).toInt()
+        } else if (pausingFade && !playing && reachedEnd) {
+            pausingFade = false
+            playPauseFade.snapSilent()
         }
 
         if (reachedEnd && !completionDispatched && !stopped && !released) {
             completionDispatched = true
             playing = false
+            pausingFade = false
+            playPauseFade.snapSilent()
             SonivaRuntime.ui { if (!released && !stopped) onComp?.invoke(this) }
         }
         return produced
@@ -1550,6 +1599,7 @@ class JvmPcmDseeDeck(
                 add("-reconnect_delay_max"); add("2")
             }
             if (startMs > 0L) {
+                add("-accurate_seek")
                 add("-ss"); add(String.format(Locale.US, "%.3f", startMs / 1000.0))
             }
             add("-i"); add(target)
@@ -1758,5 +1808,87 @@ class JvmPcmDseeDeck(
             try { stream?.close() } catch (_: Throwable) { }
             masterMixer.detach(this)
         }
+    }
+}
+
+/**
+ * Click-free C1 smoothstep (`3p² - 2p³`) play/pause audio fade envelope (unit-tested):
+ *  - Fades in over [PLAY_FADE_IN_MS] on play/resume, and fades out over [PAUSE_FADE_OUT_MS] on pause.
+ *  - Emits a brief trailing zero tail ([PAUSE_DRAIN_TAIL_MS] or hardware queued frames) after reaching 0
+ *    so the OS audio buffer finishes playing the full fade-out before the sink pauses/flushes.
+ *  - Preserves exact live progress across rapid Pause <-> Play reversals with zero discontinuity.
+ */
+internal class PlayPauseFadeEnvelope {
+    @Volatile var progress: Float = 0f
+        private set
+    @Volatile var target: Float = 0f
+        private set
+    @Volatile var drainRemaining: Int = 0
+        private set
+
+    fun beginPlay(fromSilence: Boolean) {
+        if (fromSilence && progress <= 0.0001f && drainRemaining <= 0) {
+            progress = 0f
+        }
+        drainRemaining = 0
+        target = 1f
+    }
+
+    fun beginPause(sampleRate: Int, sinkQueuedFrames: Long = 0L) {
+        target = 0f
+        val sr = sampleRate.coerceAtLeast(8000)
+        val minDrain = (sr * PAUSE_DRAIN_TAIL_MS) / 1000
+        drainRemaining = maxOf(minDrain, sinkQueuedFrames.toInt().coerceIn(0, sr / 4))
+    }
+
+    fun snapSilent() {
+        progress = 0f
+        target = 0f
+        drainRemaining = 0
+    }
+
+    fun processStereoInPlace(outStereo: FloatArray, frames: Int, sampleRate: Int): Boolean {
+        if (frames <= 0) return target <= 0f && progress <= 0.0001f && drainRemaining <= 0
+        val sr = sampleRate.coerceAtLeast(8000)
+        if (target >= 1f) {
+            if (progress >= 0.9999f) {
+                progress = 1f
+                return false
+            }
+            val step = 1f / ((sr * PLAY_FADE_IN_MS) / 1000f).coerceAtLeast(1f)
+            var bi = 0
+            for (f in 0 until frames) {
+                val p = (progress + step).coerceAtMost(1f)
+                progress = p
+                val g = p * p * (3f - 2f * p)
+                outStereo[bi] *= g
+                outStereo[bi + 1] *= g
+                bi += 2
+            }
+            return false
+        }
+        val step = 1f / ((sr * PAUSE_FADE_OUT_MS) / 1000f).coerceAtLeast(1f)
+        var bi = 0
+        for (f in 0 until frames) {
+            if (progress > 0f) {
+                val p = (progress - step).coerceAtLeast(0f)
+                progress = p
+                val g = p * p * (3f - 2f * p)
+                outStereo[bi] *= g
+                outStereo[bi + 1] *= g
+            } else {
+                outStereo[bi] = 0f
+                outStereo[bi + 1] = 0f
+                if (drainRemaining > 0) drainRemaining--
+            }
+            bi += 2
+        }
+        return progress <= 0f && drainRemaining <= 0
+    }
+
+    companion object {
+        const val PLAY_FADE_IN_MS = 85
+        const val PAUSE_FADE_OUT_MS = 105
+        const val PAUSE_DRAIN_TAIL_MS = 120
     }
 }

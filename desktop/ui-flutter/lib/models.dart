@@ -529,7 +529,10 @@ class SetlistItem {
 
 class LibraryData {
   final List<MediaItem> ytmPlaylists;
+  final List<MediaItem> ytmAlbums;
+  final List<MediaItem> ytmArtists;
   final List<Song> ytmLiked;
+  final List<MediaItem> scPlaylists;
   final List<Song> scLiked;
   final List<Song> localSongs;
   final List<Song> history;
@@ -537,7 +540,10 @@ class LibraryData {
 
   const LibraryData({
     this.ytmPlaylists = const [],
+    this.ytmAlbums = const [],
+    this.ytmArtists = const [],
     this.ytmLiked = const [],
+    this.scPlaylists = const [],
     this.scLiked = const [],
     this.localSongs = const [],
     this.history = const [],
@@ -550,9 +556,24 @@ class LibraryData {
                 .map(MediaItem.fromJson)
                 .toList() ??
             const [],
+        ytmAlbums: (j['ytmAlbums'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(MediaItem.fromJson)
+                .toList() ??
+            const [],
+        ytmArtists: (j['ytmArtists'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(MediaItem.fromJson)
+                .toList() ??
+            const [],
         ytmLiked: (j['ytmLiked'] as List?)
                 ?.whereType<Map<String, dynamic>>()
                 .map(Song.fromJson)
+                .toList() ??
+            const [],
+        scPlaylists: (j['scPlaylists'] as List?)
+                ?.whereType<Map<String, dynamic>>()
+                .map(MediaItem.fromJson)
                 .toList() ??
             const [],
         scLiked: (j['scLiked'] as List?)

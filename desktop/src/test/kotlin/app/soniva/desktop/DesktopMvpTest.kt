@@ -846,4 +846,94 @@ class DesktopMvpTest {
         val evilCdp = """{"id":1,"result":{"cookies":[{"name":"oauth_token","domain":"evil.example","value":"12345678901234567890"}]}}"""
         assertEquals(null, DesktopLogin.extractSoundCloudOAuthTokenFromCdpJson(evilCdp))
     }
+
+    @Test
+    fun `PlayPauseFadeEnvelope fades smoothly in and out with drain tail and click-free reversal`() {
+        val sr = 48_000
+        val env = PlayPauseFadeEnvelope()
+        env.beginPlay(fromSilence = true)
+        val block = FloatArray(512 * 2) { 1f }
+        assertFalse(env.processStereoInPlace(block, 512, sr))
+        // First sample must start near silence and increase monotonically across the fade-in
+        assertTrue("Fade-in must begin near 0, got ${block[0]}", block[0] < 0.01f)
+        assertTrue("Fade-in must rise across block", block[511 * 2] > block[0])
+        assertTrue("Mid-fade must still be < 1.0", block[511 * 2] < 0.5f)
+        // Finish fade-in (10 blocks = ~106ms > 85ms)
+        repeat(10) {
+            block.fill(1f)
+            assertFalse(env.processStereoInPlace(block, 512, sr))
+        }
+        assertEquals(1f, block[511 * 2], 0.0001f)
+
+        // Pause fade-out must ramp smoothly down to 0 and drain hardware tail before returning done=true
+        env.beginPause(sr, sinkQueuedFrames = 2048L)
+        block.fill(1f)
+        assertFalse(env.processStereoInPlace(block, 512, sr))
+        assertTrue("Fade-out must descend cleanly from 1.0", block[511 * 2] < block[0])
+        // Mid-fade resume must NOT snap back to 0 (prevents click on rapid Pause->Play!)
+        val midProgress = env.progress
+        assertTrue("Mid-fade progress expected in (0.1..0.95), got $midProgress", midProgress in 0.1f..0.95f)
+        env.beginPlay(fromSilence = false)
+        assertEquals(midProgress, env.progress, 0.0001f)
+        repeat(10) {
+            block.fill(1f)
+            env.processStereoInPlace(block, 512, sr)
+        }
+        assertEquals(1f, env.progress, 0.0001f)
+
+        // Full pause fade-out + drain tail completes cleanly at silence
+        env.beginPause(sr, sinkQueuedFrames = 4096L)
+        var finished = false
+        var steps = 0
+        while (!finished && steps < 40) {
+            block.fill(1f)
+            finished = env.processStereoInPlace(block, 512, sr)
+            steps++
+        }
+        assertTrue("Pause fade-out + silence tail must finish within 40 blocks", finished)
+        assertEquals(0f, env.progress, 0.0001f)
+        assertEquals(0f, block[511 * 2], 0.0001f)
+    }
+
+    @Test
+    fun `extractLibraryPlaylists filters TV FElibrary non-music noise and derives unique albums and artists`() {
+        val raw = listOf<app.soniva.model.Item>(
+            app.soniva.model.Song("vid1", "Random Watch History Video", emptyList(), null, 120, null),
+            app.soniva.model.Playlist("FEhistory", "もっと", "", null),
+            app.soniva.model.Playlist("FEmy_youtube", "もっと", "", null),
+            app.soniva.model.Playlist("VLLL", "高く評価した動画", "非公開", null),
+            app.soniva.model.Playlist("VLYS", "保存したショート動画", "非公開", null),
+            app.soniva.model.Playlist("VLPL_A", "ぜろのテンション上げ", "限定公開", "https://img/a"),
+            app.soniva.model.Playlist("VLPL_A", "ぜろのテンション上げ (dup)", "限定公開", "https://img/a"),
+            app.soniva.model.Playlist("VLPL_B", "すべあな", "非公開", "https://img/b"),
+            app.soniva.model.Playlist("", "Invalid empty id", "", null),
+        )
+        val clean = DesktopEngineServer.extractLibraryPlaylists(raw)
+        assertEquals(listOf("VLPL_A", "VLPL_B"), clean.map { it.browseId })
+
+        val songs = listOf(
+            app.soniva.model.Song(
+                "dkYHgxfQZBA",
+                "crystallized",
+                listOf(app.soniva.model.Ref("かめりあ", "UCcamellia")),
+                app.soniva.model.Ref("crystallized", "MPREb_cryst"),
+                277,
+                "https://img/cryst",
+            ),
+            app.soniva.model.Song(
+                "abc123",
+                "Another Track",
+                listOf(app.soniva.model.Ref("かめりあ", "UCcamellia")),
+                app.soniva.model.Ref("crystallized", "MPREb_cryst"),
+                200,
+                "https://img/cryst2",
+            ),
+            app.soniva.model.Song("sc:123", "SC Track", listOf(app.soniva.model.Ref("SC", "UCignored")), null, 180, null),
+        )
+        val (albums, artists) = DesktopEngineServer.deriveLibraryAlbumsAndArtists(songs)
+        assertEquals(1, albums.size)
+        assertEquals("MPREb_cryst", albums[0].browseId)
+        assertEquals(1, artists.size)
+        assertEquals("UCcamellia", artists[0].browseId)
+    }
 }

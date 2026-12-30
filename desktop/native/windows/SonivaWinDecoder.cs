@@ -11,6 +11,7 @@ internal static class SonivaWinDecoder {
     private const uint MF_SOURCE_READER_FIRST_AUDIO_STREAM = 0xFFFFFFFD;
     private const int MF_SOURCE_READERF_ERROR = 0x00000001;
     private const int MF_SOURCE_READERF_ENDOFSTREAM = 0x00000002;
+    private const int MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED = 0x00000010;
 
     private static readonly Guid MF_MT_MAJOR_TYPE = new Guid("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
     private static readonly Guid MF_MT_SUBTYPE = new Guid("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
@@ -204,17 +205,24 @@ internal static class SonivaWinDecoder {
 
             int bytesPerSample = isFloat ? 4 : 2;
             short outCh = (short)Math.Min(2u, Math.Max(1u, ch));
+            long targetHns = startMs > 0 ? startMs * 10000L : 0L;
+            bool headerWritten = false;
 
             using (Stream stdout = Console.OpenStandardOutput()) {
-                byte[] hdr = new byte[12];
-                hdr[0] = (byte)'S'; hdr[1] = (byte)'P'; hdr[2] = (byte)'C'; hdr[3] = isFloat ? (byte)'F' : (byte)'M';
-                BitConverter.GetBytes((int)sr).CopyTo(hdr, 4);
-                BitConverter.GetBytes(outCh).CopyTo(hdr, 8);
-                BitConverter.GetBytes((short)(bytesPerSample * 8)).CopyTo(hdr, 10);
-                stdout.Write(hdr, 0, 12);
-                stdout.Flush();
-
                 byte[] managed = new byte[65536];
+                Action writeHeader = () => {
+                    if (headerWritten) return;
+                    headerWritten = true;
+                    outCh = (short)Math.Min(2u, Math.Max(1u, ch));
+                    byte[] hdr = new byte[12];
+                    hdr[0] = (byte)'S'; hdr[1] = (byte)'P'; hdr[2] = (byte)'C'; hdr[3] = isFloat ? (byte)'F' : (byte)'M';
+                    BitConverter.GetBytes((int)sr).CopyTo(hdr, 4);
+                    BitConverter.GetBytes(outCh).CopyTo(hdr, 8);
+                    BitConverter.GetBytes((short)(bytesPerSample * 8)).CopyTo(hdr, 10);
+                    stdout.Write(hdr, 0, 12);
+                    stdout.Flush();
+                };
+
                 while (true) {
                     uint streamIdx;
                     int flags;
@@ -222,6 +230,17 @@ internal static class SonivaWinDecoder {
                     IMFSample sample;
                     int hr = reader.ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, out streamIdx, out flags, out ts, out sample);
                     if (hr < 0) break;
+                    if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0 && !headerWritten) {
+                        IMFMediaType updated;
+                        if (reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, out updated) >= 0 && updated != null) {
+                            try {
+                                updated.GetUINT32(ref kSr, out sr);
+                                updated.GetUINT32(ref kCh, out ch);
+                            } finally {
+                                Marshal.ReleaseComObject(updated);
+                            }
+                        }
+                    }
                     if ((flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)) != 0) {
                         if (sample != null) Marshal.ReleaseComObject(sample);
                         break;
@@ -234,27 +253,51 @@ internal static class SonivaWinDecoder {
                             uint maxLen, curLen;
                             if (buf.Lock(out ptr, out maxLen, out curLen) >= 0) {
                                 try {
-                                    int total = (int)curLen;
+                                    int srcFrameBytes = Math.Max(1, (int)ch) * bytesPerSample;
+                                    int total = ((int)curLen / srcFrameBytes) * srcFrameBytes;
+                                    int skipBytes = 0;
+
+                                    // Sample-exact seek trim: MF SetCurrentPosition lands on the preceding
+                                    // WebM/MP4 keyframe (up to 4-10s early); discard pre-roll frames < targetHns!
+                                    if (targetHns > 0 && ts >= 0 && sr > 0 && total > 0) {
+                                        long frames = total / srcFrameBytes;
+                                        long durHns = (frames * 10000000L) / sr;
+                                        if (ts + durHns <= targetHns) {
+                                            continue;
+                                        }
+                                        if (ts < targetHns) {
+                                            long skipFrames = ((targetHns - ts) * sr) / 10000000L;
+                                            if (skipFrames > 0) {
+                                                if (skipFrames >= frames) continue;
+                                                skipBytes = (int)skipFrames * srcFrameBytes;
+                                            }
+                                        }
+                                        targetHns = 0; // First post-seek sample aligned; stream remaining frames verbatim
+                                    }
+
+                                    writeHeader();
+                                    int remTotal = total - skipBytes;
+                                    if (remTotal <= 0) continue;
+                                    IntPtr startPtr = IntPtr.Add(ptr, skipBytes);
                                     if (ch <= 2) {
                                         int off = 0;
-                                        while (off < total) {
-                                            int chunk = Math.Min(managed.Length, total - off);
-                                            Marshal.Copy(IntPtr.Add(ptr, off), managed, 0, chunk);
+                                        while (off < remTotal) {
+                                            int chunk = Math.Min(managed.Length, remTotal - off);
+                                            Marshal.Copy(IntPtr.Add(startPtr, off), managed, 0, chunk);
                                             stdout.Write(managed, 0, chunk);
                                             off += chunk;
                                         }
                                     } else {
                                         // Downmix >2ch surround cleanly by extracting front L/R pair
-                                        int srcFrameBytes = (int)ch * bytesPerSample;
                                         int dstFrameBytes = 2 * bytesPerSample;
-                                        int frames = total / srcFrameBytes;
+                                        int frames = remTotal / srcFrameBytes;
                                         int outIdx = 0;
                                         for (int f = 0; f < frames; f++) {
                                             if (outIdx + dstFrameBytes > managed.Length) {
                                                 stdout.Write(managed, 0, outIdx);
                                                 outIdx = 0;
                                             }
-                                            Marshal.Copy(IntPtr.Add(ptr, f * srcFrameBytes), managed, outIdx, dstFrameBytes);
+                                            Marshal.Copy(IntPtr.Add(startPtr, f * srcFrameBytes), managed, outIdx, dstFrameBytes);
                                             outIdx += dstFrameBytes;
                                         }
                                         if (outIdx > 0) stdout.Write(managed, 0, outIdx);
@@ -269,6 +312,7 @@ internal static class SonivaWinDecoder {
                         Marshal.ReleaseComObject(sample);
                     }
                 }
+                writeHeader();
                 stdout.Flush();
             }
             Environment.Exit(0);

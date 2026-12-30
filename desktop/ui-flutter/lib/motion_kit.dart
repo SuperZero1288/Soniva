@@ -643,7 +643,14 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
             ),
           );
         }
-        return Stack(fit: StackFit.expand, children: children);
+        return LayoutBuilder(
+          builder: (_, box) => Stack(
+            fit: box.hasBoundedWidth && box.hasBoundedHeight
+                ? StackFit.expand
+                : StackFit.loose,
+            children: children,
+          ),
+        );
       },
     );
   }

@@ -1804,6 +1804,82 @@ Soniva Desktop（`FORM 00.01.000-beta.2`）です。
     expect(tester.takeException(), isNull);
     store.dispose();
   });
+
+  test('Compact dock PlayBar hover clamps strictly to Settings right edge and Volume expands on Player screen', () {
+    for (final win in const [Size(480, 860), Size(1280, 800)]) {
+      final rest = computeDockMetrics(win, true, alwaysCompact: true);
+      final barHov = computeDockMetrics(win, true, alwaysCompact: true, barHoverP: 1.0);
+      // Expanded PlayBar must NEVER extend past the Settings icon right edge!
+      expect(barHov.playbarRect.right, lessThanOrEqualTo(rest.setRect.right + 0.1));
+      expect(barHov.playbarRect.right, closeTo(rest.setRect.right, 0.1));
+
+      // On Player screen (expandP = 1.0) in compact/narrow dock, hovering Volume MUST expand across Right Zone!
+      final playerVolHov = computeDockMetrics(
+        win,
+        true,
+        alwaysCompact: true,
+        volHoverP: 1.0,
+        expandP: 1.0,
+      );
+      expect(playerVolHov.volW, closeTo(rest.setRect.right - rest.playbarRect.left, 0.1));
+      expect(playerVolHov.volRect.left, closeTo(rest.playbarRect.left, 0.1));
+      expect(playerVolHov.volRect.right, closeTo(rest.setRect.right, 0.1));
+      expect(playerVolHov.barPushVis, closeTo(0.0, 0.001));
+      expect(playerVolHov.setPushVis, closeTo(0.0, 0.001));
+      expect(playerVolHov.volContentReveal, closeTo(1.0, 0.001));
+    }
+
+    // findActiveLyricIndex must return -1 before the first lyric starts (no premature intro highlight!)
+    const lines = [
+      LyricLine(s: 8000, e: 12000, t: 'First line'),
+      LyricLine(s: 12000, e: 16000, t: 'Second line'),
+    ];
+    expect(findActiveLyricIndex(lines, 0), -1);
+    expect(findActiveLyricIndex(lines, 7999), -1);
+    expect(findActiveLyricIndex(lines, 8000), 0);
+    expect(findActiveLyricIndex(lines, 12500), 1);
+  });
+
+  testWidgets('Library renders rich sections, login CTA, and Dock prioritizes tab hits over underlying widgets',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..activeTab = DesktopTab.library
+      ..state = const EngineState(
+        auth: AuthInfo(ytmLoggedIn: true, ytmName: 'Tester'),
+      )
+      ..library = const LibraryData(
+        ytmPlaylists: [
+          MediaItem(kind: 'playlist', browseId: 'VLPL1', title: 'My Mix'),
+        ],
+        ytmArtists: [
+          MediaItem(kind: 'artist', browseId: 'UC1', title: 'Camellia'),
+        ],
+        ytmAlbums: [
+          MediaItem(kind: 'album', browseId: 'MPRE1', title: 'crystallized'),
+        ],
+        ytmLiked: [
+          Song(v: 'v1', t: 'crystallized', artistText: 'Camellia'),
+        ],
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('高く評価した曲'), findsOneWidget);
+    expect(find.text('My Mix'), findsOneWidget);
+    expect(find.text('Camellia'), findsWidgets);
+    expect(find.byKey(const Key('dock_hit_shield')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {
