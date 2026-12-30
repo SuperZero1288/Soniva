@@ -48,14 +48,16 @@ class _FilterPillState extends State<FilterPill> {
 
   @override
   Widget build(BuildContext context) {
+    final cs = widget.cs;
+    final evP = cs.style.ev;
+    final selBg = Color.lerp(cs.secondaryContainer, cs.inverseSurface, evP)!;
+    final selFg = Color.lerp(cs.onSecondaryContainer, cs.inverseOnSurface, evP)!;
     final bg = widget.selected
-        ? widget.cs.secondaryContainer
+        ? selBg
         : _hovered
-            ? widget.cs.surfaceHighest
-            : widget.cs.surfaceHigh;
-    final fg = widget.selected
-        ? widget.cs.onSecondaryContainer
-        : widget.cs.onSurfaceVariant;
+            ? cs.surfaceHighest
+            : cs.surfaceHigh;
+    final fg = widget.selected ? selFg : cs.onSurfaceVariant;
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
@@ -68,13 +70,13 @@ class _FilterPillState extends State<FilterPill> {
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
           decoration: BoxDecoration(
             color: bg,
-            borderRadius: BorderRadius.circular(99),
+            borderRadius: BorderRadius.circular(cs.pillRadius),
           ),
           child: Text(
             widget.label,
             style: TextStyle(
-              fontFamily: kFontSans,
-              fontSize: 13,
+              fontFamily: evP > 0.5 ? kFontMono : kFontSans,
+              fontSize: evP > 0.5 ? 12.5 : 13,
               fontWeight: widget.selected ? FontWeight.w600 : FontWeight.w400,
               color: fg,
             ),
@@ -146,10 +148,16 @@ class _SongRowTileState extends State<SongRowTile> {
   @override
   Widget build(BuildContext context) {
     final cs = widget.cs;
+    final evP = cs.style.ev;
     final isCur = widget.store.state.current?.v == widget.song.v;
     final artSz = widget.compact ? 48.0 : 52.0;
+    final curBg = Color.lerp(
+      cs.primaryContainer.withValues(alpha: cs.dark ? 0.45 : 0.55),
+      cs.surfaceHigh,
+      evP,
+    )!;
     final bg = isCur
-        ? cs.primaryContainer.withValues(alpha: cs.dark ? 0.45 : 0.55)
+        ? curBg
         : _hovered
             ? cs.onSurface.withValues(alpha: 0.06)
             : Colors.transparent;
@@ -175,7 +183,8 @@ class _SongRowTileState extends State<SongRowTile> {
                 ),
                 decoration: BoxDecoration(
                   color: bg,
-                  borderRadius: BorderRadius.circular(16),
+                  borderRadius: BorderRadius.circular(
+                      (cs.cardRadius * 0.62).clamp(10.0, 16.0)),
                 ),
                 child: Row(
                   children: [
@@ -183,7 +192,7 @@ class _SongRowTileState extends State<SongRowTile> {
                       url: widget.store.artUrl(widget.song.th, size: 160),
                       headers: widget.store.authHeaders,
                       size: artSz,
-                      radius: 12,
+                      radius: evP > 0.5 ? 8 : 12,
                       cs: cs,
                     ),
                     const SizedBox(width: 12),
@@ -192,16 +201,33 @@ class _SongRowTileState extends State<SongRowTile> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Text(
-                            widget.song.t,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: kFontSans,
-                              fontSize: widget.compact ? 14 : 15,
-                              fontWeight: FontWeight.w600,
-                              color: isCur ? cs.primary : cs.onSurface,
-                            ),
+                          Row(
+                            children: [
+                              if (isCur && evP > 0.5) ...[
+                                Container(
+                                  width: 6,
+                                  height: 6,
+                                  margin: const EdgeInsets.only(right: 7),
+                                  decoration: const BoxDecoration(
+                                    color: kNothingRed,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                              ],
+                              Expanded(
+                                child: Text(
+                                  widget.song.t,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontFamily: kFontSans,
+                                    fontSize: widget.compact ? 14 : 15,
+                                    fontWeight: FontWeight.w600,
+                                    color: isCur ? cs.primary : cs.onSurface,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                           const SizedBox(height: 2),
                           Text(
@@ -618,11 +644,8 @@ class _SpeedDialCard extends StatelessWidget {
     final rowsCnt = prefs.speedDialRows.clamp(1, 4);
     final tileSz = switch (rowsCnt) { 1 => 154.0, 2 => 126.0, 3 => 108.0, _ => 96.0 };
     final mask = prefs.speedDialMask;
-    final cardBg = switch (prefs.homeCategoryBg) {
-      1 => Color.lerp(cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.22 : 0.26)!,
-      2 => cs.surfaceLow,
-      _ => cs.surfaceContainer,
-    };
+    final cardBg =
+        cs.homeCategoryFill(prefs.homeCategoryBg, fallbackToContainer: true);
 
     void toggleBit(int bit) {
       final next = mask ^ bit;
@@ -640,7 +663,7 @@ class _SpeedDialCard extends StatelessWidget {
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         color: cardBg,
-        borderRadius: BorderRadius.circular(28),
+        borderRadius: BorderRadius.circular(cs.cardRadius),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -802,14 +825,7 @@ class _HomeShelfSection extends StatelessWidget {
   Widget build(BuildContext context) {
     final season = detectSeasonVisual(shelf.title, cs.dark);
     final bgMode = store.state.prefs.homeCategoryBg;
-    final shelfBg = season != null
-        ? season.bgStart
-        : switch (bgMode) {
-            1 => Color.lerp(
-                cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.20 : 0.24)!,
-            2 => cs.surfaceLow,
-            _ => cs.surface,
-          };
+    final shelfBg = season != null ? season.bgStart : cs.homeCategoryFill(bgMode);
     final useBox = season != null || bgMode != 0;
     final shelfSongs = shelf.items
         .map((e) => e.asSong)
@@ -937,7 +953,7 @@ class _HomeShelfSection extends StatelessWidget {
                 colors: [season.bgStart, season.bgEnd],
               )
             : null,
-        borderRadius: BorderRadius.circular(28),
+        borderRadius: BorderRadius.circular(cs.cardRadius),
       ),
       child: body,
     );
@@ -1442,14 +1458,14 @@ class _SearchScreenState extends State<SearchScreen> {
           ),
           const SizedBox(height: 14),
           FrostedGlass(
-            borderRadius: BorderRadius.circular(26),
+            borderRadius: BorderRadius.circular(cs.searchRadius),
             tint: cs.surfaceHigh,
             blur: prefs.blur,
             height: 52,
             padding: const EdgeInsets.symmetric(horizontal: 18),
             child: Row(
               children: [
-                Icon(Icons.search_rounded, size: 22, color: cs.primary),
+                Icon(Icons.search_rounded, size: 22, color: cs.signalAccent),
                 const SizedBox(width: 10),
                 Expanded(
                   child: TextField(
@@ -1875,9 +1891,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 slotWidth: 124,
                 height: 48,
                 pillHeight: 36,
-                pillColor: cs.secondaryContainer,
-                activeFg: cs.onSecondaryContainer,
+                pillColor: cs.tabPillFill,
+                activeFg: cs.tabActiveFg,
                 inactiveFg: cs.onSurfaceVariant,
+                fontFamily: cs.style.ev > 0.5 ? kFontMono : kFontSans,
                 onSelect: (i) => store.selectLibraryTab(tabs[i].$1),
               ),
             ),
@@ -1887,7 +1904,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             pageKey: active,
             forward: store.libraryDirection >= 0,
             duration: const Duration(milliseconds: 380),
-            slidePx: 46.0,
+            slidePx: 140.0,
             maxBlur: 8.5,
             child: _buildTabBody(active, store, cs),
           ),

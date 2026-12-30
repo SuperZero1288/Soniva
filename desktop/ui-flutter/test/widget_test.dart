@@ -892,6 +892,111 @@ void main() {
     }
     expect(find.byType(WavySeekBar), findsOneWidget);
   });
+
+  test('AppThemeStyle maps mobile picker order (Material, Solid, Graphite, Everything) & red Everything signal', () {
+    expect(AppThemeStyle.pickerLabels, ['Material', 'Solid', 'Graphite', 'Everything']);
+    for (int idx = 0; idx < 4; idx++) {
+      final id = AppThemeStyle.fromPickerIndex(idx);
+      expect(AppThemeStyle.pickerIndex(id), idx);
+    }
+    expect(AppThemeStyle.fromPickerIndex(2), AppThemeStyle.graphite);
+    expect(AppThemeStyle.fromPickerIndex(3), AppThemeStyle.everything);
+
+    final evScheme = SonivaScheme.fromJson({
+      'appTheme': AppThemeStyle.everything,
+      'dark': true,
+      'primary': 0xFFFFFFFF,
+      'surface': 0xFF000000,
+      'inverseSurface': 0xFFFFFFFF,
+      'inverseOnSurface': 0xFF000000,
+    });
+    expect(evScheme.style.ev, 1.0);
+    expect(evScheme.signalAccent, kNothingRed);
+    expect(evScheme.tabPillFill, const Color(0xFFFFFFFF));
+    expect(evScheme.tabActiveFg, const Color(0xFF000000));
+  });
+
+  test('computeSonivaTransitionPose uses wider horizontal travel while keeping 50/50 symmetry', () {
+    final midOut = computeSonivaTransitionPose(0.25, true);
+    final midIn = computeSonivaTransitionPose(0.75, true);
+    expect(midOut.tx.abs(), greaterThan(55.0));
+    expect(midIn.tx.abs(), greaterThan(55.0));
+    expect(midOut.tx.abs(), closeTo(midIn.tx.abs(), 0.5));
+  });
+
+  test('computeJacketFadeMaskStops keeps resting jacket 100% opaque across all window sizes', () {
+    for (final (sz, drawerP) in const [
+      (Size(1360, 840), 0.0),
+      (Size(1360, 840), 1.0),
+      (Size(960, 680), 0.0),
+      (Size(1920, 1080), 0.0),
+      (Size(620, 920), 0.0),
+    ]) {
+      final st = computePlayerStageLayout(
+        size: sz,
+        drawerP: drawerP,
+        showWaveform: false,
+      );
+      final stops = computeJacketFadeMaskStops(st.artRect, st.swipeZoneW, st.portrait);
+      expect(stops.length, 4);
+      if (st.portrait) {
+        expect(stops[1] * st.swipeZoneW, lessThanOrEqualTo(st.artRect.left));
+        expect(stops[2] * st.swipeZoneW, greaterThanOrEqualTo(st.artRect.right));
+      } else {
+        // Resting jacket right edge must sit strictly inside the opaque [0..s0] region with generous clearance!
+        final fadeStartPx = stops[1] * st.swipeZoneW;
+        expect(fadeStartPx, greaterThan(st.artRect.right + 14.0),
+            reason: 'Mask encroached resting jacket on $sz (drawerP=$drawerP)');
+        expect(st.swipeZoneW - fadeStartPx, greaterThanOrEqualTo(24.0));
+      }
+    }
+  });
+
+  testWidgets('Appearance shows ONLY Global App Theme picker and locks accents in Everything mode',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = const EngineState(
+        prefs: PrefsData(appTheme: AppThemeStyle.graphite, dynPlayer: false),
+      );
+    store.selectTab(DesktopTab.settings);
+    store.openSettingsPage(SettingsPage.appearance);
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+
+    expect(find.text('アプリ全体のテーマ'), findsOneWidget);
+    expect(find.text('デザインスタイル'), findsOneWidget);
+    expect(find.byKey(const Key('app_theme_picker')), findsOneWidget);
+    expect(find.text('Solid'), findsOneWidget);
+    expect(find.text('Graphite'), findsOneWidget);
+    expect(find.text('Everything'), findsOneWidget);
+    // Scope guard: Jacket / Controls player themes must NOT be added yet!
+    expect(find.text('ジャケット表示'), findsNothing);
+    expect(find.text('コントロール'), findsNothing);
+
+    // Everything mode collapses accent controls and shows mobile signal-red notice
+    store.state = EngineState(
+      prefs: const PrefsData(appTheme: AppThemeStyle.everything, dynPlayer: false),
+      coreScheme: SonivaScheme.fromJson({
+        'appTheme': AppThemeStyle.everything,
+        'dark': true,
+        'primary': 0xFFFFFFFF,
+        'surface': 0xFF000000,
+      }),
+    );
+    store.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    expect(tester.getSize(find.byKey(const Key('everything_accent_locked_notice'))).height, greaterThan(20.0));
+    expect(tester.getSize(find.byKey(const Key('accent_controls_collapsible'))).height, 0.0);
+    store.dispose();
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {

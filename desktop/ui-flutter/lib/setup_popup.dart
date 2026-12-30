@@ -137,10 +137,7 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
         height: cardH,
         decoration: BoxDecoration(
           color: cs.surface,
-          borderRadius: BorderRadius.circular(28),
-          border: Border.all(
-            color: cs.outlineVariant.withValues(alpha: 0.28),
-          ),
+          borderRadius: BorderRadius.circular(cs.cardRadius),
           boxShadow: [
             BoxShadow(
               color: Colors.black.withValues(alpha: 0.52),
@@ -150,7 +147,7 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
           ],
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(28),
+          borderRadius: BorderRadius.circular(cs.cardRadius),
           child: Column(
             children: [
               // Unified Popup Top Header (Logo + StepIndicator + Optional Skip)
@@ -199,7 +196,7 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
                   pageKey: isUpdate ? 'update_complete' : 'setup_step_$_step',
                   forward: _forward,
                   duration: const Duration(milliseconds: 380),
-                  slidePx: 44.0,
+                  slidePx: 140.0,
                   maxBlur: 7.0,
                   child: isUpdate
                       ? _buildFinishHero(cs, isUpdate: true)
@@ -544,15 +541,26 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
   Widget _buildThemeColorStep(SonivaScheme cs) {
     final store = widget.store;
     final prefs = store.state.prefs;
+    final isEv = AppThemeStyle.isEverything(prefs.appTheme);
     return _buildStepSplit(
       icon: Icons.palette_rounded,
       title: 'テーマカラー',
-      subtitle: 'ライト・ダークの切り替えや、曲のアートワークに合わせた自動配色を選べます。',
+      subtitle: '全体のデザインスタイル、ライト・ダークの切り替え、自動配色を選べます。',
       cs: cs,
       leftExtra: _buildMiniThemePreviewBox(cs, prefs),
       rightCard: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          _subLabel('デザインスタイル', cs),
+          const SizedBox(height: 8),
+          M3ConnectedGroup(
+            labels: AppThemeStyle.pickerLabels,
+            selected: AppThemeStyle.pickerIndex(prefs.appTheme),
+            cs: cs,
+            onSelect: (i) =>
+                store.setPref('app_theme', AppThemeStyle.fromPickerIndex(i)),
+          ),
+          const SizedBox(height: 14),
           _subLabel('テーマモード', cs),
           const SizedBox(height: 8),
           M3ConnectedGroup(
@@ -562,62 +570,109 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
             onSelect: (i) => store.setPref(
                 'theme_mode', switch (i) { 0 => 1, 1 => 2, _ => 0 }),
           ),
-          const SizedBox(height: 14),
-          _toggleRow(
-            'アートワークの色を使う',
-            'ジャケットの色でアプリ全体を自動配色',
-            prefs.dynPlayer,
-            cs,
-            (v) => store.setPref('dyn_player', v),
+          CollapsibleSection(
+            expanded: isEv,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(10, 8, 12, 8),
+                decoration: BoxDecoration(
+                  color: kNothingRed.withValues(alpha: 0.09),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 3,
+                      height: 26,
+                      decoration: BoxDecoration(
+                        color: kNothingRed,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Everything テーマではアクセントカラーは無効です（モノクロ基準・最小限のシグナルレッド）',
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
           CollapsibleSection(
-            expanded: !prefs.dynPlayer,
-            child: Padding(
-              padding: const EdgeInsets.only(top: 10, bottom: 4),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _subLabel('アクセントカラー', cs),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final (_, argb) in kSeedPalette)
-                        Builder(builder: (_) {
-                          final sel = prefs.seed == argb;
-                          return SpringPress(
-                            scaleTo: 0.86,
-                            onTap: () => store.setPref('seed', argb),
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 260),
-                              width: 34,
-                              height: 34,
-                              padding: EdgeInsets.all(sel ? 2.5 : 0),
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: sel ? cs.onSurface : Colors.transparent,
-                                  width: 2,
-                                ),
-                              ),
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: Color(argb),
-                                  shape: BoxShape.circle,
-                                ),
-                                child: sel
-                                    ? const Icon(Icons.check_rounded,
-                                        size: 16, color: Colors.white)
-                                    : null,
-                              ),
-                            ),
-                          );
-                        }),
-                    ],
+            expanded: !isEv,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 14),
+                _toggleRow(
+                  'アートワークの色を使う',
+                  'ジャケットの色でアプリ全体を自動配色',
+                  prefs.dynPlayer,
+                  cs,
+                  (v) => store.setPref('dyn_player', v),
+                ),
+                CollapsibleSection(
+                  expanded: !prefs.dynPlayer,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 10, bottom: 4),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _subLabel('アクセントカラー', cs),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final (_, argb) in kSeedPalette)
+                              Builder(builder: (_) {
+                                final sel = prefs.seed == argb;
+                                return SpringPress(
+                                  scaleTo: 0.86,
+                                  onTap: () => store.setPref('seed', argb),
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 260),
+                                    width: 34,
+                                    height: 34,
+                                    padding: EdgeInsets.all(sel ? 2.5 : 0),
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: sel
+                                            ? cs.onSurface
+                                            : Colors.transparent,
+                                        width: 2,
+                                      ),
+                                    ),
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: Color(argb),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: sel
+                                          ? const Icon(Icons.check_rounded,
+                                              size: 16, color: Colors.white)
+                                          : null,
+                                    ),
+                                  ),
+                                );
+                              }),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 8),
@@ -670,7 +725,7 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
                   ),
                 ),
                 Text(
-                  '${cs.dark ? 'ダーク' : 'ライト'} • ブラー${prefs.blur ? 'ON' : 'OFF'}',
+                  '${AppThemeStyle.label(prefs.appTheme)} • ${cs.dark ? 'ダーク' : 'ライト'} • ブラー${prefs.blur ? 'ON' : 'OFF'}',
                   style: TextStyle(
                     fontFamily: kFontSans,
                     fontSize: 11.5,

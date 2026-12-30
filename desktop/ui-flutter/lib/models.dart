@@ -1,5 +1,85 @@
 import 'dart:ui';
 
+/// Nothing OS / Everything fixed signal-red accent (`core/Colors.kt: Scheme.NOTHING_RED`).
+const Color kNothingRed = Color(0xFFD71921);
+const Color kNothingRedFgDark = Color(0xFFFF4438);
+const Color kNothingRedFgLight = Color(0xFFC2141C);
+
+/// Global App Theme IDs matching `:core` `AppTheme` (`Policies.kt`) & mobile picker order.
+class AppThemeStyle {
+  static const int material = 0;
+  static const int solid = 1;
+  static const int everything = 2;
+  static const int graphite = 3;
+
+  static const List<String> pickerLabels = [
+    'Material',
+    'Solid',
+    'Graphite',
+    'Everything',
+  ];
+
+  static const List<int> pickerOrder = [material, solid, graphite, everything];
+
+  static int pickerIndex(int id) => switch (id) {
+        solid => 1,
+        graphite => 2,
+        everything => 3,
+        _ => 0,
+      };
+
+  static int fromPickerIndex(int index) =>
+      pickerOrder[index.clamp(0, pickerOrder.length - 1)];
+
+  static bool isEverything(int id) => id == everything;
+
+  static String label(int id) => switch (id) {
+        solid => 'Solid',
+        graphite => 'Graphite',
+        everything => 'Everything',
+        _ => 'Material',
+      };
+}
+
+/// Smooth simplex weights `(mat, sol, gr, ev)` interpolated alongside `SonivaScheme`
+/// so all widgets morph seamlessly across Material / Solid / Graphite / Everything (mobile `Theme.kt` parity).
+class AppThemeWeights {
+  final double mat;
+  final double sol;
+  final double gr;
+  final double ev;
+
+  const AppThemeWeights({
+    this.mat = 1.0,
+    this.sol = 0.0,
+    this.gr = 0.0,
+    this.ev = 0.0,
+  });
+
+  factory AppThemeWeights.forTheme(int id) => switch (id) {
+        AppThemeStyle.solid => const AppThemeWeights(mat: 0, sol: 1, gr: 0, ev: 0),
+        AppThemeStyle.graphite => const AppThemeWeights(mat: 0, sol: 0, gr: 1, ev: 0),
+        AppThemeStyle.everything => const AppThemeWeights(mat: 0, sol: 0, gr: 0, ev: 1),
+        _ => const AppThemeWeights(mat: 1, sol: 0, gr: 0, ev: 0),
+      };
+
+  static AppThemeWeights lerp(AppThemeWeights a, AppThemeWeights b, double t) {
+    final tc = t.clamp(0.0, 1.0);
+    return AppThemeWeights(
+      mat: lerpDouble(a.mat, b.mat, tc)!,
+      sol: lerpDouble(a.sol, b.sol, tc)!,
+      gr: lerpDouble(a.gr, b.gr, tc)!,
+      ev: lerpDouble(a.ev, b.ev, tc)!,
+    );
+  }
+
+  bool approxEq(AppThemeWeights o) =>
+      (mat - o.mat).abs() < 0.005 &&
+      (sol - o.sol).abs() < 0.005 &&
+      (gr - o.gr).abs() < 0.005 &&
+      (ev - o.ev).abs() < 0.005;
+}
+
 Color argbColor(int argb) => Color(argb & 0xFFFFFFFF);
 
 String fmtTimeMs(int ms) {
@@ -804,8 +884,11 @@ class SonivaScheme {
   final Color onSurfaceVariant;
   final Color outline;
   final Color outlineVariant;
+  final Color inverseSurface;
+  final Color inverseOnSurface;
   final Color error;
   final Color onError;
+  final AppThemeWeights style;
 
   const SonivaScheme({
     this.dark = true,
@@ -829,8 +912,11 @@ class SonivaScheme {
     this.onSurfaceVariant = const Color(0xFFCAC4D0),
     this.outline = const Color(0xFF938F99),
     this.outlineVariant = const Color(0xFF49454F),
+    this.inverseSurface = const Color(0xFFE6E0E9),
+    this.inverseOnSurface = const Color(0xFF313033),
     this.error = const Color(0xFFF2B8B5),
     this.onError = const Color(0xFF601410),
+    this.style = const AppThemeWeights(),
   });
 
   factory SonivaScheme.fromJson(Map<String, dynamic> j) => SonivaScheme(
@@ -868,8 +954,13 @@ class SonivaScheme {
         outline: argbColor((j['outline'] as num?)?.toInt() ?? 0xFF938F99),
         outlineVariant:
             argbColor((j['outlineVariant'] as num?)?.toInt() ?? 0xFF49454F),
+        inverseSurface: argbColor(
+            (j['inverseSurface'] as num?)?.toInt() ?? 0xFFE6E0E9),
+        inverseOnSurface: argbColor(
+            (j['inverseOnSurface'] as num?)?.toInt() ?? 0xFF313033),
         error: argbColor((j['error'] as num?)?.toInt() ?? 0xFFF2B8B5),
         onError: argbColor((j['onError'] as num?)?.toInt() ?? 0xFF601410),
+        style: AppThemeWeights.forTheme((j['appTheme'] as num?)?.toInt() ?? 0),
       );
 
   static SonivaScheme lerp(SonivaScheme a, SonivaScheme b, double t) {
@@ -901,18 +992,100 @@ class SonivaScheme {
       onSurfaceVariant: Color.lerp(a.onSurfaceVariant, b.onSurfaceVariant, tc)!,
       outline: Color.lerp(a.outline, b.outline, tc)!,
       outlineVariant: Color.lerp(a.outlineVariant, b.outlineVariant, tc)!,
+      inverseSurface: Color.lerp(a.inverseSurface, b.inverseSurface, tc)!,
+      inverseOnSurface: Color.lerp(a.inverseOnSurface, b.inverseOnSurface, tc)!,
       error: Color.lerp(a.error, b.error, tc)!,
       onError: Color.lerp(a.onError, b.onError, tc)!,
+      style: AppThemeWeights.lerp(a.style, b.style, tc),
     );
   }
 
+  /// Everything's fixed signal-red accent (`#D71921`) blended smoothly with `primary`.
+  Color get signalAccent => Color.lerp(primary, kNothingRed, style.ev)!;
+
+  /// Theme-adapted card radius (`Material 26 / Solid 18 / Graphite 16 / Everything 14`).
+  double get cardRadius =>
+      26.0 * style.mat + 18.0 * style.sol + 16.0 * style.gr + 14.0 * style.ev;
+
+  /// Theme-adapted inner control/button radius (`Material 99 / Solid 13 / Graphite 11 / Everything 9`).
+  double get buttonRadius =>
+      99.0 * style.mat + 13.0 * style.sol + 11.0 * style.gr + 9.0 * style.ev;
+
+  /// Theme-adapted chip/filter pill radius (`Material 99 / Solid 99 / Graphite 10 / Everything 8`).
+  double get pillRadius =>
+      99.0 * style.mat + 99.0 * style.sol + 10.0 * style.gr + 8.0 * style.ev;
+
+  /// Theme-adapted search bar radius (`Material 26 / Solid 13 / Graphite 13 / Everything 10`).
+  double get searchRadius =>
+      26.0 * style.mat + 13.0 * style.sol + 13.0 * style.gr + 10.0 * style.ev;
+
+  /// Exact mobile `NavBar` 4-theme floating dock capsule fill.
   Color dockFill({bool isPlaybar = false}) {
-    final mix = isPlaybar ? (dark ? 0.30 : 0.18) : (dark ? 0.22 : 0.14);
-    return Color.lerp(surfaceHigh, primaryContainer, mix)!;
+    final matCol = Color.lerp(
+      surfaceHigh,
+      isPlaybar ? primaryContainer : surfaceContainer,
+      isPlaybar ? (dark ? 0.30 : 0.18) : 0.28,
+    )!;
+    final solCol = Color.lerp(surfaceLow, surfaceHigh, dark ? 0.45 : 0.55)!;
+    final grCol = dark ? const Color(0xFF151515) : const Color(0xFFF0F0F0);
+    final evCol = dark ? const Color(0xFF141417) : const Color(0xFFF0F0F4);
+    final c1 = Color.lerp(matCol, solCol, style.sol)!;
+    final c2 = Color.lerp(c1, grCol, style.gr)!;
+    return Color.lerp(c2, evCol, style.ev)!;
+  }
+
+  /// Exact mobile `NavBar` 4-theme floating active tab pill fill.
+  Color get tabPillFill {
+    final matCol = secondaryContainer;
+    final solCol = Color.lerp(
+      dark ? const Color(0xFF34343A) : const Color(0xFFE6E6EC),
+      primary,
+      dark ? 0.28 : 0.20,
+    )!;
+    final grCol = Color.lerp(
+      dark ? const Color(0xFF252525) : const Color(0xFFE6E6E6),
+      primary,
+      dark ? 0.22 : 0.14,
+    )!;
+    final evCol = inverseSurface;
+    final c1 = Color.lerp(matCol, solCol, style.sol)!;
+    final c2 = Color.lerp(c1, grCol, style.gr)!;
+    return Color.lerp(c2, evCol, style.ev)!;
+  }
+
+  /// Active tab foreground matching `tabPillFill` across all 4 themes.
+  Color get tabActiveFg {
+    final cleanFg = primary;
+    final c1 = Color.lerp(onSecondaryContainer, cleanFg, (style.sol + style.gr).clamp(0.0, 1.0))!;
+    return Color.lerp(c1, inverseOnSurface, style.ev)!;
+  }
+
+  /// Exact mobile `HomeCategoryBg.cardFillColor` blended across all 4 themes.
+  Color homeCategoryFill(int bgMode, {bool fallbackToContainer = false}) {
+    if (bgMode == 2) {
+      return dark ? const Color(0xFF1A1B1F) : const Color(0xFFEDEEF2);
+    }
+    if (bgMode == 1) {
+      final matSolCol = Color.lerp(
+        surfaceContainer,
+        primaryContainer,
+        dark ? 0.38 : 0.42,
+      )!;
+      final grCol = Color.lerp(
+        surfaceContainer,
+        primary,
+        dark ? 0.14 : 0.09,
+      )!;
+      final evCol = dark ? const Color(0xFF1A1A1E) : const Color(0xFFEFEFF2);
+      final c1 = Color.lerp(matSolCol, grCol, style.gr)!;
+      return Color.lerp(c1, evCol, style.ev)!;
+    }
+    return fallbackToContainer ? surfaceContainer : surface;
   }
 
   bool approxEq(SonivaScheme o) =>
       dark == o.dark &&
+      style.approxEq(o.style) &&
       primary.toARGB32() == o.primary.toARGB32() &&
       surface.toARGB32() == o.surface.toARGB32() &&
       primaryContainer.toARGB32() == o.primaryContainer.toARGB32();

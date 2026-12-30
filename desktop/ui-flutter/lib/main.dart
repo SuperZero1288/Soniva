@@ -455,7 +455,9 @@ class _SonivaShellState extends State<SonivaShell>
     final badgeA = (1.0 - 1.4 * p).clamp(0.0, 1.0);
     final auth = store.state.auth;
 
-    Widget syncChip(String lbl, Color bg, Color fg) => Container(
+    Widget syncChip(String lbl, Color bg, Color fg) {
+      final dotCol = Color.lerp(fg, kNothingRed, cs.style.ev)!;
+      return Container(
           padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
           decoration: BoxDecoration(
             color: bg.withValues(alpha: 0.84 * badgeA),
@@ -468,7 +470,7 @@ class _SonivaShellState extends State<SonivaShell>
                 width: 6,
                 height: 6,
                 decoration: BoxDecoration(
-                  color: fg.withValues(alpha: badgeA),
+                  color: dotCol.withValues(alpha: badgeA),
                   shape: BoxShape.circle,
                 ),
               ),
@@ -476,7 +478,7 @@ class _SonivaShellState extends State<SonivaShell>
               Text(
                 lbl,
                 style: TextStyle(
-                  fontFamily: kFontSans,
+                  fontFamily: cs.style.ev > 0.5 ? kFontMono : kFontSans,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                   color: fg.withValues(alpha: badgeA),
@@ -485,6 +487,7 @@ class _SonivaShellState extends State<SonivaShell>
             ],
           ),
         );
+    }
 
     final isMac = Platform.isMacOS;
     return Padding(
@@ -614,9 +617,10 @@ class _SonivaShellState extends State<SonivaShell>
         pillHeight: 46,
         showLabels: dm.showLabels,
         labelReveal: dm.showLabelsP,
-        pillColor: cs.secondaryContainer,
-        activeFg: cs.onSecondaryContainer,
+        pillColor: cs.tabPillFill,
+        activeFg: cs.tabActiveFg,
         inactiveFg: cs.onSurfaceVariant,
+        fontFamily: cs.style.ev > 0.5 ? kFontMono : kFontSans,
         onSelect: (i) {
           if (_playerOpen) _setPlayerExpanded(false);
           store.selectTab(DesktopTab.values[i]);
@@ -664,7 +668,7 @@ class _SonivaShellState extends State<SonivaShell>
                               ? Icons.volume_off_rounded
                               : Icons.volume_up_rounded,
                           size: 15,
-                          color: isZero ? cs.error : cs.primary,
+                          color: isZero ? cs.error : cs.signalAccent,
                         ),
                         const SizedBox(width: 4),
                         OdometerText(
@@ -748,13 +752,13 @@ class _SonivaShellState extends State<SonivaShell>
             width: 48,
             height: 48,
             decoration: BoxDecoration(
-              color: setActive ? cs.secondaryContainer : Colors.transparent,
+              color: setActive ? cs.tabPillFill : Colors.transparent,
               shape: BoxShape.circle,
             ),
             child: Icon(
               Icons.settings_rounded,
               size: 24,
-              color: setActive ? cs.onSecondaryContainer : cs.onSurfaceVariant,
+              color: setActive ? cs.tabActiveFg : cs.onSurfaceVariant,
             ),
           ),
         ),

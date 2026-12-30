@@ -372,7 +372,6 @@ PlayerStageLayout computePlayerStageLayout({
   const gutter = 40.0;
   final closedColW = (stageW - gutter) * 0.5;
   final openLeftW = (stageW - gutter) * 0.43;
-  final curLeftZoneW = padH + lerpDouble(closedColW, openLeftW, d)! + 14.0;
   final rightPanelLeft = padH + openLeftW + gutter;
   final rightPanelW = math.max(200.0, size.width - padH - rightPanelLeft);
 
@@ -415,6 +414,12 @@ PlayerStageLayout computePlayerStageLayout({
   final closedCtrlL =
       padH + closedColW + gutter + (closedColW - closedCtrlW) * 0.5;
   final closedCtrlTop = stageTop + (stageH - closedCtrlH) * 0.5;
+
+  // Extend the Landscape swipe fade-mask runway well to the RIGHT of the resting jacket
+  // so the resting artwork is 100% opaque while right-swipes dissolve smoothly across a wide feather!
+  final closedZoneW = math.min(size.width, math.max(lArtRect.right + 136.0, closedCtrlL + 56.0));
+  final openZoneW = math.min(size.width, math.max(loArtRect.right + 120.0, rightPanelLeft + 32.0));
+  final curLeftZoneW = lerpDouble(closedZoneW, openZoneW, d)!;
 
   final openCtrlW = math.min(436.0, openLeftW);
   final openCtrlL = padH + (openLeftW - openCtrlW) * 0.5;
@@ -2151,7 +2156,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       pageKey: sub,
       forward: _subDir >= 0,
       duration: const Duration(milliseconds: 360),
-      slidePx: 46.0,
+      slidePx: 140.0,
       maxBlur: 8.5,
       child: switch (sub) {
         PlayerSubTab.queue => _buildQueuePanel(ps),
@@ -3557,9 +3562,11 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
               shaderCallback: (bounds) => LinearGradient(
                 begin: Alignment.centerLeft,
                 end: Alignment.centerRight,
-                stops: widget.portrait
-                    ? const [0.0, 0.06, 0.94, 1.0]
-                    : const [0.0, 0.84, 0.96, 1.0],
+                stops: computeJacketFadeMaskStops(
+                  artRect,
+                  bounds.width,
+                  widget.portrait,
+                ),
                 colors: widget.portrait
                     ? [edgeCol, Colors.white, Colors.white, edgeCol]
                     : [Colors.white, Colors.white, midRightCol, edgeCol],
@@ -3571,6 +3578,33 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
       },
     );
   }
+}
+
+/// Pure horizontal `ShaderMask` stops for Now Playing jacket swipe fade (unit-tested):
+/// Guarantees the resting jacket stays 100% opaque (`alpha == 1.0`) with generous right clearance,
+/// while right-swipes glide smoothly through a wide feather shifted well to the right of `artRect.right`.
+List<double> computeJacketFadeMaskStops(
+  Rect artRect,
+  double zoneW,
+  bool portrait,
+) {
+  final w = math.max(1.0, zoneW);
+  if (portrait) {
+    final leftPx = math.min(math.max(0.0, artRect.left - 12.0), w * 0.05);
+    final rightPx = math.max(math.min(w, artRect.right + 12.0), w * 0.95);
+    final s1 = (leftPx / w).clamp(0.0, 0.12).toDouble();
+    final s2 = (rightPx / w).clamp(math.max(s1 + 0.02, 0.88), 1.0).toDouble();
+    return [0.0, s1, s2, 1.0];
+  }
+  // Landscape: strictly keep [0 .. fadeStart] fully opaque past `artRect.right + 28px`,
+  // and feather cleanly across the outer right band [fadeStart .. zoneW].
+  final desiredStart = math.max(artRect.right + 28.0, w - 110.0);
+  final minStart = math.min(artRect.right + 14.0, w - 18.0);
+  final fadeStartPx =
+      desiredStart.clamp(minStart, math.max(minStart, w - 24.0)).toDouble();
+  final s0 = (fadeStartPx / w).clamp(0.0, 0.96).toDouble();
+  final s1 = (s0 + (1.0 - s0) * 0.65).clamp(s0, 0.99).toDouble();
+  return [0.0, s0, s1, 1.0];
 }
 
 /// Exact viewport-centered, Apple-Music-smooth Synced Lyrics View:

@@ -95,11 +95,14 @@ class SonivaTransitionPose {
 
 const Curve _kTransExitCurve = Cubic(0.62, 0.0, 0.94, 0.20);
 const Curve _kTransEnterCurve = Cubic(0.06, 0.80, 0.38, 1.0);
+// Exact mathematical mirror pair for wide visible horizontal glide while opacity is high!
+const Curve _kTransSlideExitCurve = Cubic(0.32, 0.0, 0.68, 0.40);
+const Curve _kTransSlideEnterCurve = Cubic(0.32, 0.60, 0.68, 1.0);
 
 SonivaTransitionPose computeSonivaTransitionPose(
   double t,
   bool forward, {
-  double slidePx = 52.0,
+  double slidePx = 220.0,
   double maxBlur = 8.5,
   double minScale = 0.94,
 }) {
@@ -108,9 +111,10 @@ SonivaTransitionPose computeSonivaTransitionPose(
   if (tc < kNonOverlapSplit) {
     final raw = (tc / kNonOverlapSplit).clamp(0.0, 1.0);
     final u = _kTransExitCurve.transform(raw);
+    final uSlide = _kTransSlideExitCurve.transform(raw);
     return SonivaTransitionPose(
       showingOutgoing: true,
-      tx: -dir * slidePx * u,
+      tx: -dir * slidePx * uSlide,
       scale: lerpDouble(1.0, minScale, u)!,
       blurSigma: maxBlur * u,
       opacity: (1.0 - u).clamp(0.0, 1.0),
@@ -119,9 +123,10 @@ SonivaTransitionPose computeSonivaTransitionPose(
   final raw =
       ((tc - kNonOverlapSplit) / (1.0 - kNonOverlapSplit)).clamp(0.0, 1.0);
   final u = _kTransEnterCurve.transform(raw);
+  final uSlide = _kTransSlideEnterCurve.transform(raw);
   return SonivaTransitionPose(
     showingOutgoing: false,
-    tx: dir * slidePx * (1.0 - u),
+    tx: dir * slidePx * (1.0 - uSlide),
     scale: lerpDouble(minScale, 1.0, u)!,
     blurSigma: maxBlur * (1.0 - u),
     opacity: u.clamp(0.0, 1.0),
@@ -149,7 +154,7 @@ class SonivaTransitionSwitcher extends StatefulWidget {
     required this.forward,
     required this.child,
     this.duration = const Duration(milliseconds: 420),
-    this.slidePx = 52.0,
+    this.slidePx = 220.0,
     this.maxBlur = 8.5,
     this.minScale = 0.94,
     this.clip = true,
@@ -318,7 +323,7 @@ Widget buildSonivaPageTransition(
           child: Opacity(
             opacity: (1.0 - u).clamp(0.0, 1.0),
             child: Transform.translate(
-              offset: Offset(-dir * 40.0 * u, 0),
+              offset: Offset(-dir * 150.0 * u, 0),
               child: Transform.scale(scale: lerpDouble(1.0, 0.94, u)!, child: c),
             ),
           ),
@@ -328,7 +333,7 @@ Widget buildSonivaPageTransition(
       return Opacity(
         opacity: u.clamp(0.0, 1.0),
         child: Transform.translate(
-          offset: Offset(dir * 40.0 * (1.0 - u), 0),
+          offset: Offset(dir * 150.0 * (1.0 - u), 0),
           child: Transform.scale(scale: lerpDouble(0.94, 1.0, u)!, child: c),
         ),
       );
@@ -955,6 +960,8 @@ class _M3PillButtonState extends State<M3PillButton> {
         ? Color.lerp(bg, widget.primary ? Colors.white : widget.cs.onSurface, 0.08)!
         : bg;
 
+    final baseRad = widget.cs.buttonRadius;
+    final pressRad = math.min(baseRad, 11.0);
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
@@ -968,7 +975,7 @@ class _M3PillButtonState extends State<M3PillButton> {
           padding: widget.padding,
           decoration: BoxDecoration(
             color: fill,
-            borderRadius: BorderRadius.circular(_pressed ? 12 : 99),
+            borderRadius: BorderRadius.circular(_pressed ? pressRad : baseRad),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -981,7 +988,7 @@ class _M3PillButtonState extends State<M3PillButton> {
                 Text(
                   widget.label,
                   style: TextStyle(
-                    fontFamily: kFontSans,
+                    fontFamily: widget.cs.style.ev > 0.5 ? kFontMono : kFontSans,
                     fontSize: 13.5,
                     fontWeight: FontWeight.w600,
                     color: fg,
@@ -995,8 +1002,13 @@ class _M3PillButtonState extends State<M3PillButton> {
   }
 }
 
-/// Mobile Soniva's `ConnectedGroup` (`Widgets2.kt`): M3E connected pills with animated inner/outer corners!
-class M3ConnectedGroup extends StatelessWidget {
+/// Exact port of mobile `ConnectedGroup` (`Widgets2.kt`):
+/// - Material: M3E connected pills with check icon & outer/inner corner morph
+/// - Solid: Apple unified neutral rail (`#1F1F24`/`#E5E5EB`) + sliding `#636366`/`#FFFFFF` pill + 0.6px separators
+/// - Graphite: Modern charcoal rail (`#1C1C1C`/`#E8E8E8`) + sliding subtle tonal pill + zero separators
+/// - Everything: Full stadium rail (`#1C1C20`/`#E8E8ED`) + sliding inverted `inverseSurface` pill + `Geist Mono`
+/// Zero outline borders across ALL 4 themes!
+class M3ConnectedGroup extends StatefulWidget {
   final List<String> labels;
   final int selected;
   final SonivaScheme cs;
@@ -1011,34 +1023,194 @@ class M3ConnectedGroup extends StatelessWidget {
   });
 
   @override
+  State<M3ConnectedGroup> createState() => _M3ConnectedGroupState();
+}
+
+class _M3ConnectedGroupState extends State<M3ConnectedGroup>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _selCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: widget.selected.clamp(0, math.max(0, widget.labels.length - 1)).toDouble(),
+  );
+
+  @override
+  void didUpdateWidget(covariant M3ConnectedGroup oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final tgt = widget.selected
+        .clamp(0, math.max(0, widget.labels.length - 1))
+        .toDouble();
+    if (widget.selected != oldWidget.selected) {
+      _selCtrl.animateWith(SpringSimulation(
+        SonivaMotion.spatialDefault,
+        _selCtrl.value,
+        tgt,
+        _selCtrl.velocity,
+      ));
+    }
+  }
+
+  @override
+  void dispose() {
+    _selCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final last = labels.length - 1;
+    final last = widget.labels.length - 1;
+    final st = widget.cs.style;
+    final showCheck = st.mat > 0.5;
+    final railVis = (st.sol + st.gr + st.ev).clamp(0.0, 1.0);
     return SizedBox(
       height: 44,
-      child: Row(
+      child: Stack(
+        fit: StackFit.expand,
         children: [
-          for (int i = 0; i < labels.length; i++) ...[
-            if (i > 0) const SizedBox(width: 3),
-            Expanded(
-              child: _ConnectedPill(
-                label: labels[i],
-                selected: i == selected,
-                isFirst: i == 0,
-                isLast: i == last,
-                cs: cs,
-                onTap: () => onSelect(i),
+          if (railVis > 0.01)
+            AnimatedBuilder(
+              animation: _selCtrl,
+              builder: (_, _) => CustomPaint(
+                painter: _ConnectedRailPainter(
+                  count: widget.labels.length,
+                  selPos: _selCtrl.value,
+                  cs: widget.cs,
+                ),
               ),
             ),
-          ],
+          Row(
+            children: [
+              for (int i = 0; i < widget.labels.length; i++) ...[
+                if (i > 0) SizedBox(width: lerpDouble(3.0, 2.0, railVis)!),
+                Expanded(
+                  child: _ConnectedPill(
+                    label: widget.labels[i],
+                    selected: i == widget.selected,
+                    showCheck: showCheck,
+                    isFirst: i == 0,
+                    isLast: i == last,
+                    cs: widget.cs,
+                    onTap: () => widget.onSelect(i),
+                  ),
+                ),
+              ],
+            ],
+          ),
         ],
       ),
     );
   }
 }
 
+class _ConnectedRailPainter extends CustomPainter {
+  final int count;
+  final double selPos;
+  final SonivaScheme cs;
+
+  const _ConnectedRailPainter({
+    required this.count,
+    required this.selPos,
+    required this.cs,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (count <= 0 || size.width <= 4 || size.height <= 4) return;
+    final st = cs.style;
+    final solP = st.sol.clamp(0.0, 1.0);
+    final grP = st.gr.clamp(0.0, 1.0);
+    final evP = st.ev.clamp(0.0, 1.0);
+    final railVis = (solP + grP + evP).clamp(0.0, 1.0);
+    if (railVis <= 0.01) return;
+
+    final evRatio = (evP / math.max(0.01, railVis)).clamp(0.0, 1.0);
+    final grRatio = (grP / math.max(0.01, railVis)).clamp(0.0, 1.0);
+
+    final baseRad = lerpDouble(11.0, 11.5, grRatio)!;
+    final railRad = lerpDouble(baseRad, size.height * 0.5, evRatio)!;
+    final solRail = cs.dark ? const Color(0xFF1F1F24) : const Color(0xFFE5E5EB);
+    final grRail = cs.dark ? const Color(0xFF1C1C1C) : const Color(0xFFE8E8E8);
+    final evRail = cs.dark ? const Color(0xFF1C1C20) : const Color(0xFFE8E8ED);
+    final railCol = Color.lerp(
+      Color.lerp(solRail, grRail, grRatio)!,
+      evRail,
+      evRatio,
+    )!;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(railRad)),
+      Paint()..color = railCol.withValues(alpha: railVis),
+    );
+
+    final slotW = size.width / count;
+    final pos = selPos.clamp(0.0, (count - 1).toDouble());
+    final hl = pos * slotW;
+    final hr = hl + slotW;
+
+    // Subtle 0.6px vertical separators ONLY in Solid (Graphite & Everything stay clean!)
+    if (solP > 0.02) {
+      const divW = 0.6;
+      const divPad = 10.0;
+      for (int i = 1; i < count; i++) {
+        final sepX = i * slotW;
+        final dist = math.min((sepX - hl).abs(), (sepX - hr).abs());
+        final inside = sepX > hl + 2.0 && sepX < hr - 2.0;
+        final edgeFade = inside ? 0.0 : (dist / 10.0).clamp(0.0, 1.0);
+        final a = (cs.dark ? 0.30 : 0.24) * solP * edgeFade;
+        if (a > 0.01) {
+          canvas.drawRect(
+            Rect.fromLTRB(
+                sepX - divW * 0.5, divPad, sepX + divW * 0.5, size.height - divPad),
+            Paint()..color = cs.outlineVariant.withValues(alpha: a),
+          );
+        }
+      }
+    }
+
+    final inset = lerpDouble(2.6, 2.8, evRatio)!;
+    final thumbRect =
+        Rect.fromLTRB(hl + inset, inset, hr - inset, size.height - inset);
+    if (thumbRect.width <= 4) return;
+    final thumbRad = lerpDouble(
+      lerpDouble(8.5, 9.0, grRatio)!,
+      thumbRect.height * 0.5,
+      evRatio,
+    )!;
+
+    final shVis = (solP + 0.75 * grP).clamp(0.0, 1.0);
+    if (shVis > 0.02) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            thumbRect.shift(const Offset(0, 1.2)), Radius.circular(thumbRad)),
+        Paint()
+          ..color =
+              Colors.black.withValues(alpha: (cs.dark ? 0.32 : 0.12) * shVis),
+      );
+    }
+
+    final solFill = cs.dark ? const Color(0xFF636366) : Colors.white;
+    final grFill = cs.dark
+        ? Color.lerp(const Color(0xFF2B2B2B), cs.primary, 0.12)!
+        : Colors.white;
+    final evFill = cs.inverseSurface;
+    final fillCol = Color.lerp(
+      Color.lerp(solFill, grFill, grRatio)!,
+      evFill,
+      evRatio,
+    )!;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(thumbRect, Radius.circular(thumbRad)),
+      Paint()..color = fillCol.withValues(alpha: railVis),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ConnectedRailPainter old) =>
+      old.count != count || old.selPos != selPos || old.cs != cs;
+}
+
 class _ConnectedPill extends StatefulWidget {
   final String label;
   final bool selected;
+  final bool showCheck;
   final bool isFirst;
   final bool isLast;
   final SonivaScheme cs;
@@ -1047,6 +1219,7 @@ class _ConnectedPill extends StatefulWidget {
   const _ConnectedPill({
     required this.label,
     required this.selected,
+    required this.showCheck,
     required this.isFirst,
     required this.isLast,
     required this.cs,
@@ -1064,6 +1237,12 @@ class _ConnectedPillState extends State<_ConnectedPill> {
   @override
   Widget build(BuildContext context) {
     final sel = widget.selected;
+    final cs = widget.cs;
+    final st = cs.style;
+    final matVis = st.mat.clamp(0.0, 1.0);
+    final cleanP = (st.sol + st.gr).clamp(0.0, 1.0);
+    final evP = st.ev.clamp(0.0, 1.0);
+
     final leftR = sel
         ? 22.0
         : widget.isFirst
@@ -1074,12 +1253,25 @@ class _ConnectedPillState extends State<_ConnectedPill> {
         : widget.isLast
             ? (_pressed ? 12.0 : 22.0)
             : (_pressed ? 4.0 : 8.0);
-    final bg = sel
-        ? widget.cs.primary
+
+    final matBg = sel
+        ? cs.primary
         : _hovered
-            ? widget.cs.surfaceHighest
-            : widget.cs.secondaryContainer.withValues(alpha: 0.72);
-    final fg = sel ? widget.cs.onPrimary : widget.cs.onSecondaryContainer;
+            ? cs.surfaceHighest
+            : cs.secondaryContainer.withValues(alpha: 0.72);
+    final hoverTint = (!sel && _hovered && matVis < 0.5)
+        ? cs.onSurface.withValues(alpha: 0.05)
+        : Colors.transparent;
+    final bg = matVis > 0.01 ? matBg.withValues(alpha: matBg.a * matVis) : hoverTint;
+
+    final matFg = sel ? cs.onPrimary : cs.onSecondaryContainer;
+    final cleanFg = sel ? cs.onSurface : cs.onSurfaceVariant;
+    final evFg = sel ? cs.inverseOnSurface : cs.onSurfaceVariant;
+    final fg = Color.lerp(
+      Color.lerp(matFg, cleanFg, cleanP)!,
+      evFg,
+      evP,
+    )!;
 
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
@@ -1089,15 +1281,15 @@ class _ConnectedPillState extends State<_ConnectedPill> {
         onTap: widget.onTap,
         onPressedChanged: (p) => setState(() => _pressed = p),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 220),
+          duration: const Duration(milliseconds: 200),
           curve: Curves.easeOutCubic,
           alignment: Alignment.center,
           padding: const EdgeInsets.symmetric(horizontal: 6),
           decoration: BoxDecoration(
             color: bg,
             borderRadius: BorderRadius.horizontal(
-              left: Radius.circular(leftR),
-              right: Radius.circular(rightR),
+              left: Radius.circular(matVis > 0.2 ? leftR : 9.0),
+              right: Radius.circular(matVis > 0.2 ? rightR : 9.0),
             ),
           ),
           child: Row(
@@ -1107,7 +1299,7 @@ class _ConnectedPillState extends State<_ConnectedPill> {
               AnimatedSize(
                 duration: const Duration(milliseconds: 180),
                 curve: Curves.easeOutCubic,
-                child: sel
+                child: (sel && widget.showCheck)
                     ? Padding(
                         padding: const EdgeInsets.only(right: 5),
                         child: Icon(Icons.check_rounded, size: 15, color: fg),
@@ -1120,9 +1312,11 @@ class _ConnectedPillState extends State<_ConnectedPill> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontFamily: kFontSans,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
+                    fontFamily: evP > 0.5 ? kFontMono : kFontSans,
+                    fontSize: evP > 0.5 ? 12.0 : 12.5,
+                    fontWeight: (sel || matVis > 0.5)
+                        ? FontWeight.w600
+                        : FontWeight.w400,
                     color: fg,
                   ),
                 ),
@@ -1135,7 +1329,11 @@ class _ConnectedPillState extends State<_ConnectedPill> {
   }
 }
 
-/// Material 3 Expressive Switch with spring thumb travel & diameter morph (`16px <-> 24px`).
+/// Exact mobile 4-theme Switch (`Widgets.kt:1110-1155`) — ZERO outline borders!
+/// - Material: M3E tonal track + check icon
+/// - Solid: Apple HIG track (`#39393D`/`#E5E5EA`) + crisp white thumb
+/// - Graphite: Neutral charcoal track (`#282830`/`#DCDCE3`) + refined muted accent
+/// - Everything: Pure monochrome off track + fixed signal-red (`#D71921`) ON track + white thumb!
 class M3Switch extends StatelessWidget {
   final bool value;
   final SonivaScheme cs;
@@ -1150,6 +1348,41 @@ class M3Switch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final st = cs.style;
+    final solOff = cs.dark ? const Color(0xFF39393D) : const Color(0xFFE5E5EA);
+    final grOff = cs.dark ? const Color(0xFF282830) : const Color(0xFFDCDCE3);
+    final evOff = cs.dark ? const Color(0xFF222222) : const Color(0xFFD8D8D8);
+    final offTrack = Color.lerp(
+      Color.lerp(
+        Color.lerp(cs.surfaceHighest, solOff, st.sol)!,
+        grOff,
+        st.gr,
+      )!,
+      evOff,
+      st.ev,
+    )!;
+    final onTrack = cs.signalAccent;
+
+    final matThumb = value ? cs.onPrimary : cs.onSurfaceVariant;
+    final grThumb =
+        value ? cs.onPrimary : (cs.dark ? const Color(0xFFD4D4DC) : Colors.white);
+    final evThumb = value
+        ? Colors.white
+        : (cs.dark ? const Color(0xFF6B6B6B) : Colors.white);
+    final thumbCol = Color.lerp(
+      Color.lerp(
+        Color.lerp(matThumb, Colors.white, st.sol)!,
+        grThumb,
+        st.gr,
+      )!,
+      evThumb,
+      st.ev,
+    )!;
+
+    final matD = value ? 24.0 : 18.0;
+    final thumbD = matD * st.mat + 26.0 * st.sol + 23.6 * st.gr + 22.0 * st.ev;
+    final shW = (st.sol + 0.6 * st.gr).clamp(0.0, 1.0);
+
     return SpringPress(
       scaleTo: 0.94,
       onTap: () => onChanged(!value),
@@ -1158,11 +1391,10 @@ class M3Switch extends StatelessWidget {
         curve: Curves.easeOutCubic,
         width: 52,
         height: 32,
-        padding: const EdgeInsets.symmetric(horizontal: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 3),
         decoration: BoxDecoration(
-          color: value ? cs.primary : cs.surfaceHighest,
+          color: value ? onTrack : offTrack,
           borderRadius: BorderRadius.circular(16),
-          border: value ? null : Border.all(color: cs.outline, width: 2),
         ),
         child: AnimatedAlign(
           duration: const Duration(milliseconds: 240),
@@ -1170,13 +1402,23 @@ class M3Switch extends StatelessWidget {
           alignment: value ? Alignment.centerRight : Alignment.centerLeft,
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 200),
-            width: value ? 24 : 16,
-            height: value ? 24 : 16,
+            width: thumbD,
+            height: thumbD,
             decoration: BoxDecoration(
-              color: value ? cs.onPrimary : cs.outline,
+              color: thumbCol,
               shape: BoxShape.circle,
+              boxShadow: shW > 0.02
+                  ? [
+                      BoxShadow(
+                        color: Colors.black
+                            .withValues(alpha: (cs.dark ? 0.30 : 0.16) * shW),
+                        blurRadius: 3,
+                        offset: const Offset(0, 1.2),
+                      ),
+                    ]
+                  : const [],
             ),
-            child: value
+            child: (value && st.mat > 0.5)
                 ? Icon(Icons.check_rounded, size: 15, color: cs.primary)
                 : null,
           ),
@@ -1405,6 +1647,7 @@ class LiquidTabBar extends StatefulWidget {
   final Color pillColor;
   final Color activeFg;
   final Color inactiveFg;
+  final String fontFamily;
   final ValueChanged<int> onSelect;
 
   const LiquidTabBar({
@@ -1419,6 +1662,7 @@ class LiquidTabBar extends StatefulWidget {
     required this.pillColor,
     required this.activeFg,
     required this.inactiveFg,
+    this.fontFamily = kFontSans,
     required this.onSelect,
   });
 
@@ -1547,6 +1791,7 @@ class _LiquidTabBarState extends State<LiquidTabBar>
                         height: widget.height,
                         activeFg: widget.activeFg,
                         inactiveFg: widget.inactiveFg,
+                        fontFamily: widget.fontFamily,
                         onTap: () => widget.onSelect(i),
                       ),
                   ],
@@ -1606,6 +1851,7 @@ class _LiquidTabCell extends StatelessWidget {
   final double height;
   final Color activeFg;
   final Color inactiveFg;
+  final String fontFamily;
   final VoidCallback onTap;
 
   const _LiquidTabCell({
@@ -1618,6 +1864,7 @@ class _LiquidTabCell extends StatelessWidget {
     required this.height,
     required this.activeFg,
     required this.inactiveFg,
+    this.fontFamily = kFontSans,
     required this.onTap,
   });
 
@@ -1671,7 +1918,7 @@ class _LiquidTabCell extends StatelessWidget {
                               maxLines: 1,
                               overflow: TextOverflow.fade,
                               style: TextStyle(
-                                fontFamily: kFontSans,
+                                fontFamily: fontFamily,
                                 fontSize: 12.5,
                                 fontWeight: selected
                                     ? FontWeight.w600
@@ -2633,7 +2880,7 @@ class _SmoothVolumePainter extends CustomPainter {
     final thumbX = left + (right - left) * value;
     const strokeW = 4.6;
     final gap = lerpDouble(5.0, 6.0, dragT)!;
-    final activeCol = muted ? cs.error : cs.primary;
+    final activeCol = muted ? cs.error : cs.signalAccent;
     final trackCol = cs.onSurface.withValues(alpha: 0.17);
 
     final inactiveStart = math.min(right, thumbX + gap);
@@ -3037,6 +3284,12 @@ class _M3LoadingPainter extends CustomPainter {
     final t = tN.value;
     final cx = size.width * 0.5;
     final cy = size.height * 0.5;
+    final st = cs.style;
+    final matP = st.mat.clamp(0.0, 1.0);
+    final solP = st.sol.clamp(0.0, 1.0);
+    final grP = st.gr.clamp(0.0, 1.0);
+    final evP = st.ev.clamp(0.0, 1.0);
+
     if (contained) {
       canvas.drawCircle(
         Offset(cx, cy),
@@ -3045,41 +3298,103 @@ class _M3LoadingPainter extends CustomPainter {
       );
     }
 
-    const period = 0.65;
-    final idx = (t / period).floor();
-    final raw = (t % period) / period;
-    // Exact mobile ease with expressive micro-overshoot
-    final e = 1.0 - (1.0 - raw) * (1.0 - raw) * (1.0 + 2.2 * raw);
-    final rot = t * 2.2 + idx * 0.6 + e * 0.8;
-    final baseR = size.shortestSide * (contained ? 0.30 : 0.40);
+    // 1) Material: 7-shape M3E rotating morph
+    if (matP > 0.01) {
+      const period = 0.65;
+      final idx = (t / period).floor();
+      final raw = (t % period) / period;
+      final e = 1.0 - (1.0 - raw) * (1.0 - raw) * (1.0 + 2.2 * raw);
+      final rot = t * 2.2 + idx * 0.6 + e * 0.8;
+      final baseR = size.shortestSide * (contained ? 0.30 : 0.40);
 
-    final path = Path();
-    const steps = 64;
-    for (int i = 0; i <= steps; i++) {
-      final ang = i * 2 * math.pi / steps;
-      final ra = _shapeR(idx, ang);
-      final rb = _shapeR(idx + 1, ang);
-      final r = baseR * (ra * (1.0 - e) + rb * e);
-      final x = cx + r * math.cos(ang + rot);
-      final y = cy + r * math.sin(ang + rot);
-      if (i == 0) {
-        path.moveTo(x, y);
-      } else {
-        path.lineTo(x, y);
+      final path = Path();
+      const steps = 64;
+      for (int i = 0; i <= steps; i++) {
+        final ang = i * 2 * math.pi / steps;
+        final ra = _shapeR(idx, ang);
+        final rb = _shapeR(idx + 1, ang);
+        final r = baseR * (ra * (1.0 - e) + rb * e);
+        final x = cx + r * math.cos(ang + rot);
+        final y = cy + r * math.sin(ang + rot);
+        if (i == 0) {
+          path.moveTo(x, y);
+        } else {
+          path.lineTo(x, y);
+        }
+      }
+      path.close();
+      final col = contained ? cs.onPrimaryContainer : cs.primary;
+      canvas.drawPath(path, Paint()..color = col.withValues(alpha: col.a * matP));
+    }
+
+    // 2) Solid: Apple 12-spoke activity spinner
+    if (solP > 0.01) {
+      final rOut = size.shortestSide * (contained ? 0.34 : 0.42);
+      final rIn = rOut * 0.50;
+      const spokes = 12;
+      final head = (t * 10.0) % spokes;
+      final sp = Paint()
+        ..strokeWidth = math.max(1.8, size.shortestSide * 0.055)
+        ..strokeCap = StrokeCap.round;
+      for (int i = 0; i < spokes; i++) {
+        final ang = (i / spokes) * 2.0 * math.pi;
+        final dist = ((head - i) % spokes + spokes) % spokes;
+        final a = (1.0 - dist / spokes).clamp(0.18, 1.0) * solP;
+        sp.color = cs.onSurface.withValues(alpha: a);
+        canvas.drawLine(
+          Offset(cx + rIn * math.cos(ang), cy + rIn * math.sin(ang)),
+          Offset(cx + rOut * math.cos(ang), cy + rOut * math.sin(ang)),
+          sp,
+        );
       }
     }
-    path.close();
-    canvas.drawPath(
-      path,
-      Paint()..color = contained ? cs.onPrimaryContainer : cs.primary,
-    );
+
+    // 3) Graphite: Sleek minimal arc indicator
+    if (grP > 0.01) {
+      final rad = size.shortestSide * (contained ? 0.30 : 0.36);
+      final arcRect = Rect.fromCircle(center: Offset(cx, cy), radius: rad);
+      final stroke = math.max(2.0, size.shortestSide * 0.06);
+      final arcPaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = stroke
+        ..strokeCap = StrokeCap.round
+        ..color = cs.onSurfaceVariant.withValues(alpha: 0.18 * grP);
+      canvas.drawArc(arcRect, 0, math.pi * 2, false, arcPaint);
+      arcPaint.color = cs.primary.withValues(alpha: grP);
+      final startRad = (t * 4.5) % (math.pi * 2);
+      final sweepRad = (1.32 + 2.35 * (0.5 + 0.5 * math.sin(t * 3.1)));
+      canvas.drawArc(arcRect, startRad, sweepRad, false, arcPaint);
+    }
+
+    // 4) Everything: Authentic Nothing 8-dot circular Glyph ring with signal-red leading dot
+    if (evP > 0.01) {
+      final ringR = size.shortestSide * (contained ? 0.28 : 0.34);
+      final dotR = math.max(1.6, size.shortestSide * 0.068);
+      const n = 8;
+      final head = (t * 6.5) % n;
+      final dp = Paint();
+      for (int i = 0; i < n; i++) {
+        final ang = (i / n) * 2.0 * math.pi - math.pi * 0.5;
+        final dist = ((head - i) % n + n) % n;
+        final tail = (1.0 - dist / (n * 0.82)).clamp(0.16, 1.0);
+        final isLead = dist < 0.85;
+        final col = isLead ? kNothingRed : cs.primary;
+        dp.color = col.withValues(alpha: tail * evP);
+        canvas.drawCircle(
+          Offset(cx + ringR * math.cos(ang), cy + ringR * math.sin(ang)),
+          dotR * (isLead ? 1.15 : 1.0),
+          dp,
+        );
+      }
+    }
   }
 
   @override
   bool shouldRepaint(covariant _M3LoadingPainter old) =>
       old.contained != contained ||
       old.cs.primary != cs.primary ||
-      old.cs.primaryContainer != cs.primaryContainer;
+      old.cs.primaryContainer != cs.primaryContainer ||
+      !old.cs.style.approxEq(cs.style);
 }
 
 /// Mobile Soniva & Windows Installer's rotating scalloped M3 Expressive `MorphBlob`.

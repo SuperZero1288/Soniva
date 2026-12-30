@@ -268,14 +268,17 @@ object DesktopBootstrap {
         Player.installHost(DesktopPlayerHost(DesktopMasterMixer.shared, onMonochromeChanged))
         restoreSavedVolume(store)
 
+        // Core HTTP & pref-backed stores must be live BEFORE SONIVA_ENGINE_READY so initial /api/home
+        // never races `lateinit var Http.client` (takes ~3ms, zero directory scan).
+        Http.init(cacheDir)
+        CustomEqStore.initAndSyncActive()
+        SetlistStore.init(filesDir)
+
         val initServices = Runnable {
             try {
-                CustomEqStore.initAndSyncActive()
                 LocalLyricsStore.initDir(File(filesDir, "local_lrc"))
                 BpmProvider.init(filesDir)
                 WaveformProvider.init(filesDir)
-                SetlistStore.init(filesDir)
-                Http.init(cacheDir)
             } finally {
                 servicesReady = true
                 servicesLatch.countDown()

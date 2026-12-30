@@ -281,7 +281,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               width: double.infinity,
               decoration: BoxDecoration(
                 color: cs.surfaceContainer,
-                borderRadius: BorderRadius.circular(28),
+                borderRadius: BorderRadius.circular(cs.cardRadius),
               ),
               child: Column(
                 children: [
@@ -358,7 +358,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 Expanded(
                   child: _hubTile(
                     '外観とテーマ',
-                    'Material 3 Expressive • $modeLbl',
+                    '${AppThemeStyle.label(prefs.appTheme)} • $modeLbl',
                     Icons.palette_rounded,
                     cs.primaryContainer,
                     cs.onPrimaryContainer,
@@ -421,7 +421,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 padding: const EdgeInsets.all(18),
                 decoration: BoxDecoration(
                   color: cs.surfaceContainer,
-                  borderRadius: BorderRadius.circular(26),
+                  borderRadius: BorderRadius.circular(cs.cardRadius),
                 ),
                 child: Row(
                   children: [
@@ -809,7 +809,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         padding: const EdgeInsets.all(20),
         decoration: BoxDecoration(
           color: cs.surfaceContainer,
-          borderRadius: BorderRadius.circular(26),
+          borderRadius: BorderRadius.circular(cs.cardRadius),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -917,12 +917,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildAppearanceControls(SonivaStore store, SonivaScheme cs) {
     final prefs = store.state.prefs;
+    final isEv = AppThemeStyle.isEverything(prefs.appTheme);
     final uiScale = store.uiScale;
     final scaleNorm = ((uiScale - 0.85) / (1.40 - 0.85)).clamp(0.0, 1.0);
     final scalePct = (uiScale * 100.0).round();
 
     return Column(
       children: [
+        _sectionCard(
+          cs,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _sectionTitle('アプリ全体のテーマ', cs),
+              const SizedBox(height: 10),
+              Text(
+                'デザインスタイル',
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 6),
+              M3ConnectedGroup(
+                key: const Key('app_theme_picker'),
+                labels: AppThemeStyle.pickerLabels,
+                selected: AppThemeStyle.pickerIndex(prefs.appTheme),
+                cs: cs,
+                onSelect: (i) {
+                  _setFocus(PreviewFocus.full);
+                  store.setPref('app_theme', AppThemeStyle.fromPickerIndex(i));
+                },
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
         _sectionCard(
           cs,
           Column(
@@ -950,106 +982,155 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       'theme_mode', switch (i) { 0 => 1, 1 => 2, _ => 0 });
                 },
               ),
-              const SizedBox(height: 12),
-              _switchRow(
-                'アートワークの色を使う',
-                'ジャケットの色でアプリ全体を自動配色',
-                prefs.dynPlayer,
-                cs,
-                (v) {
-                  _setFocus(PreviewFocus.palette);
-                  store.setPref('dyn_player', v);
-                },
-              ),
-              // Hide accent color swatches automatically whenever artwork dynamic color is ON!
+              // Exact mobile Everything red-bar accent-disabled notice (`SettingsScreen.kt:1517-1520`)
               CollapsibleSection(
-                key: const Key('accent_color_collapsible'),
-                expanded: !prefs.dynPlayer,
+                key: const Key('everything_accent_locked_notice'),
+                expanded: isEv,
                 child: Padding(
-                  padding: const EdgeInsets.only(top: 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'アクセントカラー',
-                        style: TextStyle(
-                          fontFamily: kFontSans,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          color: cs.onSurfaceVariant,
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.fromLTRB(10, 8, 12, 8),
+                    decoration: BoxDecoration(
+                      color: kNothingRed.withValues(alpha: 0.09),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 3,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: kNothingRed,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 9,
-                        runSpacing: 9,
-                        children: [
-                          for (final (_, argb) in kSeedPalette)
-                            Builder(builder: (_) {
-                              final sel = prefs.seed == argb;
-                              final swatch = Color(argb);
-                              return SpringPress(
-                                scaleTo: 0.86,
-                                onTap: () {
-                                  _setFocus(PreviewFocus.palette);
-                                  store.setPref('seed', argb);
-                                },
-                                child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 340),
-                                  curve: Curves.easeOutCubic,
-                                  width: 38,
-                                  height: 38,
-                                  padding: EdgeInsets.all(sel ? 3 : 0),
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: sel
-                                          ? cs.onSurface
-                                          : Colors.transparent,
-                                      width: sel ? 2.2 : 0.1,
-                                    ),
-                                    boxShadow: sel
-                                        ? [
-                                            BoxShadow(
-                                              color:
-                                                  swatch.withValues(alpha: 0.45),
-                                              blurRadius: 12,
-                                              spreadRadius: 1,
-                                            ),
-                                          ]
-                                        : const [],
-                                  ),
-                                  child: DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      color: swatch,
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: Center(
-                                      child: AnimatedScale(
-                                        scale: sel ? 1.0 : 0.0,
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Everything テーマではアクセントカラーは無効です（モノクロ基準・最小限のシグナルレッド）',
+                            style: TextStyle(
+                              fontFamily: kFontSans,
+                              fontSize: 12.5,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              CollapsibleSection(
+                key: const Key('accent_controls_collapsible'),
+                expanded: !isEv,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const SizedBox(height: 12),
+                    _switchRow(
+                      'アートワークの色を使う',
+                      'ジャケットの色でアプリ全体を自動配色',
+                      prefs.dynPlayer,
+                      cs,
+                      (v) {
+                        _setFocus(PreviewFocus.palette);
+                        store.setPref('dyn_player', v);
+                      },
+                    ),
+                    // Hide accent color swatches automatically whenever artwork dynamic color is ON!
+                    CollapsibleSection(
+                      key: const Key('accent_color_collapsible'),
+                      expanded: !prefs.dynPlayer,
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'アクセントカラー',
+                              style: TextStyle(
+                                fontFamily: kFontSans,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 9,
+                              runSpacing: 9,
+                              children: [
+                                for (final (_, argb) in kSeedPalette)
+                                  Builder(builder: (_) {
+                                    final sel = prefs.seed == argb;
+                                    final swatch = Color(argb);
+                                    return SpringPress(
+                                      scaleTo: 0.86,
+                                      onTap: () {
+                                        _setFocus(PreviewFocus.palette);
+                                        store.setPref('seed', argb);
+                                      },
+                                      child: AnimatedContainer(
                                         duration:
-                                            const Duration(milliseconds: 260),
-                                        curve: Curves.easeOutBack,
-                                        child: AnimatedOpacity(
-                                          opacity: sel ? 1.0 : 0.0,
-                                          duration:
-                                              const Duration(milliseconds: 180),
-                                          child: const Icon(
-                                            Icons.check_rounded,
-                                            size: 18,
-                                            color: Colors.white,
+                                            const Duration(milliseconds: 340),
+                                        curve: Curves.easeOutCubic,
+                                        width: 38,
+                                        height: 38,
+                                        padding: EdgeInsets.all(sel ? 3 : 0),
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          border: Border.all(
+                                            color: sel
+                                                ? cs.onSurface
+                                                : Colors.transparent,
+                                            width: sel ? 2.2 : 0.1,
+                                          ),
+                                          boxShadow: sel
+                                              ? [
+                                                  BoxShadow(
+                                                    color: swatch.withValues(
+                                                        alpha: 0.45),
+                                                    blurRadius: 12,
+                                                    spreadRadius: 1,
+                                                  ),
+                                                ]
+                                              : const [],
+                                        ),
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            color: swatch,
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: Center(
+                                            child: AnimatedScale(
+                                              scale: sel ? 1.0 : 0.0,
+                                              duration: const Duration(
+                                                  milliseconds: 260),
+                                              curve: Curves.easeOutBack,
+                                              child: AnimatedOpacity(
+                                                opacity: sel ? 1.0 : 0.0,
+                                                duration: const Duration(
+                                                    milliseconds: 180),
+                                                child: const Icon(
+                                                  Icons.check_rounded,
+                                                  size: 18,
+                                                  color: Colors.white,
+                                                ),
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
-                                    ),
-                                  ),
-                                ),
-                              );
-                            }),
-                        ],
+                                    );
+                                  }),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -2374,7 +2455,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         padding: const EdgeInsets.all(20),
         decoration: BoxDecoration(
           color: cs.surfaceContainer,
-          borderRadius: BorderRadius.circular(26),
+          borderRadius: BorderRadius.circular(cs.cardRadius),
         ),
         child: child,
       );
@@ -3109,9 +3190,14 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
   }
 
   /// Derives a live preview scheme so toggling "アートワークの色を使う" ALWAYS previews a distinct
-  /// dynamic artwork accent even when no song is currently playing!
+  /// dynamic artwork accent even when no song is currently playing (while Everything stays strictly monochrome!).
   SonivaScheme _previewEffectiveScheme(SonivaScheme base, double dynP) {
-    if (widget.store.state.current != null || dynP <= 0.005) return base;
+    if (widget.store.state.current != null ||
+        dynP <= 0.005 ||
+        base.style.ev > 0.5) {
+      return base;
+    }
+    final effDyn = dynP * (1.0 - base.style.ev).clamp(0.0, 1.0);
     // Sample artwork ("新宝島") signature cyan-teal dynamic palette
     final artAccent =
         base.dark ? const Color(0xFF7ADBF0) : const Color(0xFF00677D);
@@ -3123,14 +3209,14 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
         base.dark ? const Color(0xFFFFB2BE) : const Color(0xFF9C3E57);
     return SonivaScheme(
       dark: base.dark,
-      primary: Color.lerp(base.primary, artAccent, dynP)!,
+      primary: Color.lerp(base.primary, artAccent, effDyn)!,
       onPrimary: base.onPrimary,
-      primaryContainer: Color.lerp(base.primaryContainer, artCont, dynP)!,
-      onPrimaryContainer: Color.lerp(base.onPrimaryContainer, artOnCont, dynP)!,
+      primaryContainer: Color.lerp(base.primaryContainer, artCont, effDyn)!,
+      onPrimaryContainer: Color.lerp(base.onPrimaryContainer, artOnCont, effDyn)!,
       secondary: base.secondary,
-      secondaryContainer: Color.lerp(base.secondaryContainer, artCont, dynP * 0.55)!,
+      secondaryContainer: Color.lerp(base.secondaryContainer, artCont, effDyn * 0.55)!,
       onSecondaryContainer: base.onSecondaryContainer,
-      tertiary: Color.lerp(base.tertiary, artTert, dynP)!,
+      tertiary: Color.lerp(base.tertiary, artTert, effDyn)!,
       tertiaryContainer: base.tertiaryContainer,
       onTertiaryContainer: base.onTertiaryContainer,
       surface: base.surface,
@@ -3143,8 +3229,11 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       onSurfaceVariant: base.onSurfaceVariant,
       outline: base.outline,
       outlineVariant: base.outlineVariant,
+      inverseSurface: base.inverseSurface,
+      inverseOnSurface: base.inverseOnSurface,
       error: base.error,
       onError: base.onError,
+      style: base.style,
     );
   }
 
@@ -3169,7 +3258,7 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
         color: cs.surfaceContainer,
-        borderRadius: BorderRadius.circular(28),
+        borderRadius: BorderRadius.circular(cs.cardRadius),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -3192,9 +3281,7 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                       ),
                     ),
                     Text(
-                      prefs.dynPlayer
-                          ? 'アートワーク自動配色 • ${cs.dark ? 'ダーク' : 'ライト'}'
-                          : 'カスタムカラー • ${cs.dark ? 'ダーク' : 'ライト'}',
+                      '${AppThemeStyle.label(prefs.appTheme)} • ${cs.dark ? 'ダーク' : 'ライト'}',
                       style: TextStyle(
                         fontFamily: kFontSans,
                         fontSize: 11.5,
@@ -3577,16 +3664,14 @@ class _DualPreviewPainter extends CustomPainter {
           Rect.fromLTWH(tabR.left + 2 * u, tabR.top + 2 * u, slotW, dockH - 4 * u),
           Radius.circular((dockH - 4 * u) * 0.5),
         ),
-        Paint()..color = s.secondaryContainer,
+        Paint()..color = s.tabPillFill,
       );
     }
     const tabNames = ['ホーム', '検索', '一覧'];
     for (int i = 0; i < 3; i++) {
       final cx = tabR.left + 2 * u + slotW * (i + 0.5);
       final cy = tabR.center.dy;
-      final fg = (!playerMode && i == 0)
-          ? s.onSecondaryContainer
-          : s.onSurfaceVariant;
+      final fg = (!playerMode && i == 0) ? s.tabActiveFg : s.onSurfaceVariant;
       final lblVis = tabLblP.clamp(0.0, 1.0);
       final showLbl = lblVis > 0.04 && slotW > 11 * u;
       final iconX = lerpDouble(cx, cx - slotW * 0.24, lblVis)!;
@@ -3681,7 +3766,7 @@ class _DualPreviewPainter extends CustomPainter {
       Paint()
         ..strokeWidth = 2.0 * u
         ..strokeCap = StrokeCap.round
-        ..color = s.primary,
+        ..color = s.signalAccent,
     );
     canvas.drawRRect(
       RRect.fromRectAndRadius(
@@ -3689,7 +3774,7 @@ class _DualPreviewPainter extends CustomPainter {
             center: Offset(vx, volR.center.dy), width: 1.8 * u, height: 7 * u),
         Radius.circular(1.0 * u),
       ),
-      Paint()..color = s.primary,
+      Paint()..color = s.signalAccent,
     );
 
     // 4) Settings Circle
@@ -3727,33 +3812,37 @@ class _DualPreviewPainter extends CustomPainter {
     // Mood chips row
     final chipY = hdrY + 21 * u * scaleF;
     const moods = ['リラックス', 'フォーカス', 'ワークアウト', 'エナジー'];
+    final chipRad = (cs.pillRadius.clamp(6.0, 14.0) * 0.42 * u).clamp(2.2 * u, 5.0 * u);
+    final selChipBg = Color.lerp(cs.secondaryContainer, cs.inverseSurface, cs.style.ev)!;
+    final selChipFg = Color.lerp(cs.onSecondaryContainer, cs.inverseOnSurface, cs.style.ev)!;
     double cx = hr.left + padH;
     for (int i = 0; i < moods.length; i++) {
       final cw = (20 + moods[i].length * 3.8) * u * lerpDouble(1.0, scaleF, 0.4)!;
       if (cx + cw > hr.right - padH) break;
       final cr = Rect.fromLTWH(cx, chipY, cw, 9.5 * u);
       canvas.drawRRect(
-        RRect.fromRectAndRadius(cr, Radius.circular(5 * u)),
-        Paint()..color = i == 0 ? cs.secondaryContainer : cs.surfaceHigh,
+        RRect.fromRectAndRadius(cr, Radius.circular(chipRad)),
+        Paint()..color = i == 0 ? selChipBg : cs.surfaceHigh,
       );
       _drawText(
         canvas,
         moods[i],
         Offset(cx + 4 * u, chipY + 2 * u),
         4.4 * u * lerpDouble(1.0, scaleF, 0.4)!,
-        i == 0 ? cs.onSecondaryContainer : cs.onSurfaceVariant,
+        i == 0 ? selChipFg : cs.onSurfaceVariant,
       );
       cx += cw + 3.5 * u;
     }
 
-    // Category card color smoothly interpolated for homeCategoryBg (Accent / Gray / None)
-    final accentCardBg = Color.lerp(
-        cs.surfaceContainer, cs.primaryContainer, cs.dark ? 0.25 : 0.28)!;
+    // Category card color smoothly interpolated across all 4 global themes & homeCategoryBg
+    final accentCardBg = cs.homeCategoryFill(1);
+    final grayCardBg = cs.homeCategoryFill(2);
     final sdCardBg = Color.lerp(
       Color.lerp(cs.surfaceContainer, accentCardBg, catAccentP)!,
-      cs.surfaceLow,
+      grayCardBg,
       catGrayP,
     )!;
+    final cardRad = (cs.cardRadius * 0.35 * u).clamp(4.5 * u, 9.5 * u);
 
     // Speed Dial Bento Card
     final sdTop = chipY + 13 * u;
@@ -3762,7 +3851,7 @@ class _DualPreviewPainter extends CustomPainter {
         .clamp(34.0, availBelow * 0.72);
     final sdBox = Rect.fromLTWH(hr.left + padH, sdTop, hr.width - padH * 2, sdH);
     canvas.drawRRect(
-      RRect.fromRectAndRadius(sdBox, Radius.circular(9 * u)),
+      RRect.fromRectAndRadius(sdBox, Radius.circular(cardRad)),
       Paint()..color = sdCardBg,
     );
     _drawText(canvas, 'スピードダイヤル', Offset(sdBox.left + 6 * u, sdBox.top + 4 * u),
@@ -3877,7 +3966,7 @@ class _DualPreviewPainter extends CustomPainter {
     final mixBoxVis = (catAccentP + catGrayP).clamp(0.0, 1.0);
     final mixBg = Color.lerp(
       accentCardBg,
-      cs.surfaceLow,
+      grayCardBg,
       (catGrayP / math.max(0.01, mixBoxVis)).clamp(0.0, 1.0),
     )!;
     final fullW = hr.width - padH * 2;
@@ -3889,9 +3978,9 @@ class _DualPreviewPainter extends CustomPainter {
     if (mixBoxVis > 0.01) {
       final p = Paint()..color = mixBg.withValues(alpha: mixBg.a * mixBoxVis);
       canvas.drawRRect(
-          RRect.fromRectAndRadius(mixR, Radius.circular(9 * u)), p);
+          RRect.fromRectAndRadius(mixR, Radius.circular(cardRad)), p);
       canvas.drawRRect(
-          RRect.fromRectAndRadius(trendR, Radius.circular(9 * u)), p);
+          RRect.fromRectAndRadius(trendR, Radius.circular(cardRad)), p);
     }
     _drawText(canvas, '曲のミックス', Offset(mixR.left + 6 * u, mixR.top + 4 * u),
         5.2 * u, cs.onSurface,
@@ -3905,15 +3994,25 @@ class _DualPreviewPainter extends CustomPainter {
             Radius.circular(2.2 * u)),
         Paint()..color = tileColors[(i + 2) % tileColors.length],
       );
+      final titleBarX = mixR.left + 16 * u;
+      if (i == 0 && cs.style.ev > 0.5) {
+        canvas.drawCircle(
+          Offset(titleBarX + 1.4 * u, ry + 2.7 * u),
+          1.4 * u,
+          Paint()..color = kNothingRed,
+        );
+      }
+      final xOff = (i == 0 && cs.style.ev > 0.5) ? 4.5 * u : 0.0;
       canvas.drawRRect(
         RRect.fromRectAndRadius(
-            Rect.fromLTWH(mixR.left + 16 * u, ry + 1.5 * u, leftW * 0.52, 2.5 * u),
+            Rect.fromLTWH(titleBarX + xOff, ry + 1.5 * u,
+                math.max(4.0, leftW * 0.52 - xOff), 2.5 * u),
             Radius.circular(1.2 * u)),
         Paint()..color = cs.onSurface.withValues(alpha: 0.65),
       );
       canvas.drawRRect(
         RRect.fromRectAndRadius(
-            Rect.fromLTWH(mixR.left + 16 * u, ry + 5 * u, leftW * 0.34, 1.8 * u),
+            Rect.fromLTWH(titleBarX, ry + 5 * u, leftW * 0.34, 1.8 * u),
             Radius.circular(1 * u)),
         Paint()..color = cs.onSurfaceVariant.withValues(alpha: 0.45),
       );
@@ -3944,13 +4043,6 @@ class _DualPreviewPainter extends CustomPainter {
       canvas.drawRect(
           hr, Paint()..color = Colors.black.withValues(alpha: 0.42 * homeDim));
     }
-    canvas.drawRRect(
-      frameR,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0
-        ..color = cs.outlineVariant.withValues(alpha: 0.38),
-    );
     canvas.restore();
   }
 
@@ -4253,13 +4345,6 @@ class _DualPreviewPainter extends CustomPainter {
       canvas.drawRect(
           pr, Paint()..color = Colors.black.withValues(alpha: 0.42 * playerDim));
     }
-    canvas.drawRRect(
-      frameR,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0
-        ..color = ps.outlineVariant.withValues(alpha: 0.38),
-    );
     canvas.restore();
   }
 

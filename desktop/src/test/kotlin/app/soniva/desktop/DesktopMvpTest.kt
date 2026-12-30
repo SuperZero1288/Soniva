@@ -428,24 +428,9 @@ class DesktopMvpTest {
             assertTrue(stateJson.has("playerScheme"))
             assertTrue(stateJson.getJSONArray("eqBuiltins").length() >= 10)
 
-            // 3) Authorized POST /api/action updates prefs cleanly
-            val postConn = (java.net.URL("$base/api/action").openConnection() as java.net.HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                setRequestProperty("X-Soniva-Token", "testtoken123")
-                setRequestProperty("Content-Type", "application/json")
-                outputStream.use { it.write("""{"cmd":"set_prefs","prefs":{"app_theme":2,"speed_dial_rows":4}}""".toByteArray()) }
-            }
-            assertEquals(200, postConn.responseCode)
-            val actJson = org.json.JSONObject(postConn.inputStream.bufferedReader().readText())
-            postConn.disconnect()
-            assertTrue(actJson.optBoolean("ok"))
-            assertEquals(2, actJson.getJSONObject("state").getJSONObject("prefs").getInt("app_theme"))
-            assertEquals(4, actJson.getJSONObject("state").getJSONObject("prefs").getInt("speed_dial_rows"))
-
-            // Verify custom EQ create -> update -> delete immediately updates CustomEqStore memCache & state JSON!
+            // 3) Authorized POST /api/action updates prefs cleanly and builds all 4 mobile AppTheme schemes!
             fun postCmd(body: String): org.json.JSONObject {
-                val c = (java.net.URL("http://127.0.0.1:${srv.port}/api/action").openConnection() as java.net.HttpURLConnection).apply {
+                val c = (java.net.URL("$base/api/action").openConnection() as java.net.HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
                     setRequestProperty("X-Soniva-Token", srv.token)
@@ -455,6 +440,47 @@ class DesktopMvpTest {
                 assertEquals(200, c.responseCode)
                 return org.json.JSONObject(c.inputStream.bufferedReader().readText()).also { c.disconnect() }
             }
+
+            // Everything (2): OLED #000000, pure white primary, NOTHING_RED error, ignores seed, keeps playerScheme Material!
+            val evRes = postCmd("""{"cmd":"set_prefs","prefs":{"app_theme":2,"theme_mode":2,"dyn_player":false,"seed":${0xFF1976D2.toInt()},"speed_dial_rows":4}}""")
+            assertTrue(evRes.optBoolean("ok"))
+            val evState = evRes.getJSONObject("state")
+            assertEquals(2, evState.getJSONObject("prefs").getInt("app_theme"))
+            assertEquals(4, evState.getJSONObject("prefs").getInt("speed_dial_rows"))
+            val evCore = evState.getJSONObject("coreScheme")
+            val evPlayer = evState.getJSONObject("playerScheme")
+            assertEquals(AppTheme.EVERYTHING, evCore.getInt("appTheme"))
+            assertEquals(0xFF000000.toInt(), evCore.getInt("surface"))
+            assertEquals(0xFFFFFFFF.toInt(), evCore.getInt("primary"))
+            assertEquals(app.soniva.ui.Scheme.NOTHING_RED, evCore.getInt("error"))
+            assertEquals(AppTheme.MATERIAL, evPlayer.getInt("appTheme"))
+            assertTrue("Player scheme must stay independent Material while Everything is active", evPlayer.getInt("surface") != 0xFF000000.toInt())
+
+            // Graphite (3): #0A0A0A pure neutral surface, muted low-chroma primary
+            val grCore = postCmd("""{"cmd":"set_prefs","prefs":{"app_theme":3,"theme_mode":2}}""")
+                .getJSONObject("state").getJSONObject("coreScheme")
+            assertEquals(AppTheme.GRAPHITE, grCore.getInt("appTheme"))
+            assertEquals(0xFF0A0A0A.toInt(), grCore.getInt("surface"))
+            assertEquals(0xFF161616.toInt(), grCore.getInt("surfaceContainer"))
+
+            // Solid (1): Apple HIG #000000 canvas + #1C1C1E containers
+            val solCore = postCmd("""{"cmd":"set_prefs","prefs":{"app_theme":1,"theme_mode":2}}""")
+                .getJSONObject("state").getJSONObject("coreScheme")
+            assertEquals(AppTheme.SOLID, solCore.getInt("appTheme"))
+            assertEquals(0xFF000000.toInt(), solCore.getInt("surface"))
+            assertEquals(0xFF1C1C1E.toInt(), solCore.getInt("surfaceContainer"))
+
+            // Material (0): tinted M3E canvas
+            val matCore = postCmd("""{"cmd":"set_prefs","prefs":{"app_theme":0,"theme_mode":2}}""")
+                .getJSONObject("state").getJSONObject("coreScheme")
+            assertEquals(AppTheme.MATERIAL, matCore.getInt("appTheme"))
+            assertTrue(matCore.getInt("surface") != 0xFF000000.toInt())
+
+            // Verify Http.client is initialized synchronously by DesktopBootstrap.init(asyncServices = true)
+            DesktopBootstrap.init(filesDir = dir, cacheDir = File(dir, "cache"), headless = true, asyncServices = true)
+            assertNotNull("Http.client must be live before SONIVA_ENGINE_READY", app.soniva.net.Http.client)
+
+            // Verify custom EQ create -> update -> delete immediately updates CustomEqStore memCache & state JSON!
             val created = postCmd("""{"cmd":"eq_create_custom","name":"LiveDeleteTest","colorIdx":1,"bands":"3,2,1,0,0,0,0,1,2,3"}""")
             val createdId = created.getInt("id")
             val afterCreateArr = created.getJSONObject("state").getJSONArray("eqCustoms")

@@ -320,6 +320,7 @@ class DesktopEngineServer(
     }
 
     private fun handleGetArt(ex: HttpExchange) {
+        DesktopBootstrap.awaitServicesReady()
         val q = parseQuery(ex.requestURI.rawQuery)
         val url = q["url"].orEmpty()
         val sizePx = (q["size"]?.toIntOrNull() ?: 360).coerceIn(48, 1024)
@@ -356,20 +357,36 @@ class DesktopEngineServer(
     }
 
     private fun handleGetHome(ex: HttpExchange) {
+        DesktopBootstrap.awaitServicesReady()
         val q = parseQuery(ex.requestURI.rawQuery)
         val moodParams = q["mood"]?.takeIf { it.isNotBlank() }
         // Fetch YTM, SoundCloud, and Local in parallel instead of sequentially!
         val ytmF = java.util.concurrent.CompletableFuture.supplyAsync({
-            try { YTM.home(moodParams) } catch (_: Throwable) { null }
+            try {
+                YTM.home(moodParams)
+            } catch (t: Throwable) {
+                SonivaRuntime.logW("Home", "YTM.home failed: ${t.message}", t)
+                null
+            }
         }, SonivaRuntime.io)
         val scF = java.util.concurrent.CompletableFuture.supplyAsync({
             if (ServicePolicy.scEnabled() && moodParams == null) {
-                try { SoundCloud.homeShelves(compact = false) } catch (_: Throwable) { emptyList() }
+                try {
+                    SoundCloud.homeShelves(compact = false)
+                } catch (t: Throwable) {
+                    SonivaRuntime.logW("Home", "SoundCloud.homeShelves failed: ${t.message}", t)
+                    emptyList()
+                }
             } else emptyList()
         }, SonivaRuntime.io)
         val locF = java.util.concurrent.CompletableFuture.supplyAsync({
             if (Prefs.localMediaEnabled && moodParams == null) {
-                try { DesktopLocalLibrary.scanAll() } catch (_: Throwable) { emptyList() }
+                try {
+                    DesktopLocalLibrary.scanAll()
+                } catch (t: Throwable) {
+                    SonivaRuntime.logW("Home", "LocalLibrary scan failed: ${t.message}", t)
+                    emptyList()
+                }
             } else emptyList()
         }, SonivaRuntime.io)
         val home = ytmF.join()
@@ -412,6 +429,7 @@ class DesktopEngineServer(
     }
 
     private fun handleGetSearch(ex: HttpExchange) {
+        DesktopBootstrap.awaitServicesReady()
         val q = parseQuery(ex.requestURI.rawQuery)["q"].orEmpty().trim()
         if (q.isEmpty()) {
             sendJson(ex, 200, JSONObject().put("shelves", JSONArray()).put("items", JSONArray()))
@@ -447,12 +465,14 @@ class DesktopEngineServer(
     }
 
     private fun handleGetSuggest(ex: HttpExchange) {
+        DesktopBootstrap.awaitServicesReady()
         val q = parseQuery(ex.requestURI.rawQuery)["q"].orEmpty().trim()
         val list = if (q.isBlank()) emptyList() else try { YTM.suggestions(q) } catch (_: Throwable) { emptyList() }
         sendJson(ex, 200, JSONObject().put("suggestions", JSONArray(list)))
     }
 
     private fun handleGetBrowse(ex: HttpExchange) {
+        DesktopBootstrap.awaitServicesReady()
         val q = parseQuery(ex.requestURI.rawQuery)
         val id = q["id"].orEmpty()
         val params = q["params"]?.takeIf { it.isNotBlank() }
@@ -473,6 +493,7 @@ class DesktopEngineServer(
     }
 
     private fun handleGetRelated(ex: HttpExchange) {
+        DesktopBootstrap.awaitServicesReady()
         val id = parseQuery(ex.requestURI.rawQuery)["id"].orEmpty()
         val shelves = when {
             id.isBlank() -> emptyList()
@@ -486,6 +507,7 @@ class DesktopEngineServer(
     }
 
     private fun handleGetLibrary(ex: HttpExchange) {
+        DesktopBootstrap.awaitServicesReady()
         val plF = java.util.concurrent.CompletableFuture.supplyAsync({
             if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
                 try { YTM.library("FEmusic_liked_playlists").first } catch (_: Throwable) { emptyList() }
@@ -927,7 +949,18 @@ class DesktopEngineServer(
 
     private fun buildCoreScheme(): Scheme {
         val dark = isDark()
-        return if (isMono()) Scheme.monochrome(dark) else Scheme(effectiveSeed(), dark)
+        return when {
+            AppTheme.isEverything() -> Scheme.everything(dark)
+            isMono() && AppTheme.isGraphite() -> Scheme.lerp(
+                Scheme.graphite(0xFF808080.toInt(), dark),
+                Scheme.monochrome(dark),
+                0.45f,
+            )
+            isMono() -> Scheme.monochrome(dark)
+            AppTheme.isGraphite() -> Scheme.graphite(effectiveSeed(), dark)
+            AppTheme.isSolid() -> Scheme.solid(effectiveSeed(), dark)
+            else -> Scheme(effectiveSeed(), dark)
+        }
     }
 
     private fun buildPlayerScheme(): Scheme {
@@ -935,7 +968,8 @@ class DesktopEngineServer(
         return if (isMono()) Scheme.monochrome(dark) else Scheme(effectiveSeed(), dark)
     }
 
-    private fun schemeToJson(s: Scheme): JSONObject = JSONObject().apply {
+    private fun schemeToJson(s: Scheme, appThemeId: Int = AppTheme.MATERIAL): JSONObject = JSONObject().apply {
+        put("appTheme", appThemeId)
         put("dark", s.dark)
         put("primary", s.primary)
         put("onPrimary", s.onPrimary)
@@ -1120,9 +1154,8 @@ class DesktopEngineServer(
 
             put("discord", JSONObject().put("status", DesktopDiscordIpc.status).put("active", DesktopDiscordIpc.isActive))
             put("watchedDirs", JSONArray(DesktopLocalLibrary.watchedDirectories().map { it.absolutePath }))
-            val schemeJson = schemeToJson(buildCoreScheme())
-            put("coreScheme", schemeJson)
-            put("playerScheme", schemeJson)
+            put("coreScheme", schemeToJson(buildCoreScheme(), Prefs.appTheme))
+            put("playerScheme", schemeToJson(buildPlayerScheme(), AppTheme.MATERIAL))
             lastUpdateJson?.let { put("update", it) }
         }
     }
