@@ -75,13 +75,96 @@ class DesktopEngineServer(
 ) {
     companion object {
         const val ENGINE_VERSION = "00.01.000-beta.1"
+        const val DESKTOP_REPOSITORY = "SuperZero1288/Soniva-Desktop"
+        const val DESKTOP_RELEASES_API = "https://api.github.com/repos/$DESKTOP_REPOSITORY/releases?per_page=15"
+        const val DESKTOP_TRUSTED_DOWNLOAD_PREFIX = "https://github.com/$DESKTOP_REPOSITORY/releases/download/"
         const val KEY_MASTER_VOLUME = "desktop_master_volume"
         const val KEY_UI_SCALE = "desktop_ui_scale"
+        private const val KEY_AUTO_UPDATE_CHECK = "auto_update_check"
         private const val KEY_TAB_LABELS = "desktop_show_tab_labels"
         private const val KEY_ALWAYS_COMPACT_DOCK = "desktop_always_compact_dock"
         private const val KEY_WM_MANAGED = "desktop_wm_managed"
         private const val KEY_UI_SCALE_IDX = "desktop_ui_scale_idx"
         private const val KEY_EV_FG_INVERT_DOTS = "desktop_ev_foreground_invert_dots"
+
+        fun isTrustedDesktopDownloadUrl(url: String): Boolean =
+            url.startsWith(DESKTOP_TRUSTED_DOWNLOAD_PREFIX) && !url.contains("..")
+
+        fun pickDesktopReleaseAsset(
+            assets: List<GitHubUpdater.AssetInfo>,
+            osName: String = System.getProperty("os.name", ""),
+        ): GitHubUpdater.AssetInfo? {
+            val os = osName.lowercase()
+            val exts = when {
+                "win" in os -> listOf("-setup.exe", ".exe", ".zip")
+                "mac" in os -> listOf(".dmg", ".pkg", ".zip")
+                else -> listOf(".appimage", ".tar.gz", ".deb")
+            }
+            val trusted = assets.filter { isTrustedDesktopDownloadUrl(it.downloadUrl) }
+            for (ext in exts) {
+                val hit = trusted.firstOrNull { it.name.lowercase().endsWith(ext) }
+                if (hit != null) return hit
+            }
+            return null
+        }
+
+        fun evaluateDesktopReleases(
+            installedVersion: String,
+            releases: List<GitHubUpdater.ReleaseInfo>,
+            osName: String = System.getProperty("os.name", ""),
+        ): GitHubUpdater.UpdateResult {
+            val normVer = installedVersion.trim().let { if (it.startsWith("FORM ")) it else "FORM $it" }
+            val result = GitHubUpdater.evaluateReleases(
+                installedVersion = normVer,
+                releases = releases,
+                assetPicker = { assets -> pickDesktopReleaseAsset(assets, osName) },
+            )
+            return if (result is GitHubUpdater.UpdateResult.Available) {
+                val safeTag = java.net.URLEncoder.encode(result.tag, "UTF-8").replace("+", "%20")
+                result.copy(htmlUrl = "https://github.com/$DESKTOP_REPOSITORY/releases/tag/$safeTag")
+            } else {
+                result
+            }
+        }
+
+        fun checkDesktopUpdate(
+            installedVersion: String,
+            osName: String = System.getProperty("os.name", ""),
+        ): GitHubUpdater.UpdateResult = try {
+            val req = Request.Builder()
+                .url(DESKTOP_RELEASES_API)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "Soniva-Desktop/$installedVersion")
+                .build()
+            Http.client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    GitHubUpdater.mapHttpFailure(
+                        resp.code(),
+                        resp.header("X-RateLimit-Remaining"),
+                        resp.header("Retry-After"),
+                    )
+                } else {
+                    val raw = resp.body()?.byteStream()?.use { ins ->
+                        val cap = 512 * 1024
+                        val buf = ByteArray(8192)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > cap) break
+                            out.write(buf, 0, n)
+                        }
+                        out.toString("UTF-8")
+                    }.orEmpty()
+                    evaluateDesktopReleases(installedVersion, GitHubUpdater.parseReleasesJson(raw), osName)
+                }
+            }
+        } catch (t: Throwable) {
+            GitHubUpdater.UpdateResult.Failed(t.message ?: "ネットワークエラー")
+        }
 
         fun resolveDesktopUiScale(): Float {
             val s = Prefs.prefStore
@@ -701,7 +784,7 @@ class DesktopEngineServer(
                         "dc_show_artist" -> { Prefs.discordShowArtist = p.optBoolean(k); discordChanged = true }
                         "dc_show_album" -> { Prefs.discordShowAlbum = p.optBoolean(k); discordChanged = true }
                         "dc_show_ts" -> { Prefs.discordShowTimestamps = p.optBoolean(k); discordChanged = true }
-                        "auto_update_check" -> Prefs.autoUpdateCheck = p.optBoolean(k)
+                        KEY_AUTO_UPDATE_CHECK -> Prefs.prefStore.putBoolean(KEY_AUTO_UPDATE_CHECK, p.optBoolean(k))
                         "stop_on_task_kill" -> Prefs.stopOnTaskKill = p.optBoolean(k)
                         "setup_done" -> {
                             Prefs.setupDone = p.optBoolean(k)
@@ -875,10 +958,7 @@ class DesktopEngineServer(
             }
             "discord_reconnect" -> DesktopDiscordIpc.onPlayback(forceRefresh = true)
             "check_update" -> {
-                val upd = GitHubUpdater.checkForUpdate(
-                    installedVersion = version,
-                    assetPicker = { assets -> GitHubUpdater.pickBestDesktopAsset(assets) },
-                )
+                val upd = checkDesktopUpdate(version)
                 lastUpdateJson = updateResultToJson(upd)
                 res.put("update", lastUpdateJson)
             }
@@ -1130,7 +1210,7 @@ class DesktopEngineServer(
                 put("dc_show_artist", Prefs.discordShowArtist)
                 put("dc_show_album", Prefs.discordShowAlbum)
                 put("dc_show_ts", Prefs.discordShowTimestamps)
-                put("auto_update_check", Prefs.autoUpdateCheck)
+                put(KEY_AUTO_UPDATE_CHECK, Prefs.prefStore.getBoolean(KEY_AUTO_UPDATE_CHECK, true))
                 put("stop_on_task_kill", Prefs.stopOnTaskKill)
                 put("setup_done", Prefs.setupDone)
                 put("last_app_version", Prefs.lastAppVersion)

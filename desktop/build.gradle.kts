@@ -6,7 +6,7 @@ plugins {
     application
 }
 
-val sonivaVersion = "00.01.000-beta.1"
+val sonivaVersion = System.getenv("SONIVA_VERSION")?.takeIf { it.isNotBlank() } ?: "00.01.000-beta.1"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -82,10 +82,11 @@ val buildFlutterUi = tasks.register<Exec>("buildFlutterUi") {
     val uiDir = file("ui-flutter")
     workingDir = uiDir
     val flutterBin = sequenceOf(
+        System.getenv("FLUTTER_ROOT")?.takeIf { it.isNotBlank() }?.let { File(it, "bin/" + if (isWindowsHost) "flutter.bat" else "flutter") },
         File("C:/src/flutter/bin/" + if (isWindowsHost) "flutter.bat" else "flutter"),
         File(System.getProperty("user.home"), "flutter/bin/" + if (isWindowsHost) "flutter.bat" else "flutter"),
         File(if (isWindowsHost) "flutter.bat" else "flutter"),
-    ).firstOrNull { it.isFile }?.absolutePath ?: if (isWindowsHost) "flutter.bat" else "flutter"
+    ).filterNotNull().firstOrNull { it.isFile }?.absolutePath ?: if (isWindowsHost) "flutter.bat" else "flutter"
     val target = when {
         isWindowsHost -> "windows"
         System.getProperty("os.name").lowercase().contains("mac") -> "macos"

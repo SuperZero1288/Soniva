@@ -10,7 +10,7 @@ VERSION="${SONIVA_VERSION:-00.01.000-beta.1}"
 ARCH="$(uname -m)"
 FLUTTER_ARCH="$([[ "$ARCH" == "aarch64" ]] && echo "arm64" || echo "x64")"
 STAGE_DIR="$ROOT_DIR/desktop/build/dist/linux-stage/soniva"
-OUT_TAR="$ROOT_DIR/desktop/build/dist/soniva-${VERSION}-linux-${ARCH}.tar.gz"
+OUT_TAR="$ROOT_DIR/desktop/build/dist/Soniva-${VERSION}-linux-${FLUTTER_ARCH}.tar.gz"
 
 echo "==> [1/4] Building headless JVM engine JARs (:desktop:prepareEngineLibs)..."
 cd "$ROOT_DIR"

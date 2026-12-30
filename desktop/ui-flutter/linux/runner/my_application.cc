@@ -74,7 +74,7 @@ static gboolean on_view_button_press(GtkWidget* widget,
     const bool on_r = event->x > alloc.width - b;
     const bool on_t = event->y < b && event->x < alloc.width - 136.0;
     const bool on_b = event->y > alloc.height - b;
-    GdkWindowEdge edge;
+    GdkWindowEdge edge = GDK_WINDOW_EDGE_SOUTH_EAST;
     bool hit = true;
     if (on_t && on_l) edge = GDK_WINDOW_EDGE_NORTH_WEST;
     else if (on_t && on_r) edge = GDK_WINDOW_EDGE_NORTH_EAST;

@@ -294,16 +294,33 @@ class DesktopMvpTest {
         assertFalse("PC stream quality must default to highest (low_quality = false)", fresh.getBoolean("low_quality", true))
         assertEquals("PC stream mode must lock to direct high quality (1)", 1, fresh.getInt("stream_mode", 0))
 
-        // Verify GitHubUpdater desktop asset selection prioritizes Windows -setup.exe
-        val picked = GitHubUpdater.pickBestDesktopAsset(
-            assets = listOf(
-                GitHubUpdater.AssetInfo("Soniva-0.1.0-beta.1.apk", "https://github.com/SuperZero1288/Soniva/releases/download/v0.1.0-beta.1/Soniva-0.1.0-beta.1.apk", 10_000_000L),
-                GitHubUpdater.AssetInfo("Soniva-00.01.000-beta.1-windows-x64-setup.exe", "https://github.com/SuperZero1288/Soniva/releases/download/v0.1.0-beta.1/Soniva-00.01.000-beta.1-windows-x64-setup.exe", 92_000_000L),
-            ),
-            osName = "Windows 11",
+        // Verify Soniva-Desktop updater selects trusted per-OS assets and evaluates FORM prerelease tags cleanly
+        val relBase = "https://github.com/SuperZero1288/Soniva-Desktop/releases/download/FORM-00.02.000-beta.1"
+        val multiOsAssets = listOf(
+            GitHubUpdater.AssetInfo("Soniva-00.02.000-beta.1-windows-x64-setup.exe", "$relBase/Soniva-00.02.000-beta.1-windows-x64-setup.exe", 45_000_000L),
+            GitHubUpdater.AssetInfo("Soniva-00.02.000-beta.1-macos-arm64.dmg", "$relBase/Soniva-00.02.000-beta.1-macos-arm64.dmg", 48_000_000L),
+            GitHubUpdater.AssetInfo("Soniva-00.02.000-beta.1-linux-x64.tar.gz", "$relBase/Soniva-00.02.000-beta.1-linux-x64.tar.gz", 46_000_000L),
+            GitHubUpdater.AssetInfo("evil.exe", "https://evil.example.com/evil.exe", 1000L),
         )
-        assertNotNull(picked)
-        assertEquals("Soniva-00.01.000-beta.1-windows-x64-setup.exe", picked!!.name)
+        assertEquals("Soniva-00.02.000-beta.1-windows-x64-setup.exe", DesktopEngineServer.pickDesktopReleaseAsset(multiOsAssets, "Windows 11")?.name)
+        assertEquals("Soniva-00.02.000-beta.1-macos-arm64.dmg", DesktopEngineServer.pickDesktopReleaseAsset(multiOsAssets, "Mac OS X")?.name)
+        assertEquals("Soniva-00.02.000-beta.1-linux-x64.tar.gz", DesktopEngineServer.pickDesktopReleaseAsset(multiOsAssets, "Linux")?.name)
+        assertFalse(DesktopEngineServer.isTrustedDesktopDownloadUrl("https://github.com/SuperZero1288/Soniva-Desktop/releases/download/../evil.exe"))
+        val evalRel = listOf(
+            GitHubUpdater.ReleaseInfo(
+                tag = "FORM-00.02.000-beta.1",
+                title = "Soniva Desktop — FORM 00.02.000-beta.1",
+                body = "Desktop release",
+                prerelease = true,
+                draft = false,
+                assets = multiOsAssets,
+            ),
+        )
+        val avail = DesktopEngineServer.evaluateDesktopReleases("00.01.000-beta.1", evalRel, "Linux") as GitHubUpdater.UpdateResult.Available
+        assertEquals("https://github.com/SuperZero1288/Soniva-Desktop/releases/tag/FORM-00.02.000-beta.1", avail.htmlUrl)
+        assertEquals("Soniva-00.02.000-beta.1-linux-x64.tar.gz", avail.apkName)
+        val upToDate = DesktopEngineServer.evaluateDesktopReleases("00.02.000-beta.1", evalRel, "Linux")
+        assertTrue(upToDate is GitHubUpdater.UpdateResult.UpToDate)
 
         if (System.getProperty("os.name", "").lowercase().contains("win")) {
             val dir = Files.createTempDirectory("soniva-wmf-test").toFile()
