@@ -1506,6 +1506,71 @@ void main() {
     expect(tester.takeException(), isNull);
     store.dispose();
   });
+
+  test('PredictiveFilter smoothly leads moving targets and settles identically with zero overshoot', () {
+    final f = PredictiveFilter(100.0, omega: 30.0, leadSec: 0.012, maxLeadDelta: 24.0);
+    // Feed steady rightward drag steps every 16ms (+20px per step)
+    f.setTarget(120.0, 16000);
+    f.step(0.016, clampMin: 0.0, clampMax: 200.0);
+    final mid1 = f.value;
+    expect(mid1, greaterThan(100.0));
+    expect(mid1, lessThanOrEqualTo(144.0));
+
+    f.setTarget(140.0, 32000);
+    f.step(0.016, clampMin: 0.0, clampMax: 200.0);
+    expect(f.value, greaterThan(mid1));
+
+    // Stop dragging -> must settle cleanly onto exact 140.0!
+    for (int i = 0; i < 40; i++) {
+      if (!f.step(0.016, clampMin: 0.0, clampMax: 200.0)) break;
+    }
+    expect(f.value, closeTo(140.0, 0.2));
+    expect(f.isSettled, isTrue);
+  });
+
+  testWidgets('Mouse wheel over dock Volume pill changes volume WITHOUT scrolling Home behind it',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..home = HomeData(
+        shelves: [
+          for (int i = 0; i < 8; i++)
+            Shelf(
+              title: 'Shelf $i',
+              listStyle: true,
+              items: [
+                for (int j = 0; j < 4; j++)
+                  MediaItem(kind: 'song', v: 's_${i}_$j', t: 'Track $i-$j'),
+              ],
+            ),
+        ],
+      )
+      ..state = const EngineState(volume: 0.50);
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pumpAndSettle();
+
+    final homeScroll = tester.widget<SingleChildScrollView>(
+      find.byType(SingleChildScrollView).first,
+    );
+    final ctrl = homeScroll.controller!;
+    expect(ctrl.offset, closeTo(0.0, 0.1));
+
+    // Scroll down over the dock Volume pill -> MUST lower volume and MUST NOT scroll Home!
+    final volCenter = tester.getCenter(find.byKey(const Key('dock_volume_hover_region')));
+    final pointer = TestPointer(1, PointerDeviceKind.mouse);
+    tester.binding.handlePointerEvent(pointer.hover(volCenter));
+    tester.binding.handlePointerEvent(pointer.scroll(const Offset(0, 120)));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(store.effectiveVolume, lessThan(0.50));
+    expect(ctrl.offset, closeTo(0.0, 0.5));
+    store.dispose();
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {

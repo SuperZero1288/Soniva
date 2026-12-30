@@ -278,13 +278,22 @@ class SonivaStore extends ChangeNotifier {
       throw StateError('Soniva headless engine JARs not found (run :desktop:prepareEngineLibs)');
     }
     final (javaBin, classpath) = runtime;
+    // Ultra-lean JVM flags: C1-only JIT (-XX:TieredStopAtLevel=1) cuts ~30MB C2 compiler RAM + faster boot;
+    // SerialGC with aggressive heap shrinking returns freed RAM to OS after continuous playback!
     final proc = await Process.start(
       javaBin,
       [
         '-Djava.awt.headless=true',
-        '-Xms16m',
-        '-Xmx192m',
+        '-Xms8m',
+        '-Xmx96m',
+        '-Xss256k',
         '-XX:+UseSerialGC',
+        '-XX:TieredStopAtLevel=1',
+        '-XX:ReservedCodeCacheSize=16m',
+        '-XX:MaxMetaspaceSize=48m',
+        '-XX:CompressedClassSpaceSize=16m',
+        '-XX:MinHeapFreeRatio=10',
+        '-XX:MaxHeapFreeRatio=25',
         '-cp',
         classpath,
         'app.soniva.desktop.EngineMainKt',

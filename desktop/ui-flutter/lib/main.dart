@@ -18,6 +18,9 @@ import 'setup_popup.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  // Cap Flutter uncompressed RGBA image cache to 20 MB (down from 100 MB default) with zero visual degradation!
+  PaintingBinding.instance.imageCache.maximumSize = 80;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 20 << 20;
   runApp(const SonivaRootApp());
 }
 
@@ -365,11 +368,9 @@ class _SonivaShellState extends State<SonivaShell>
                     ? store.browseDirection >= 0
                     : store.tabDirection >= 0,
                 duration: const Duration(milliseconds: 520),
+                // Keep ONLY Home alive offstage; Search/Library/Settings release render trees & preview textures on exit!
                 keepAliveKeys: const {
                   DesktopTab.home,
-                  DesktopTab.search,
-                  DesktopTab.library,
-                  DesktopTab.settings,
                 },
                 child: activeScreen,
               ),
@@ -700,18 +701,37 @@ class _SonivaShellState extends State<SonivaShell>
     final volPadL = lerpDouble(14.0, 8.0, volRev)!;
     final volPadR = lerpDouble(14.0, 14.0, volRev)!;
 
+    // Claims exclusive PointerScrollEvent ownership on EVERY dock pill via PointerSignalResolver
+    // so hovering/scrolling on Tabs, PlayBar, Volume, or Settings NEVER scrolls background content!
+    Widget absorbDockWheel(
+      Widget child, {
+      void Function(PointerScrollEvent)? onScroll,
+    }) {
+      return Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerSignal: (ev) {
+          if (ev is PointerScrollEvent) {
+            GestureBinding.instance.pointerSignalResolver.register(ev, (e) {
+              onScroll?.call(e as PointerScrollEvent);
+            });
+          }
+        },
+        child: child,
+      );
+    }
+
     final volPill = MouseRegion(
       key: const Key('dock_volume_hover_region'),
       onEnter: (_) => _volHoverN.value = true,
       onExit: (_) => _volHoverN.value = false,
-      child: Listener(
-        onPointerSignal: (ev) {
-          if (ev is PointerScrollEvent && ev.scrollDelta.dy.abs() > 0.01) {
+      child: absorbDockWheel(
+        onScroll: (ev) {
+          if (ev.scrollDelta.dy.abs() > 0.01) {
             final delta = ev.scrollDelta.dy < 0 ? 0.05 : -0.05;
             store.setVolume((effVol + delta).clamp(0.0, 1.0));
           }
         },
-        child: FrostedGlass(
+        FrostedGlass(
           borderRadius: BorderRadius.circular(kDockHeight * 0.5),
           tint: cs.dockFill(),
           blur: blur,
@@ -822,7 +842,7 @@ class _SonivaShellState extends State<SonivaShell>
           bottom: kDockBottomPad,
           width: dm.playbarRect.width,
           height: kDockHeight,
-          child: blurFadePush(playBarShell, dm.barPushVis),
+          child: absorbDockWheel(blurFadePush(playBarShell, dm.barPushVis)),
         );
         final volItem = Positioned(
           left: dm.volRect.left - rzLeft,
@@ -836,7 +856,7 @@ class _SonivaShellState extends State<SonivaShell>
           bottom: kDockBottomPad,
           width: dm.setRect.width,
           height: kDockHeight,
-          child: blurFadePush(setBtn, dm.setPushVis),
+          child: absorbDockWheel(blurFadePush(setBtn, dm.setPushVis)),
         );
         // Keep expanding hovered pill cleanly on top in z-order over stationary fading neighbors
         final rightChildren = dm.volContentReveal > dm.barContentReveal
@@ -848,13 +868,13 @@ class _SonivaShellState extends State<SonivaShell>
             child: Stack(
               clipBehavior: Clip.none,
               children: [
-                // LEFT ZONE: Home / Search / Library (strictly untouched!)
+                // LEFT ZONE: Home / Search / Library (strictly untouched + wheel-isolated!)
                 Positioned(
                   left: dm.tabRect.left,
                   bottom: kDockBottomPad,
                   width: dm.tabRect.width,
                   height: kDockHeight,
-                  child: tabPill,
+                  child: absorbDockWheel(tabPill),
                 ),
 
                 // RIGHT ZONE: PlayBar / Volume / Settings

@@ -584,8 +584,8 @@ Win32Window::MessageHandler(HWND hwnd,
         GetWindowRect(hwnd, &resize_start_rect_);
         pending_resize_rect_ = resize_start_rect_;
         SetCapture(hwnd);
-        // Coalesce 500-1000Hz mouse moves to ~80-120Hz timer flushes to prevent ANGLE swapchain ANRs!
-        SetTimer(hwnd, 101, 10, nullptr);
+        // Coalesce high-Hz mouse moves to clean 60Hz VSync-friendly flushes while Flutter predictively interpolates!
+        SetTimer(hwnd, 101, 16, nullptr);
         return 0;
       }
       break;
@@ -714,8 +714,9 @@ Win32Window::MessageHandler(HWND hwnd,
       }
       RECT rect = GetClientArea();
       if (child_content_ != nullptr) {
+        // Avoid synchronous GDI repaint stall during active edge-drag; final repaint runs on WM_LBUTTONUP/WM_EXITSIZEMOVE!
         MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
-                   rect.bottom - rect.top, TRUE);
+                   rect.bottom - rect.top, resizing_ ? FALSE : TRUE);
       }
       return 0;
     }

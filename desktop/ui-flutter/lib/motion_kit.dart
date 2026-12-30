@@ -733,8 +733,103 @@ class SonivaScrollBehavior extends MaterialScrollBehavior {
       const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
 }
 
+/// Lightweight zero-allocation critically-damped velocity-predictive filter (unit-tested):
+/// Estimates incoming target velocity from coarse/jittery OS events (resize, wheel, playhead, volume),
+/// leads slightly ahead by `leadSec` (clamped safely), and glides C1-smoothly across every VSync frame!
+class PredictiveFilter {
+  double value;
+  double velocity = 0.0;
+  double target;
+  double _estTargetVel = 0.0;
+  int _lastUpdateUs = 0;
+  final double omega;
+  final double leadSec;
+  final double maxLeadDelta;
+  final double posEps;
+  final double velEps;
+
+  PredictiveFilter(
+    double initial, {
+    this.omega = 26.0,
+    this.leadSec = 0.012,
+    this.maxLeadDelta = 36.0,
+    this.posEps = 0.15,
+    this.velEps = 1.0,
+  })  : value = initial,
+        target = initial;
+
+  /// Snap immediately without animation (initial layout, track jump, or reset).
+  void snap(double v) {
+    value = v;
+    target = v;
+    velocity = 0.0;
+    _estTargetVel = 0.0;
+    _lastUpdateUs = 0;
+  }
+
+  /// Feeds a new discrete measurement with timestamp `nowUs` (microseconds).
+  /// Returns `true` if the filter needs ticking to glide smoothly to the predicted target.
+  bool setTarget(double nextTarget, int nowUs) {
+    final delta = nextTarget - target;
+    if (_lastUpdateUs > 0 && nowUs > _lastUpdateUs) {
+      final dt = ((nowUs - _lastUpdateUs) / 1e6).clamp(0.004, 0.25);
+      final rawVel = delta / dt;
+      // Exponentially smooth target velocity; zero out if direction reversed cleanly
+      if (delta.abs() > 1e-6) {
+        final sameDir = (_estTargetVel * rawVel) >= 0;
+        _estTargetVel = sameDir ? (_estTargetVel * 0.45 + rawVel * 0.55) : rawVel * 0.35;
+      } else {
+        _estTargetVel *= 0.5;
+      }
+    } else {
+      _estTargetVel = 0.0;
+    }
+    _lastUpdateUs = nowUs;
+    target = nextTarget;
+    return !isSettled;
+  }
+
+  bool get isSettled =>
+      (value - target).abs() <= posEps &&
+      velocity.abs() <= velEps &&
+      _estTargetVel.abs() <= velEps * 2.0;
+
+  /// Advances analytically by `dtSec` seconds. Returns `true` while still moving.
+  bool step(double dtSec, {double? clampMin, double? clampMax}) {
+    final dt = dtSec.clamp(0.001, 0.032);
+    // Decay estimated velocity quickly once input pauses so we NEVER overshoot at rest!
+    _estTargetVel *= math.exp(-24.0 * dt);
+    if (_estTargetVel.abs() < velEps * 0.5) _estTargetVel = 0.0;
+
+    final lead = (_estTargetVel * leadSec).clamp(-maxLeadDelta, maxLeadDelta);
+    double aim = target + lead;
+    if (clampMin != null && aim < clampMin) aim = clampMin;
+    if (clampMax != null && aim > clampMax) aim = clampMax;
+
+    final x = value - aim;
+    final expTerm = math.exp(-omega * dt);
+    final c2 = velocity + omega * x;
+    final nextX = (x + c2 * dt) * expTerm;
+    velocity = (velocity - c2 * omega * dt) * expTerm;
+    value = aim + nextX;
+
+    if (clampMin != null && value < clampMin) value = clampMin;
+    if (clampMax != null && value > clampMax) value = clampMax;
+
+    if ((value - target).abs() <= posEps &&
+        velocity.abs() <= velEps &&
+        _estTargetVel.abs() <= velEps) {
+      value = target;
+      velocity = 0.0;
+      _estTargetVel = 0.0;
+      return false;
+    }
+    return true;
+  }
+}
+
 /// Custom `ScrollController` whose `ScrollPosition` hooks directly into `pointerScroll(delta)`
-/// so mouse wheel ticks feed a 120-240Hz exponential momentum ticker with ZERO Scrollable conflict!
+/// so mouse wheel ticks feed a 120-240Hz predictive exponential momentum ticker with ZERO Scrollable conflict!
 class SmoothScrollController extends ScrollController {
   SmoothScrollController({super.initialScrollOffset, super.keepScrollOffset});
 
@@ -769,10 +864,13 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
   double _velocity = 0.0;
   bool _animating = false;
   Duration _lastTick = Duration.zero;
+  int _lastWheelMs = 0;
+  double _wheelLeadBoost = 1.0;
 
   void _stopWheel() {
     _animating = false;
     _velocity = 0.0;
+    _wheelLeadBoost = 1.0;
     _ticker?.stop();
   }
 
@@ -788,17 +886,28 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
   @override
   void pointerScroll(double delta) {
     if (delta.abs() < 0.01 || !hasPixels) return;
-    final scaled = delta * 1.18;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final dtWheel = _lastWheelMs > 0 ? (nowMs - _lastWheelMs) : 999;
+    _lastWheelMs = nowMs;
+
+    // Velocity-predictive wheel acceleration: consecutive same-direction ticks glide naturally like macOS!
     final cur = pixels;
+    final rem = _target - cur;
+    final reversing =
+        _animating && ((rem > 1.0 && delta < 0) || (rem < -1.0 && delta > 0));
+    if (reversing) {
+      _target = cur;
+      _velocity *= 0.20;
+      _wheelLeadBoost = 1.0;
+    } else if (_animating && dtWheel < 140) {
+      _wheelLeadBoost = (_wheelLeadBoost + 0.14).clamp(1.0, 1.55);
+    } else {
+      _wheelLeadBoost = 1.0;
+    }
+    final scaled = delta * 1.18 * _wheelLeadBoost;
     if (!_animating) {
       _target = cur;
       _velocity = 0.0;
-    } else {
-      final rem = _target - cur;
-      if ((rem > 1.0 && scaled < 0) || (rem < -1.0 && scaled > 0)) {
-        _target = cur;
-        _velocity *= 0.25;
-      }
     }
     _target = (_target + scaled).clamp(minScrollExtent, maxScrollExtent);
     if ((_target - cur).abs() < 0.15 && _velocity.abs() < 1.0) return;
@@ -2874,6 +2983,42 @@ class _WavySeekBarState extends State<WavySeekBar>
   bool _hovered = false;
   bool _gliding = false;
   double _dragFrac = 0;
+  // Predictive playhead filter: glides smoothly at 120-240Hz between backend 50ms IPC position ticks!
+  late final PredictiveFilter _playheadFilter = PredictiveFilter(
+    widget.progress,
+    omega: 22.0,
+    leadSec: 0.018,
+    maxLeadDelta: 0.012,
+    posEps: 0.00015,
+    velEps: 0.0004,
+  );
+  Ticker? _playheadTicker;
+  Duration _lastPlayheadElapsed = Duration.zero;
+
+  void _ensurePlayheadTick() {
+    _playheadTicker ??= createTicker((elapsed) {
+      if (!mounted || _dragging || _gliding) {
+        _playheadTicker?.stop();
+        _lastPlayheadElapsed = Duration.zero;
+        return;
+      }
+      final dt = _lastPlayheadElapsed == Duration.zero
+          ? (1.0 / 90.0)
+          : ((elapsed - _lastPlayheadElapsed).inMicroseconds / 1e6)
+              .clamp(0.001, 0.032);
+      _lastPlayheadElapsed = elapsed;
+      final active = _playheadFilter.step(dt, clampMin: 0.0, clampMax: 1.0);
+      _glideCtrl.value = _playheadFilter.value;
+      if (!active) {
+        _playheadTicker?.stop();
+        _lastPlayheadElapsed = Duration.zero;
+      }
+    });
+    if (!_playheadTicker!.isActive) {
+      _lastPlayheadElapsed = Duration.zero;
+      _playheadTicker!.start();
+    }
+  }
 
   bool get _needsWaveTick =>
       widget.playing &&
@@ -2939,12 +3084,25 @@ class _WavySeekBarState extends State<WavySeekBar>
       _syncWaveSprings();
     }
     if (!_dragging && !_gliding) {
-      _glideCtrl.value = widget.progress;
+      final diff = (widget.progress - _playheadFilter.value).abs();
+      // Large jump (track switch or seek > 3.5%) snaps cleanly; normal playback ticks predictively glide!
+      if (!widget.playing || diff > 0.035) {
+        _playheadFilter.snap(widget.progress);
+        _glideCtrl.value = widget.progress;
+        _playheadTicker?.stop();
+      } else if ((widget.progress - _playheadFilter.target).abs() > 0.00005) {
+        final needs = _playheadFilter.setTarget(
+          widget.progress,
+          DateTime.now().microsecondsSinceEpoch,
+        );
+        if (needs) _ensurePlayheadTick();
+      }
     }
   }
 
   @override
   void dispose() {
+    _playheadTicker?.dispose();
     _waveCtrl.dispose();
     _ampCtrl.dispose();
     _glideCtrl.dispose();
@@ -3357,11 +3515,47 @@ class _SonivaSmoothVolumeSliderState extends State<SonivaSmoothVolumeSlider>
   bool _dragging = false;
   bool _hovered = false;
   double _target = 0.0;
+  late final PredictiveFilter _volFilter = PredictiveFilter(
+    widget.value.clamp(0.0, 1.0),
+    omega: 28.0,
+    leadSec: 0.012,
+    maxLeadDelta: 0.035,
+    posEps: 0.0008,
+    velEps: 0.004,
+  );
+  Ticker? _volTicker;
+  Duration _lastVolElapsed = Duration.zero;
+
+  void _ensureVolTick() {
+    _volTicker ??= createTicker((elapsed) {
+      if (!mounted || _dragging) {
+        _volTicker?.stop();
+        _lastVolElapsed = Duration.zero;
+        return;
+      }
+      final dt = _lastVolElapsed == Duration.zero
+          ? (1.0 / 90.0)
+          : ((elapsed - _lastVolElapsed).inMicroseconds / 1e6)
+              .clamp(0.001, 0.032);
+      _lastVolElapsed = elapsed;
+      final active = _volFilter.step(dt, clampMin: 0.0, clampMax: 1.0);
+      _valCtrl.value = _volFilter.value;
+      if (!active) {
+        _volTicker?.stop();
+        _lastVolElapsed = Duration.zero;
+      }
+    });
+    if (!_volTicker!.isActive) {
+      _lastVolElapsed = Duration.zero;
+      _volTicker!.start();
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     _target = widget.value.clamp(0.0, 1.0);
+    _volFilter.snap(_target);
   }
 
   @override
@@ -3370,12 +3564,9 @@ class _SonivaSmoothVolumeSliderState extends State<SonivaSmoothVolumeSlider>
     final next = widget.value.clamp(0.0, 1.0);
     if (!_dragging && (next - _target).abs() > 0.002) {
       _target = next;
-      _valCtrl.animateWith(SpringSimulation(
-        SonivaMotion.spatialFast,
-        _valCtrl.value.clamp(0.0, 1.0),
-        next,
-        _valCtrl.velocity.clamp(-8.0, 8.0),
-      ));
+      if (_volFilter.setTarget(next, DateTime.now().microsecondsSinceEpoch)) {
+        _ensureVolTick();
+      }
     }
   }
 
@@ -3385,6 +3576,7 @@ class _SonivaSmoothVolumeSliderState extends State<SonivaSmoothVolumeSlider>
 
   @override
   void dispose() {
+    _volTicker?.dispose();
     _valCtrl.dispose();
     _dragCtrl.dispose();
     super.dispose();

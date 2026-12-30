@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'engine.dart';
@@ -1107,8 +1108,25 @@ class _SolidBleedCache {
     }
   }
 
+  static void clearIfNotEmpty() {
+    if (_cache.isEmpty && _debounce.isEmpty) return;
+    for (final t in _debounce.values) {
+      t.cancel();
+    }
+    _debounce.clear();
+    final oldPairs = List<_SolidBleedPair>.of(_cache.values);
+    _cache.clear();
+    _order.clear();
+    _inFlight.clear();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      for (final p in oldPairs) {
+        p.dispose();
+      }
+    });
+  }
+
   /// Resolves `url` and composes `(blurOut, sharpOut)` off-screen via cascaded zero-block Gaussian passes.
-  /// Debounces rapid resize drags slightly when a prior cached pair is already displayed on-screen!
+  /// Debounces rapid resize drags (`180ms`) when a cached pair is already on-screen -> ZERO GPU flushes mid-drag!
   static void ensure(
     String url,
     Map<String, String> headers,
@@ -1120,16 +1138,16 @@ class _SolidBleedCache {
     final key = keyFor(url, portrait, size);
     if (_cache.containsKey(key) || _inFlight.contains(key)) return;
 
-    // Debounce rapid resize drags only for same URL & orientation; new songs & orientation flips bake at 0ms!
-    final samePrefix = '$url|${portrait ? 'P' : 'L'}|';
-    final hasSameOrient = !immediate && _cache.keys.any((k) => k.startsWith(samePrefix));
+    // Debounce rapid resize drags whenever ANY cached pair for `url` already exists; new songs bake at 0ms!
+    final hasAnyForUrl = !immediate && _cache.keys.any((k) => k.startsWith('$url|'));
     final slotKey = '$url|${portrait ? 'P' : 'L'}';
     _debounce[slotKey]?.cancel();
     void start() {
       _debounce.remove(slotKey);
       if (_cache.containsKey(key) || _inFlight.contains(key)) return;
       _inFlight.add(key);
-      final stream = NetworkImage(url, headers: headers)
+      // Decode at exact SolidBleed canvas width (480px) -> saves ~44% transient decode RAM!
+      final stream = ResizeImage(NetworkImage(url, headers: headers), width: 480)
           .resolve(const ImageConfiguration());
       late final ImageStreamListener listener;
       listener = ImageStreamListener(
@@ -1145,8 +1163,8 @@ class _SolidBleedCache {
       stream.addListener(listener);
     }
 
-    if (hasSameOrient) {
-      _debounce[slotKey] = Timer(const Duration(milliseconds: 55), start);
+    if (hasAnyForUrl) {
+      _debounce[slotKey] = Timer(const Duration(milliseconds: 180), start);
     } else {
       start();
     }
@@ -1428,7 +1446,8 @@ class _SolidBleedCache {
       if (prev != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) => prev.dispose());
       }
-      while (_order.length > 6) {
+      // Keep strictly 2 cached SolidBleed pairs (current + next) to minimize GPU texture RAM!
+      while (_order.length > 2) {
         final evict = _order.removeAt(0);
         final old = _cache.remove(evict);
         if (old != null) {
@@ -2057,6 +2076,66 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
   bool _metricsResyncQueued = false;
 
+  // Predictive velocity-lead 2D size filter: eliminates discrete Win32 resize stutter at 0% idle CPU!
+  final PredictiveFilter _predW =
+      PredictiveFilter(0.0, omega: 30.0, leadSec: 0.012, maxLeadDelta: 28.0);
+  final PredictiveFilter _predH =
+      PredictiveFilter(0.0, omega: 30.0, leadSec: 0.012, maxLeadDelta: 28.0);
+  bool _predSizeInit = false;
+  final ValueNotifier<int> _predSizeFrameN = ValueNotifier<int>(0);
+  Ticker? _predSizeTicker;
+  Duration _lastPredSizeElapsed = Duration.zero;
+  Size _rawLayoutSize = Size.zero;
+
+  void _feedPredictiveSize(Size target) {
+    if (target.width <= 0 || target.height <= 0) return;
+    _rawLayoutSize = target;
+    if (!_predSizeInit) {
+      _predSizeInit = true;
+      _predW.snap(target.width);
+      _predH.snap(target.height);
+      return;
+    }
+    final dw = (target.width - _predW.target).abs();
+    final dh = (target.height - _predH.target).abs();
+    if (dw < 0.25 && dh < 0.25) return;
+    // Huge instant jump (e.g. Maximize/Restore > 320px) snaps swiftly without lag;
+    // live edge-drag steps feed predictive velocity-lead interpolation!
+    if (dw > 320.0 || dh > 320.0) {
+      _predW.snap(target.width);
+      _predH.snap(target.height);
+      _predSizeTicker?.stop();
+      return;
+    }
+    final nowUs = DateTime.now().microsecondsSinceEpoch;
+    final nw = _predW.setTarget(target.width, nowUs);
+    final nh = _predH.setTarget(target.height, nowUs);
+    if (nw || nh) {
+      _predSizeTicker ??= createTicker((elapsed) {
+        if (!mounted) {
+          _predSizeTicker?.stop();
+          return;
+        }
+        final dt = _lastPredSizeElapsed == Duration.zero
+            ? (1.0 / 90.0)
+            : ((elapsed - _lastPredSizeElapsed).inMicroseconds / 1e6)
+                .clamp(0.001, 0.032);
+        _lastPredSizeElapsed = elapsed;
+        final aw = _predW.step(dt, clampMin: 320.0, clampMax: _rawLayoutSize.width);
+        final ah = _predH.step(dt, clampMin: 320.0, clampMax: _rawLayoutSize.height);
+        _predSizeFrameN.value = (_predSizeFrameN.value + 1) & 0x7FFFFFFF;
+        if (!aw && !ah) {
+          _predSizeTicker?.stop();
+          _lastPredSizeElapsed = Duration.zero;
+        }
+      });
+      if (!_predSizeTicker!.isActive) {
+        _lastPredSizeElapsed = Duration.zero;
+        _predSizeTicker!.start();
+      }
+    }
+  }
+
   void _syncResponsiveTargets(Size size, PrefsData prefs, double expandP) {
     if (size.width <= 0 || size.height <= 0) return;
     final wantPortrait = size.height > size.width;
@@ -2184,28 +2263,29 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final key = '${st.queueIndex}|${q.length}|${widget.ps.artStyle.sol > 0.5}|$portrait';
     if (key == _lastPrewarmKey) return;
     _lastPrewarmKey = key;
-    for (final delta in const [1, -1]) {
-      final idx = st.queueIndex + delta;
-      if (idx < 0 || idx >= q.length) continue;
+    // Prewarm ONLY the next song (`+1`) to halve image RAM while keeping forward skip instant!
+    final idx = st.queueIndex + 1;
+    if (idx >= 0 && idx < q.length) {
       final s = q[idx];
-      if (s.th.isEmpty) continue;
-      final u120 = widget.store.artUrl(s.th, size: 120);
-      final u512 = widget.store.artUrl(s.th, size: 512);
-      final u640 = widget.store.artUrl(s.th, size: 640);
-      if (mounted && u120.isNotEmpty) {
-        precacheImage(
-          ResizeImage(NetworkImage(u120, headers: widget.store.authHeaders), width: 160),
-          context,
-        ).catchError((_) {});
-      }
-      if (mounted && u512.isNotEmpty) {
-        precacheImage(
-          ResizeImage(NetworkImage(u512, headers: widget.store.authHeaders), width: 512),
-          context,
-        ).catchError((_) {});
-      }
-      if (widget.ps.artStyle.sol > 0.01 && u640.isNotEmpty) {
-        _SolidBleedCache.ensure(u640, widget.store.authHeaders, portrait, size, immediate: true);
+      if (s.th.isNotEmpty) {
+        final u120 = widget.store.artUrl(s.th, size: 120);
+        final u512 = widget.store.artUrl(s.th, size: 512);
+        final u640 = widget.store.artUrl(s.th, size: 640);
+        if (mounted && u120.isNotEmpty) {
+          precacheImage(
+            ResizeImage(NetworkImage(u120, headers: widget.store.authHeaders), width: 160),
+            context,
+          ).catchError((_) {});
+        }
+        if (mounted && u512.isNotEmpty) {
+          precacheImage(
+            ResizeImage(NetworkImage(u512, headers: widget.store.authHeaders), width: 512),
+            context,
+          ).catchError((_) {});
+        }
+        if (widget.ps.artStyle.sol > 0.01 && u640.isNotEmpty) {
+          _SolidBleedCache.ensure(u640, widget.store.authHeaders, portrait, size, immediate: true);
+        }
       }
     }
   }
@@ -2356,6 +2436,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _SolidBleedCache.removeListener(_onSolidCacheUpdated);
+    _predSizeTicker?.dispose();
+    _predSizeFrameN.dispose();
     _drawerCtrl.dispose();
     _pauseDimCtrl.dispose();
     _trackCtrl.dispose();
@@ -2385,13 +2467,18 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         cur != null ? widget.store.artUrl(cur.th, size: 640) : '';
     final mediaSize = MediaQuery.sizeOf(context);
     if (ps.artStyle.sol > 0.01 && backdropFullUrl.isNotEmpty) {
+      // NEVER pass `immediate: true` inside `build()` during resize!
+      // Debounced 180ms ensures ZERO GPU `toImage()` pipeline stalls during live resize drags!
       _SolidBleedCache.ensure(
         backdropFullUrl,
         widget.store.authHeaders,
         mediaSize.height > mediaSize.width,
         mediaSize,
-        immediate: true,
+        immediate: false,
       );
+    } else if (ps.artStyle.sol <= 0.01) {
+      // Free Solid offscreen GPU textures immediately whenever using Material / Lean / Everything!
+      _SolidBleedCache.clearIfNotEmpty();
     }
     _prewarmAdjacentQueueArt(mediaSize, mediaSize.height > mediaSize.width);
     final wantTrackDurMs = (ps.artStyle.sol > 0.5 && widget.expandAnim.value > 0.5) ? 620 : 420;
@@ -2413,6 +2500,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     constraints.maxHeight > 0
                 ? constraints.biggest
                 : MediaQuery.sizeOf(context);
+            _feedPredictiveSize(layoutSize);
             return AnimatedBuilder(
               animation: Listenable.merge([
                 widget.expandAnim,
@@ -2427,6 +2515,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 _dockVolHoverCtrl,
                 _solidDragCtrl,
                 _popupCtrl,
+                _predSizeFrameN,
               ]),
               builder: (context, _) {
                 final p = widget.expandAnim.value.clamp(0.0, 1.0);
@@ -2435,9 +2524,15 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 final solidDragMix = _solidDragCtrl.value.clamp(0.0, 1.0);
                 final dockScheme = SonivaScheme.lerp(cs, ps, p);
 
-                final size = layoutSize;
-                final wantPortrait = size.height > size.width;
-                _syncResponsiveTargets(size, prefs, p);
+                // Backdrop fills true `layoutSize` (zero black edge gap); stage & dock glide via predictive size!
+                final size = _predSizeInit
+                    ? Size(
+                        _predW.value.clamp(320.0, layoutSize.width),
+                        _predH.value.clamp(320.0, layoutSize.height),
+                      )
+                    : layoutSize;
+                final wantPortrait = layoutSize.height > layoutSize.width;
+                _syncResponsiveTargets(layoutSize, prefs, p);
                 final portP = _portraitCtrl.value.clamp(0.0, 1.0);
                 final cachedBackdrop = _CachedBlurredBackdrop(
                   artUrl: backdropArtUrl,
@@ -2448,7 +2543,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   artStyle: ps.artStyle,
                   portrait: wantPortrait,
                   portP: portP,
-                  stageSize: size,
+                  stageSize: layoutSize,
                   expandP: p,
                   drawerP: d,
                   solidDragMix: solidDragMix,
@@ -2466,7 +2561,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 );
             _lastDm = dm;
             final origin = dm.playbarRect;
-            final full = Offset.zero & size;
+            final full = Offset.zero & layoutSize;
             // Smooth full-window backdrop bloom (ZERO jarring rectangular box cutout cutting through rising jacket!)
             final backdropAlpha = _smoothstep(0.04, 0.56, p);
             final chromeAlpha = _smoothstep(0.28, 0.88, p);

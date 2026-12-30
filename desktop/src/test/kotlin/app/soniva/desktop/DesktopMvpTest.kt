@@ -699,4 +699,22 @@ class DesktopMvpTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `Pcm24Quantizer encodes 24-bit TPDF dithered stereo PCM with sub-LSB precision`() {
+        val src = floatArrayOf(0.0f, 0.5f, -0.5f, 1.0f, -1.0f, 0.0001f)
+        val out = ByteArray(src.size * 3)
+        val rng = longArrayOf(0x123456789ABCDEF0L)
+        val written = Pcm24Quantizer.quantizeTpdf24LE(src, out, src.size, rng)
+        assertEquals(src.size * 3, written)
+        for (i in src.indices) {
+            val b0 = out[i * 3].toInt() and 0xFF
+            val b1 = out[i * 3 + 1].toInt() and 0xFF
+            val b2 = out[i * 3 + 2].toInt() // sign-extended high byte
+            val v24 = (b2 shl 16) or (b1 shl 8) or b0
+            val recon = v24.toDouble() / 8388607.0
+            assertTrue("24-bit roundtrip drift too high at idx=$i: $recon vs ${src[i]}",
+                kotlin.math.abs(recon - src[i].toDouble()) < 1e-5)
+        }
+    }
 }

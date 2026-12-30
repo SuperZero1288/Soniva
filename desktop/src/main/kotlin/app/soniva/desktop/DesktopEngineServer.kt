@@ -140,8 +140,12 @@ class DesktopEngineServer(
     private val artDiskDir: File get() = File(SonivaRuntime.cacheDir, "img").apply { mkdirs() }
     private val seedCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private fun putSeedCached(url: String, seed: Int) {
-        if (seedCache.size >= 256) seedCache.clear()
+        if (seedCache.size >= 128) seedCache.clear()
         seedCache[url] = seed
+    }
+
+    init {
+        try { ImageIO.setUseCache(false) } catch (_: Throwable) { }
     }
 
     private fun syncSpectrumTap(wantActive: Boolean) {
@@ -1301,7 +1305,9 @@ class DesktopEngineServer(
                     px[y * sz + x] = img.getRGB(sx.coerceIn(0, w - 1), sy.coerceIn(0, h - 1))
                 }
             }
-            ColorMath.seedFromPixels(px)
+            val res = ColorMath.seedFromPixels(px)
+            img.flush()
+            res
         } catch (_: Throwable) { null }
     }
 
