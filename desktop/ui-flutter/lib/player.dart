@@ -2963,10 +2963,17 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                 chromeAlpha: chromeAlpha,
                               ),
 
-                              // Frameless 3-Tab Panel (Queue / Lyrics / Related)
+                              // Frameless 3-Tab Panel (Queue / Lyrics / Related) with soft horizontal bleed fade mask
                               if (subTabReveal > 0.01 && _subTab != null)
                                 Positioned.fromRect(
-                                  rect: st.subTabPanelRect,
+                                  rect: Rect.fromLTRB(
+                                    st.subTabPanelRect.left -
+                                        math.min(20.0, st.padH),
+                                    st.subTabPanelRect.top,
+                                    st.subTabPanelRect.right +
+                                        math.min(20.0, st.padH),
+                                    st.subTabPanelRect.bottom,
+                                  ),
                                   child: Opacity(
                                     opacity: subTabReveal,
                                     child: Transform.translate(
@@ -2975,7 +2982,10 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                       child: Transform.scale(
                                         scale: 0.96 + 0.04 * subTabReveal,
                                         child: _buildAnimatedSubTabSwitcher(
-                                            _subTab!, ps),
+                                          _subTab!,
+                                          ps,
+                                          edgeBleed: math.min(20.0, st.padH),
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -4118,18 +4128,25 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   }
 
   /// Universal strictly non-overlapping unified-mountain switcher between `次に再生 / 歌詞 / 関連`!
-  Widget _buildAnimatedSubTabSwitcher(PlayerSubTab sub, SonivaScheme ps) {
+  Widget _buildAnimatedSubTabSwitcher(PlayerSubTab sub, SonivaScheme ps,
+      {double edgeBleed = 20.0}) {
     return SonivaTransitionSwitcher(
+      key: const Key('player_subtab_switcher'),
       pageKey: sub,
       forward: _subDir >= 0,
       duration: const Duration(milliseconds: 460),
       slidePx: 140.0,
       maxBlur: 8.5,
-      child: switch (sub) {
-        PlayerSubTab.queue => _buildQueuePanel(ps),
-        PlayerSubTab.lyrics => _buildLyricsPanel(ps),
-        PlayerSubTab.related => _buildRelatedPanel(ps),
-      },
+      edgeFadePx: edgeBleed,
+      activeEdgeFadePx: edgeBleed + 36.0,
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: edgeBleed),
+        child: switch (sub) {
+          PlayerSubTab.queue => _buildQueuePanel(ps),
+          PlayerSubTab.lyrics => _buildLyricsPanel(ps),
+          PlayerSubTab.related => _buildRelatedPanel(ps),
+        },
+      ),
     );
   }
 

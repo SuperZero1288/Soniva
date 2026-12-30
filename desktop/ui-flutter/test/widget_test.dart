@@ -1624,6 +1624,54 @@ void main() {
     expect(tester.takeException(), isNull);
     store.dispose();
   });
+
+  testWidgets('Now Playing 3-tab switcher applies soft horizontal edge fade mask without clipping pop',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..state = const EngineState(
+        current: Song(v: 'v1', t: 'Fade Song', a: [RefItem(n: 'Artist')]),
+        playing: true,
+        state: 'PLAYING',
+        dur: 180000,
+        queue: [Song(v: 'v1', t: 'Fade Song', a: [RefItem(n: 'Artist')])],
+        queueIndex: 0,
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('playbar_expand_area')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    // Open Queue tab, then switch to Lyrics tab and verify horizontal edgeFadePx ShaderMask is active!
+    await tester.tap(find.text('次に再生'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    final switcherFinder = find.byKey(const Key('player_subtab_switcher'));
+    expect(switcherFinder, findsOneWidget);
+    final sw = tester.widget<SonivaTransitionSwitcher>(switcherFinder);
+    expect(sw.edgeFadePx, greaterThan(0.0));
+    expect(sw.activeEdgeFadePx, greaterThan(sw.edgeFadePx));
+    expect(
+      find.descendant(of: switcherFinder, matching: find.byType(ShaderMask)),
+      findsWidgets,
+    );
+
+    await tester.tap(find.text('歌詞'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {

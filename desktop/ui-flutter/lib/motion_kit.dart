@@ -520,6 +520,8 @@ class SonivaTransitionSwitcher extends StatefulWidget {
   final double maxBlur;
   final double minScale;
   final bool clip;
+  final double edgeFadePx;
+  final double activeEdgeFadePx;
   final Set<Object> keepAliveKeys;
 
   const SonivaTransitionSwitcher({
@@ -532,6 +534,8 @@ class SonivaTransitionSwitcher extends StatefulWidget {
     this.maxBlur = 8.5,
     this.minScale = 0.94,
     this.clip = true,
+    this.edgeFadePx = 0.0,
+    this.activeEdgeFadePx = 0.0,
     this.keepAliveKeys = const {},
   });
 
@@ -672,7 +676,40 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
         ),
       ),
     );
-    return widget.clip ? ClipRect(child: transformed) : transformed;
+    final Widget clipped = widget.clip ? ClipRect(child: transformed) : transformed;
+    if (widget.edgeFadePx <= 0.0 && widget.activeEdgeFadePx <= 0.0) {
+      return clipped;
+    }
+    final double activeP = pose == null
+        ? 0.0
+        : (pose.tx.abs() / math.max(1.0, widget.slidePx * 0.25))
+            .clamp(0.0, 1.0);
+    final double fadePx = widget.edgeFadePx +
+        (math.max(widget.edgeFadePx, widget.activeEdgeFadePx) -
+                widget.edgeFadePx) *
+            activeP;
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (bounds) {
+        if (fadePx <= 0.5 || bounds.width <= 4.0) {
+          return const LinearGradient(colors: [Colors.white, Colors.white])
+              .createShader(bounds);
+        }
+        final stop = (fadePx / bounds.width).clamp(0.0, 0.35);
+        return LinearGradient(
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+          stops: [0.0, stop, 1.0 - stop, 1.0],
+          colors: const [
+            Colors.transparent,
+            Colors.white,
+            Colors.white,
+            Colors.transparent,
+          ],
+        ).createShader(bounds);
+      },
+      child: clipped,
+    );
   }
 }
 
