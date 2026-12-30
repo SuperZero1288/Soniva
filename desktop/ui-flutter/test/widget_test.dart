@@ -42,14 +42,22 @@ void main() {
     expect(cols[2].upper, '0');
   });
 
-  test('JacketSwipePose tilts while dragging and fades completely to 0 off-screen', () {
-    final pose = computeJacketDragPose(-96.0, 320.0);
-    expect(pose.tx, closeTo(-81.6, 0.1));
-    expect(pose.rotRad, lessThan(0));
-    expect(pose.alpha, inInclusiveRange(0.55, 0.95));
+  test('JacketSwipePose matches mobile Material vs Lean/Everything swipe math', () {
+    final mat = computeJacketDragPose(-96.0, 320.0, isMaterial: true);
+    expect(mat.tx, closeTo(-81.6, 0.1));
+    expect(mat.rotRad, lessThan(0));
+    expect(mat.alpha, inInclusiveRange(0.55, 0.95));
 
-    final offScreen = computeJacketDragPose(420.0, 320.0);
+    final offScreen = computeJacketDragPose(420.0, 320.0, isMaterial: true);
     expect(offScreen.alpha, 0.0);
+
+    // Lean & Everything: crisp pure horizontal 0.92x slide (NO tilt, NO fade!)
+    final arch = computeJacketDragPose(-96.0, 320.0, isMaterial: false);
+    expect(arch.tx, closeTo(-88.32, 0.1));
+    expect(arch.rotRad, 0.0);
+    expect(arch.alpha, 1.0);
+    expect(jacketSwipeIncomingStartTx(1, 320.0, isMaterial: true), closeTo(208.0, 0.1));
+    expect(jacketSwipeIncomingStartTx(1, 320.0, isMaterial: false), closeTo(320.0, 0.1));
   });
 
   test('EQ CSV parser clamps to [-12, +12] and roundtrips', () {
@@ -1220,25 +1228,25 @@ void main() {
     expect(rest.tabRect.left, greaterThanOrEqualTo(14.0));
     expect(rest.setRect.right, lessThanOrEqualTo(narrowWin.width - 14.0));
 
-    // Hover PlayBar -> expands inside Right Zone & blur-fades Volume + Settings WITHOUT touching Left Tab Zone!
+    // Hover PlayBar -> expands rightward inside Right Zone while Volume + Settings stay stationary & blur-fade in place!
     final barHov = computeDockMetrics(narrowWin, true, barHoverP: 1.0);
     expect(barHov.tabRect, rest.tabRect); // Left Zone strictly untouched!
     expect(barHov.barW, greaterThan(200.0));
-    expect(barHov.volRect.left, greaterThan(rest.volRect.left + 80.0));
-    expect(barHov.setRect.left, greaterThan(rest.setRect.left + 80.0));
+    expect(barHov.volRect.left, closeTo(rest.volRect.left, 0.01)); // NO shifting!
+    expect(barHov.setRect.left, closeTo(rest.setRect.left, 0.01)); // NO shifting!
     expect(barHov.volPushVis, closeTo(0.0, 0.001));
     expect(barHov.setPushVis, closeTo(0.0, 0.001));
     expect(barHov.barPushVis, closeTo(1.0, 0.001));
     expect(barHov.playbarRect.left, lessThanOrEqualTo(rest.playbarRect.left + 0.1));
     expect(barHov.playbarRect.right, greaterThanOrEqualTo(rest.playbarRect.right - 0.1));
 
-    // Hover Volume -> expands strictly inside Right Zone & blur-fades PlayBar + Settings WITHOUT touching Left Tab Zone!
+    // Hover Volume -> expands strictly inside Right Zone while PlayBar + Settings stay stationary & blur-fade in place!
     final volHov = computeDockMetrics(narrowWin, true, volHoverP: 1.0);
     expect(volHov.tabRect, rest.tabRect); // Left Zone strictly untouched!
     expect(volHov.volW, greaterThan(160.0));
     expect(volHov.volRect.left, greaterThanOrEqualTo(volHov.rightZoneRect.left - 0.1));
-    expect(volHov.playbarRect.left, lessThan(rest.playbarRect.left - 20.0));
-    expect(volHov.setRect.left, greaterThan(rest.setRect.left + 20.0));
+    expect(volHov.playbarRect.left, closeTo(rest.playbarRect.left, 0.01)); // NO shifting!
+    expect(volHov.setRect.left, closeTo(rest.setRect.left, 0.01)); // NO shifting!
     expect(volHov.barPushVis, closeTo(0.0, 0.001));
     expect(volHov.setPushVis, closeTo(0.0, 0.001));
     expect(volHov.volPushVis, closeTo(1.0, 0.001));

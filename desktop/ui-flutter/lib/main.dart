@@ -807,36 +807,33 @@ class _SonivaShellState extends State<SonivaShell>
       ),
     );
 
-    // Exact LiquidTabBar blur+fade+scale curve for Right-Zone items pushed aside on narrow hover!
+    // Pure stationary blur + fade-out for Right-Zone neighbors during narrow hover (NO shift, NO scale!).
     Widget blurFadePush(Widget child, double vis) {
       final v = vis.clamp(0.0, 1.0);
       if (v >= 0.995) return child;
       final alpha = Curves.easeOutCubic.transform(v).clamp(0.0, 1.0);
       final sigma = 5.5 * (1.0 - v);
-      final sc = lerpDouble(0.86, 1.0, v)!;
       return IgnorePointer(
         ignoring: v < 0.35,
         child: Opacity(
           opacity: alpha,
-          child: Transform.scale(
-            scale: sc,
-            child: ImageFiltered(
-              enabled: sigma > 0.08,
-              imageFilter: ImageFilter.blur(
-                sigmaX: sigma,
-                sigmaY: sigma,
-                tileMode: TileMode.decal,
-              ),
-              child: child,
+          child: ImageFiltered(
+            enabled: sigma > 0.08,
+            imageFilter: ImageFilter.blur(
+              sigmaX: sigma,
+              sigmaY: sigma,
+              tileMode: TileMode.decal,
             ),
+            child: child,
           ),
         ),
       );
     }
 
     // Two cleanly separated zones:
-    // - Left Zone (`dm.tabRect`): Home / Search / Library — NEVER pushed or disturbed!
-    // - Right Zone (`dm.rightZoneRect`): PlayBar / Volume / Settings — hover push-aside & blur-fade stay strictly inside!
+    // - Left Zone (`dm.tabRect`): Home / Search / Library — NEVER touched!
+    // - Right Zone (`dm.rightZoneRect`): PlayBar / Volume / Settings — active hovered pill renders on top
+    //   while stationary neighbors simply blur+fade out in place!
     return LayoutBuilder(
       builder: (_, box) {
         final winW = box.maxWidth;
@@ -847,12 +844,38 @@ class _SonivaShellState extends State<SonivaShell>
         final rzLeft = dm.narrowP > 0.05 ? dm.rightZoneRect.left : 0.0;
         final rzW = math.max(1.0, winW - rzLeft);
 
+        final playItem = Positioned(
+          left: dm.playbarRect.left - rzLeft,
+          bottom: kDockBottomPad,
+          width: dm.playbarRect.width,
+          height: kDockHeight,
+          child: blurFadePush(playBarShell, dm.barPushVis),
+        );
+        final volItem = Positioned(
+          left: dm.volRect.left - rzLeft,
+          bottom: kDockBottomPad,
+          width: dm.volRect.width,
+          height: kDockHeight,
+          child: blurFadePush(volPill, dm.volPushVis),
+        );
+        final setItem = Positioned(
+          left: dm.setRect.left - rzLeft,
+          bottom: kDockBottomPad,
+          width: dm.setRect.width,
+          height: kDockHeight,
+          child: blurFadePush(setBtn, dm.setPushVis),
+        );
+        // Keep expanding hovered pill cleanly on top in z-order over stationary fading neighbors
+        final rightChildren = dm.volContentReveal > dm.barContentReveal
+            ? [setItem, playItem, volItem]
+            : [setItem, volItem, playItem];
+
         return RepaintBoundary(
           child: BackdropGroup(
             child: Stack(
               clipBehavior: Clip.none,
               children: [
-                // LEFT ZONE: Home / Search / Library (strictly untouched by Right-Zone push-aside!)
+                // LEFT ZONE: Home / Search / Library (strictly untouched!)
                 Positioned(
                   left: dm.tabRect.left,
                   bottom: kDockBottomPad,
@@ -861,7 +884,7 @@ class _SonivaShellState extends State<SonivaShell>
                   child: tabPill,
                 ),
 
-                // RIGHT ZONE: PlayBar / Volume / Settings (self-contained clip so nothing enters Left Zone!)
+                // RIGHT ZONE: PlayBar / Volume / Settings
                 Positioned(
                   left: rzLeft,
                   bottom: 0,
@@ -871,29 +894,7 @@ class _SonivaShellState extends State<SonivaShell>
                     clipBehavior: dm.narrowP > 0.05 ? Clip.hardEdge : Clip.none,
                     child: Stack(
                       clipBehavior: Clip.none,
-                      children: [
-                        Positioned(
-                          left: dm.playbarRect.left - rzLeft,
-                          bottom: kDockBottomPad,
-                          width: dm.playbarRect.width,
-                          height: kDockHeight,
-                          child: blurFadePush(playBarShell, dm.barPushVis),
-                        ),
-                        Positioned(
-                          left: dm.volRect.left - rzLeft,
-                          bottom: kDockBottomPad,
-                          width: dm.volRect.width,
-                          height: kDockHeight,
-                          child: blurFadePush(volPill, dm.volPushVis),
-                        ),
-                        Positioned(
-                          left: dm.setRect.left - rzLeft,
-                          bottom: kDockBottomPad,
-                          width: dm.setRect.width,
-                          height: kDockHeight,
-                          child: blurFadePush(setBtn, dm.setPushVis),
-                        ),
-                      ],
+                      children: rightChildren,
                     ),
                   ),
                 ),

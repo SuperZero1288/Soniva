@@ -94,8 +94,9 @@ SolidExpandMorph computeSolidExpandMorph(double expandP) {
   );
 }
 
-/// Shared 1:1 Solid artwork target box used identically by BOTH `_SolidBleedCache` off-screen composition
-/// AND `MorphNowPlayingOverlay`'s expanding jacket so handoff at `p=1` has 0.0px shift!
+/// Shared 1:1 Solid artwork target box (unit-tested):
+/// Keeps generous, balanced jacket size across Landscape & Portrait so resizing across `width == height`
+/// NEVER shrinks the jacket unexpectedly, while Layer 3 renders it strictly 1:1 square on every frame!
 Rect computeSolidArtRect(Size size, bool portrait) {
   final wf = math.max(1.0, size.width);
   final hf = math.max(1.0, size.height);
@@ -108,8 +109,8 @@ Rect computeSolidArtRect(Size size, bool portrait) {
         (cy - side * 0.5).clamp(0.0, math.max(0.0, hf - side)).toDouble();
     return Rect.fromLTWH(artL, artT, side, side);
   }
-  final side = math.min(hf * 0.84, wf * 0.48);
-  final cx = wf * 0.26;
+  final side = math.min(hf * 0.88, wf * 0.54);
+  final cx = wf * 0.27;
   final cy = hf * 0.50;
   final artL =
       (cx - side * 0.5).clamp(0.0, math.max(0.0, wf - side)).toDouble();
@@ -285,7 +286,67 @@ StageStripPalette computeStageStripPalette(SonivaScheme ps, bool blur) {
   );
 }
 
-/// Pure helper matching mobile `JacketSwipeMath` while tapering fully to 0.0 off-screen (unit-tested).
+/// Shared theme-aware colors for Output/BPM chips AND `ChipMorphPopup` so open/close has ZERO color flash!
+class PlayerChipPalette {
+  final Color outputFill;
+  final Color outputFg;
+  final Color bpmFill;
+  final Color popupBg;
+  final bool useBlur;
+
+  const PlayerChipPalette({
+    required this.outputFill,
+    required this.outputFg,
+    required this.bpmFill,
+    required this.popupBg,
+    required this.useBlur,
+  });
+}
+
+PlayerChipPalette computePlayerChipPalette(SonivaScheme ps, bool blurPref) {
+  final ct = ps.ctrlStyle;
+  final evCtrl = ct.ev;
+  final fgInk = ps.dark ? Colors.white : ps.onSurface;
+  final outputFill = Color.lerp(
+    Color.lerp(
+      ps.secondaryContainer.withValues(alpha: 0.85),
+      fgInk.withValues(alpha: 0.13),
+      (ct.sol + ct.lean).clamp(0.0, 1.0),
+    )!,
+    ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
+    evCtrl,
+  )!;
+  final outputFg = Color.lerp(
+    ps.onSecondaryContainer,
+    ps.onSurface,
+    (ct.sol + ct.lean + evCtrl).clamp(0.0, 1.0),
+  )!;
+  final bpmFill = Color.lerp(
+    Color.lerp(
+      ps.surfaceHigh.withValues(alpha: 0.85),
+      fgInk.withValues(alpha: 0.13),
+      (ct.sol + ct.lean).clamp(0.0, 1.0),
+    )!,
+    ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
+    evCtrl,
+  )!;
+  final popupBg = Color.lerp(
+    ps.surfaceHigh,
+    ps.dark ? const Color(0xFF101012) : Colors.white,
+    evCtrl,
+  )!;
+  return PlayerChipPalette(
+    outputFill: outputFill,
+    outputFg: outputFg,
+    bpmFill: bpmFill,
+    popupBg: popupBg,
+    useBlur: blurPref && evCtrl < 0.5,
+  );
+}
+
+/// Exact mobile `JacketSwipeMath` port (`PlayerView.kt:162-186`, unit-tested):
+/// - Material (`isMaterial == true`): expressive shrink (`0.92`/`0.88`), tilt (`dx/48 deg`), fade, and `0.85x` slide.
+/// - Lean / Everything (`isMaterial == false`): crisp architectural `0.92x` horizontal slide only (`rot=0, alpha=1, scale=1`).
 class JacketSwipePose {
   final double tx;
   final double rotRad;
@@ -293,14 +354,27 @@ class JacketSwipePose {
   const JacketSwipePose(this.tx, this.rotRad, this.alpha);
 }
 
-JacketSwipePose computeJacketDragPose(double dx, double width) {
+JacketSwipePose computeJacketDragPose(
+  double dx,
+  double width, {
+  bool isMaterial = true,
+}) {
   final w = math.max(1.0, width);
-  final alpha = (1.0 - dx.abs() / (w * 1.15)).clamp(0.0, 1.0);
+  if (!isMaterial) {
+    return JacketSwipePose(dx * 0.92, 0.0, 1.0);
+  }
+  final norm = dx.abs() / (w * 1.15);
+  final alpha = (1.0 - norm).clamp(0.0, 1.0);
   return JacketSwipePose(
     dx * 0.85,
     (dx / 48.0) * (math.pi / 180.0),
     alpha,
   );
+}
+
+double jacketSwipeIncomingStartTx(int dir, double width, {required bool isMaterial}) {
+  final w = math.max(1.0, width);
+  return isMaterial ? dir * w * 0.65 : dir * w;
 }
 
 /// Pure helper matching mobile's unauthenticated Like protection (unit-tested).
@@ -460,34 +534,29 @@ DockMetrics _buildDockMetrics({
   double volPushVis = 1.0;
   double setPushVis = 1.0;
 
-  // Strictly Right-Zone-only hover push-aside in narrow mode (`Left Zone` NEVER moves!):
+  // Strictly Right-Zone-only hover expansion in narrow mode (`Left Zone` NEVER moves,
+  // and hidden Right-Zone neighbors stay stationary and simply blur+fade out in place -> ZERO sliding shift!):
   final activeHover = (np * (1.0 - ep)).clamp(0.0, 1.0);
   if (activeHover > 0.005 && (bh > 0.005 || vh > 0.005)) {
     final restBarX = rightZoneLeft;
     final restVolX = restBarX + kDockHeight + gap;
+    final restSetX = restVolX + kDockHeight + gap;
 
     if (bh >= vh) {
-      // Hovering PlayBar: anchored at rightZoneLeft, expands rightward; Volume & Settings blur-fade as pushed right!
-      final hBarX = restBarX;
-      final hVolX = hBarX + barW + gap;
-      final hSetX = hVolX + volW + gap;
-      barX = lerpDouble(barX, hBarX, activeHover)!;
-      volX = lerpDouble(volX, hVolX, activeHover)!;
-      setX = lerpDouble(setX, hSetX, activeHover)!;
+      // Hovering PlayBar: expands rightward over stationary Volume & Settings which simply blur-fade in place!
+      barX = restBarX;
+      volX = lerpDouble(volX, restVolX, activeHover)!;
+      setX = lerpDouble(setX, restSetX, activeHover)!;
       final fade = (1.0 - bh * activeHover).clamp(0.0, 1.0);
       volPushVis = fade;
       setPushVis = fade;
     } else {
-      // Hovering Volume: expands strictly inside Right Zone around its resting circle;
-      // PlayBar slides left (clipped cleanly at rightZoneLeft!) & Settings slides right — both blur-fade out!
+      // Hovering Volume: expands cleanly inside Right Zone over stationary PlayBar & Settings which blur-fade in place!
       final targetVolX = rightZoneLeft +
           ((narrowRightRestW - expNarrowVolW) * 0.5).clamp(0.0, kDockHeight + gap);
-      final hVolX = lerpDouble(restVolX, targetVolX, vh)!;
-      final hBarX = hVolX - gap - barW;
-      final hSetX = hVolX + volW + gap;
-      barX = lerpDouble(barX, hBarX, activeHover)!;
-      volX = lerpDouble(volX, hVolX, activeHover)!;
-      setX = lerpDouble(setX, hSetX, activeHover)!;
+      barX = lerpDouble(barX, restBarX, activeHover)!;
+      volX = lerpDouble(volX, lerpDouble(restVolX, targetVolX, vh)!, activeHover)!;
+      setX = lerpDouble(setX, restSetX, activeHover)!;
       final fade = (1.0 - vh * activeHover).clamp(0.0, 1.0);
       barPushVis = fade;
       setPushVis = fade;
@@ -648,9 +717,9 @@ PlayerStageLayout computePlayerStageLayout({
 
   if (portrait) {
     final closedArtSz =
-        math.min(stageW - 24.0, math.max(196.0, stageH - 318.0))
-            .clamp(196.0, 420.0);
-    final upperH = math.max(closedArtSz, stageH - 312.0);
+        math.min(stageW - 16.0, math.max(220.0, stageH - 290.0))
+            .clamp(220.0, 440.0);
+    final upperH = math.max(closedArtSz, stageH - 296.0);
     final closedArt = Rect.fromCenter(
       center: Offset(size.width * 0.5, stageTop + upperH * 0.5),
       width: closedArtSz,
@@ -945,9 +1014,6 @@ class _SolidBleedCache {
 
   static String keyFor(String url, bool portrait, Size size) =>
       '$url|${portrait ? 'P' : 'L'}|${_arBucket(size)}';
-
-  static _SolidBleedPair? get(String url, bool portrait, Size size) =>
-      url.isEmpty ? null : _cache[keyFor(url, portrait, size)];
 
   /// Returns exact match if cached, otherwise nearest cached aspect ratio for `(url, portrait)`
   /// (or opposite orientation if still loading) so window resize NEVER drops to a blocky fallback!
@@ -1293,71 +1359,9 @@ class _SolidBleedCache {
         drawContent: (c) => c.drawImage(softBlur!, Offset.zero, Paint()),
       );
 
-      // Tier 3: Crisp 1:1 artwork inside `art`, melting organically on ALL 4 sides directly into softBlur -> midBlur -> blurOut!
-      final bw = src.width.toDouble();
-      final bh = src.height.toDouble();
-      final sq = math.min(bw, bh);
-      final srcSq = Rect.fromLTWH((bw - sq) * 0.5, (bh - sq) * 0.5, sq, sq);
-      final hasLeftMargin = art.left > 2.0;
-      final hasTopMargin = art.top > 2.0;
-
-      _draw2DMaskedLayer(
-        sc,
-        wf,
-        hf,
-        art,
-        xStops: landscape
-            ? (hasLeftMargin
-                ? const [0.0, 0.08, 0.18, 0.62, 0.78, 0.90, 1.0]
-                : const [0.0, 0.0, 0.0, 0.62, 0.78, 0.90, 1.0])
-            : (hasLeftMargin
-                ? const [0.0, 0.07, 0.16, 0.84, 0.93, 1.0]
-                : const [0.0, 0.04, 0.10, 0.90, 0.96, 1.0]),
-        xColors: landscape
-            ? [
-                hasLeftMargin ? Colors.transparent : Colors.white,
-                hasLeftMargin ? const Color(0x66FFFFFF) : Colors.white,
-                Colors.white,
-                Colors.white,
-                const Color(0xB8FFFFFF),
-                const Color(0x42FFFFFF),
-                Colors.transparent,
-              ]
-            : [
-                hasLeftMargin ? Colors.transparent : const Color(0x66FFFFFF),
-                const Color(0x88FFFFFF),
-                Colors.white,
-                Colors.white,
-                const Color(0x88FFFFFF),
-                hasLeftMargin ? Colors.transparent : const Color(0x66FFFFFF),
-              ],
-        yStops: landscape
-            ? const [0.0, 0.08, 0.18, 0.82, 0.92, 1.0]
-            : (hasTopMargin
-                ? const [0.0, 0.08, 0.18, 0.62, 0.78, 0.90, 1.0]
-                : const [0.0, 0.0, 0.0, 0.62, 0.78, 0.90, 1.0]),
-        yColors: landscape
-            ? const [
-                Colors.transparent,
-                Color(0x66FFFFFF),
-                Colors.white,
-                Colors.white,
-                Color(0x66FFFFFF),
-                Colors.transparent,
-              ]
-            : [
-                hasTopMargin ? Colors.transparent : Colors.white,
-                hasTopMargin ? const Color(0x66FFFFFF) : Colors.white,
-                Colors.white,
-                Colors.white,
-                const Color(0xB8FFFFFF),
-                const Color(0x42FFFFFF),
-                Colors.transparent,
-              ],
-        drawContent: (c) => c.drawImageRect(
-            src, srcSq, art, Paint()..filterQuality = FilterQuality.high),
-      );
-
+      // NOTE: Crisp 1:1 artwork is intentionally rendered LIVE in Layer 3 (`singleJacket`) with 4-side feather
+      // over this pure stretched watercolor `sharpOut` (blurOut + midBlur + softBlur) ->
+      // ZERO aspect-ratio squish on window resize, ZERO expand/collapse handoff flicker, & exact mobile Solid blur-dissolve swipe!
       final sPic = sRec.endRecording();
       final sharpOut = await sPic.toImage(cw, ch);
       sPic.dispose();
@@ -2782,19 +2786,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final evHaloVis =
         (artSt.ev * _smoothstep(0.45, 0.92, p) * (st.portrait ? (1.0 - _smoothstep(0.10, 0.45, d)) : 1.0))
             .clamp(0.0, 1.0);
-    // Exact mobile `SolidBleed.expandMorph(p)` handoff:
-    // Float card stays crisp & feathers its 4 edges smoothly into stretched watercolor bleed,
-    // then hands off ONLY at `p=0.90..0.99` when `sharpOut` is ALREADY rendered underneath -> ZERO flicker!
+    // Layer 3 ALWAYS renders the live 1:1 feathered Solid jacket directly over the cached stretched watercolor aura ->
+    // ZERO resize squish, ZERO expand/collapse handoff flicker, and seamless mobile Solid blur-dissolve track skip!
     final sm = computeSolidExpandMorph(p);
     final drawerKeepBlur = _smoothstep(0.05, 0.50, d);
-    final dragKeepBlur = solidDragMix.clamp(0.0, 1.0);
-    final solidHide = (hasSong && solidSharpReady)
-        ? (sm.artHide * artSt.sol * (1.0 - drawerKeepBlur) * (1.0 - dragKeepBlur))
-            .clamp(0.0, 1.0)
-        : 0.0;
-    final solidRestFade = (1.0 - solidHide).clamp(0.0, 1.0);
+    final double solidRestFade = 1.0;
     final shadowVis =
-        (hasSong ? (artSt.mat + 0.35 * artSt.lean).clamp(0.0, 1.0) * solidRestFade : 0.75);
+        (hasSong ? (artSt.mat + 0.35 * artSt.lean).clamp(0.0, 1.0) : 0.75);
 
     // NEVER fog-feather the empty grey placeholder when nothing is playing!
     final solidFeatherStr = hasSong
@@ -2927,65 +2925,57 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       ],
     );
 
-    // When Volume hovers in narrow mode, PlayBar is pushed leftward inside Right Zone and blurs+fades out
-    // with the exact same LiquidTabBar curve — apply the same blur+fade+clip to Layer 3's single jacket!
+    // When Volume hovers in narrow mode, PlayBar stays stationary and simply blurs+fades in place!
     final double jacketPushVis =
         lerpDouble(dm.barPushVis, 1.0, _smoothstep(0.0, 0.20, p))!.clamp(0.0, 1.0);
     Widget singleJacketChild = wrapTrackPose(jacketVisual, apply: !_skipJacketTrackAnim);
     if (jacketPushVis < 0.995) {
       final pushAlpha = Curves.easeOutCubic.transform(jacketPushVis).clamp(0.0, 1.0);
       final pushSigma = 5.5 * (1.0 - jacketPushVis);
-      final pushScale = lerpDouble(0.86, 1.0, jacketPushVis)!;
       singleJacketChild = Opacity(
         opacity: pushAlpha,
-        child: Transform.scale(
-          scale: pushScale,
-          child: ImageFiltered(
-            enabled: pushSigma > 0.08,
-            imageFilter: ImageFilter.blur(
-              sigmaX: pushSigma,
-              sigmaY: pushSigma,
-              tileMode: TileMode.decal,
-            ),
-            child: singleJacketChild,
+        child: ImageFiltered(
+          enabled: pushSigma > 0.08,
+          imageFilter: ImageFilter.blur(
+            sigmaX: pushSigma,
+            sigmaY: pushSigma,
+            tileMode: TileMode.decal,
           ),
+          child: singleJacketChild,
         ),
       );
     }
 
-    final double jacketClipLeft =
-        (p < 0.15 && dm.narrowP > 0.05 && jacketPushVis < 0.995)
-            ? dm.rightZoneRect.left
-            : 0.0;
+    final bool solidSwipeMode = hasSong && artSt.sol > 0.5 && d < 0.15;
+    final bool materialSwipeMode = artSt.mat > 0.5;
 
     final Widget singleJacket = Positioned(
-      left: jacketClipLeft,
+      left: 0,
       top: 0,
-      width: math.max(1.0, jacketSwipeZoneW - jacketClipLeft),
+      width: jacketSwipeZoneW,
       height: size.height,
-      child: ClipRect(
-        clipBehavior: jacketClipLeft > 0.5 ? Clip.hardEdge : Clip.none,
-        child: _JacketSwipeDeck(
-          artRect: morphArtRect.shift(Offset(-jacketClipLeft, 0)),
-          portrait: st.portrait,
-          scale: jacketPauseScale,
-          maskStrength: jacketMaskStrength,
-          interactive: p > 0.65 && !portraitDrawerActive,
-          onTapOverride: portraitDrawerActive && _subTab != null
-              ? () => _toggleSubTab(_subTab!)
-              : null,
-          onDragActiveChanged: (active) {
-            _solidDragCtrl.animateWith(SpringSimulation(
-              SonivaMotion.spatialFast,
-              _solidDragCtrl.value,
-              active ? 1.0 : 0.0,
-              _solidDragCtrl.velocity,
-            ));
-          },
-          onSwipeCommit: (dir) => _triggerTrackSkip(dir, fromJacketSwipe: true),
-          onDoubleTapSide: _triggerDoubleTapSeek,
-          child: singleJacketChild,
-        ),
+      child: _JacketSwipeDeck(
+        artRect: morphArtRect,
+        portrait: st.portrait,
+        scale: jacketPauseScale,
+        maskStrength: solidSwipeMode ? 0.0 : jacketMaskStrength,
+        interactive: p > 0.65 && !portraitDrawerActive,
+        isMaterialSwipe: materialSwipeMode,
+        isSolidSwipe: solidSwipeMode,
+        onTapOverride: portraitDrawerActive && _subTab != null
+            ? () => _toggleSubTab(_subTab!)
+            : null,
+        onDragActiveChanged: (active) {
+          _solidDragCtrl.animateWith(SpringSimulation(
+            SonivaMotion.spatialFast,
+            _solidDragCtrl.value,
+            active ? 1.0 : 0.0,
+            _solidDragCtrl.velocity,
+          ));
+        },
+        onSwipeCommit: (dir) => _triggerTrackSkip(dir, fromJacketSwipe: true),
+        onDoubleTapSide: _triggerDoubleTapSeek,
+        child: singleJacketChild,
       ),
     );
 
@@ -3316,20 +3306,27 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                             ),
                   ),
                 ),
-                KeyedSubtree(
-                  key: _playlistBtnKey,
-                  child: M3IconBtn(
-                    icon: Icons.playlist_add_rounded,
-                    size: st.actBtnSz,
-                    iconSize: st.actBtnSz * 0.55,
-                    bg: Colors.transparent,
-                    fg: cur != null
-                        ? ps.onSurface
-                        : ps.onSurfaceVariant.withValues(alpha: 0.4),
-                    tooltip: 'セットリスト・キューに追加',
-                    onTap: cur == null
-                        ? null
-                        : () => _openPopup(_PlayerPopup.playlist, _playlistBtnKey),
+                Opacity(
+                  opacity: (_popup != null &&
+                          (_popupOpen || _popupCtrl.value > 0.002) &&
+                          _popupAnchorKey == _playlistBtnKey)
+                      ? 0.0
+                      : 1.0,
+                  child: KeyedSubtree(
+                    key: _playlistBtnKey,
+                    child: M3IconBtn(
+                      icon: Icons.playlist_add_rounded,
+                      size: st.actBtnSz,
+                      iconSize: st.actBtnSz * 0.55,
+                      bg: Colors.transparent,
+                      fg: cur != null
+                          ? ps.onSurface
+                          : ps.onSurfaceVariant.withValues(alpha: 0.4),
+                      tooltip: 'セットリスト・キューに追加',
+                      onTap: cur == null
+                          ? null
+                          : () => _openPopup(_PlayerPopup.playlist, _playlistBtnKey),
+                    ),
                   ),
                 ),
                 M3IconBtn(
@@ -3376,32 +3373,12 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     final hideBpmChip = popupActive &&
                         _popup == _PlayerPopup.bpm &&
                         _popupAnchorKey == _bpmChipKey;
-                    final ct = ps.ctrlStyle;
-                    final evCtrl = ct.ev;
-                    final fgInk = ps.dark ? Colors.white : ps.onSurface;
-                    final chipFill = Color.lerp(
-                      Color.lerp(
-                        ps.secondaryContainer.withValues(alpha: 0.85),
-                        fgInk.withValues(alpha: 0.13),
-                        (ct.sol + ct.lean).clamp(0.0, 1.0),
-                      )!,
-                      ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
-                      evCtrl,
-                    )!;
-                    final chipFg = Color.lerp(
-                      ps.onSecondaryContainer,
-                      ps.onSurface,
-                      (ct.sol + ct.lean + evCtrl).clamp(0.0, 1.0),
-                    )!;
-                    final bpmChipBg = Color.lerp(
-                      Color.lerp(
-                        ps.surfaceHigh.withValues(alpha: 0.85),
-                        fgInk.withValues(alpha: 0.13),
-                        (ct.sol + ct.lean).clamp(0.0, 1.0),
-                      )!,
-                      ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
-                      evCtrl,
-                    )!;
+                    final chipPal = computePlayerChipPalette(
+                        ps, widget.store.state.prefs.blur);
+                    final evCtrl = ps.ctrlStyle.ev;
+                    final chipFill = chipPal.outputFill;
+                    final chipFg = chipPal.outputFg;
+                    final bpmChipBg = chipPal.bpmFill;
                     final bpmIconCol = bpmEst
                         ? Color.lerp(
                             kAmberWarn,
@@ -3484,47 +3461,51 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                           ),
                         ],
                         const Spacer(),
-                        // Smooth fade+scale entrance for BPM chip (hides seamlessly while morphed into ChipMorphPopup!)
-                        AnimatedOpacity(
-                          duration: const Duration(milliseconds: 240),
-                          curve: Curves.easeOutCubic,
-                          opacity: hasBpm ? (hideBpmChip ? 0.0 : 1.0) : 0.0,
-                          child: AnimatedScale(
+                        // Instant 0-frame handoff `Opacity` while morphed into ChipMorphPopup
+                        // (separated from `hasBpm` arrival fade -> ZERO 240ms blank hole on popup close!)
+                        Opacity(
+                          opacity: hideBpmChip ? 0.0 : 1.0,
+                          child: AnimatedOpacity(
                             duration: const Duration(milliseconds: 240),
                             curve: Curves.easeOutCubic,
-                            scale: hasBpm ? 1.0 : 0.88,
-                            child: IgnorePointer(
-                              ignoring: !hasBpm || hideBpmChip,
-                              child: SpringPress(
-                                key: _bpmChipKey,
-                                scaleTo: 0.94,
-                                onTap: () =>
-                                    _openPopup(_PlayerPopup.bpm, _bpmChipKey),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 11, vertical: 5),
-                                  decoration: BoxDecoration(
-                                    color: bpmChipBg,
-                                    borderRadius: BorderRadius.circular(99),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                          bpmEst
-                                              ? Icons.warning_amber_rounded
-                                              : Icons.music_note_rounded,
-                                          size: 15,
-                                          color: bpmIconCol),
-                                      const SizedBox(width: 4),
-                                      OdometerText(
-                                        value: hasBpm ? bpmVal : 0,
-                                        suffix: bpmEst ? ' BPM~' : ' BPM',
-                                        fontSize: 12.5,
-                                        color: ps.onSurface,
-                                        suffixColor: ps.onSurfaceVariant,
-                                      ),
-                                    ],
+                            opacity: hasBpm ? 1.0 : 0.0,
+                            child: AnimatedScale(
+                              duration: const Duration(milliseconds: 240),
+                              curve: Curves.easeOutCubic,
+                              scale: hasBpm ? 1.0 : 0.88,
+                              child: IgnorePointer(
+                                ignoring: !hasBpm || hideBpmChip,
+                                child: SpringPress(
+                                  key: _bpmChipKey,
+                                  scaleTo: 0.94,
+                                  onTap: () =>
+                                      _openPopup(_PlayerPopup.bpm, _bpmChipKey),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 11, vertical: 5),
+                                    decoration: BoxDecoration(
+                                      color: bpmChipBg,
+                                      borderRadius: BorderRadius.circular(99),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                            bpmEst
+                                                ? Icons.warning_amber_rounded
+                                                : Icons.music_note_rounded,
+                                            size: 15,
+                                            color: bpmIconCol),
+                                        const SizedBox(width: 4),
+                                        OdometerText(
+                                          value: hasBpm ? bpmVal : 0,
+                                          suffix: bpmEst ? ' BPM~' : ' BPM',
+                                          fontSize: 12.5,
+                                          color: ps.onSurface,
+                                          suffixColor: ps.onSurfaceVariant,
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
@@ -3729,38 +3710,44 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               },
             ),
             const SizedBox(width: 7),
-            KeyedSubtree(
-              key: _headerOutputBtnKey,
-              child: M3IconBtn(
-                icon: Icons.speaker_rounded,
-                size: 40,
-                iconSize: 20,
-                bg: _popupOpen && _popup == _PlayerPopup.output
-                    ? ps.primaryContainer
-                    : ps.onSurface.withValues(alpha: 0.09),
-                fg: _popupOpen && _popup == _PlayerPopup.output
-                    ? ps.onPrimaryContainer
-                    : ps.onSurface,
-                tooltip: '出力デバイス',
-                onTap: () =>
-                    _openPopup(_PlayerPopup.output, _headerOutputBtnKey),
+            Opacity(
+              opacity: (_popup != null &&
+                      (_popupOpen || _popupCtrl.value > 0.002) &&
+                      _popupAnchorKey == _headerOutputBtnKey)
+                  ? 0.0
+                  : 1.0,
+              child: KeyedSubtree(
+                key: _headerOutputBtnKey,
+                child: M3IconBtn(
+                  icon: Icons.speaker_rounded,
+                  size: 40,
+                  iconSize: 20,
+                  bg: ps.onSurface.withValues(alpha: 0.09),
+                  fg: ps.onSurface,
+                  tooltip: '出力デバイス',
+                  onTap: () =>
+                      _openPopup(_PlayerPopup.output, _headerOutputBtnKey),
+                ),
               ),
             ),
             const SizedBox(width: 7),
-            KeyedSubtree(
-              key: _headerQuickBtnKey,
-              child: M3IconBtn(
-                icon: Icons.auto_awesome_rounded,
-                size: 40,
-                iconSize: 20,
-                bg: _popupOpen && _popup == _PlayerPopup.quick
-                    ? ps.primaryContainer
-                    : ps.onSurface.withValues(alpha: 0.09),
-                fg: _popupOpen && _popup == _PlayerPopup.quick
-                    ? ps.onPrimaryContainer
-                    : ps.onSurface,
-                tooltip: 'クイック設定',
-                onTap: () => _openPopup(_PlayerPopup.quick, _headerQuickBtnKey),
+            Opacity(
+              opacity: (_popup != null &&
+                      (_popupOpen || _popupCtrl.value > 0.002) &&
+                      _popupAnchorKey == _headerQuickBtnKey)
+                  ? 0.0
+                  : 1.0,
+              child: KeyedSubtree(
+                key: _headerQuickBtnKey,
+                child: M3IconBtn(
+                  icon: Icons.auto_awesome_rounded,
+                  size: 40,
+                  iconSize: 20,
+                  bg: ps.onSurface.withValues(alpha: 0.09),
+                  fg: ps.onSurface,
+                  tooltip: 'クイック設定',
+                  onTap: () => _openPopup(_PlayerPopup.quick, _headerQuickBtnKey),
+                ),
               ),
             ),
           ],
@@ -4253,14 +4240,31 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       width: cardW,
       height: estCardH,
     );
-    final anchorRect = _popupAnchorRect ??
+    final liveAnchor = _measureAnchorKey(_popupAnchorKey);
+    final anchorRect = liveAnchor ??
+        _popupAnchorRect ??
         Rect.fromCenter(center: targetRect.center, width: 112, height: 32);
     final frame = computeChipPopupMorphFrame(t, anchorRect, targetRect);
 
-    final Color startBg = isOutput && _popupAnchorKey == _outputChipKey
-        ? ps.secondaryContainer
-        : ps.surfaceHigh;
-    final Color cardTint = Color.lerp(startBg, ps.surfaceHigh, tc)!;
+    final chipPal = computePlayerChipPalette(ps, prefs.blur);
+    final bool isIconBtnAnchor = _popupAnchorKey == _headerOutputBtnKey ||
+        _popupAnchorKey == _headerQuickBtnKey ||
+        _popupAnchorKey == _playlistBtnKey;
+    final Color startBg = switch (_popupAnchorKey) {
+      final k when k == _outputChipKey => chipPal.outputFill,
+      final k when k == _bpmChipKey => chipPal.bpmFill,
+      final k when k == _playlistBtnKey => Colors.transparent,
+      final k when k == _headerOutputBtnKey || k == _headerQuickBtnKey =>
+        ps.onSurface.withValues(alpha: 0.09),
+      _ => chipPal.popupBg,
+    };
+    final Color endBg = chipPal.popupBg;
+    final double blurRamp = chipPal.useBlur ? _smoothstep(0.06, 0.45, tc) : 0.0;
+    final Color cardSurfaceCol = Color.lerp(
+      startBg,
+      endBg.withValues(alpha: chipPal.useBlur ? 0.72 : 0.96),
+      _smoothstep(0.0, 0.55, tc),
+    )!;
 
     // Build shared icon + shared header/hero morph + body content
     Widget bodyContent;
@@ -4476,16 +4480,193 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     }
 
     // Shared icon & shared title / BPM odometer coordinates inside `frame.cardRect`!
-    final IconData sharedIconData = switch (pop) {
-      _PlayerPopup.output => Icons.speaker_rounded,
-      _PlayerPopup.bpm => Icons.music_note_rounded,
-      _PlayerPopup.playlist => Icons.playlist_add_rounded,
-      _PlayerPopup.quick => Icons.auto_awesome_rounded,
-    };
-    final double iconSz = lerpDouble(15.0, centeredHero ? 22.0 : 21.0, tc)!;
-    final double headerTopPad = lerpDouble(
-        (anchorRect.height - iconSz) * 0.5, centeredHero ? 20.0 : 20.0, tc)!;
+    final double startIconSz = isIconBtnAnchor ? 20.0 : 15.0;
+    final double iconSz = lerpDouble(startIconSz, centeredHero ? 22.0 : 21.0, tc)!;
+    final double startIconLeft =
+        isIconBtnAnchor ? (anchorRect.width - startIconSz) * 0.5 : 11.0;
+    final double startIconTop = (anchorRect.height - startIconSz) * 0.5;
+    final double titleFade =
+        isIconBtnAnchor ? _smoothstep(0.22, 0.74, tc) : 1.0;
     final double bodyTop = centeredHero ? 114.0 : 66.0;
+    final evCtrl = ps.ctrlStyle.ev;
+
+    final Widget cardInner = Stack(
+      fit: StackFit.expand,
+      children: [
+        // 2a) Extra Body Content laid out at final `targetRect` size & clipped cleanly by card RRect
+        if (frame.bodyAlpha > 0.01)
+          Positioned(
+            left: (frame.cardRect.width - targetRect.width) * 0.5,
+            top: (frame.cardRect.height - targetRect.height) * 0.5,
+            width: targetRect.width,
+            height: targetRect.height,
+            child: IgnorePointer(
+              ignoring: frame.bodyAlpha < 0.35,
+              child: Opacity(
+                opacity: frame.bodyAlpha,
+                child: Transform.translate(
+                  offset: Offset(0, frame.bodyOffsetY),
+                  child: Transform.scale(
+                    scale: frame.bodyScale,
+                    alignment: Alignment.topCenter,
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(20, bodyTop, 20, 16),
+                      child: SingleChildScrollView(
+                        physics: const BouncingScrollPhysics(),
+                        child: bodyContent,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // 2b) Shared Header / Hero (0.0px shift from exact chip OR centered circular button!)
+        if (isBpm)
+          ValueListenableBuilder<TickFrame>(
+            valueListenable: widget.store.tickNotifier,
+            builder: (_, tk, _) {
+              final curBpm = tk.liveBpm ?? b?.value ?? 0;
+              final bpmEst = tk.liveBpmEst || (b?.isEst ?? false);
+              final bpmIcon = bpmEst
+                  ? Icons.warning_amber_rounded
+                  : Icons.music_note_rounded;
+              final iconCol = bpmEst
+                  ? Color.lerp(
+                      kAmberWarn,
+                      ps.dark ? kNothingRedFgDark : kNothingRedFgLight,
+                      evCtrl,
+                    )!
+                  : Color.lerp(ps.primary, ps.onSurface, evCtrl)!;
+              final numSz = lerpDouble(12.5, 42.0, tc)!;
+              final iconLeft = lerpDouble(
+                  11.0, (frame.cardRect.width - iconSz) * 0.5, tc)!;
+              final iconTop = lerpDouble(startIconTop, 18.0, tc)!;
+              final odoTop = lerpDouble(
+                  (anchorRect.height - 17.0) * 0.5, 44.0, tc)!;
+              final odoPadL = lerpDouble(30.0, 0.0, tc)!;
+              return Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Positioned(
+                    left: iconLeft,
+                    top: iconTop,
+                    child: Icon(bpmIcon, size: iconSz, color: iconCol),
+                  ),
+                  Positioned(
+                    left: odoPadL,
+                    right: 0,
+                    top: odoTop,
+                    child: Align(
+                      alignment: Alignment.lerp(
+                          Alignment.centerLeft, Alignment.center, tc)!,
+                      child: OdometerText(
+                        value: curBpm,
+                        suffix: bpmEst ? ' BPM~' : ' BPM',
+                        fontSize: numSz,
+                        color: Color.lerp(ps.onSurface, ps.primary, tc)!,
+                        suffixColor: ps.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          )
+        else ...[
+          // Shared Icon gliding cleanly from exact button center (10,10) OR chip left (11,y) -> popup header (20,20)!
+          Positioned(
+            left: lerpDouble(startIconLeft, 20.0, tc)!,
+            top: lerpDouble(startIconTop, 20.0, tc)!,
+            child: Icon(
+              switch (pop) {
+                _PlayerPopup.output => Icons.speaker_rounded,
+                _PlayerPopup.playlist => Icons.playlist_add_rounded,
+                _PlayerPopup.quick => Icons.auto_awesome_rounded,
+                _PlayerPopup.bpm => Icons.music_note_rounded,
+              },
+              size: iconSz,
+              color: Color.lerp(
+                isIconBtnAnchor ? ps.onSurface : chipPal.outputFg,
+                ps.primary,
+                tc,
+              )!,
+            ),
+          ),
+          // Header title: fades out cleanly before collapsing into 40x40 icon buttons, or morphs directly from Output chip!
+          if (titleFade > 0.01)
+            Positioned(
+              left: lerpDouble(startIconLeft + startIconSz + 6.0, 51.0, tc)!,
+              top: lerpDouble((anchorRect.height - 16.0) * 0.5, 19.0, tc)!,
+              width: math.max(96.0, targetRect.width - 96.0),
+              child: Opacity(
+                opacity: titleFade,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      switch (pop) {
+                        _PlayerPopup.output => outName,
+                        _PlayerPopup.playlist => '追加先を選択',
+                        _PlayerPopup.quick => '音質・表示クイック設定',
+                        _PlayerPopup.bpm => 'BPM・テンポ詳細',
+                      },
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: evCtrl > 0.5 ? kFontMono : kFontSans,
+                        fontSize: lerpDouble(12.0, 17.5, tc)!,
+                        fontWeight: FontWeight.w600,
+                        color: Color.lerp(
+                          isIconBtnAnchor ? ps.onSurface : chipPal.outputFg,
+                          ps.onSurface,
+                          tc,
+                        )!,
+                      ),
+                    ),
+                    if (isOutput && tc > 0.25)
+                      Opacity(
+                        opacity: ((tc - 0.25) / 0.55).clamp(0.0, 1.0),
+                        child: Text(
+                          '出力デバイスを選択',
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontFamily: kFontSans,
+                            fontSize: 12,
+                            color: ps.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+
+        // 2c) Close button pinned to top-right
+        if (frame.closeAlpha > 0.01)
+          Positioned(
+            right: 12,
+            top: 12,
+            child: IgnorePointer(
+              ignoring: frame.closeAlpha < 0.35,
+              child: Opacity(
+                opacity: frame.closeAlpha,
+                child: M3IconBtn(
+                  key: const Key('chip_popup_close'),
+                  icon: Icons.close_rounded,
+                  size: 34,
+                  iconSize: 19,
+                  fg: ps.onSurfaceVariant,
+                  onTap: _dismissPopup,
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
 
     return Stack(
       fit: StackFit.expand,
@@ -4503,185 +4684,31 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           ),
         ),
 
-        // 2) Morphing Frosted Card expanding smoothly from the exact tapped chip!
+        // 2) Seamless Morph Card: matches exact button/chip fill at tc=0 and ramps frosted glass smoothly!
         Positioned.fromRect(
           rect: frame.cardRect,
-          child: FrostedGlass(
-            borderRadius: BorderRadius.circular(frame.radius),
-            tint: cardTint,
-            blur: prefs.blur,
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.42 * frame.shadowAlpha),
-                blurRadius: 28 * frame.shadowAlpha,
-                offset: Offset(0, 12 * frame.shadowAlpha),
-              ),
-            ],
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                // 2a) Extra Body Content laid out at final `targetRect` size & clipped cleanly by card RRect
-                //     (exact mobile `layoutPopupChildren` + `bodyScroll` translation/scale -> ZERO per-frame reflow or overflow!)
-                if (frame.bodyAlpha > 0.01)
-                  Positioned(
-                    left: (frame.cardRect.width - targetRect.width) * 0.5,
-                    top: (frame.cardRect.height - targetRect.height) * 0.5,
-                    width: targetRect.width,
-                    height: targetRect.height,
-                    child: IgnorePointer(
-                      ignoring: frame.bodyAlpha < 0.35,
-                      child: Opacity(
-                        opacity: frame.bodyAlpha,
-                        child: Transform.translate(
-                          offset: Offset(0, frame.bodyOffsetY),
-                          child: Transform.scale(
-                            scale: frame.bodyScale,
-                            alignment: Alignment.topCenter,
-                            child: Padding(
-                              padding: EdgeInsets.fromLTRB(20, bodyTop, 20, 16),
-                              child: SingleChildScrollView(
-                                physics: const BouncingScrollPhysics(),
-                                child: bodyContent,
-                              ),
-                            ),
-                          ),
-                        ),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(frame.radius),
+              boxShadow: frame.shadowAlpha > 0.01
+                  ? [
+                      BoxShadow(
+                        color: Colors.black
+                            .withValues(alpha: 0.42 * frame.shadowAlpha),
+                        blurRadius: 28 * frame.shadowAlpha,
+                        offset: Offset(0, 12 * frame.shadowAlpha),
                       ),
-                    ),
-                  ),
-
-                // 2b) Shared Header / Hero (morphs continuously from exact chip icon+label!)
-                if (isBpm)
-                  ValueListenableBuilder<TickFrame>(
-                    valueListenable: widget.store.tickNotifier,
-                    builder: (_, tk, _) {
-                      final curBpm = tk.liveBpm ?? b?.value ?? 0;
-                      final bpmEst = tk.liveBpmEst || (b?.isEst ?? false);
-                      final iconCol = bpmEst ? kAmberWarn : ps.primary;
-                      final numSz = lerpDouble(12.5, 42.0, tc)!;
-                      final iconLeft = lerpDouble(
-                          11.0, (frame.cardRect.width - iconSz) * 0.5, tc)!;
-                      final iconTop =
-                          lerpDouble((anchorRect.height - 15.0) * 0.5, 18.0, tc)!;
-                      final odoTop =
-                          lerpDouble((anchorRect.height - 18.0) * 0.5, 44.0, tc)!;
-                      final odoCenterX = lerpDouble(
-                        math.min(frame.cardRect.width * 0.58, 62.0),
-                        frame.cardRect.width * 0.5,
-                        tc,
-                      )!;
-                      return Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          Positioned(
-                            left: iconLeft,
-                            top: iconTop,
-                            child: Icon(sharedIconData,
-                                size: iconSz, color: iconCol),
-                          ),
-                          Positioned(
-                            left: odoCenterX - targetRect.width * 0.5,
-                            width: targetRect.width,
-                            top: odoTop,
-                            child: Center(
-                              child: OdometerText(
-                                value: curBpm,
-                                suffix: bpmEst ? ' BPM~' : ' BPM',
-                                fontSize: numSz,
-                                color: Color.lerp(
-                                    ps.onSurface, ps.primary, tc)!,
-                                suffixColor: ps.onSurfaceVariant,
-                              ),
-                            ),
-                          ),
-                        ],
-                      );
-                    },
-                  )
-                else
-                  Positioned(
-                    left: lerpDouble(11.0, 20.0, tc)!,
-                    top: headerTopPad,
-                    width: math.max(
-                        120.0, targetRect.width - lerpDouble(22.0, 76.0, tc)!),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Icon(
-                          sharedIconData,
-                          size: iconSz,
-                          color: isOutput
-                              ? Color.lerp(
-                                  ps.onSecondaryContainer, ps.primary, tc)!
-                              : ps.primary,
-                        ),
-                        SizedBox(width: lerpDouble(6.0, 10.0, tc)!),
-                        Expanded(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                switch (pop) {
-                                  _PlayerPopup.output => outName,
-                                  _PlayerPopup.playlist => '追加先を選択',
-                                  _PlayerPopup.quick => '音質・表示クイック設定',
-                                  _PlayerPopup.bpm => 'BPM・テンポ詳細',
-                                },
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: kFontSans,
-                                  fontSize: lerpDouble(12.0, 17.5, tc)!,
-                                  fontWeight: FontWeight.w600,
-                                  color: isOutput
-                                      ? Color.lerp(ps.onSecondaryContainer,
-                                          ps.onSurface, tc)!
-                                      : ps.onSurface,
-                                ),
-                              ),
-                              if (isOutput && tc > 0.25)
-                                Opacity(
-                                  opacity:
-                                      ((tc - 0.25) / 0.55).clamp(0.0, 1.0),
-                                  child: Text(
-                                    '出力デバイスを選択',
-                                    maxLines: 1,
-                                    style: TextStyle(
-                                      fontFamily: kFontSans,
-                                      fontSize: 12,
-                                      color: ps.onSurfaceVariant,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                // 2c) Close button pinned to top-right (reveals cleanly on mobile schedule!)
-                if (frame.closeAlpha > 0.01)
-                  Positioned(
-                    right: 12,
-                    top: 12,
-                    child: IgnorePointer(
-                      ignoring: frame.closeAlpha < 0.35,
-                      child: Opacity(
-                        opacity: frame.closeAlpha,
-                        child: M3IconBtn(
-                          key: const Key('chip_popup_close'),
-                          icon: Icons.close_rounded,
-                          size: 34,
-                          iconSize: 19,
-                          fg: ps.onSurfaceVariant,
-                          onTap: _dismissPopup,
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
+                    ]
+                  : const [],
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(frame.radius),
+              child: blurRamp > 0.02
+                  ? BackdropFilter(
+                      filter: buildSmoothBlurFilter(16.0 * blurRamp),
+                      child: ColoredBox(color: cardSurfaceCol, child: cardInner),
+                    )
+                  : ColoredBox(color: cardSurfaceCol, child: cardInner),
             ),
           ),
         ),
@@ -4898,6 +4925,8 @@ class _JacketSwipeDeck extends StatefulWidget {
   final double scale;
   final double maskStrength;
   final bool interactive;
+  final bool isMaterialSwipe;
+  final bool isSolidSwipe;
   final VoidCallback? onTapOverride;
   final ValueChanged<bool>? onDragActiveChanged;
   final Widget child;
@@ -4910,6 +4939,8 @@ class _JacketSwipeDeck extends StatefulWidget {
     required this.scale,
     required this.maskStrength,
     required this.interactive,
+    this.isMaterialSwipe = true,
+    this.isSolidSwipe = false,
     this.onTapOverride,
     this.onDragActiveChanged,
     required this.child,
@@ -4927,6 +4958,9 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
       AnimationController.unbounded(vsync: this, value: 0.0);
   late final AnimationController _pressCtrl =
       AnimationController.unbounded(vsync: this, value: 1.0);
+  // Exact mobile `solidSkipBlurSpring` for Solid blur-dissolve track skip (no sideways card slide!)
+  late final AnimationController _solidBlurCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
   bool _dragging = false;
   int _pendingDir = 0;
 
@@ -4941,21 +4975,26 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
         _txCtrl.animateWith(
             SpringSimulation(SonivaMotion.spatialFast, _txCtrl.value, 0, 0));
       }
+      if (_solidBlurCtrl.value > 0.01) {
+        _solidBlurCtrl.animateWith(
+            SpringSimulation(SonivaMotion.effectsDefault, _solidBlurCtrl.value, 0, 0));
+      }
     }
   }
 
-  void _setPressed(bool down) {
+  void _setPressed(bool down, {double? targetOverride}) {
+    final target = targetOverride ??
+        (down ? (widget.isMaterialSwipe ? 0.92 : 1.0) : 1.0);
     _pressCtrl.animateWith(SpringSimulation(
       down ? SonivaMotion.spatialFast : SonivaMotion.liquid,
       _pressCtrl.value,
-      down ? 0.92 : 1.0,
+      target,
       _pressCtrl.velocity,
     ));
   }
 
   void _onDragEnd(DragEndDetails d, double stageW) {
     _dragging = false;
-    _setPressed(false);
     final dx = _txCtrl.value;
     final vx = d.primaryVelocity ?? 0;
     final artW = widget.artRect.width;
@@ -4965,9 +5004,45 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
         : (dx >= thresh || vx > 440)
             ? -1
             : 0;
+
+    // 1) Solid jacket: exact mobile blur-dissolve track skip (NO sideways card slide!)
+    if (widget.isSolidSwipe) {
+      _txCtrl.value = 0.0;
+      if (dir != 0) {
+        _pendingDir = dir;
+        _solidBlurCtrl
+            .animateWith(SpringSimulation(
+                SonivaMotion.effectsFast, _solidBlurCtrl.value, 1.0, 0))
+            .whenComplete(() {
+          if (!mounted || _pendingDir == 0) return;
+          final dCommit = _pendingDir;
+          _pendingDir = 0;
+          widget.onSwipeCommit(dCommit);
+          _solidBlurCtrl
+              .animateWith(SpringSimulation(
+                  SonivaMotion.effectsSlow, _solidBlurCtrl.value, 0.0, 0))
+              .whenComplete(() => widget.onDragActiveChanged?.call(false));
+        });
+      } else {
+        _solidBlurCtrl
+            .animateWith(SpringSimulation(
+                SonivaMotion.effectsDefault, _solidBlurCtrl.value, 0.0, 0))
+            .whenComplete(() {
+          if (!_dragging) widget.onDragActiveChanged?.call(false);
+        });
+      }
+      return;
+    }
+
+    // 2) Material / Lean / Everything: exact mobile `JacketSwipeMath` fling + incoming spring!
     if (dir != 0) {
       _pendingDir = dir;
-      final exitSpan = math.max(stageW, artW) * 1.45 + 80.0;
+      if (widget.isMaterialSwipe) {
+        _setPressed(true, targetOverride: 0.88);
+      } else {
+        _pressCtrl.value = 1.0;
+      }
+      final exitSpan = math.max(stageW, artW) * 1.35 + 60.0;
       final outTarget = dir > 0 ? -exitSpan : exitSpan;
       _txCtrl
           .animateWith(
@@ -4977,13 +5052,28 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
         final dCommit = _pendingDir;
         _pendingDir = 0;
         widget.onSwipeCommit(dCommit);
-        _txCtrl.value = dCommit > 0 ? artW * 0.85 : -artW * 0.85;
+        _txCtrl.value = jacketSwipeIncomingStartTx(
+          dCommit,
+          artW,
+          isMaterial: widget.isMaterialSwipe,
+        );
+        if (widget.isMaterialSwipe) {
+          _pressCtrl.value = 0.90;
+          _setPressed(false);
+        }
         _txCtrl
-            .animateWith(
-                SpringSimulation(SonivaMotion.spatialDefault, _txCtrl.value, 0, 0))
+            .animateWith(SpringSimulation(
+              widget.isMaterialSwipe
+                  ? SonivaMotion.liquid
+                  : SonivaMotion.spatialDefault,
+              _txCtrl.value,
+              0,
+              0,
+            ))
             .whenComplete(() => widget.onDragActiveChanged?.call(false));
       });
     } else {
+      _setPressed(false);
       _txCtrl
           .animateWith(SpringSimulation(SonivaMotion.liquid, dx, 0, vx))
           .whenComplete(() {
@@ -4996,6 +5086,7 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
   void dispose() {
     _txCtrl.dispose();
     _pressCtrl.dispose();
+    _solidBlurCtrl.dispose();
     super.dispose();
   }
 
@@ -5007,11 +5098,31 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
         final artRect = widget.artRect;
 
         Widget artBox = AnimatedBuilder(
-          animation: Listenable.merge([_txCtrl, _pressCtrl]),
+          animation: Listenable.merge([_txCtrl, _pressCtrl, _solidBlurCtrl]),
           builder: (_, child) {
-            final pose = computeJacketDragPose(_txCtrl.value, artRect.width);
             final effScale =
                 widget.scale * _pressCtrl.value.clamp(0.84, 1.05);
+            if (widget.isSolidSwipe) {
+              final bp = _solidBlurCtrl.value.clamp(0.0, 1.0);
+              final sigma = 12.0 * bp;
+              final alpha = (1.0 - bp * 0.92).clamp(0.0, 1.0);
+              return Transform.scale(
+                scale: effScale,
+                child: Opacity(
+                  opacity: alpha,
+                  child: ImageFiltered(
+                    enabled: sigma > 0.10,
+                    imageFilter: buildSmoothBlurFilter(sigma),
+                    child: child,
+                  ),
+                ),
+              );
+            }
+            final pose = computeJacketDragPose(
+              _txCtrl.value,
+              artRect.width,
+              isMaterial: widget.isMaterialSwipe,
+            );
             return Transform.translate(
               offset: Offset(pose.tx, 0),
               child: Transform.rotate(
@@ -5033,7 +5144,9 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
         if (widget.interactive) {
           artBox = Listener(
             behavior: HitTestBehavior.opaque,
-            onPointerDown: (_) => _setPressed(true),
+            onPointerDown: (_) {
+              if (!widget.isSolidSwipe) _setPressed(true);
+            },
             onPointerUp: (_) {
               if (!_dragging) _setPressed(false);
             },
@@ -5058,20 +5171,33 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
                   _dragging = true;
                   _pendingDir = 0;
                   _txCtrl.stop();
-                  _setPressed(true);
+                  if (!widget.isSolidSwipe) _setPressed(true);
                   widget.onDragActiveChanged?.call(true);
                 },
                 onHorizontalDragUpdate: (d) {
                   _txCtrl.value += d.delta.dx;
+                  if (widget.isSolidSwipe) {
+                    _solidBlurCtrl.value =
+                        (_txCtrl.value.abs() / math.max(80.0, artRect.width * 0.45))
+                            .clamp(0.0, 0.92);
+                  }
                 },
                 onHorizontalDragEnd: (d) => _onDragEnd(d, stageW),
                 onHorizontalDragCancel: () {
                   _dragging = false;
                   _setPressed(false);
-                  _txCtrl
-                      .animateWith(
-                          SpringSimulation(SonivaMotion.liquid, _txCtrl.value, 0, 0))
-                      .whenComplete(() => widget.onDragActiveChanged?.call(false));
+                  if (widget.isSolidSwipe) {
+                    _txCtrl.value = 0.0;
+                    _solidBlurCtrl
+                        .animateWith(SpringSimulation(
+                            SonivaMotion.effectsDefault, _solidBlurCtrl.value, 0, 0))
+                        .whenComplete(() => widget.onDragActiveChanged?.call(false));
+                  } else {
+                    _txCtrl
+                        .animateWith(
+                            SpringSimulation(SonivaMotion.liquid, _txCtrl.value, 0, 0))
+                        .whenComplete(() => widget.onDragActiveChanged?.call(false));
+                  }
                 },
                 child: artBox,
               ),
