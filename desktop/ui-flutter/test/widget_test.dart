@@ -1184,19 +1184,28 @@ void main() {
     expect(rest.tabRect.left, greaterThanOrEqualTo(14.0));
     expect(rest.setRect.right, lessThanOrEqualTo(narrowWin.width - 14.0));
 
-    // Hover PlayBar -> expands & pushes Volume + Settings rightward while keeping resting rect strictly inside!
+    // Hover PlayBar -> expands inside Right Zone & blur-fades Volume + Settings WITHOUT touching Left Tab Zone!
     final barHov = computeDockMetrics(narrowWin, true, barHoverP: 1.0);
-    expect(barHov.barW, greaterThan(220.0));
+    expect(barHov.tabRect, rest.tabRect); // Left Zone strictly untouched!
+    expect(barHov.barW, greaterThan(200.0));
     expect(barHov.volRect.left, greaterThan(rest.volRect.left + 80.0));
     expect(barHov.setRect.left, greaterThan(rest.setRect.left + 80.0));
+    expect(barHov.volPushVis, closeTo(0.0, 0.001));
+    expect(barHov.setPushVis, closeTo(0.0, 0.001));
+    expect(barHov.barPushVis, closeTo(1.0, 0.001));
     expect(barHov.playbarRect.left, lessThanOrEqualTo(rest.playbarRect.left + 0.1));
     expect(barHov.playbarRect.right, greaterThanOrEqualTo(rest.playbarRect.right - 0.1));
 
-    // Hover Volume -> expands & pushes PlayBar/Tabs leftward + Settings rightward, keeping resting Vol strictly inside!
+    // Hover Volume -> expands strictly inside Right Zone & blur-fades PlayBar + Settings WITHOUT touching Left Tab Zone!
     final volHov = computeDockMetrics(narrowWin, true, volHoverP: 1.0);
+    expect(volHov.tabRect, rest.tabRect); // Left Zone strictly untouched!
     expect(volHov.volW, greaterThan(160.0));
+    expect(volHov.volRect.left, greaterThanOrEqualTo(volHov.rightZoneRect.left - 0.1));
     expect(volHov.playbarRect.left, lessThan(rest.playbarRect.left - 20.0));
     expect(volHov.setRect.left, greaterThan(rest.setRect.left + 20.0));
+    expect(volHov.barPushVis, closeTo(0.0, 0.001));
+    expect(volHov.setPushVis, closeTo(0.0, 0.001));
+    expect(volHov.volPushVis, closeTo(1.0, 0.001));
     expect(volHov.volRect.left, lessThanOrEqualTo(rest.volRect.left + 0.1));
     expect(volHov.volRect.right, greaterThanOrEqualTo(rest.volRect.right - 0.1));
 

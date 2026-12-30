@@ -100,7 +100,7 @@ Rect computeSolidArtRect(Size size, bool portrait) {
   final wf = math.max(1.0, size.width);
   final hf = math.max(1.0, size.height);
   if (portrait) {
-    final side = math.min(wf, hf * 0.62);
+    final side = math.min(wf, hf * 0.60);
     final artL =
         ((wf - side) * 0.5).clamp(0.0, math.max(0.0, wf - side)).toDouble();
     final cy = hf * 0.31;
@@ -108,8 +108,8 @@ Rect computeSolidArtRect(Size size, bool portrait) {
         (cy - side * 0.5).clamp(0.0, math.max(0.0, hf - side)).toDouble();
     return Rect.fromLTWH(artL, artT, side, side);
   }
-  final side = math.min(hf, wf * 0.52);
-  final cx = wf * 0.27;
+  final side = math.min(hf * 0.84, wf * 0.48);
+  final cx = wf * 0.26;
   final cy = hf * 0.50;
   final artL =
       (cx - side * 0.5).clamp(0.0, math.max(0.0, wf - side)).toDouble();
@@ -118,9 +118,43 @@ Rect computeSolidArtRect(Size size, bool portrait) {
   return Rect.fromLTWH(artL, artT, side, side);
 }
 
-/// Organic mirrored edge-stretched optical bleed (`SolidBleed`):
-/// Draws `img`'s center 1:1 square into `art` and smoothly pulls & stretches its outer edge bands
-/// (optionally encroaching inward by `insetFrac` directly into the jacket so zero mirror crease can appear!).
+/// Pure 2-pass separable edge-stretch helper (`pass1`: horizontal full-width stretch,
+/// `pass2`: vertical full-height stretch of `pass1`), guaranteeing 100% C0 continuity across
+/// ALL 4 edges AND ALL 4 corner quadrants (zero rectangular box cuts anywhere on canvas!).
+void _paintMappedRect(
+  Canvas canvas,
+  ui.Image img,
+  double sL,
+  double sT,
+  double sR,
+  double sB,
+  double dL,
+  double dT,
+  double dR,
+  double dB,
+  bool flipX,
+  bool flipY, {
+  double alpha = 1.0,
+}) {
+  if (dR - dL <= 0.5 || dB - dT <= 0.5) return;
+  final mx = solidAxisMap(sL, sR, dL, dR, flipX);
+  final my = solidAxisMap(sT, sB, dT, dB, flipY);
+  final matrix = Float64List.fromList([
+    mx.scale, 0, 0, 0,
+    0, my.scale, 0, 0,
+    0, 0, 1, 0,
+    mx.translate, my.translate, 0, 1,
+  ]);
+  canvas.drawRect(
+    Rect.fromLTRB(dL, dT, dR, dB),
+    Paint()
+      ..shader = ImageShader(img, TileMode.clamp, TileMode.clamp, matrix)
+      ..filterQuality = FilterQuality.medium
+      ..color = Colors.white.withValues(alpha: alpha.clamp(0.0, 1.0)),
+  );
+}
+
+/// Single-pass 9-patch separable stretch (center + 4 edges + ALL 4 corners) with ZERO cut seams!
 void paintSolidEdgeStretched(
   Canvas canvas,
   ui.Image img,
@@ -128,88 +162,52 @@ void paintSolidEdgeStretched(
   double hf,
   Rect art, {
   double alpha = 1.0,
-  double insetFrac = 0.0,
 }) {
   if (img.width <= 0 || img.height <= 0 || wf <= 1 || hf <= 1) return;
   final bw = img.width.toDouble();
   final bh = img.height.toDouble();
   final sq = math.min(bw, bh);
-  final srcL = (bw - sq) * 0.5;
-  final srcT = (bh - sq) * 0.5;
-  final srcR = srcL + sq;
-  final srcB = srcT + sq;
+  final sL = (bw - sq) * 0.5;
+  final sT = (bh - sq) * 0.5;
+  final sR = sL + sq;
+  final sB = sT + sq;
   final side = math.max(1.0, art.width);
-  final ins = insetFrac.clamp(0.0, 0.16);
-  final insPx = side * ins;
-  final insSrc = sq * ins;
 
-  void drawMappedStrip(
-    double sL,
-    double sT,
-    double sR,
-    double sB,
-    double dL,
-    double dT,
-    double dR,
-    double dB,
-    bool flipX,
-    bool flipY,
-  ) {
-    if (dR - dL <= 0.5 || dB - dT <= 0.5) return;
-    final mx = solidAxisMap(sL, sR, dL, dR, flipX);
-    final my = solidAxisMap(sT, sB, dT, dB, flipY);
-    final matrix = Float64List.fromList([
-      mx.scale, 0, 0, 0,
-      0, my.scale, 0, 0,
-      0, 0, 1, 0,
-      mx.translate, my.translate, 0, 1,
-    ]);
-    canvas.drawRect(
-      Rect.fromLTRB(dL, dT, dR, dB),
-      Paint()
-        ..shader = ImageShader(img, TileMode.clamp, TileMode.clamp, matrix)
-        ..filterQuality = FilterQuality.medium
-        ..color = Colors.white.withValues(alpha: alpha.clamp(0.0, 1.0)),
-    );
-  }
+  final lf = solidStripFrac(art.left, side, 2.8, 0.06, 0.16);
+  final rf = solidStripFrac(wf - art.right, side, 3.6, 0.10, 0.22);
+  final tf = solidStripFrac(art.top, side, 2.8, 0.06, 0.16);
+  final bf = solidStripFrac(hf - art.bottom, side, 3.6, 0.10, 0.22);
 
-  // Corner quadrants fill if margins exist on both axes
-  if ((art.left > 0.5 || art.right < wf - 0.5) &&
-      (art.top > 0.5 || art.bottom < hf - 0.5)) {
-    drawMappedStrip(srcL, srcT, srcR, srcB, 0, 0, wf, hf, false, false);
-  }
-  // Center 1:1 square
-  drawMappedStrip(
-      srcL, srcT, srcR, srcB, art.left, art.top, art.right, art.bottom, false, false);
-  // Top mirrored stretched edge (elongated 3.0x upward; starts slightly inside jacket when insetFrac > 0)
-  final topDstB = art.top + insPx;
-  if (topDstB > 0.5) {
-    final tf = solidStripFrac(topDstB, side, 3.0, 0.05, 0.13);
-    drawMappedStrip(
-        srcL, srcT + insSrc, srcR, srcT + insSrc + sq * tf, art.left, 0, art.right, topDstB, false, true);
-  }
-  // Bottom mirrored stretched edge (long silky 4.4x downward watercolor streak across controls!)
-  final botDstT = art.bottom - insPx;
-  final botH = hf - botDstT;
-  if (botH > 0.5) {
-    final bf = solidStripFrac(botH, side, 4.4, 0.08, 0.18);
-    drawMappedStrip(
-        srcL, srcB - insSrc - sq * bf, srcR, srcB - insSrc, art.left, botDstT, art.right, hf, false, true);
-  }
-  // Left mirrored stretched edge
-  final leftDstR = art.left + insPx;
-  if (leftDstR > 0.5) {
-    final lf = solidStripFrac(leftDstR, side, 3.0, 0.05, 0.13);
-    drawMappedStrip(
-        srcL + insSrc, srcT, srcL + insSrc + sq * lf, srcB, 0, art.top, leftDstR, art.bottom, true, false);
-  }
-  // Right mirrored stretched edge (long silky 4.4x rightward watercolor streak across Landscape controls!)
-  final rightDstL = art.right - insPx;
-  final rightW = wf - rightDstL;
-  if (rightW > 0.5) {
-    final rf = solidStripFrac(rightW, side, 4.4, 0.08, 0.18);
-    drawMappedStrip(
-        srcR - insSrc - sq * rf, srcT, srcR - insSrc, srcB, rightDstL, art.top, wf, art.bottom, true, false);
+  final xSegs = <(double, double, double, double, bool)>[
+    if (art.left > 0.5) (sL, sL + sq * lf, 0.0, art.left, true),
+    (sL, sR, art.left, art.right, false),
+    if (wf - art.right > 0.5) (sR - sq * rf, sR, art.right, wf, true),
+  ];
+  final ySegs = <(double, double, double, double, bool)>[
+    if (art.top > 0.5) (sT, sT + sq * tf, 0.0, art.top, true),
+    (sT, sB, art.top, art.bottom, false),
+    if (hf - art.bottom > 0.5) (sB - sq * bf, sB, art.bottom, hf, true),
+  ];
+
+  // Exact separable 3x3 tensor product: every edge AND every corner quadrant shares identical UV along every boundary!
+  for (final ys in ySegs) {
+    for (final xs in xSegs) {
+      _paintMappedRect(
+        canvas,
+        img,
+        xs.$1,
+        ys.$1,
+        xs.$2,
+        ys.$2,
+        xs.$3,
+        ys.$3,
+        xs.$4,
+        ys.$4,
+        xs.$5,
+        ys.$5,
+        alpha: alpha,
+      );
+    }
   }
 }
 
@@ -324,8 +322,8 @@ int findActiveLyricIndex(List<LyricLine> lines, int posMs) {
   return idx;
 }
 
-/// Shared dock layout metrics so PlayBar, Bottom Dock, hover push-aside, and Now Playing morph
-/// all share 100% pixel-identical coordinates with ZERO overflow at any window width!
+/// Shared dock layout metrics so PlayBar, Bottom Dock, Right-Zone hover push-aside, and Now Playing morph
+/// all share 100% pixel-identical coordinates with ZERO overflow and ZERO interference with the Left Tab Zone!
 class DockMetrics {
   final bool compact;
   final bool narrow;
@@ -341,12 +339,14 @@ class DockMetrics {
   final double volW;
   final double setW;
   final Rect tabRect;
+  final Rect rightZoneRect;
   final Rect playbarRect;
   final Rect volRect;
   final Rect setRect;
-  final double tabEdgeAlpha;
-  final double volEdgeAlpha;
-  final double setEdgeAlpha;
+  /// Push-aside visibility `[0..1]` for Right-Zone items (driven by identical blur+fade+scale curve as Tab label hide!).
+  final double barPushVis;
+  final double volPushVis;
+  final double setPushVis;
 
   const DockMetrics({
     required this.compact,
@@ -363,23 +363,16 @@ class DockMetrics {
     required this.volW,
     required this.setW,
     required this.tabRect,
+    required this.rightZoneRect,
     required this.playbarRect,
     required this.volRect,
     required this.setRect,
-    required this.tabEdgeAlpha,
-    required this.volEdgeAlpha,
-    required this.setEdgeAlpha,
+    required this.barPushVis,
+    required this.volPushVis,
+    required this.setPushVis,
   });
 
   bool get ultra => narrow;
-}
-
-double _dockEdgeAlpha(double left, double width, double winW) {
-  if (width <= 1.0) return 0.0;
-  final visL = math.max(left, 6.0);
-  final visR = math.min(left + width, winW - 6.0);
-  final frac = ((visR - visL) / width).clamp(0.0, 1.0);
-  return _smoothstep(0.04, 0.50, frac);
 }
 
 DockMetrics computeDockMetrics(
@@ -420,73 +413,89 @@ DockMetrics _buildDockMetrics({
   final ep = expandP.clamp(0.0, 1.0);
 
   final gap = lerpDouble(8.0, 6.0, np)!;
+  final zoneGap = lerpDouble(8.0, 10.0, np)!;
   const setW = kDockHeight;
   const margin = 14.0;
   final availW = math.max(260.0, win.width - margin * 2.0);
-  // In ultra-narrow portrait windows (< 416px), scale narrow icon slot gently so resting dock NEVER overflows!
+  // In ultra-narrow portrait windows (< 420px), scale narrow icon slot gently so Left + Right zones NEVER overflow!
   final narrowSlotCap =
-      ((availW - setW * 3.0 - gap * 3.0 - 16.0) / 3.0).clamp(40.0, 56.0);
+      ((availW - setW * 3.0 - gap * 2.0 - zoneGap - 16.0) / 3.0).clamp(40.0, 56.0);
   final baseSlotW = lerpDouble(66.0, 114.0, sp)!;
   final tabSlotW = lerpDouble(baseSlotW, narrowSlotCap, np)!;
   final tabW = tabSlotW * 3.0 + 16.0;
 
+  // Resting Right Zone width in narrow mode = PlayBar(64) + gap + Vol(64) + gap + Set(64) = 204px!
+  final narrowRightRestW = kDockHeight * 3.0 + gap * 2.0;
+  final restNarrowTotal = tabW + zoneGap + narrowRightRestW;
+  final restNarrowStartX = math.max(margin, (win.width - restNarrowTotal) * 0.5);
+  final rightZoneLeftNarrow = restNarrowStartX + tabW + zoneGap;
+  final rightAvailW = math.max(narrowRightRestW, (win.width - margin) - rightZoneLeftNarrow);
+
   final normalBarW = lerpDouble(368.0, 276.0, cp)!;
-  final expNarrowBarW = math.min(272.0, math.max(216.0, availW - 72.0));
+  final expNarrowBarW = math.min(248.0, rightAvailW);
   final narrowBarW = lerpDouble(kDockHeight, expNarrowBarW, bh)!;
   final barWAtRest = lerpDouble(normalBarW, narrowBarW, np)!;
   final barW = lerpDouble(barWAtRest, kDockHeight, ep)!;
 
-  final narrowVolW = lerpDouble(kDockHeight, 176.0, vh)!;
+  final expNarrowVolW = math.min(196.0, narrowRightRestW);
+  final narrowVolW = lerpDouble(kDockHeight, expNarrowVolW, vh)!;
   final volW = lerpDouble(164.0, narrowVolW, np)!;
 
   final topY = math.max(0.0, win.height - kDockBottomPad - kDockHeight);
 
-  // Base centered coordinates (when not pushed aside by narrow hover)
-  final restTotalW = tabW + gap + barW + gap + volW + gap + setW;
-  final baseStartX = math.max(margin, (win.width - restTotalW) * 0.5);
-  double tabX = baseStartX;
-  double barX = tabX + tabW + gap;
+  // Normal/Wide centered coordinates (when not in narrow hover)
+  final wideTotalW = tabW + zoneGap + barW + gap + volW + gap + setW;
+  final wideStartX = math.max(margin, (win.width - wideTotalW) * 0.5);
+
+  // Left Zone (`tabRect`) is 100% FIXED during narrow hover — ZERO movement, ZERO interference!
+  final double tabX = lerpDouble(wideStartX, restNarrowStartX, np)!;
+  final double rightZoneLeft = tabX + tabW + zoneGap;
+  final double rightZoneW = math.max(narrowRightRestW, (win.width - margin) - rightZoneLeft);
+
+  double barX = rightZoneLeft;
   double volX = barX + barW + gap;
   double setX = volX + volW + gap;
 
-  // Narrow-mode hover push-aside geometry:
-  // Keeps the hovered pill anchored as a strict superset of its resting 64px circle (ZERO cursor-leave jitter!)
-  // while smoothly pushing its neighbors aside!
+  double barPushVis = 1.0;
+  double volPushVis = 1.0;
+  double setPushVis = 1.0;
+
+  // Strictly Right-Zone-only hover push-aside in narrow mode (`Left Zone` NEVER moves!):
   final activeHover = (np * (1.0 - ep)).clamp(0.0, 1.0);
   if (activeHover > 0.005 && (bh > 0.005 || vh > 0.005)) {
-    final restNarrowTotal = tabW + gap + kDockHeight + gap + kDockHeight + gap + setW;
-    final restStartX = (win.width - restNarrowTotal) * 0.5;
-    final restBarX = restStartX + tabW + gap;
+    final restBarX = rightZoneLeft;
     final restVolX = restBarX + kDockHeight + gap;
-    final availR = win.width - margin;
 
     if (bh >= vh) {
-      // Hovering PlayBar: expands rightward, pushing Volume & Settings right (shifts left only enough to keep bar on-screen)
-      final targetBarX = math.min(restBarX, availR - expNarrowBarW);
-      final hBarX = lerpDouble(restBarX, targetBarX, bh)!;
-      final hTabX = hBarX - gap - tabW;
+      // Hovering PlayBar: anchored at rightZoneLeft, expands rightward; Volume & Settings blur-fade as pushed right!
+      final hBarX = restBarX;
       final hVolX = hBarX + barW + gap;
       final hSetX = hVolX + volW + gap;
-      tabX = lerpDouble(tabX, hTabX, activeHover)!;
       barX = lerpDouble(barX, hBarX, activeHover)!;
       volX = lerpDouble(volX, hVolX, activeHover)!;
       setX = lerpDouble(setX, hSetX, activeHover)!;
+      final fade = (1.0 - bh * activeHover).clamp(0.0, 1.0);
+      volPushVis = fade;
+      setPushVis = fade;
     } else {
-      // Hovering Volume: expands symmetrically around its resting circle, pushing PlayBar+Tabs left & Settings right!
-      final targetVolX = (restVolX - (176.0 - kDockHeight) * 0.5)
-          .clamp(margin, math.max(margin, availR - 176.0));
+      // Hovering Volume: expands strictly inside Right Zone around its resting circle;
+      // PlayBar slides left (clipped cleanly at rightZoneLeft!) & Settings slides right — both blur-fade out!
+      final targetVolX = rightZoneLeft +
+          ((narrowRightRestW - expNarrowVolW) * 0.5).clamp(0.0, kDockHeight + gap);
       final hVolX = lerpDouble(restVolX, targetVolX, vh)!;
       final hBarX = hVolX - gap - barW;
-      final hTabX = hBarX - gap - tabW;
       final hSetX = hVolX + volW + gap;
-      tabX = lerpDouble(tabX, hTabX, activeHover)!;
       barX = lerpDouble(barX, hBarX, activeHover)!;
       volX = lerpDouble(volX, hVolX, activeHover)!;
       setX = lerpDouble(setX, hSetX, activeHover)!;
+      final fade = (1.0 - vh * activeHover).clamp(0.0, 1.0);
+      barPushVis = fade;
+      setPushVis = fade;
     }
   }
 
   final tabRect = Rect.fromLTWH(tabX, topY, tabW, kDockHeight);
+  final rightZoneRect = Rect.fromLTWH(rightZoneLeft, topY, rightZoneW, kDockHeight);
   final playbarRect = Rect.fromLTWH(barX, topY, barW, kDockHeight);
   final volRect = Rect.fromLTWH(volX, topY, volW, kDockHeight);
   final setRect = Rect.fromLTWH(setX, topY, setW, kDockHeight);
@@ -509,12 +518,13 @@ DockMetrics _buildDockMetrics({
     volW: volW,
     setW: setW,
     tabRect: tabRect,
+    rightZoneRect: rightZoneRect,
     playbarRect: playbarRect,
     volRect: volRect,
     setRect: setRect,
-    tabEdgeAlpha: _dockEdgeAlpha(tabX, tabW, win.width),
-    volEdgeAlpha: _dockEdgeAlpha(volX, volW, win.width),
-    setEdgeAlpha: _dockEdgeAlpha(setX, setW, win.width),
+    barPushVis: barPushVis,
+    volPushVis: volPushVis,
+    setPushVis: setPushVis,
   );
 }
 
@@ -977,38 +987,60 @@ class _SolidBleedCache {
     stream.addListener(listener);
   }
 
-  static Future<ui.Image> _makeSquareBlur(
+  static Future<ui.Image> _blurFullCanvas(
     ui.Image src,
-    int dim,
-    double sigma, {
+    int cw,
+    int ch,
+    double sigmaX,
+    double sigmaY, {
     bool boostSat = false,
   }) async {
     final rec = ui.PictureRecorder();
     final c = Canvas(rec);
-    final bw = src.width.toDouble();
-    final bh = src.height.toDouble();
-    final sq = math.min(bw, bh);
-    final sRect = Rect.fromLTWH((bw - sq) * 0.5, (bh - sq) * 0.5, sq, sq);
-    final dRect = Rect.fromLTWH(0, 0, dim.toDouble(), dim.toDouble());
+    final bounds = Rect.fromLTWH(0, 0, cw.toDouble(), ch.toDouble());
+    final filter = ImageFilter.blur(
+      sigmaX: sigmaX,
+      sigmaY: sigmaY,
+      tileMode: TileMode.clamp,
+    );
     final paint = Paint()
       ..filterQuality = FilterQuality.medium
-      ..imageFilter = buildSmoothBlurFilter(sigma, boostSaturation: boostSat);
-    c.drawImageRect(src, sRect, dRect, paint);
+      ..imageFilter = boostSat
+          ? ImageFilter.compose(
+              outer: const ColorFilter.matrix(<double>[
+                1.20, -0.10, -0.10, 0, 0,
+                -0.10, 1.20, -0.10, 0, 0,
+                -0.10, -0.10, 1.20, 0, 0,
+                0, 0, 0, 1, 0,
+              ]),
+              inner: filter,
+            )
+          : filter;
+    c.drawImageRect(
+      src,
+      Rect.fromLTWH(0, 0, src.width.toDouble(), src.height.toDouble()),
+      bounds,
+      paint,
+    );
     final pic = rec.endRecording();
-    final out = await pic.toImage(dim, dim);
+    final out = await pic.toImage(cw, ch);
     pic.dispose();
     return out;
   }
 
-  static void _drawMaskedLayer(
+  /// Applies a true 2D separable C1 smoothstep mask (BOTH X and Y simultaneously) so soft/sharp layers
+  /// dissolve smoothly in EVERY direction including corners — NEVER leaking sharp stripes vertically or horizontally!
+  static void _draw2DMaskedLayer(
     Canvas c,
     double wf,
     double hf,
-    bool landscape,
-    List<Color> colors,
-    List<double> stops,
-    void Function(Canvas) drawContent,
-  ) {
+    Rect maskBox, {
+    required List<double> xStops,
+    required List<Color> xColors,
+    required List<double> yStops,
+    required List<Color> yColors,
+    required void Function(Canvas) drawContent,
+  }) {
     final bounds = Rect.fromLTWH(0, 0, wf, hf);
     c.saveLayer(bounds, Paint());
     drawContent(c);
@@ -1017,11 +1049,22 @@ class _SolidBleedCache {
       Paint()
         ..blendMode = BlendMode.dstIn
         ..shader = LinearGradient(
-          begin: landscape ? Alignment.centerLeft : Alignment.topCenter,
-          end: landscape ? Alignment.centerRight : Alignment.bottomCenter,
-          stops: stops,
-          colors: colors,
-        ).createShader(bounds),
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+          stops: xStops,
+          colors: xColors,
+        ).createShader(maskBox),
+    );
+    c.drawRect(
+      bounds,
+      Paint()
+        ..blendMode = BlendMode.dstIn
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          stops: yStops,
+          colors: yColors,
+        ).createShader(maskBox),
     );
     c.restore();
   }
@@ -1032,176 +1075,228 @@ class _SolidBleedCache {
     bool portrait,
     Size winSize,
   ) async {
-    ui.Image? deep;
-    ui.Image? mid;
-    ui.Image? soft;
+    ui.Image? stretched;
+    ui.Image? midBlur;
+    ui.Image? softBlur;
     try {
       final landscape = !portrait;
       final aspect = (winSize.width / math.max(1.0, winSize.height)).clamp(0.42, 2.4);
       final int cw;
       final int ch;
       if (aspect >= 1.0) {
-        cw = 520;
-        ch = (520 / aspect).round().clamp(160, 520);
+        cw = 480;
+        ch = (480 / aspect).round().clamp(160, 480);
       } else {
-        ch = 520;
-        cw = (520 * aspect).round().clamp(160, 520);
+        ch = 480;
+        cw = (480 * aspect).round().clamp(160, 480);
       }
       final wf = cw.toDouble();
       final hf = ch.toDouble();
       final art = computeSolidArtRect(Size(wf, hf), portrait);
 
-      // 3 lush progressive square-aligned watercolor blur tiers
-      deep = await _makeSquareBlur(src, 64, 10.5, boostSat: true);
-      mid = await _makeSquareBlur(src, 128, 6.2, boostSat: true);
-      soft = await _makeSquareBlur(src, 220, 3.1, boostSat: true);
+      // STEP 1: Stretch FIRST across the entire 3x3 separable tensor grid (center + 4 edges + ALL 4 corners!)
+      //         so there is 0.0px seam anywhere on [0..wf, 0..hf]!
+      final stRec = ui.PictureRecorder();
+      final stCanvas = Canvas(stRec);
+      paintSolidEdgeStretched(stCanvas, src, wf, hf, art);
+      final stPic = stRec.endRecording();
+      stretched = await stPic.toImage(cw, ch);
+      stPic.dispose();
 
-      // 1) blurOut: Tier 0 velvety deep stretched pigment wash (ZERO sharp shapes!)
-      final bRec = ui.PictureRecorder();
-      final bc = Canvas(bRec);
-      paintSolidEdgeStretched(bc, deep, wf, hf, art, insetFrac: 0.08);
-      final bPic = bRec.endRecording();
-      final blurOut = await bPic.toImage(cw, ch);
-      bPic.dispose();
+      // STEP 2: Blur AFTER stretching with anisotropic directional Gaussian blurs -> completely erases every
+      //         mirror chevron & sharp stripe, producing pure velvety watercolor streaks!
+      final blurOut = await _blurFullCanvas(
+        stretched,
+        cw,
+        ch,
+        landscape ? 44.0 : 30.0,
+        landscape ? 30.0 : 44.0,
+        boostSat: true,
+      );
+      midBlur = await _blurFullCanvas(
+        stretched,
+        cw,
+        ch,
+        landscape ? 22.0 : 14.0,
+        landscape ? 14.0 : 22.0,
+        boostSat: true,
+      );
+      softBlur = await _blurFullCanvas(stretched, cw, ch, 8.5, 8.5);
 
-      // 2) sharpOut: blurOut + Tier 1 long stretched watercolor streaks + Tier 2 dreamy border melt +
-      //    Tier 3 crisp 1:1 jacket deeply encroached on all 4 sides by C1 smoothstep bleed!
+      // STEP 3: Compose `sharpOut` from pure 2D-masked progressive focus tiers:
+      //   blurOut (velvet aura) -> midBlur (directional pigment glow) -> softBlur (2D soft halo) -> crisp 1:1 src!
       final sRec = ui.PictureRecorder();
       final sc = Canvas(sRec);
       sc.drawImage(blurOut, Offset.zero, Paint());
 
-      final axisLen = landscape ? wf : hf;
-      final startPos = (landscape ? art.left : art.top) / axisLen;
-      final endPos = (landscape ? art.right : art.bottom) / axisLen;
-      final tailLen = math.max(0.01, 1.0 - endPos);
-
-      // Tier 1: long flowing mid-blurred stretched pigment streaks reaching ALL the way across controls
-      final midTail1 = math.min(0.96, endPos + tailLen * 0.42);
-      final midTail2 = math.min(0.99, endPos + tailLen * 0.80);
-      final midEnd = math.min(1.0, endPos + tailLen * 0.98);
-      _drawMaskedLayer(
+      // Tier 1: Mid directional pigment wash hugging the jacket & flowing organically across controls
+      final midBox = landscape
+          ? Rect.fromLTRB(
+              math.max(0.0, art.left - art.width * 0.35),
+              math.max(0.0, art.top - art.height * 0.45),
+              math.min(wf, art.right + (wf - art.right) * 0.85),
+              math.min(hf, art.bottom + art.height * 0.45),
+            )
+          : Rect.fromLTRB(
+              math.max(0.0, art.left - art.width * 0.35),
+              math.max(0.0, art.top - art.height * 0.45),
+              math.min(wf, art.right + art.width * 0.35),
+              math.min(hf, art.bottom + (hf - art.bottom) * 0.85),
+            );
+      _draw2DMaskedLayer(
         sc,
         wf,
         hf,
-        landscape,
-        const [
-          Color(0xE8FFFFFF),
-          Colors.white,
-          Colors.white,
-          Color(0xBCFFFFFF),
-          Color(0x54FFFFFF),
-          Colors.transparent,
-        ],
-        [
-          0.0,
-          startPos.clamp(0.0, 0.45),
-          endPos.clamp(0.20, 0.94),
-          midTail1,
-          midTail2,
-          midEnd,
-        ],
-        (c) => paintSolidEdgeStretched(c, mid!, wf, hf, art, insetFrac: 0.07),
+        midBox,
+        xStops: landscape
+            ? const [0.0, 0.14, 0.52, 0.78, 1.0]
+            : const [0.0, 0.08, 0.92, 1.0],
+        xColors: landscape
+            ? const [
+                Color(0xB8FFFFFF),
+                Colors.white,
+                Colors.white,
+                Color(0x66FFFFFF),
+                Colors.transparent,
+              ]
+            : const [
+                Color(0xCCFFFFFF),
+                Colors.white,
+                Colors.white,
+                Color(0xCCFFFFFF),
+              ],
+        yStops: landscape
+            ? const [0.0, 0.16, 0.84, 1.0]
+            : const [0.0, 0.14, 0.54, 0.80, 1.0],
+        yColors: landscape
+            ? const [
+                Colors.transparent,
+                Colors.white,
+                Colors.white,
+                Colors.transparent,
+              ]
+            : const [
+                Color(0xB8FFFFFF),
+                Colors.white,
+                Colors.white,
+                Color(0x66FFFFFF),
+                Colors.transparent,
+              ],
+        drawContent: (c) => c.drawImage(midBlur!, Offset.zero, Paint()),
       );
 
-      // Tier 2: soft half-dissolved watercolor stretch encroaching inside the jacket edge & streaming outward!
-      final softTail1 = math.min(0.96, endPos + tailLen * 0.24);
-      final softTail2 = math.min(0.98, endPos + tailLen * 0.50);
-      final softEnd = math.min(1.0, endPos + tailLen * 0.72);
-      _drawMaskedLayer(
+      // Tier 2: Soft halo tightly around all 4 sides of `art` (2D mask -> ZERO sharp edge leaks!)
+      final softBox = Rect.fromLTRB(
+        math.max(0.0, art.left - art.width * 0.16),
+        math.max(0.0, art.top - art.height * 0.16),
+        math.min(wf, art.right + art.width * (landscape ? 0.34 : 0.16)),
+        math.min(hf, art.bottom + art.height * (landscape ? 0.16 : 0.34)),
+      );
+      _draw2DMaskedLayer(
         sc,
         wf,
         hf,
-        landscape,
-        const [
-          Color(0x52FFFFFF),
-          Color(0xECFFFFFF),
-          Colors.white,
-          Color(0xBAFFFFFF),
-          Color(0x4CFFFFFF),
-          Colors.transparent,
-        ],
-        [
-          0.0,
-          startPos.clamp(0.0, 0.45),
-          endPos.clamp(0.20, 0.94),
-          softTail1,
-          softTail2,
-          softEnd,
-        ],
-        (c) => paintSolidEdgeStretched(c, soft!, wf, hf, art, insetFrac: 0.05),
+        softBox,
+        xStops: landscape
+            ? const [0.0, 0.14, 0.62, 0.82, 1.0]
+            : const [0.0, 0.12, 0.88, 1.0],
+        xColors: landscape
+            ? const [
+                Colors.transparent,
+                Colors.white,
+                Colors.white,
+                Color(0x70FFFFFF),
+                Colors.transparent,
+              ]
+            : const [
+                Colors.transparent,
+                Colors.white,
+                Colors.white,
+                Colors.transparent,
+              ],
+        yStops: landscape
+            ? const [0.0, 0.16, 0.84, 1.0]
+            : const [0.0, 0.14, 0.62, 0.82, 1.0],
+        yColors: landscape
+            ? const [
+                Colors.transparent,
+                Colors.white,
+                Colors.white,
+                Colors.transparent,
+              ]
+            : const [
+                Colors.transparent,
+                Colors.white,
+                Colors.white,
+                Color(0x70FFFFFF),
+                Colors.transparent,
+              ],
+        drawContent: (c) => c.drawImage(softBlur!, Offset.zero, Paint()),
       );
 
-      // Tier 3: crisp 1:1 jacket whose outer 38% (bleed side) & 18-20% (other sides) melt directly
-      // via C1 smoothstep stops into the stretched watercolor layers underneath (zero hard box outline!)
-      final sideFrac = math.max(0.10, art.width / axisLen);
-      final inMid = math.min(endPos - sideFrac * 0.42, startPos + sideFrac * 0.10);
-      final inFull = math.min(endPos - sideFrac * 0.36, startPos + sideFrac * 0.22);
-      final outStart = math.max(inFull + 0.04, endPos - sideFrac * 0.38);
-      final outQ1 = outStart + (endPos - outStart) * 0.32;
-      final outQ2 = outStart + (endPos - outStart) * 0.65;
-      final outQ3 = outStart + (endPos - outStart) * 0.88;
-      final hasLeadMargin = startPos > 0.008;
+      // Tier 3: Crisp 1:1 artwork inside `art`, melting organically on ALL 4 sides directly into softBlur -> midBlur -> blurOut!
       final bw = src.width.toDouble();
       final bh = src.height.toDouble();
       final sq = math.min(bw, bh);
       final srcSq = Rect.fromLTWH((bw - sq) * 0.5, (bh - sq) * 0.5, sq, sq);
+      final hasLeftMargin = art.left > 2.0;
+      final hasTopMargin = art.top > 2.0;
 
-      _drawMaskedLayer(
+      _draw2DMaskedLayer(
         sc,
         wf,
         hf,
-        landscape,
-        hasLeadMargin
-            ? const [
-                Colors.transparent,
-                Colors.transparent,
-                Color(0x88FFFFFF),
+        art,
+        xStops: landscape
+            ? (hasLeftMargin
+                ? const [0.0, 0.08, 0.18, 0.62, 0.78, 0.90, 1.0]
+                : const [0.0, 0.0, 0.0, 0.62, 0.78, 0.90, 1.0])
+            : (hasLeftMargin
+                ? const [0.0, 0.07, 0.16, 0.84, 0.93, 1.0]
+                : const [0.0, 0.04, 0.10, 0.90, 0.96, 1.0]),
+        xColors: landscape
+            ? [
+                hasLeftMargin ? Colors.transparent : Colors.white,
+                hasLeftMargin ? const Color(0x66FFFFFF) : Colors.white,
                 Colors.white,
                 Colors.white,
-                Color(0xD8FFFFFF),
-                Color(0x78FFFFFF),
-                Color(0x26FFFFFF),
+                const Color(0xB8FFFFFF),
+                const Color(0x42FFFFFF),
                 Colors.transparent,
               ]
-            : const [
+            : [
+                hasLeftMargin ? Colors.transparent : const Color(0x66FFFFFF),
+                const Color(0x88FFFFFF),
                 Colors.white,
                 Colors.white,
+                const Color(0x88FFFFFF),
+                hasLeftMargin ? Colors.transparent : const Color(0x66FFFFFF),
+              ],
+        yStops: landscape
+            ? const [0.0, 0.08, 0.18, 0.82, 0.92, 1.0]
+            : (hasTopMargin
+                ? const [0.0, 0.08, 0.18, 0.62, 0.78, 0.90, 1.0]
+                : const [0.0, 0.0, 0.0, 0.62, 0.78, 0.90, 1.0]),
+        yColors: landscape
+            ? const [
+                Colors.transparent,
+                Color(0x66FFFFFF),
                 Colors.white,
-                Color(0xD8FFFFFF),
-                Color(0x78FFFFFF),
-                Color(0x26FFFFFF),
+                Colors.white,
+                Color(0x66FFFFFF),
+                Colors.transparent,
+              ]
+            : [
+                hasTopMargin ? Colors.transparent : Colors.white,
+                hasTopMargin ? const Color(0x66FFFFFF) : Colors.white,
+                Colors.white,
+                Colors.white,
+                const Color(0xB8FFFFFF),
+                const Color(0x42FFFFFF),
                 Colors.transparent,
               ],
-        hasLeadMargin
-            ? [0.0, startPos, inMid, inFull, outStart, outQ1, outQ2, outQ3, endPos]
-            : [0.0, inFull, outStart, outQ1, outQ2, outQ3, endPos],
-        (c) {
-          c.saveLayer(art, Paint());
-          c.drawImageRect(
-              src, srcSq, art, Paint()..filterQuality = FilterQuality.high);
-          // Deep 18% C1 smoothstep perpendicular melt (L/R in Portrait, T/B in Landscape)
-          c.drawRect(
-            art,
-            Paint()
-              ..blendMode = BlendMode.dstIn
-              ..shader = LinearGradient(
-                begin: landscape ? Alignment.topCenter : Alignment.centerLeft,
-                end: landscape ? Alignment.bottomCenter : Alignment.centerRight,
-                stops: const [0.0, 0.05, 0.11, 0.18, 0.82, 0.89, 0.95, 1.0],
-                colors: const [
-                  Colors.transparent,
-                  Color(0x38FFFFFF),
-                  Color(0xB4FFFFFF),
-                  Colors.white,
-                  Colors.white,
-                  Color(0xB4FFFFFF),
-                  Color(0x38FFFFFF),
-                  Colors.transparent,
-                ],
-              ).createShader(art),
-          );
-          c.restore();
-        },
+        drawContent: (c) => c.drawImageRect(
+            src, srcSq, art, Paint()..filterQuality = FilterQuality.high),
       );
 
       final sPic = sRec.endRecording();
@@ -1226,9 +1321,9 @@ class _SolidBleedCache {
     } catch (_) {
       // Ignore network/decode cancellation cleanly; fallback blurred backdrop remains visible.
     } finally {
-      deep?.dispose();
-      mid?.dispose();
-      soft?.dispose();
+      stretched?.dispose();
+      midBlur?.dispose();
+      softBlur?.dispose();
       _inFlight.remove(key);
     }
   }
@@ -1729,8 +1824,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       _setDockHover(bar: false, vol: false);
       return;
     }
-    final inBar = dm.playbarRect.inflate(6.0).contains(pos);
-    final inVol = dm.volRect.inflate(6.0).contains(pos);
+    // Strictly isolate hover detection to the Right Zone so hovering Left Tabs NEVER triggers hidden pushed pills!
+    if (pos.dx < dm.rightZoneRect.left - 2.0) {
+      _setDockHover(bar: false, vol: false);
+      return;
+    }
+    final inBar = dm.barPushVis > 0.35 && dm.playbarRect.inflate(6.0).contains(pos);
+    final inVol = dm.volPushVis > 0.35 && dm.volRect.inflate(6.0).contains(pos);
     if (inBar && !inVol) {
       _setDockHover(bar: true, vol: false);
     } else if (inVol && !inBar) {
@@ -2113,12 +2213,14 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             // In narrow collapsed mode (`barW == 64`), 44x44 art sits centered inside the 64x64 circle!
             final miniArtRect =
                 Rect.fromLTWH(origin.left + 10, origin.top + 10, 44, 44);
+            final miniTransW = lerpDouble(112.0, 100.0, dm.narrowP)!;
             final miniTransportRect = Rect.fromLTWH(
-                origin.right - 122, origin.top + 10, 112, 42);
+                origin.right - miniTransW - 8.0, origin.top + 10, miniTransW, 42);
+            final miniTitleLeft = origin.left + lerpDouble(64.0, 60.0, dm.narrowP)!;
             final miniTitleRect = Rect.fromLTWH(
-              origin.left + 64,
+              miniTitleLeft,
               origin.top + 10,
-              math.max(40.0, origin.width - 190.0),
+              math.max(40.0, miniTransportRect.left - miniTitleLeft - 4.0),
               40,
             );
             final miniSeekRect = Rect.fromLTWH(
@@ -2681,31 +2783,65 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       ],
     );
 
+    // When Volume hovers in narrow mode, PlayBar is pushed leftward inside Right Zone and blurs+fades out
+    // with the exact same LiquidTabBar curve — apply the same blur+fade+clip to Layer 3's single jacket!
+    final double jacketPushVis =
+        lerpDouble(dm.barPushVis, 1.0, _smoothstep(0.0, 0.20, p))!.clamp(0.0, 1.0);
+    Widget singleJacketChild = wrapTrackPose(jacketVisual, apply: !_skipJacketTrackAnim);
+    if (jacketPushVis < 0.995) {
+      final pushAlpha = Curves.easeOutCubic.transform(jacketPushVis).clamp(0.0, 1.0);
+      final pushSigma = 5.5 * (1.0 - jacketPushVis);
+      final pushScale = lerpDouble(0.86, 1.0, jacketPushVis)!;
+      singleJacketChild = Opacity(
+        opacity: pushAlpha,
+        child: Transform.scale(
+          scale: pushScale,
+          child: ImageFiltered(
+            enabled: pushSigma > 0.08,
+            imageFilter: ImageFilter.blur(
+              sigmaX: pushSigma,
+              sigmaY: pushSigma,
+              tileMode: TileMode.decal,
+            ),
+            child: singleJacketChild,
+          ),
+        ),
+      );
+    }
+
+    final double jacketClipLeft =
+        (p < 0.15 && dm.narrowP > 0.05 && jacketPushVis < 0.995)
+            ? dm.rightZoneRect.left
+            : 0.0;
+
     final Widget singleJacket = Positioned(
-      left: 0,
+      left: jacketClipLeft,
       top: 0,
-      width: jacketSwipeZoneW,
+      width: math.max(1.0, jacketSwipeZoneW - jacketClipLeft),
       height: size.height,
-      child: _JacketSwipeDeck(
-        artRect: morphArtRect,
-        portrait: st.portrait,
-        scale: jacketPauseScale,
-        maskStrength: jacketMaskStrength,
-        interactive: p > 0.65 && !portraitDrawerActive,
-        onTapOverride: portraitDrawerActive && _subTab != null
-            ? () => _toggleSubTab(_subTab!)
-            : null,
-        onDragActiveChanged: (active) {
-          _solidDragCtrl.animateWith(SpringSimulation(
-            SonivaMotion.spatialFast,
-            _solidDragCtrl.value,
-            active ? 1.0 : 0.0,
-            _solidDragCtrl.velocity,
-          ));
-        },
-        onSwipeCommit: (dir) => _triggerTrackSkip(dir, fromJacketSwipe: true),
-        onDoubleTapSide: _triggerDoubleTapSeek,
-        child: wrapTrackPose(jacketVisual, apply: !_skipJacketTrackAnim),
+      child: ClipRect(
+        clipBehavior: jacketClipLeft > 0.5 ? Clip.hardEdge : Clip.none,
+        child: _JacketSwipeDeck(
+          artRect: morphArtRect.shift(Offset(-jacketClipLeft, 0)),
+          portrait: st.portrait,
+          scale: jacketPauseScale,
+          maskStrength: jacketMaskStrength,
+          interactive: p > 0.65 && !portraitDrawerActive,
+          onTapOverride: portraitDrawerActive && _subTab != null
+              ? () => _toggleSubTab(_subTab!)
+              : null,
+          onDragActiveChanged: (active) {
+            _solidDragCtrl.animateWith(SpringSimulation(
+              SonivaMotion.spatialFast,
+              _solidDragCtrl.value,
+              active ? 1.0 : 0.0,
+              _solidDragCtrl.velocity,
+            ));
+          },
+          onSwipeCommit: (dir) => _triggerTrackSkip(dir, fromJacketSwipe: true),
+          onDoubleTapSide: _triggerDoubleTapSeek,
+          child: singleJacketChild,
+        ),
       ),
     );
 

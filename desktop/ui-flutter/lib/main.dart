@@ -807,7 +807,36 @@ class _SonivaShellState extends State<SonivaShell>
       ),
     );
 
-    // Bounded full-width Stack using `DockMetrics` exact pixel coordinates -> ZERO overflow at any window width!
+    // Exact LiquidTabBar blur+fade+scale curve for Right-Zone items pushed aside on narrow hover!
+    Widget blurFadePush(Widget child, double vis) {
+      final v = vis.clamp(0.0, 1.0);
+      if (v >= 0.995) return child;
+      final alpha = Curves.easeOutCubic.transform(v).clamp(0.0, 1.0);
+      final sigma = 5.5 * (1.0 - v);
+      final sc = lerpDouble(0.86, 1.0, v)!;
+      return IgnorePointer(
+        ignoring: v < 0.35,
+        child: Opacity(
+          opacity: alpha,
+          child: Transform.scale(
+            scale: sc,
+            child: ImageFiltered(
+              enabled: sigma > 0.08,
+              imageFilter: ImageFilter.blur(
+                sigmaX: sigma,
+                sigmaY: sigma,
+                tileMode: TileMode.decal,
+              ),
+              child: child,
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Two cleanly separated zones:
+    // - Left Zone (`dm.tabRect`): Home / Search / Library — NEVER pushed or disturbed!
+    // - Right Zone (`dm.rightZoneRect`): PlayBar / Volume / Settings — hover push-aside & blur-fade stay strictly inside!
     return LayoutBuilder(
       builder: (_, box) {
         final winW = box.maxWidth;
@@ -815,57 +844,68 @@ class _SonivaShellState extends State<SonivaShell>
         final chipLeft = (dm.volRect.center.dx - chipW * 0.5)
             .clamp(8.0, math.max(8.0, winW - chipW - 8.0))
             .toDouble();
+        final rzLeft = dm.narrowP > 0.05 ? dm.rightZoneRect.left : 0.0;
+        final rzW = math.max(1.0, winW - rzLeft);
+
         return RepaintBoundary(
-          child: ClipRect(
-            child: BackdropGroup(
-              child: Stack(
-                clipBehavior: Clip.hardEdge,
-                children: [
-                  Positioned(
-                    left: dm.tabRect.left,
-                    bottom: kDockBottomPad,
-                    width: dm.tabRect.width,
-                    height: kDockHeight,
-                    child: IgnorePointer(
-                      ignoring: dm.tabEdgeAlpha < 0.25,
-                      child: Opacity(opacity: dm.tabEdgeAlpha, child: tabPill),
+          child: BackdropGroup(
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                // LEFT ZONE: Home / Search / Library (strictly untouched by Right-Zone push-aside!)
+                Positioned(
+                  left: dm.tabRect.left,
+                  bottom: kDockBottomPad,
+                  width: dm.tabRect.width,
+                  height: kDockHeight,
+                  child: tabPill,
+                ),
+
+                // RIGHT ZONE: PlayBar / Volume / Settings (self-contained clip so nothing enters Left Zone!)
+                Positioned(
+                  left: rzLeft,
+                  bottom: 0,
+                  width: rzW,
+                  height: kDockHeight + kDockBottomPad + 48.0,
+                  child: ClipRect(
+                    clipBehavior: dm.narrowP > 0.05 ? Clip.hardEdge : Clip.none,
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Positioned(
+                          left: dm.playbarRect.left - rzLeft,
+                          bottom: kDockBottomPad,
+                          width: dm.playbarRect.width,
+                          height: kDockHeight,
+                          child: blurFadePush(playBarShell, dm.barPushVis),
+                        ),
+                        Positioned(
+                          left: dm.volRect.left - rzLeft,
+                          bottom: kDockBottomPad,
+                          width: dm.volRect.width,
+                          height: kDockHeight,
+                          child: blurFadePush(volPill, dm.volPushVis),
+                        ),
+                        Positioned(
+                          left: dm.setRect.left - rzLeft,
+                          bottom: kDockBottomPad,
+                          width: dm.setRect.width,
+                          height: kDockHeight,
+                          child: blurFadePush(setBtn, dm.setPushVis),
+                        ),
+                      ],
                     ),
                   ),
-                  Positioned(
-                    left: dm.playbarRect.left,
-                    bottom: kDockBottomPad,
-                    width: dm.playbarRect.width,
-                    height: kDockHeight,
-                    child: playBarShell,
-                  ),
-                  Positioned(
-                    left: dm.volRect.left,
-                    bottom: kDockBottomPad,
-                    width: dm.volRect.width,
-                    height: kDockHeight,
-                    child: IgnorePointer(
-                      ignoring: dm.volEdgeAlpha < 0.25,
-                      child: Opacity(opacity: dm.volEdgeAlpha, child: volPill),
-                    ),
-                  ),
-                  Positioned(
-                    left: dm.setRect.left,
-                    bottom: kDockBottomPad,
-                    width: dm.setRect.width,
-                    height: kDockHeight,
-                    child: IgnorePointer(
-                      ignoring: dm.setEdgeAlpha < 0.25,
-                      child: Opacity(opacity: dm.setEdgeAlpha, child: setBtn),
-                    ),
-                  ),
-                  Positioned(
-                    left: chipLeft,
-                    bottom: kDockBottomPad + kDockHeight + 8.0,
-                    width: chipW,
-                    child: Center(child: volChip),
-                  ),
-                ],
-              ),
+                ),
+
+                // Floating 3D Cylindrical Volume % Odometer Chip directly above Volume pill
+                Positioned(
+                  left: chipLeft,
+                  bottom: kDockBottomPad + kDockHeight + 8.0,
+                  width: chipW,
+                  child: Center(child: volChip),
+                ),
+              ],
             ),
           ),
         );

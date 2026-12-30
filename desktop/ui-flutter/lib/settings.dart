@@ -3768,29 +3768,25 @@ class _DualPreviewPainter extends CustomPainter {
       );
     }
 
-    final ins = side * 0.06;
-    final insSrc = sq * 0.06;
-    mapStrip(sL, sT, sR, sB, pr, false, false);
-    mapStrip(sL, sT, sR, sB, art, false, false);
-    if (art.top + ins > pr.top + 0.5) {
-      final tf = (((art.top + ins - pr.top) / side) / 3.0).clamp(0.05, 0.13);
-      mapStrip(sL, sT + insSrc, sR, sT + insSrc + sq * tf,
-          Rect.fromLTRB(art.left, pr.top, art.right, art.top + ins), false, true);
-    }
-    if (pr.bottom > art.bottom - ins + 0.5) {
-      final bf = (((pr.bottom - (art.bottom - ins)) / side) / 4.4).clamp(0.08, 0.18);
-      mapStrip(sL, sB - insSrc - sq * bf, sR, sB - insSrc,
-          Rect.fromLTRB(art.left, art.bottom - ins, art.right, pr.bottom), false, true);
-    }
-    if (art.left + ins > pr.left + 0.5) {
-      final lf = (((art.left + ins - pr.left) / side) / 3.0).clamp(0.05, 0.13);
-      mapStrip(sL + insSrc, sT, sL + insSrc + sq * lf, sB,
-          Rect.fromLTRB(pr.left, art.top, art.left + ins, art.bottom), true, false);
-    }
-    if (pr.right > art.right - ins + 0.5) {
-      final rf = (((pr.right - (art.right - ins)) / side) / 4.4).clamp(0.08, 0.18);
-      mapStrip(sR - insSrc - sq * rf, sT, sR - insSrc, sB,
-          Rect.fromLTRB(art.right - ins, art.top, pr.right, art.bottom), true, false);
+    final lf = (((art.left - pr.left) / side) / 2.8).clamp(0.06, 0.16);
+    final rf = (((pr.right - art.right) / side) / 3.6).clamp(0.10, 0.22);
+    final tf = (((art.top - pr.top) / side) / 2.8).clamp(0.06, 0.16);
+    final bf = (((pr.bottom - art.bottom) / side) / 3.6).clamp(0.10, 0.22);
+    final xSegs = <(double, double, double, double, bool)>[
+      if (art.left > pr.left + 0.5) (sL, sL + sq * lf, pr.left, art.left, true),
+      (sL, sR, art.left, art.right, false),
+      if (pr.right > art.right + 0.5) (sR - sq * rf, sR, art.right, pr.right, true),
+    ];
+    final ySegs = <(double, double, double, double, bool)>[
+      if (art.top > pr.top + 0.5) (sT, sT + sq * tf, pr.top, art.top, true),
+      (sT, sB, art.top, art.bottom, false),
+      if (pr.bottom > art.bottom + 0.5) (sB - sq * bf, sB, art.bottom, pr.bottom, true),
+    ];
+    for (final ys in ySegs) {
+      for (final xs in xSegs) {
+        mapStrip(xs.$1, ys.$1, xs.$2, ys.$2,
+            Rect.fromLTRB(xs.$3, ys.$3, xs.$4, ys.$4), xs.$5, ys.$5);
+      }
     }
   }
 
