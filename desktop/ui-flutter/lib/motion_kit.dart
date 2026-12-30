@@ -80,8 +80,9 @@ Uint8List generateNothingGrainRgba(int dim) {
   return rgba;
 }
 
-/// Preview-box / bounded dot-field painter: uses a single `saveLayer(BlendMode.difference)` for foreground
-/// inverted mode so tiny preview cards pay at most 1 difference composite (never N per-dot stalls!).
+/// Preview-box / bounded dot-field painter:
+/// Both background and foreground modes share the EXACT same sparse `jp.nothing.tech` density & inset placement!
+/// Foreground inverted mode uses a single `saveLayer(BlendMode.difference)` (never N per-dot stalls!).
 void paintNothingDotField(
   Canvas canvas,
   Size size, {
@@ -97,12 +98,14 @@ void paintNothingDotField(
   final rect = bounds ?? (Offset.zero & size);
   if (rect.width <= 1.0 || rect.height <= 1.0) return;
 
+  final pad = math.min(rect.width, rect.height) * 0.08;
+  final innerW = math.max(16.0, rect.width - pad * 2);
+  final cols =
+      math.max(3, (innerW / math.max(18.0, step * 1.9)).round()).clamp(3, 6);
+  final pitch = innerW / cols;
+  final r = math.max(0.65, radius);
+
   if (invertForeground) {
-    final pad = math.min(rect.width, rect.height) * 0.08;
-    final innerW = math.max(16.0, rect.width - pad * 2);
-    final cols = math.max(3, (innerW / math.max(18.0, step * 1.9)).round()).clamp(3, 6);
-    final pitch = innerW / cols;
-    final r = math.max(0.65, radius);
     canvas.saveLayer(
       rect,
       Paint()
@@ -124,12 +127,9 @@ void paintNothingDotField(
   final paint = Paint()
     ..isAntiAlias = true
     ..color = (dark ? Colors.white : Colors.black)
-        .withValues(alpha: (dark ? 0.24 : 0.18) * a);
-
-  final s = math.max(8.0, step);
-  final r = math.max(0.55, radius);
-  for (double y = rect.top + s * 0.5; y < rect.bottom; y += s) {
-    for (double x = rect.left + s * 0.5; x < rect.right; x += s) {
+        .withValues(alpha: (dark ? 0.30 : 0.24) * a);
+  for (double y = rect.top + pad; y <= rect.bottom - pad + 0.5; y += pitch) {
+    for (double x = rect.left + pad; x <= rect.right - pad + 0.5; x += pitch) {
       canvas.drawCircle(Offset(x, y), r, paint);
     }
   }
@@ -152,15 +152,14 @@ class NothingDotFieldOverlay extends StatefulWidget {
 }
 
 class _NothingDotFieldOverlayState extends State<NothingDotFieldOverlay> {
-  static ui.Image? _fgTile;
-  static ui.Image? _bgTile;
+  static ui.Image? _dotTile;
   static bool _building = false;
   static final List<VoidCallback> _waiters = [];
 
   @override
   void initState() {
     super.initState();
-    if (_fgTile == null || _bgTile == null) _ensureTiles();
+    if (_dotTile == null) _ensureTile();
   }
 
   void _onReady() {
@@ -173,42 +172,28 @@ class _NothingDotFieldOverlayState extends State<NothingDotFieldOverlay> {
     super.dispose();
   }
 
-  static void _ensureTiles() {
+  static void _ensureTile() {
     if (_building) return;
     _building = true;
-    int left = 2;
-    void done() {
-      left--;
-      if (left <= 0) {
-        _building = false;
-        for (final cb in List<VoidCallback>.of(_waiters)) {
-          cb();
-        }
-        _waiters.clear();
+    // Single 256x256 2x tile -> `radial-gradient(circle, white 1px, transparent 1.5px)` shared by BOTH BG & FG!
+    final bytes = generateNothingDotTileRgba(256, coreR: 2.0, fadeR: 3.1);
+    ui.decodeImageFromPixels(bytes, 256, 256, ui.PixelFormat.rgba8888, (img) {
+      _dotTile = img;
+      _building = false;
+      for (final cb in List<VoidCallback>.of(_waiters)) {
+        cb();
       }
-    }
-
-    // 256x256 2x tile -> `radial-gradient(circle, white 1px, transparent 1.5px)` at ~120px pitch
-    final fgBytes = generateNothingDotTileRgba(256, coreR: 2.0, fadeR: 3.1);
-    ui.decodeImageFromPixels(fgBytes, 256, 256, ui.PixelFormat.rgba8888, (img) {
-      _fgTile = img;
-      done();
-    });
-    // 120x120 2x tile -> crisp 60px mobile background dot grid
-    final bgBytes = generateNothingDotTileRgba(120, coreR: 1.9, fadeR: 2.7);
-    ui.decodeImageFromPixels(bgBytes, 120, 120, ui.PixelFormat.rgba8888, (img) {
-      _bgTile = img;
-      done();
+      _waiters.clear();
     });
   }
 
   @override
   Widget build(BuildContext context) {
     if (widget.strength <= 0.01) return const SizedBox.shrink();
-    final tile = widget.invertForeground ? _fgTile : _bgTile;
+    final tile = _dotTile;
     if (tile == null) {
       if (!_waiters.contains(_onReady)) _waiters.add(_onReady);
-      _ensureTiles();
+      _ensureTile();
       return const SizedBox.shrink();
     }
     return IgnorePointer(
@@ -245,54 +230,40 @@ class _NothingDotTilePainter extends CustomPainter {
     final a = strength.clamp(0.0, 1.0);
     if (a <= 0.01 || size.width <= 4 || size.height <= 4) return;
 
-    if (invertForeground) {
-      // Exact 1-draw-call `https://jp.nothing.tech/` foreground difference dot-grid!
-      final pad = math.min(kNothingFgPad, math.min(size.width, size.height) * 0.12);
-      final innerW = math.max(64.0, size.width - pad * 2.0);
-      final cell = computeNothingGridPitch(innerW);
-      final sc = cell / tile.width;
-      final tx = pad - cell * 0.5;
-      final ty = pad - cell * 0.5;
-      final matrix = Float64List.fromList([
-        sc, 0, 0, 0,
-        0, sc, 0, 0,
-        0, 0, 1, 0,
-        tx, ty, 0, 1,
-      ]);
-      final clipRect = Rect.fromLTRB(
-        math.max(0.0, pad - 2.0),
-        math.max(0.0, pad - 2.0),
-        math.min(size.width, size.width - pad + 2.0),
-        math.min(size.height, size.height - pad + 2.0),
-      );
-      canvas.drawRect(
-        clipRect,
-        Paint()
-          ..shader = ImageShader(tile, TileMode.repeated, TileMode.repeated, matrix)
-          ..blendMode = BlendMode.difference
-          ..filterQuality = FilterQuality.low
-          ..color = Colors.white.withValues(alpha: kNothingFgOpacity * a),
-      );
-      return;
-    }
-
-    // Background fixed 60px dot grid (also 1 single repeated-tile draw call!)
-    final sc = kNothingDotStep / tile.width;
+    // Exact 1-draw-call `https://jp.nothing.tech/` density & placement shared identically by BOTH BG & FG modes!
+    final pad = math.min(kNothingFgPad, math.min(size.width, size.height) * 0.12);
+    final innerW = math.max(64.0, size.width - pad * 2.0);
+    final cell = computeNothingGridPitch(innerW);
+    final sc = cell / tile.width;
+    final tx = pad - cell * 0.5;
+    final ty = pad - cell * 0.5;
     final matrix = Float64List.fromList([
       sc, 0, 0, 0,
       0, sc, 0, 0,
       0, 0, 1, 0,
-      0, 0, 0, 1,
+      tx, ty, 0, 1,
     ]);
-    final alpha = (dark ? 0.24 : 0.18) * a;
+    final clipRect = Rect.fromLTRB(
+      math.max(0.0, pad - 2.0),
+      math.max(0.0, pad - 2.0),
+      math.min(size.width, size.width - pad + 2.0),
+      math.min(size.height, size.height - pad + 2.0),
+    );
+
     final paint = Paint()
       ..shader = ImageShader(tile, TileMode.repeated, TileMode.repeated, matrix)
-      ..filterQuality = FilterQuality.low
-      ..color = Colors.white.withValues(alpha: alpha);
-    if (!dark) {
-      paint.colorFilter = const ColorFilter.mode(Colors.black, BlendMode.srcIn);
+      ..filterQuality = FilterQuality.low;
+    if (invertForeground) {
+      paint
+        ..blendMode = BlendMode.difference
+        ..color = Colors.white.withValues(alpha: kNothingFgOpacity * a);
+    } else {
+      paint.color = Colors.white.withValues(alpha: (dark ? 0.30 : 0.24) * a);
+      if (!dark) {
+        paint.colorFilter = const ColorFilter.mode(Colors.black, BlendMode.srcIn);
+      }
     }
-    canvas.drawRect(Offset.zero & size, paint);
+    canvas.drawRect(clipRect, paint);
   }
 
   @override

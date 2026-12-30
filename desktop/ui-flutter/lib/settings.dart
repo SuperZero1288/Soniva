@@ -3768,27 +3768,29 @@ class _DualPreviewPainter extends CustomPainter {
       );
     }
 
+    final ins = side * 0.06;
+    final insSrc = sq * 0.06;
     mapStrip(sL, sT, sR, sB, pr, false, false);
     mapStrip(sL, sT, sR, sB, art, false, false);
-    if (art.top > pr.top + 0.5) {
-      final tf = (((art.top - pr.top) / side) / 2.3).clamp(0.06, 0.16);
-      mapStrip(sL, sT, sR, sT + sq * tf,
-          Rect.fromLTRB(art.left, pr.top, art.right, art.top), false, true);
+    if (art.top + ins > pr.top + 0.5) {
+      final tf = (((art.top + ins - pr.top) / side) / 3.0).clamp(0.05, 0.13);
+      mapStrip(sL, sT + insSrc, sR, sT + insSrc + sq * tf,
+          Rect.fromLTRB(art.left, pr.top, art.right, art.top + ins), false, true);
     }
-    if (pr.bottom > art.bottom + 0.5) {
-      final bf = (((pr.bottom - art.bottom) / side) / 3.2).clamp(0.12, 0.28);
-      mapStrip(sL, sB - sq * bf, sR, sB,
-          Rect.fromLTRB(art.left, art.bottom, art.right, pr.bottom), false, true);
+    if (pr.bottom > art.bottom - ins + 0.5) {
+      final bf = (((pr.bottom - (art.bottom - ins)) / side) / 4.4).clamp(0.08, 0.18);
+      mapStrip(sL, sB - insSrc - sq * bf, sR, sB - insSrc,
+          Rect.fromLTRB(art.left, art.bottom - ins, art.right, pr.bottom), false, true);
     }
-    if (art.left > pr.left + 0.5) {
-      final lf = (((art.left - pr.left) / side) / 2.3).clamp(0.06, 0.16);
-      mapStrip(sL, sT, sL + sq * lf, sB,
-          Rect.fromLTRB(pr.left, art.top, art.left, art.bottom), true, false);
+    if (art.left + ins > pr.left + 0.5) {
+      final lf = (((art.left + ins - pr.left) / side) / 3.0).clamp(0.05, 0.13);
+      mapStrip(sL + insSrc, sT, sL + insSrc + sq * lf, sB,
+          Rect.fromLTRB(pr.left, art.top, art.left + ins, art.bottom), true, false);
     }
-    if (pr.right > art.right + 0.5) {
-      final rf = (((pr.right - art.right) / side) / 3.2).clamp(0.12, 0.28);
-      mapStrip(sR - sq * rf, sT, sR, sB,
-          Rect.fromLTRB(art.right, art.top, pr.right, art.bottom), true, false);
+    if (pr.right > art.right - ins + 0.5) {
+      final rf = (((pr.right - (art.right - ins)) / side) / 4.4).clamp(0.08, 0.18);
+      mapStrip(sR - insSrc - sq * rf, sT, sR - insSrc, sB,
+          Rect.fromLTRB(art.right - ins, art.top, pr.right, art.bottom), true, false);
     }
   }
 
@@ -4418,12 +4420,29 @@ class _DualPreviewPainter extends CustomPainter {
             ..shader = LinearGradient(
               begin: landP < 0.5 ? Alignment.topCenter : Alignment.centerLeft,
               end: landP < 0.5 ? Alignment.bottomCenter : Alignment.centerRight,
-              stops: const [0.0, 0.08, 0.74, 0.90, 1.0],
+              stops: const [0.0, 0.16, 0.56, 0.74, 0.88, 1.0],
               colors: const [
-                Color(0x55FFFFFF),
+                Color(0x28FFFFFF),
                 Colors.white,
                 Colors.white,
-                Color(0x88FFFFFF),
+                Color(0xB8FFFFFF),
+                Color(0x42FFFFFF),
+                Colors.transparent,
+              ],
+            ).createShader(solArtR),
+        );
+        canvas.drawRect(
+          solArtR,
+          Paint()
+            ..blendMode = BlendMode.dstIn
+            ..shader = LinearGradient(
+              begin: landP < 0.5 ? Alignment.centerLeft : Alignment.topCenter,
+              end: landP < 0.5 ? Alignment.centerRight : Alignment.bottomCenter,
+              stops: const [0.0, 0.16, 0.84, 1.0],
+              colors: const [
+                Colors.transparent,
+                Colors.white,
+                Colors.white,
                 Colors.transparent,
               ],
             ).createShader(solArtR),
@@ -4432,7 +4451,7 @@ class _DualPreviewPainter extends CustomPainter {
       }
     }
 
-    // 1c) Non-Everything readability scrim
+    // 1c) Non-Everything readability scrim (lighter in Solid so stretched pigment shines through!)
     final nonEv = (1.0 - evArtW).clamp(0.0, 1.0);
     if (nonEv > 0.01) {
       canvas.drawRect(
@@ -4441,13 +4460,14 @@ class _DualPreviewPainter extends CustomPainter {
           ..shader = LinearGradient(
             begin: landP < 0.5 ? Alignment.topCenter : Alignment.centerLeft,
             end: landP < 0.5 ? Alignment.bottomCenter : Alignment.centerRight,
-            stops: const [0.0, 0.52, 1.0],
+            stops: const [0.0, 0.54, 1.0],
             colors: [
               baseBg.withValues(
-                  alpha: lerpDouble(ps.dark ? 0.40 : 0.52, 0.14, solArtW)! * nonEv),
+                  alpha: lerpDouble(ps.dark ? 0.40 : 0.52, 0.04, solArtW)! * nonEv),
               baseBg.withValues(
-                  alpha: lerpDouble(ps.dark ? 0.74 : 0.80, 0.56, solArtW)! * nonEv),
-              baseBg.withValues(alpha: 0.90 * nonEv),
+                  alpha: lerpDouble(ps.dark ? 0.74 : 0.80, 0.22, solArtW)! * nonEv),
+              baseBg.withValues(
+                  alpha: lerpDouble(0.90, 0.48, solArtW)! * nonEv),
             ],
           ).createShader(pr),
       );

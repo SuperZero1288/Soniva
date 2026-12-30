@@ -86,7 +86,8 @@ SolidExpandMorph computeSolidExpandMorph(double expandP) {
   return SolidExpandMorph(
     artEdgeFeatherPrimary: f,
     artEdgeFeatherSecondary: f,
-    artSecondarySpan: 0.14 - 0.07 * settle,
+    // Deep organic perpendicular melt (22% -> 18%) matching Tier-3 watercolor encroachment!
+    artSecondarySpan: 0.22 - 0.04 * settle,
     bleedAlpha: _smoothstep(0.14, 0.72, p),
     bleedBlurMix: 1.0 - _smoothstep(0.88, 0.98, p),
     artHide: _smoothstep(0.90, 0.99, p),
@@ -117,8 +118,9 @@ Rect computeSolidArtRect(Size size, bool portrait) {
   return Rect.fromLTWH(artL, artT, side, side);
 }
 
-/// Exact Flutter port of mobile `SolidBleed.drawEdgeStretched` (`Blur.kt:552-607`):
-/// Draws `img`'s center 1:1 square into `art` and seamlessly mirrors & stretches its 4 outer edge strips to `[0..wf, 0..hf]`.
+/// Organic mirrored edge-stretched optical bleed (`SolidBleed`):
+/// Draws `img`'s center 1:1 square into `art` and smoothly pulls & stretches its outer edge bands
+/// (optionally encroaching inward by `insetFrac` directly into the jacket so zero mirror crease can appear!).
 void paintSolidEdgeStretched(
   Canvas canvas,
   ui.Image img,
@@ -126,6 +128,7 @@ void paintSolidEdgeStretched(
   double hf,
   Rect art, {
   double alpha = 1.0,
+  double insetFrac = 0.0,
 }) {
   if (img.width <= 0 || img.height <= 0 || wf <= 1 || hf <= 1) return;
   final bw = img.width.toDouble();
@@ -136,6 +139,9 @@ void paintSolidEdgeStretched(
   final srcR = srcL + sq;
   final srcB = srcT + sq;
   final side = math.max(1.0, art.width);
+  final ins = insetFrac.clamp(0.0, 0.16);
+  final insPx = side * ins;
+  final insSrc = sq * ins;
 
   void drawMappedStrip(
     double sL,
@@ -175,31 +181,35 @@ void paintSolidEdgeStretched(
   // Center 1:1 square
   drawMappedStrip(
       srcL, srcT, srcR, srcB, art.left, art.top, art.right, art.bottom, false, false);
-  // Top mirrored stretched edge
-  if (art.top > 0.5) {
-    final tf = solidStripFrac(art.top, side, 2.3, 0.06, 0.16);
+  // Top mirrored stretched edge (elongated 3.0x upward; starts slightly inside jacket when insetFrac > 0)
+  final topDstB = art.top + insPx;
+  if (topDstB > 0.5) {
+    final tf = solidStripFrac(topDstB, side, 3.0, 0.05, 0.13);
     drawMappedStrip(
-        srcL, srcT, srcR, srcT + sq * tf, art.left, 0, art.right, art.top, false, true);
+        srcL, srcT + insSrc, srcR, srcT + insSrc + sq * tf, art.left, 0, art.right, topDstB, false, true);
   }
-  // Bottom mirrored stretched edge
-  final botH = hf - art.bottom;
+  // Bottom mirrored stretched edge (long silky 4.4x downward watercolor streak across controls!)
+  final botDstT = art.bottom - insPx;
+  final botH = hf - botDstT;
   if (botH > 0.5) {
-    final bf = solidStripFrac(botH, side, 3.2, 0.12, 0.28);
+    final bf = solidStripFrac(botH, side, 4.4, 0.08, 0.18);
     drawMappedStrip(
-        srcL, srcB - sq * bf, srcR, srcB, art.left, art.bottom, art.right, hf, false, true);
+        srcL, srcB - insSrc - sq * bf, srcR, srcB - insSrc, art.left, botDstT, art.right, hf, false, true);
   }
   // Left mirrored stretched edge
-  if (art.left > 0.5) {
-    final lf = solidStripFrac(art.left, side, 2.3, 0.06, 0.16);
+  final leftDstR = art.left + insPx;
+  if (leftDstR > 0.5) {
+    final lf = solidStripFrac(leftDstR, side, 3.0, 0.05, 0.13);
     drawMappedStrip(
-        srcL, srcT, srcL + sq * lf, srcB, 0, art.top, art.left, art.bottom, true, false);
+        srcL + insSrc, srcT, srcL + insSrc + sq * lf, srcB, 0, art.top, leftDstR, art.bottom, true, false);
   }
-  // Right mirrored stretched edge
-  final rightW = wf - art.right;
+  // Right mirrored stretched edge (long silky 4.4x rightward watercolor streak across Landscape controls!)
+  final rightDstL = art.right - insPx;
+  final rightW = wf - rightDstL;
   if (rightW > 0.5) {
-    final rf = solidStripFrac(rightW, side, 3.2, 0.12, 0.28);
+    final rf = solidStripFrac(rightW, side, 4.4, 0.08, 0.18);
     drawMappedStrip(
-        srcR - sq * rf, srcT, srcR, srcB, art.right, art.top, wf, art.bottom, true, false);
+        srcR - insSrc - sq * rf, srcT, srcR - insSrc, srcB, rightDstL, art.top, wf, art.bottom, true, false);
   }
 }
 
@@ -1041,20 +1051,21 @@ class _SolidBleedCache {
       final hf = ch.toDouble();
       final art = computeSolidArtRect(Size(wf, hf), portrait);
 
-      // 3 progressive square-aligned blur tiers (exact mobile `SolidBleed.prepareTiers` spirit)
-      deep = await _makeSquareBlur(src, 64, 7.5, boostSat: true);
-      mid = await _makeSquareBlur(src, 128, 5.0, boostSat: true);
-      soft = await _makeSquareBlur(src, 220, 2.3);
+      // 3 lush progressive square-aligned watercolor blur tiers
+      deep = await _makeSquareBlur(src, 64, 10.5, boostSat: true);
+      mid = await _makeSquareBlur(src, 128, 6.2, boostSat: true);
+      soft = await _makeSquareBlur(src, 220, 3.1, boostSat: true);
 
-      // 1) blurOut: Tier 0 deep mirrored edge-stretched watercolor wash (ZERO sharp shapes!)
+      // 1) blurOut: Tier 0 velvety deep stretched pigment wash (ZERO sharp shapes!)
       final bRec = ui.PictureRecorder();
       final bc = Canvas(bRec);
-      paintSolidEdgeStretched(bc, deep, wf, hf, art);
+      paintSolidEdgeStretched(bc, deep, wf, hf, art, insetFrac: 0.08);
       final bPic = bRec.endRecording();
       final blurOut = await bPic.toImage(cw, ch);
       bPic.dispose();
 
-      // 2) sharpOut: blurOut + Tier 1 mid stretch + Tier 2 soft stretch + Tier 3 4-side feathered crisp 1:1 jacket!
+      // 2) sharpOut: blurOut + Tier 1 long stretched watercolor streaks + Tier 2 dreamy border melt +
+      //    Tier 3 crisp 1:1 jacket deeply encroached on all 4 sides by C1 smoothstep bleed!
       final sRec = ui.PictureRecorder();
       final sc = Canvas(sRec);
       sc.drawImage(blurOut, Offset.zero, Paint());
@@ -1064,21 +1075,21 @@ class _SolidBleedCache {
       final endPos = (landscape ? art.right : art.bottom) / axisLen;
       final tailLen = math.max(0.01, 1.0 - endPos);
 
-      // Tier 1: mid edge-stretched watercolor melt across jacket & deep into title/controls
-      final midTail1 = math.min(0.96, endPos + tailLen * 0.36);
-      final midTail2 = math.min(0.99, endPos + tailLen * 0.72);
-      final midEnd = math.min(1.0, endPos + tailLen * 0.90);
+      // Tier 1: long flowing mid-blurred stretched pigment streaks reaching ALL the way across controls
+      final midTail1 = math.min(0.96, endPos + tailLen * 0.42);
+      final midTail2 = math.min(0.99, endPos + tailLen * 0.80);
+      final midEnd = math.min(1.0, endPos + tailLen * 0.98);
       _drawMaskedLayer(
         sc,
         wf,
         hf,
         landscape,
         const [
-          Color(0xD8FFFFFF),
+          Color(0xE8FFFFFF),
           Colors.white,
           Colors.white,
-          Color(0x9EFFFFFF),
-          Color(0x26FFFFFF),
+          Color(0xBCFFFFFF),
+          Color(0x54FFFFFF),
           Colors.transparent,
         ],
         [
@@ -1089,24 +1100,24 @@ class _SolidBleedCache {
           midTail2,
           midEnd,
         ],
-        (c) => paintSolidEdgeStretched(c, mid!, wf, hf, art),
+        (c) => paintSolidEdgeStretched(c, mid!, wf, hf, art, insetFrac: 0.07),
       );
 
-      // Tier 2: soft stretched melt right across the borders so petals/colors visibly stretch & dissolve
-      final softTail1 = math.min(0.96, endPos + tailLen * 0.16);
-      final softTail2 = math.min(0.98, endPos + tailLen * 0.34);
-      final softEnd = math.min(1.0, endPos + tailLen * 0.48);
+      // Tier 2: soft half-dissolved watercolor stretch encroaching inside the jacket edge & streaming outward!
+      final softTail1 = math.min(0.96, endPos + tailLen * 0.24);
+      final softTail2 = math.min(0.98, endPos + tailLen * 0.50);
+      final softEnd = math.min(1.0, endPos + tailLen * 0.72);
       _drawMaskedLayer(
         sc,
         wf,
         hf,
         landscape,
         const [
-          Color(0x38FFFFFF),
-          Color(0xE6FFFFFF),
+          Color(0x52FFFFFF),
+          Color(0xECFFFFFF),
           Colors.white,
-          Color(0x99FFFFFF),
-          Color(0x28FFFFFF),
+          Color(0xBAFFFFFF),
+          Color(0x4CFFFFFF),
           Colors.transparent,
         ],
         [
@@ -1117,14 +1128,18 @@ class _SolidBleedCache {
           softTail2,
           softEnd,
         ],
-        (c) => paintSolidEdgeStretched(c, soft!, wf, hf, art),
+        (c) => paintSolidEdgeStretched(c, soft!, wf, hf, art, insetFrac: 0.05),
       );
 
-      // Tier 3: razor-sharp 1:1 jacket inside `art`, softly feathered on ALL 4 SIDES into stretched borders!
+      // Tier 3: crisp 1:1 jacket whose outer 38% (bleed side) & 18-20% (other sides) melt directly
+      // via C1 smoothstep stops into the stretched watercolor layers underneath (zero hard box outline!)
       final sideFrac = math.max(0.10, art.width / axisLen);
-      final inStart = math.min(endPos - sideFrac * 0.20, startPos + sideFrac * 0.08);
-      final outStart = math.max(inStart + 0.05, endPos - sideFrac * 0.15);
-      final outMid = math.max(outStart + 0.02, endPos - sideFrac * 0.05);
+      final inMid = math.min(endPos - sideFrac * 0.42, startPos + sideFrac * 0.10);
+      final inFull = math.min(endPos - sideFrac * 0.36, startPos + sideFrac * 0.22);
+      final outStart = math.max(inFull + 0.04, endPos - sideFrac * 0.38);
+      final outQ1 = outStart + (endPos - outStart) * 0.32;
+      final outQ2 = outStart + (endPos - outStart) * 0.65;
+      final outQ3 = outStart + (endPos - outStart) * 0.88;
       final hasLeadMargin = startPos > 0.008;
       final bw = src.width.toDouble();
       final bh = src.height.toDouble();
@@ -1140,26 +1155,31 @@ class _SolidBleedCache {
             ? const [
                 Colors.transparent,
                 Colors.transparent,
+                Color(0x88FFFFFF),
                 Colors.white,
                 Colors.white,
-                Color(0x8CFFFFFF),
+                Color(0xD8FFFFFF),
+                Color(0x78FFFFFF),
+                Color(0x26FFFFFF),
                 Colors.transparent,
               ]
             : const [
                 Colors.white,
                 Colors.white,
                 Colors.white,
-                Color(0x8CFFFFFF),
+                Color(0xD8FFFFFF),
+                Color(0x78FFFFFF),
+                Color(0x26FFFFFF),
                 Colors.transparent,
               ],
         hasLeadMargin
-            ? [0.0, startPos, inStart, outStart, outMid, endPos]
-            : [0.0, inStart, outStart, outMid, endPos],
+            ? [0.0, startPos, inMid, inFull, outStart, outQ1, outQ2, outQ3, endPos]
+            : [0.0, inFull, outStart, outQ1, outQ2, outQ3, endPos],
         (c) {
           c.saveLayer(art, Paint());
           c.drawImageRect(
               src, srcSq, art, Paint()..filterQuality = FilterQuality.high);
-          // 7% perpendicular edge melt (L/R in Portrait, T/B in Landscape)
+          // Deep 18% C1 smoothstep perpendicular melt (L/R in Portrait, T/B in Landscape)
           c.drawRect(
             art,
             Paint()
@@ -1167,11 +1187,15 @@ class _SolidBleedCache {
               ..shader = LinearGradient(
                 begin: landscape ? Alignment.topCenter : Alignment.centerLeft,
                 end: landscape ? Alignment.bottomCenter : Alignment.centerRight,
-                stops: const [0.0, 0.07, 0.93, 1.0],
+                stops: const [0.0, 0.05, 0.11, 0.18, 0.82, 0.89, 0.95, 1.0],
                 colors: const [
                   Colors.transparent,
+                  Color(0x38FFFFFF),
+                  Color(0xB4FFFFFF),
                   Colors.white,
                   Colors.white,
+                  Color(0xB4FFFFFF),
+                  Color(0x38FFFFFF),
                   Colors.transparent,
                 ],
               ).createShader(art),
@@ -1439,7 +1463,7 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
             ),
           ),
 
-        // Soft readability scrim strictly on controls region (artwork stays radiant!)
+        // Light adaptive readability veil so the stretched watercolor pigments shine vividly behind controls!
         Opacity(
           opacity: bleedA,
           child: DecoratedBox(
@@ -1448,22 +1472,22 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
                 begin: widget.portrait ? Alignment.topCenter : Alignment.centerLeft,
                 end: widget.portrait ? Alignment.bottomCenter : Alignment.centerRight,
                 stops: widget.portrait
-                    ? const [0.0, 0.10, 0.44, 0.62, 0.82, 1.0]
-                    : const [0.0, 0.36, 0.56, 1.0],
+                    ? const [0.0, 0.10, 0.46, 0.66, 0.85, 1.0]
+                    : const [0.0, 0.40, 0.62, 1.0],
                 colors: widget.portrait
                     ? [
-                        Colors.black.withValues(alpha: 0.20),
+                        Colors.black.withValues(alpha: 0.16),
                         Colors.transparent,
                         Colors.transparent,
+                        widget.baseBg.withValues(alpha: 0.18),
                         widget.baseBg.withValues(alpha: 0.36),
-                        widget.baseBg.withValues(alpha: 0.68),
-                        widget.baseBg.withValues(alpha: 0.86),
+                        widget.baseBg.withValues(alpha: 0.52),
                       ]
                     : [
                         Colors.transparent,
                         Colors.transparent,
-                        widget.baseBg.withValues(alpha: 0.42),
-                        widget.baseBg.withValues(alpha: 0.78),
+                        widget.baseBg.withValues(alpha: 0.22),
+                        widget.baseBg.withValues(alpha: 0.46),
                       ],
               ),
             ),
@@ -2557,25 +2581,27 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       ),
     );
 
-    // Progressive 4-side soft edge feather in Solid mode during expand/collapse (mobile `ArtView` parity!)
+    // Progressive 4-side deep C1 watercolor feather in Solid mode during expand/collapse (matches Tier-3!)
     if (solidFeatherStr > 0.02 && solidRestFade > 0.01) {
       final edgeCol = Color.lerp(Colors.white, Colors.transparent, solidFeatherStr)!;
-      final secSpan = sm.artSecondarySpan.clamp(0.04, 0.20);
+      final midFade1 = Color.lerp(Colors.white, const Color(0xD2FFFFFF), solidFeatherStr)!;
+      final midFade2 = Color.lerp(Colors.white, const Color(0x6CFFFFFF), solidFeatherStr)!;
+      final secSpan = sm.artSecondarySpan.clamp(0.06, 0.24);
       artCard = ShaderMask(
         blendMode: BlendMode.dstIn,
         shaderCallback: (b) => LinearGradient(
           begin: st.portrait ? Alignment.topCenter : Alignment.centerLeft,
           end: st.portrait ? Alignment.bottomCenter : Alignment.centerRight,
-          stops: const [0.0, 0.08, 0.85, 1.0],
-          colors: [edgeCol, Colors.white, Colors.white, edgeCol],
+          stops: const [0.0, 0.18, 0.60, 0.74, 0.88, 1.0],
+          colors: [edgeCol, Colors.white, Colors.white, midFade1, midFade2, edgeCol],
         ).createShader(b),
         child: ShaderMask(
           blendMode: BlendMode.dstIn,
           shaderCallback: (b) => LinearGradient(
             begin: st.portrait ? Alignment.centerLeft : Alignment.topCenter,
             end: st.portrait ? Alignment.centerRight : Alignment.bottomCenter,
-            stops: [0.0, secSpan, 1.0 - secSpan, 1.0],
-            colors: [edgeCol, Colors.white, Colors.white, edgeCol],
+            stops: [0.0, secSpan * 0.5, secSpan, 1.0 - secSpan, 1.0 - secSpan * 0.5, 1.0],
+            colors: [edgeCol, midFade2, Colors.white, Colors.white, midFade2, edgeCol],
           ).createShader(b),
           child: artCard,
         ),
