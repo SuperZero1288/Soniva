@@ -437,15 +437,129 @@ object SoundCloud {
         return j.optJSONArray("collection").objs().mapNotNull { parseTrack(it) }
     }
 
+    /** Resolves and caches [Prefs.scUserId] via `/me` whenever an OAuth token is present without a saved userId. */
+    private fun ensureUserId(explicitUserId: Long = Prefs.scUserId): Long {
+        if (explicitUserId > 0L) return explicitUserId
+        if (Prefs.scUserId > 0L) return Prefs.scUserId
+        val tok = sanitizeOAuthToken(Prefs.scToken) ?: return 0L
+        return try {
+            val (uid, acc) = me(tok)
+            if (uid > 0L) {
+                Prefs.scUserId = uid
+                if (Prefs.scName.isEmpty()) Prefs.scName = acc.name
+                if (Prefs.scAvatar.isEmpty() && !acc.photo.isNullOrEmpty()) Prefs.scAvatar = acc.photo
+            }
+            uid
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    /** Pure-Kotlin fast parser for `/me/track_likes/ids` (`{"collection":[12345, ...]}`) — zero JSONObject boxing. */
+    fun parseLikedIdsJson(json: String): Set<String> {
+        val colIdx = json.indexOf("\"collection\"")
+        if (colIdx < 0) return emptySet()
+        val open = json.indexOf('[', colIdx)
+        val close = if (open >= 0) json.indexOf(']', open + 1) else -1
+        if (open < 0 || close <= open) return emptySet()
+        val out = HashSet<String>()
+        var i = open + 1
+        while (i < close) {
+            while (i < close && (json[i] <= ' ' || json[i] == ',' || json[i] == '"')) i++
+            if (i >= close) break
+            var neg = false
+            if (json[i] == '-') { neg = true; i++ }
+            var num = 0L
+            var hasDigit = false
+            while (i < close && json[i] in '0'..'9') {
+                num = num * 10L + (json[i] - '0')
+                hasDigit = true
+                i++
+            }
+            if (hasDigit && !neg && num > 0L) out.add("$TRACK_PREFIX$num")
+            while (i < close && json[i] != ',') i++
+        }
+        return out
+    }
+
     fun likedTracks(userId: Long = Prefs.scUserId, limit: Int = 50): List<Song> {
-        if (userId <= 0L) return emptyList()
-        val j = JSONObject(apiGet("/users/$userId/track_likes?limit=$limit", requireAuth = true))
-        return j.optJSONArray("collection").objs().mapNotNull { parseTrack(it.optJSONObject("track")) }
+        val uid = ensureUserId(userId)
+        if (uid <= 0L) return emptyList()
+        val j = JSONObject(apiGet("/users/$uid/track_likes?limit=$limit", requireAuth = true))
+        return j.optJSONArray("collection").objs().mapNotNull { parseTrack(it.optJSONObject("track") ?: it) }
+    }
+
+    /** Returns SoundCloud liked video IDs (`sc:<id>`) for hydrating heart state across restarts & account switches. */
+    fun likedTrackIds(userId: Long = Prefs.scUserId, limit: Int = 5000): Set<String> {
+        if (!Prefs.scLoggedIn) return emptySet()
+        try {
+            val ids = parseLikedIdsJson(apiGet("/me/track_likes/ids?limit=$limit", requireAuth = true))
+            if (ids.isNotEmpty()) return ids
+        } catch (_: Throwable) { }
+        return try {
+            likedTracks(userId, minOf(limit, 200)).map { it.videoId }.toHashSet()
+        } catch (_: Throwable) {
+            emptySet()
+        }
+    }
+
+    /** Fetches authenticated SoundCloud listening history (`/me/play-history/tracks`). */
+    fun playHistoryTracks(limit: Int = 50): List<Song> {
+        if (!Prefs.scLoggedIn) return emptyList()
+        val j = JSONObject(apiGet("/me/play-history/tracks?limit=$limit", requireAuth = true))
+        return j.optJSONArray("collection").objs().mapNotNull { parseTrack(it.optJSONObject("track") ?: it) }
+    }
+
+    /** Pure-Kotlin JSON payload builder for SoundCloud `playHistoryAdd` (`POST /me/play-history`). */
+    fun buildPlayHistoryPayload(trackId: String, contextPlaylistId: String? = null): String {
+        fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
+        val tid = esc(trackId.trim())
+        val rawCtx = contextPlaylistId?.removePrefix(PLAYLIST_PREFIX)?.trim().orEmpty()
+        return if (rawCtx.isNotEmpty() && rawCtx != "sc_radio") {
+            val urn = esc(if (rawCtx.startsWith("soundcloud:")) rawCtx else "soundcloud:playlists:$rawCtx")
+            """{"track_urn":"soundcloud:tracks:$tid","context_urn":"$urn"}"""
+        } else {
+            """{"track_urn":"soundcloud:tracks:$tid"}"""
+        }
+    }
+
+    /** Reports track playback to SoundCloud's authenticated listening history (`POST /me/play-history`). */
+    fun reportPlayHistory(trackId: String, contextPlaylistId: String? = null) {
+        val tok = sanitizeOAuthToken(Prefs.scToken) ?: return
+        if (!Prefs.scLoggedIn || trackId.isBlank()) return
+        val payload = buildPlayHistoryPayload(trackId, contextPlaylistId)
+        val body = RequestBody.create(MediaType.parse("application/json; charset=utf-8"), payload)
+        try {
+            executeApiWithRecovery(
+                rawToken = tok,
+                requireAuth = true,
+                isTokenKnownDead = { false },
+                onTokenDead = { dead -> deadOAuthToken = dead },
+                onTokenAlive = { alive -> if (deadOAuthToken == alive) deadOAuthToken = null },
+                getClientId = { force, failedCid, exclude -> ensureClientId(force, failedCid, exclude) },
+                perform = { cid, oauthTok ->
+                    val req = Request.Builder().url("$API/me/play-history?client_id=$cid")
+                        .header("User-Agent", Http.desktopUA)
+                        .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                        .header("Authorization", "OAuth ${oauthTok ?: tok}")
+                        .header("Origin", "https://soundcloud.com")
+                        .header("Referer", "https://soundcloud.com/")
+                        .post(body)
+                        .build()
+                    Http.client.newCall(req).execute().use { r ->
+                        ApiHttpResult(r.code(), r.body()?.string() ?: "")
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "SC play-history failed", t)
+        }
     }
 
     fun userPlaylists(userId: Long = Prefs.scUserId, limit: Int = 30): List<Playlist> {
-        if (userId <= 0L) return emptyList()
-        val j = JSONObject(apiGet("/users/$userId/playlists_without_albums?limit=$limit", requireAuth = true))
+        val uid = ensureUserId(userId)
+        if (uid <= 0L) return emptyList()
+        val j = JSONObject(apiGet("/users/$uid/playlists_without_albums?limit=$limit", requireAuth = true))
         return j.optJSONArray("collection").objs().mapNotNull { p ->
             val id = p.optLong("id", 0L)
             if (id <= 0L) return@mapNotNull null
@@ -545,29 +659,42 @@ object SoundCloud {
     }
 
     fun like(trackId: String, like: Boolean) {
-        val uid = Prefs.scUserId
         val tok = sanitizeOAuthToken(Prefs.scToken) ?: ""
+        val uid = if (tok.isNotEmpty()) ensureUserId() else 0L
         if (uid <= 0L || tok.isEmpty()) throw RuntimeException("SoundCloud にログインしてください")
-        var cid = ensureClientId()
-        for (attempt in 0..1) {
-            if (attempt == 1) cid = ensureClientId(force = true, failedClientId = cid)
-            val url = "$API/users/$uid/track_likes/$trackId?client_id=$cid"
-            val rb = Request.Builder().url(url)
-                .header("User-Agent", Http.desktopUA)
-                .header("Authorization", "OAuth $tok")
-            if (like) rb.put(RequestBody.create(MediaType.parse("application/json"), "")) else rb.delete()
-            Http.client.newCall(rb.build()).execute().use { r ->
-                if (r.isSuccessful) {
-                    if (deadOAuthToken == tok) deadOAuthToken = null
-                    return
-                }
-                if ((r.code() == 401 || r.code() == 403) && attempt == 0) continue
-                if (r.code() == 401) {
-                    deadOAuthToken = tok
-                    throw IOException("SoundCloud のログイン有効期限が切れました (401)。設定から再ログインしてください")
-                }
-                throw IOException("SoundCloud like HTTP ${r.code()}")
+        val emptyJson = RequestBody.create(MediaType.parse("application/json; charset=utf-8"), "")
+        var captchaDetected = false
+        try {
+            executeApiWithRecovery(
+                rawToken = tok,
+                requireAuth = true,
+                isTokenKnownDead = { false },
+                onTokenDead = { dead -> deadOAuthToken = dead },
+                onTokenAlive = { alive -> if (deadOAuthToken == alive) deadOAuthToken = null },
+                getClientId = { force, failedCid, exclude -> ensureClientId(force, failedCid, exclude) },
+                perform = { cid, oauthTok ->
+                    val url = "$API/users/$uid/track_likes/$trackId?client_id=$cid"
+                    val rb = Request.Builder().url(url)
+                        .header("User-Agent", Http.desktopUA)
+                        .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                        .header("Authorization", "OAuth ${oauthTok ?: tok}")
+                        .header("Origin", "https://soundcloud.com")
+                        .header("Referer", "https://soundcloud.com/")
+                    if (like) rb.put(emptyJson) else rb.delete()
+                    Http.client.newCall(rb.build()).execute().use { r ->
+                        val bodyStr = try { r.body()?.string().orEmpty() } catch (_: Throwable) { "" }
+                        if (!r.isSuccessful && (bodyStr.contains("captcha", ignoreCase = true) || bodyStr.contains("captcha-delivery", ignoreCase = true))) {
+                            captchaDetected = true
+                        }
+                        ApiHttpResult(r.code(), bodyStr)
+                    }
+                },
+            )
+        } catch (e: Throwable) {
+            if (captchaDetected) {
+                throw IOException("SoundCloud 側でボット確認 (CAPTCHA) が求められたため高評価を反映できませんでした")
             }
+            throw e
         }
     }
 

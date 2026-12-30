@@ -48,7 +48,9 @@ import app.soniva.ui.Insets
 import app.soniva.ui.MATCH
 import app.soniva.ui.Motion
 import app.soniva.ui.Press
+import app.soniva.ui.Reveal
 import app.soniva.ui.Shape
+import app.soniva.ui.SmoothHeightBox
 import app.soniva.ui.Spring
 import app.soniva.ui.SpringSpec
 import app.soniva.ui.Type
@@ -124,6 +126,8 @@ class MixEditorScreen(
     private lateinit var overviewBar: SpotifyOverviewBar
     private lateinit var waveStage: SpotifyWaveStage
     private lateinit var barsPillText: TextView
+    private lateinit var barsPillChevron: View
+    private val barsChevSpring = Spring(0f, Motion.spatialFast) { deg -> if (::barsPillChevron.isInitialized) barsPillChevron.rotation = deg }
     private lateinit var barsPickerWrap: Collapsible
     private lateinit var barsPickerRow: LinearLayout
     private lateinit var bpmBadgeTv: TextView
@@ -138,7 +142,9 @@ class MixEditorScreen(
     private lateinit var fxValTv: TextView
     private lateinit var spdValTv: TextView
     private lateinit var paramPickerWrap: Collapsible
+    private lateinit var paramPickerSmooth: SmoothHeightBox
     private lateinit var paramPickerRow: LinearLayout
+    private val paramColSetters = ArrayList<(Boolean) -> Unit>()
     private lateinit var presetScroll: HorizontalScrollView
     private lateinit var presetRow: LinearLayout
     private val presetCards = ArrayList<PresetCard>()
@@ -204,6 +210,8 @@ class MixEditorScreen(
                 gravity = Gravity.CENTER
                 setOnClickListener {
                     draft = draft.copy(enabled = !draft.enabled)
+                    springs.scale.snapTo(0.90f)
+                    springs.scale.animateTo(1f, Motion.spatialFast)
                     refreshUi(animateCurves = true)
                 }
             }
@@ -236,14 +244,19 @@ class MixEditorScreen(
             typeface = Fonts.weight(600)
             if (App.sdk < 21) paint.isFakeBoldText = true
         }
+        barsPillChevron = View(ctx).apply { bgd = IconDrawable(Ic.DOWN, TXT_SECONDARY, dp(16)) }
         val barsPill = ctx.hbox(Gravity.CENTER_VERTICAL) {
             bgd = shape(BG_CHIP_DARK, Shape.FULL, STROKE_SUBTLE, 1f)
             setPadding(dp(14), dp(7), dp(11), dp(7))
             addView(barsPillText)
-            addView(View(ctx).apply { bgd = IconDrawable(Ic.DOWN, TXT_SECONDARY, dp(16)) }, lp(dp(16), dp(16), l = dp(4)))
+            addView(barsPillChevron, lp(dp(16), dp(16), l = dp(4)))
             setOnClickListener {
                 barsMenuOpen = !barsMenuOpen
-                if (barsMenuOpen) openParamCol = -1
+                barsChevSpring.animateTo(if (barsMenuOpen) 180f else 0f, Motion.spatialFast)
+                if (barsMenuOpen && openParamCol >= 0) {
+                    openParamCol = -1
+                    syncParamColIndicators()
+                }
                 barsPickerWrap.setExpanded(barsMenuOpen, animate = true)
                 paramPickerWrap.setExpanded(false, animate = true)
                 refreshBarsPicker()
@@ -307,6 +320,7 @@ class MixEditorScreen(
         fxValTv = ctx.text("", Type.LabelLarge, TXT_PRIMARY, 1)
         spdValTv = ctx.text("", Type.LabelLarge, TXT_PRIMARY, 1)
 
+        paramColSetters.clear()
         paramBox = CaretParamFrame(ctx)
         val paramRow = ctx.hbox(Gravity.CENTER_VERTICAL) {
             setPadding(dp(4), dp(11), dp(4), dp(11))
@@ -317,9 +331,10 @@ class MixEditorScreen(
         }
         paramBox.addView(paramRow, flp(MATCH, WRAP, Gravity.TOP, 0, 0, 0, dp(7)))
 
-        // Inline dropdown strip for Volume / EQ / Effects / Speed
+        // Inline dropdown strip for Volume / EQ / Effects / Speed (with smooth height morph when switching columns)
         paramPickerRow = ctx.vbox(Gravity.CENTER_HORIZONTAL) { setPadding(dp(16), dp(4), dp(16), dp(6)) }
-        paramPickerWrap = Collapsible(ctx, paramPickerRow, initiallyExpanded = false)
+        paramPickerSmooth = SmoothHeightBox(ctx).apply { addView(paramPickerRow, flp(MATCH, WRAP)) }
+        paramPickerWrap = Collapsible(ctx, paramPickerSmooth, initiallyExpanded = false)
 
         // 6) Bottom Horizontal Preset Cards (ALL 7 Spotify presets: Auto, Fade, Rise, Blend, Wave, Melt, Slam)
         presetRow = ctx.hbox(Gravity.CENTER_VERTICAL) { setPadding(dp(16), dp(6), dp(16), dp(10)) }
@@ -345,10 +360,11 @@ class MixEditorScreen(
             addView(presetScroll, lp(MATCH, WRAP, t = dp(2)))
         }
 
-        if (main.isLandscape) {
+        if (main.isLandscape || main.isCoverCompact) {
             val sc = ScrollView(ctx).apply { isVerticalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER }
+            val stageH = if (main.isCoverCompact) dp(196) else dp(248)
             val inner = ctx.vbox {
-                addView(stageFrame, lp(MATCH, dp(248)))
+                addView(stageFrame, lp(MATCH, stageH))
                 addView(lowerCol, lp(MATCH, WRAP))
             }
             sc.addView(inner)
@@ -367,15 +383,21 @@ class MixEditorScreen(
         Insets.listen(il)
         il()
 
-        if (bpmA == null) BpmProvider.resolveAsync(songA) { r -> App.ui { bpmA = r; refreshUi(animateCurves = false) } }
-        if (bpmB == null) BpmProvider.resolveAsync(songB) { r -> App.ui { bpmB = r; refreshUi(animateCurves = false) } }
+        if (bpmA == null) BpmProvider.resolveAsync(songA) { r -> App.ui { bpmA = r; refreshUi(animateCurves = true) } }
+        if (bpmB == null) BpmProvider.resolveAsync(songB) { r -> App.ui { bpmB = r; refreshUi(animateCurves = true) } }
 
         refreshUi(animateCurves = false)
         presetRow.post {
             scrollPresetIntoView(animate = false)
             updateCaretTarget(animate = false)
         }
+        Reveal.topDown(stageFrame)
+        Reveal.cascade(presetRow, maxStaggerItems = 7, stepDelayMs = 22L)
         return outer
+    }
+
+    private fun syncParamColIndicators() {
+        paramColSetters.forEachIndexed { idx, setter -> setter(openParamCol == idx) }
     }
 
     private fun makeParamColumn(title: String, accentColor: Int, valueTv: TextView, colIdx: Int): View {
@@ -385,23 +407,44 @@ class MixEditorScreen(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        val chev = View(ctx).apply { bgd = IconDrawable(Ic.DOWN, TXT_SECONDARY, dp(14)) }
+        val colBg = GradientDrawable().apply { cornerRadius = dpf(10f) }
+        val chevSpring = Spring(0f, Motion.spatialFast) { deg -> chev.rotation = deg }
+        val hiSpring = Spring(0f, Motion.effectsFast) { p ->
+            colBg.setColor(ColorMath.withAlpha(accentColor, 0.14f * p.coerceIn(0f, 1f)))
+        }
+        paramColSetters.add { active ->
+            chevSpring.animateTo(if (active) 180f else 0f, Motion.spatialFast)
+            hiSpring.animateTo(if (active) 1f else 0f, Motion.effectsFast)
+        }
         val box = ctx.vbox {
+            bgd = colBg
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(4), dp(3), dp(4), dp(3))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
             addView(ctx.text(title, Type.LabelMedium, accentColor, 1) {
                 typeface = Fonts.weight(600)
                 if (App.sdk < 21) paint.isFakeBoldText = true
             }, lp(WRAP, WRAP, gravity = Gravity.CENTER_HORIZONTAL, b = dp(4)))
             addView(ctx.hbox(Gravity.CENTER) {
                 addView(valueTv, lp(WRAP, WRAP))
-                addView(View(ctx).apply { bgd = IconDrawable(Ic.DOWN, TXT_SECONDARY, dp(14)) }, lp(dp(14), dp(14), l = dp(2)))
+                addView(chev, lp(dp(14), dp(14), l = dp(2)))
             }, lp(WRAP, WRAP, gravity = Gravity.CENTER_HORIZONTAL))
             setOnClickListener {
-                barsMenuOpen = false
-                barsPickerWrap.setExpanded(false, animate = true)
+                if (barsMenuOpen) {
+                    barsMenuOpen = false
+                    barsChevSpring.animateTo(0f, Motion.spatialFast)
+                    barsPickerWrap.setExpanded(false, animate = true)
+                }
+                val wasOpen = openParamCol >= 0
+                val switchingCol = wasOpen && openParamCol != colIdx
                 openParamCol = if (openParamCol == colIdx) -1 else colIdx
-                refreshParamPicker()
-                paramPickerWrap.setExpanded(openParamCol >= 0, animate = true)
+                syncParamColIndicators()
+                if (switchingCol) {
+                    paramPickerSmooth.transitionContent { refreshParamPicker(animateChips = true) }
+                } else {
+                    refreshParamPicker(animateChips = openParamCol >= 0)
+                    paramPickerWrap.setExpanded(openParamCol >= 0, animate = true)
+                }
             }
         }
         Press.attach(box, 0.95f)
@@ -420,16 +463,18 @@ class MixEditorScreen(
         fun nudgeOut(delta: Long) {
             val cur = MixStyle.computeTriggerMs(draft, durA)
             draft = draft.copy(outStartMs = (cur + delta).coerceIn(500L, (durA - 1_000L).coerceAtLeast(1_000L)), enabled = true)
-            refreshUi(animateCurves = false)
+            refreshUi(animateCurves = false, animateOverview = true)
         }
         fun nudgeIn(delta: Long) {
             draft = draft.copy(inStartMs = (draft.inStartMs + delta).coerceIn(0L, (durB - 4_000L).coerceAtLeast(0L)), enabled = true)
-            refreshUi(animateCurves = false)
+            refreshUi(animateCurves = false, animateOverview = true)
         }
         beatSnapChip = ctx.text("", Type.LabelSmall, TXT_PRIMARY, 1) {
             setPadding(dp(10), dp(5), dp(10), dp(5))
             setOnClickListener {
                 draft = draft.copy(beatSnap = !draft.beatSnap)
+                springs.scale.snapTo(0.92f)
+                springs.scale.animateTo(1f, Motion.spatialFast)
                 refreshUi(animateCurves = false)
             }
             Press.attach(this, 0.94f)
@@ -445,6 +490,8 @@ class MixEditorScreen(
                     else -> MixTempo.OFF
                 }
                 draft = draft.copy(tempoMode = nextMode, tempoMatch = nextMode != MixTempo.OFF)
+                springs.scale.snapTo(0.92f)
+                springs.scale.animateTo(1f, Motion.spatialFast)
                 if (openParamCol == 3) refreshParamPicker()
                 refreshUi(animateCurves = false)
             }
@@ -463,7 +510,7 @@ class MixEditorScreen(
                 addView(chip("+10ms", BG_CHIP_DARK) { nudgeOut(10L) }, lp(WRAP, WRAP, r = dp(4)))
                 addView(chip("+1拍", BG_CHIP_DARK) { nudgeOut(beatMs(bpmA?.bpm)) }, lp(WRAP, WRAP, r = dp(4)))
                 addView(View(ctx), lp(0, 1, 1f))
-                addView(chip("末尾自動", 0xFF333333.toInt()) { draft = draft.copy(outStartMs = -1L); refreshUi(animateCurves = false) })
+                addView(chip("末尾自動", 0xFF333333.toInt()) { draft = draft.copy(outStartMs = -1L); refreshUi(animateCurves = false, animateOverview = true) })
             }, lp(MATCH, WRAP, b = dp(6)))
             addView(ctx.hbox(Gravity.CENTER_VERTICAL) {
                 addView(ctx.text("In", Type.LabelMedium, COL_FX, 1), lp(dp(28), WRAP, r = dp(5)))
@@ -472,7 +519,7 @@ class MixEditorScreen(
                 addView(chip("+10ms", BG_CHIP_DARK) { nudgeIn(10L) }, lp(WRAP, WRAP, r = dp(4)))
                 addView(chip("+1拍", BG_CHIP_DARK) { nudgeIn(beatMs(bpmB?.bpm)) }, lp(WRAP, WRAP, r = dp(4)))
                 addView(View(ctx), lp(0, 1, 1f))
-                addView(chip("0:00", 0xFF333333.toInt()) { draft = draft.copy(inStartMs = 0L); refreshUi(animateCurves = false) })
+                addView(chip("0:00", 0xFF333333.toInt()) { draft = draft.copy(inStartMs = 0L); refreshUi(animateCurves = false, animateOverview = true) })
             }, lp(MATCH, WRAP))
         }
     }
@@ -512,6 +559,7 @@ class MixEditorScreen(
                         enabled = true,
                     )
                     barsMenuOpen = false
+                    barsChevSpring.animateTo(0f, Motion.spatialFast)
                     barsPickerWrap.setExpanded(false, animate = true)
                     refreshUi(animateCurves = true)
                 }
@@ -521,11 +569,11 @@ class MixEditorScreen(
         }
     }
 
-    private fun refreshParamPicker() {
+    private fun refreshParamPicker(animateChips: Boolean = false) {
         paramPickerRow.removeAllViews()
         if (openParamCol < 0) return
         if (openParamCol == 3) {
-            buildSpeedParamPicker()
+            buildSpeedParamPicker(animateChips)
             return
         }
         val accent = when (openParamCol) { 0 -> COL_VOL; 1 -> COL_EQ; else -> COL_FX }
@@ -567,6 +615,7 @@ class MixEditorScreen(
                         else -> draft.copy(fxMode = code, enabled = true)
                     }
                     openParamCol = -1
+                    syncParamColIndicators()
                     paramPickerWrap.setExpanded(false, animate = true)
                     refreshUi(animateCurves = true)
                 }
@@ -576,9 +625,10 @@ class MixEditorScreen(
         }
         sc.addView(row)
         paramPickerRow.addView(sc, lp(MATCH, WRAP))
+        if (animateChips) Reveal.cascade(row, maxStaggerItems = 5, stepDelayMs = 18L)
     }
 
-    private fun buildSpeedParamPicker() {
+    private fun buildSpeedParamPicker(animateChips: Boolean = false) {
         val curMode = draft.effectiveTempoMode()
         data class SpdChoice(val label: String, val mode: Int, val outS: Float = 1f, val inS: Float = 1f)
         val presets = listOf(
@@ -669,16 +719,22 @@ class MixEditorScreen(
         }
         val fineSc = HorizontalScrollView(ctx).apply { isHorizontalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER; addView(fineRow) }
         paramPickerRow.addView(fineSc, lp(WRAP, WRAP))
+        if (animateChips) Reveal.cascade(row, maxStaggerItems = 6, stepDelayMs = 16L)
     }
 
-    private fun refreshUi(animateCurves: Boolean) {
+    private fun refreshUi(animateCurves: Boolean, animateOverview: Boolean = animateCurves) {
         // Top outgoing track info + Camelot A + Harmonic/BPM match badge
         val camA = CamelotKey.toCamelot(bpmA?.key)
         val camB = CamelotKey.toCamelot(bpmB?.key)
         if (camA.isNotEmpty()) {
+            val wasGone = topKeyBadgeA.visibility != View.VISIBLE
             topKeyBadgeA.text = camA
             topKeyBadgeA.bgd = shape(CamelotKey.badgeColor(camA), 4f)
             topKeyBadgeA.visibility = View.VISIBLE
+            if (wasGone && animateCurves) {
+                topKeyBadgeA.springs.scale.snapTo(0.82f)
+                topKeyBadgeA.springs.scale.animateTo(1f, Motion.spatialFast)
+            }
         } else {
             topKeyBadgeA.visibility = View.GONE
         }
@@ -728,9 +784,14 @@ class MixEditorScreen(
         bpmBadgeTv.text = if (bpmVal != null) "${bpmVal.roundToInt()} bpm" else "-- bpm"
         val displayKey = camB.ifEmpty { bpmB?.key.orEmpty() }
         if (displayKey.isNotEmpty()) {
+            val wasGone = keyBadgeTv.visibility != View.VISIBLE
             keyBadgeTv.text = displayKey
             keyBadgeTv.bgd = shape(CamelotKey.badgeColor(camB), 5f)
             keyBadgeTv.visibility = View.VISIBLE
+            if (wasGone && animateCurves) {
+                keyBadgeTv.springs.scale.snapTo(0.82f)
+                keyBadgeTv.springs.scale.animateTo(1f, Motion.spatialFast)
+            }
         } else {
             keyBadgeTv.visibility = View.GONE
         }
@@ -748,7 +809,7 @@ class MixEditorScreen(
         updateCaretTarget(animate = animateCurves)
 
         // Minimap + zoomed dual waveform stage
-        overviewBar.invalidate()
+        overviewBar.syncFromDraft(animate = animateOverview)
         waveStage.update(draft, animate = animateCurves)
     }
 
@@ -756,7 +817,9 @@ class MixEditorScreen(
         val activeCard = presetCards.firstOrNull { it.preset == draft.preset } ?: return
         if (activeCard.width <= 0 || paramBox.width <= 0) return
         val cardCenterInScreen = activeCard.left + activeCard.width * 0.5f - presetScroll.scrollX
-        val targetInBox = (cardCenterInScreen - paramBox.left).coerceIn(dpf(26f), paramBox.width - dpf(26f))
+        val lo = dpf(26f)
+        val hi = paramBox.width - dpf(26f)
+        val targetInBox = (cardCenterInScreen - paramBox.left).coerceIn(minOf(lo, hi), maxOf(lo, hi))
         paramBox.setCaretX(targetInBox, animate)
     }
 
@@ -789,8 +852,18 @@ class MixEditorScreen(
     }
 
     override fun handleBack(): Boolean {
-        if (barsMenuOpen) { barsMenuOpen = false; barsPickerWrap.setExpanded(false, animate = true); return true }
-        if (openParamCol >= 0) { openParamCol = -1; paramPickerWrap.setExpanded(false, animate = true); return true }
+        if (barsMenuOpen) {
+            barsMenuOpen = false
+            barsChevSpring.animateTo(0f, Motion.spatialFast)
+            barsPickerWrap.setExpanded(false, animate = true)
+            return true
+        }
+        if (openParamCol >= 0) {
+            openParamCol = -1
+            syncParamColIndicators()
+            paramPickerWrap.setExpanded(false, animate = true)
+            return true
+        }
         if (nudgeOpen) { nudgeOpen = false; nudgeWrap.setExpanded(false, animate = true); return true }
         return false
     }
@@ -809,23 +882,49 @@ class MixEditorScreen(
         }
         private val r = RectF()
         private var dragRow = 0 // 1 = Track A, 2 = Track B
+        private var animOutFrac = -1f
+        private var animInFrac = -1f
+        private var animFadeFracA = -1f
+        private var animFadeFracB = -1f
+        private val outFracSpring = Spring(0f, Motion.spatialFast) { v -> animOutFrac = v.coerceIn(0f, 1f); invalidate() }
+        private val inFracSpring = Spring(0f, Motion.spatialFast) { v -> animInFrac = v.coerceIn(0f, 1f); invalidate() }
+        private val fadeASpring = Spring(0f, Motion.spatialFast) { v -> animFadeFracA = v.coerceIn(0f, 1f); invalidate() }
+        private val fadeBSpring = Spring(0f, Motion.spatialFast) { v -> animFadeFracB = v.coerceIn(0f, 1f); invalidate() }
+
+        fun syncFromDraft(animate: Boolean) {
+            val fadeMs = MixStyle.effectiveDurationMs(draft)
+            val effOut = MixStyle.computeTriggerMs(draft, durA)
+            val tOut = (effOut.toFloat() / durA.coerceAtLeast(1L)).coerceIn(0f, 1f)
+            val tIn = (draft.inStartMs.toFloat() / durB.coerceAtLeast(1L)).coerceIn(0f, 1f)
+            val tFA = (fadeMs.toFloat() / durA.coerceAtLeast(1L)).coerceIn(0f, 1f)
+            val tFB = (fadeMs.toFloat() / durB.coerceAtLeast(1L)).coerceIn(0f, 1f)
+            if (!animate || animOutFrac < 0f || dragRow != 0) {
+                animOutFrac = tOut; animInFrac = tIn; animFadeFracA = tFA; animFadeFracB = tFB
+                outFracSpring.snapTo(tOut); inFracSpring.snapTo(tIn); fadeASpring.snapTo(tFA); fadeBSpring.snapTo(tFB)
+                invalidate()
+            } else {
+                outFracSpring.animateTo(tOut, Motion.spatialFast)
+                inFracSpring.animateTo(tIn, Motion.spatialFast)
+                fadeASpring.animateTo(tFA, Motion.spatialFast)
+                fadeBSpring.animateTo(tFB, Motion.spatialFast)
+            }
+        }
 
         override fun onDraw(c: Canvas) {
             val w = width.toFloat(); val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
+            if (animOutFrac < 0f) syncFromDraft(animate = false)
             val labelW = dpf(16f)
             val barL = labelW
             val barW = (w - labelW).coerceAtLeast(dpf(40f))
             val rowH = dpf(9f)
             val topA = dpf(4f)
-            val topB = h - rowH - dpf(4f)
-            val fadeMs = MixStyle.effectiveDurationMs(draft)
+            val topB = (h - rowH - dpf(4f)).coerceAtLeast(topA + rowH + dpf(2f))
 
             // Track A overview (played portion left of Out + highlighted Out window)
-            val effOut = MixStyle.computeTriggerMs(draft, durA)
-            val outFrac = (effOut.toFloat() / durA.coerceAtLeast(1L)).coerceIn(0f, 1f)
-            val winWA = ((fadeMs.toFloat() / durA.coerceAtLeast(1L)) * barW).coerceIn(dpf(10f), barW * 0.4f)
-            val winLA = (barL + outFrac * barW).coerceIn(barL, barL + barW - winWA)
+            val outFrac = animOutFrac.coerceIn(0f, 1f)
+            val winWA = (animFadeFracA * barW).coerceIn(dpf(10f), barW * 0.4f)
+            val winLA = (barL + outFrac * barW).coerceIn(barL, (barL + barW - winWA).coerceAtLeast(barL))
             c.drawText("A", 0f, topA + rowH - dpf(1f), lblP)
             r.set(barL, topA, barL + barW, topA + rowH)
             c.drawRoundRect(r, rowH * 0.5f, rowH * 0.5f, trackBgP)
@@ -835,9 +934,9 @@ class MixEditorScreen(
             c.drawRoundRect(r, rowH * 0.5f, rowH * 0.5f, winAP)
 
             // Track B overview (highlighted In window + remaining audible portion right of In)
-            val inFrac = (draft.inStartMs.toFloat() / durB.coerceAtLeast(1L)).coerceIn(0f, 1f)
-            val winWB = ((fadeMs.toFloat() / durB.coerceAtLeast(1L)) * barW).coerceIn(dpf(10f), barW * 0.4f)
-            val winLB = (barL + inFrac * barW).coerceIn(barL, barL + barW - winWB)
+            val inFrac = animInFrac.coerceIn(0f, 1f)
+            val winWB = (animFadeFracB * barW).coerceIn(dpf(10f), barW * 0.4f)
+            val winLB = (barL + inFrac * barW).coerceIn(barL, (barL + barW - winWB).coerceAtLeast(barL))
             c.drawText("B", 0f, topB + rowH - dpf(1f), lblP)
             r.set(barL, topB, barL + barW, topB + rowH)
             c.drawRoundRect(r, rowH * 0.5f, rowH * 0.5f, trackBgP)
@@ -863,7 +962,7 @@ class MixEditorScreen(
             val effOut = MixStyle.computeTriggerMs(draft, durA)
             timingBadgeTv.text = "${fmtTime(effOut)} → ${fmtTime(draft.inStartMs)}"
             waveStage.update(draft, animate = false)
-            invalidate()
+            syncFromDraft(animate = snap)
         }
 
         @SuppressLint("ClickableViewAccessibility")
@@ -914,8 +1013,10 @@ class MixEditorScreen(
             val caretH = dpf(7f)
             val caretHalf = dpf(7.5f)
             val rad = dpf(16f)
-            val bot = h - caretH - pad
-            val cx = (if (caretX > 1f) caretX else w * 0.5f).coerceIn(rad + caretHalf + dp(4), w - rad - caretHalf - dp(4))
+            val bot = (h - caretH - pad).coerceAtLeast(pad + rad * 2f)
+            val lo = rad + caretHalf + dp(4)
+            val hi = w - rad - caretHalf - dp(4)
+            val cx = (if (caretX > 1f) caretX else w * 0.5f).coerceIn(minOf(lo, hi), maxOf(lo, hi))
 
             path.reset()
             path.moveTo(pad + rad, pad)
@@ -1026,8 +1127,13 @@ class MixEditorScreen(
         private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
         private var playBtnRect = RectF()
         private var playPressed = false
+        private var playBtnScale = 1f
+        private val playBtnScaleSpring = Spring(1f, Motion.spatialFast) { v -> playBtnScale = v.coerceIn(0.82f, 1.12f); invalidate() }
         private var isPreviewPlaying = false
         private var playheadX = -1f
+        private var lastDrawnPlayheadX = -1f
+        private var playheadAlpha = 0f
+        private val playheadAlphaSpring = Spring(0f, Motion.effectsFast) { v -> playheadAlpha = v.coerceIn(0f, 1f); invalidate() }
         private var snapHintUntil = 0L
 
         private val stageBoxP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = BG_STAGE_CARD; style = Paint.Style.FILL }
@@ -1151,6 +1257,11 @@ class MixEditorScreen(
                     else -> -1f
                 }
             }
+            if (playheadX >= 0f) lastDrawnPlayheadX = playheadX
+            val wantHeadA = if (playheadX >= 0f) 1f else 0f
+            if (abs(playheadAlphaSpring.target - wantHeadA) > 0.01f) {
+                playheadAlphaSpring.animateTo(wantHeadA, Motion.effectsFast)
+            }
             if (prevPlaying != isPreviewPlaying || abs(prevX - playheadX) > 0.5f || android.os.SystemClock.uptimeMillis() < snapHintUntil + 50L) invalidate()
         }
 
@@ -1173,8 +1284,8 @@ class MixEditorScreen(
             if (w <= 0f || h <= 0f) return
 
             val boxTop = dpf(6f)
-            val boxBot = h - dpf(14f)
-            val boxH = (boxBot - boxTop).coerceAtLeast(dpf(120f))
+            val boxBot = (h - dpf(14f)).coerceAtLeast(boxTop + dpf(64f))
+            val boxH = (boxBot - boxTop).coerceAtLeast(dpf(64f))
             val overlapW = w * overlapFrac
             val zL = (w - overlapW) * 0.5f
             val zR = zL + overlapW
@@ -1192,15 +1303,17 @@ class MixEditorScreen(
                 val gx = zL + overlapW * (b.toFloat() / totalBeats)
                 val isBar = b % 4 == 0
                 gridP.color = if (isBar) 0x26FFFFFF else 0x0EFFFFFF
-                c.drawLine(gx, boxTop + dpf(10f), gx, boxBot - dpf(10f), gridP)
+                c.drawLine(gx, boxTop + dpf(10f), gx, (boxBot - dpf(10f)).coerceAtLeast(boxTop + dpf(12f)), gridP)
                 b += stepBeat
             }
 
-            // 3) Dense mirrored waveforms for Track A (top) & Track B (bottom)
-            val laneATop = boxTop + dpf(18f)
-            val laneABot = midY - dpf(12f)
-            val laneBTop = midY + dpf(12f)
-            val laneBBot = boxBot - dpf(18f)
+            // 3) Dense mirrored waveforms for Track A (top) & Track B (bottom) — safe on compact/cover heights
+            val laneOuterPad = minOf(dpf(18f), boxH * 0.16f)
+            val laneMidGap = minOf(dpf(12f), boxH * 0.10f)
+            val laneATop = boxTop + laneOuterPad
+            val laneABot = (midY - laneMidGap).coerceAtLeast(laneATop + dpf(8f))
+            val laneBTop = midY + laneMidGap
+            val laneBBot = (boxBot - laneOuterPad).coerceAtLeast(laneBTop + dpf(8f))
             val cyA = (laneATop + laneABot) * 0.5f
             val cyB = (laneBTop + laneBBot) * 0.5f
             val halfHA = (laneABot - laneATop) * 0.5f
@@ -1251,19 +1364,22 @@ class MixEditorScreen(
                 drawMorphedCurve(c, zL, overlapW, laneBTop, laneBBot + dpf(4f), prevVolB, curVolB, COL_VOL, enabledAlpha, offsetPx = 0f)
             }
 
-            // 5) Live playhead line during preview
-            if (playheadX in 0f..w) {
-                c.drawLine(playheadX, boxTop + dpf(6f), playheadX, boxBot - dpf(6f), headGlowP)
-                c.drawLine(playheadX, boxTop + dpf(6f), playheadX, boxBot - dpf(6f), headP)
+            // 5) Live playhead line during preview (fades smoothly in/out via spring)
+            val drawHeadX = if (playheadX >= 0f) playheadX else lastDrawnPlayheadX
+            if (playheadAlpha > 0.01f && drawHeadX in 0f..w) {
+                headGlowP.alpha = (0x44 * playheadAlpha).roundToInt().coerceIn(0, 255)
+                headP.alpha = (0xEE * playheadAlpha).roundToInt().coerceIn(0, 255)
+                c.drawLine(drawHeadX, boxTop + dpf(6f), drawHeadX, (boxBot - dpf(6f)).coerceAtLeast(boxTop + dpf(8f)), headGlowP)
+                c.drawLine(drawHeadX, boxTop + dpf(6f), drawHeadX, (boxBot - dpf(6f)).coerceAtLeast(boxTop + dpf(8f)), headP)
             }
 
-            // 6) Center floating circular Play / Pause button
-            val btnR = dpf(if (playPressed) 22.5f else 24f)
+            // 6) Center floating circular Play / Pause button (spring-scaled press feedback)
+            val btnR = dpf(24f) * playBtnScale
             val cx = w * 0.5f
-            playBtnRect.set(cx - btnR, midY - btnR, cx + btnR, midY + btnR)
+            playBtnRect.set(cx - dpf(24f), midY - dpf(24f), cx + dpf(24f), midY + dpf(24f))
             c.drawCircle(cx, midY, btnR, playBgP)
             val ic = if (isPreviewPlaying) pauseIcon else playIcon
-            val icHalf = dp(11)
+            val icHalf = (dpf(11f) * playBtnScale).roundToInt().coerceAtLeast(dp(8))
             val icShift = if (isPreviewPlaying) 0 else dp(1)
             ic.setBounds(cx.roundToInt() - icHalf + icShift, midY.roundToInt() - icHalf, cx.roundToInt() + icHalf + icShift, midY.roundToInt() + icHalf)
             ic.draw(c)
@@ -1308,12 +1424,14 @@ class MixEditorScreen(
             offsetPx: Float,
         ) {
             val spanY = (botY - topY).coerceAtLeast(1f)
+            val minY = minOf(topY - dpf(5f), botY + dpf(5f))
+            val maxY = maxOf(topY - dpf(5f), botY + dpf(5f))
             path.reset()
             for (i in 0..SAMPLES) {
                 val u = i.toFloat() / SAMPLES
                 val x = zL + u * overlapW
                 val v = lerp(prevArr[i], curArr[i], morphT).coerceIn(0f, 1f)
-                val y = (botY - v * spanY + offsetPx).coerceIn(topY - dpf(5f), botY + dpf(5f))
+                val y = (botY - v * spanY + offsetPx).coerceIn(minY, maxY)
                 if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
             curveP.color = ColorMath.withAlpha(color, (0.94f * alphaFactor).coerceIn(0f, 1f))
@@ -1332,6 +1450,7 @@ class MixEditorScreen(
                             (e.y - playBtnRect.centerY()) * (e.y - playBtnRect.centerY()) <= dpf(30f) * dpf(30f))
                     if (hitPlay) {
                         playPressed = true
+                        playBtnScaleSpring.animateTo(0.90f, Motion.spatialFast)
                         dragLane = 0
                         invalidate()
                         return true
@@ -1346,7 +1465,11 @@ class MixEditorScreen(
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.x - downX
                     if (playPressed) {
-                        if (abs(dx) > slop || abs(e.y - downY) > slop) { playPressed = false; invalidate() }
+                        if (abs(dx) > slop || abs(e.y - downY) > slop) {
+                            playPressed = false
+                            playBtnScaleSpring.animateTo(1f, Motion.spatialFast)
+                            invalidate()
+                        }
                         return true
                     }
                     if (!dragging && abs(dx) > slop * 0.6f) {
@@ -1367,7 +1490,7 @@ class MixEditorScreen(
                         tr = draft
                         val effOut = MixStyle.computeTriggerMs(draft, durA)
                         timingBadgeTv.text = "${fmtTime(effOut)} → ${fmtTime(draft.inStartMs)}"
-                        overviewBar.invalidate()
+                        overviewBar.syncFromDraft(animate = false)
                         invalidate()
                     }
                     return true
@@ -1376,6 +1499,8 @@ class MixEditorScreen(
                     parent?.requestDisallowInterceptTouchEvent(false)
                     if (playPressed && e.actionMasked == MotionEvent.ACTION_UP) {
                         playPressed = false
+                        playBtnScaleSpring.snapTo(1.06f)
+                        playBtnScaleSpring.animateTo(1f, Motion.spatialFast)
                         if (isPreviewPlaying) {
                             Player.toggle()
                         } else {
@@ -1386,7 +1511,10 @@ class MixEditorScreen(
                         invalidate()
                         return true
                     }
-                    playPressed = false
+                    if (playPressed) {
+                        playPressed = false
+                        playBtnScaleSpring.animateTo(1f, Motion.spatialFast)
+                    }
                     if (dragging) {
                         if (draft.beatSnap) {
                             if (dragLane == 1 && bpmA != null) {

@@ -124,8 +124,8 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     private var crossfadeCurveActive = 0
     private var crossfadeEqActive = MixEq.OFF
     private var crossfadeFxActive = MixFx.OFF
-    private var outEqFx: Equalizer? = null
-    private var inEqFx: Equalizer? = null
+    private var outEqFx: Any? = null
+    private var inEqFx: Any? = null
     private var activeTempoPlan: BpmMath.TempoMatchPlan? = null
     private var tempoTickCount = 0
     private var nextBpmPrefetchedKey = ""
@@ -196,7 +196,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     fun playSetlist(sl: Setlist, start: Int = 0) {
         if (sl.songs.isEmpty()) return
         queue.clear(); queue.addAll(sl.songs); original = null; shuffle = false
-        radioContinuation = null; radioPlaylistId = null
+        radioContinuation = null; radioPlaylistId = null; radioMode = false
         queueTitle = sl.title
         activeSetlistId = sl.id
         setlistTransitions = HashMap(sl.transitions)
@@ -215,7 +215,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     /** Previews a single Setlist transition live, starting 3.5s before Track A's Out point into Track B's In point. */
     fun previewSetlistTransition(songA: Song, songB: Song, tr: MixTransition) {
         queue.clear(); queue.add(songA); queue.add(songB); original = null; shuffle = false
-        radioContinuation = null; radioPlaylistId = null
+        radioContinuation = null; radioPlaylistId = null; radioMode = false
         queueTitle = "Mix プレビュー"
         activeSetlistId = "__preview__"
         val activeTr = tr.copy(enabled = true)
@@ -876,8 +876,8 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         outGain = 0f
         val fx = outLoudnessFx; outLoudnessFx = null
         if (fx != null && Build.VERSION.SDK_INT >= 19) Api19Loudness.release(fx)
-        try { outEqFx?.release() } catch (_: Throwable) { }; outEqFx = null
-        try { inEqFx?.release() } catch (_: Throwable) { }; inEqFx = null
+        releaseMixEq(outEqFx); outEqFx = null
+        releaseMixEq(inEqFx); inEqFx = null
         crossfadeEqActive = MixEq.OFF; crossfadeFxActive = MixFx.OFF
         val p = outMp
         outMp = null
@@ -887,6 +887,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
             try { p.stop() } catch (_: Throwable) { }
             App.playIo.execute { try { p.reset(); p.release() } catch (_: Throwable) { } }
         }
+        mp?.setSpectrumPrimary(true)
         if (Build.VERSION.SDK_INT >= 23) mp?.resetSpeedIfPlaying()
         fadeVolume = 1f
         applyVolume()
@@ -1087,6 +1088,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         outgoingBpm = oldBpm
         outGain = 1f
         if (oldMp != null) {
+            oldMp.setSpectrumPrimary(false)
             try {
                 oldMp.setOnPreparedListener(null)
                 oldMp.setOnErrorListener { _, _, _ -> releaseOutgoingDeck(notify = true); true }
@@ -1111,6 +1113,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
 
         index = incomingIdx
         val newToken = ++token
+        incomingMp.setSpectrumPrimary(true)
         mp = incomingMp
         stream = incomingStream
         activeProgTrack = incomingProg
@@ -1160,8 +1163,8 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         crossfadeEqActive = tr.eqMode
         crossfadeFxActive = tr.fxMode
         if (tr.eqMode != MixEq.OFF || tr.fxMode != MixFx.OFF) {
-            outEqFx = oldMp?.let { createMixEq(it.audioSessionId) }
-            inEqFx = createMixEq(incomingMp.audioSessionId)
+            outEqFx = oldMp?.let { createMixEq(it) }
+            inEqFx = createMixEq(incomingMp)
             val (oL, iL) = MixEq.levelsAt(0f, tr.eqMode)
             val (oH, iH) = MixFx.levelsAt(0f, tr.fxMode)
             applyMixEq(outEqFx, oL, oH)
@@ -1371,7 +1374,16 @@ object Player : AudioManager.OnAudioFocusChangeListener {
 
     private fun reportYouTubeHistoryIfNeeded() {
         val song = current ?: return
-        if (!Prefs.loggedIn || SoundCloud.isTrack(song.videoId) || LocalMusic.isLocal(song.videoId) || historyReportedToken == token) return
+        if (LocalMusic.isLocal(song.videoId) || historyReportedToken == token) return
+        if (SoundCloud.isTrack(song.videoId)) {
+            if (!Prefs.scLoggedIn) return
+            historyReportedToken = token
+            val tid = SoundCloud.trackId(song.videoId)
+            val ctxPid = radioPlaylistId?.takeIf { SoundCloud.isPlaylist(it) }
+            App.io.execute { SoundCloud.reportPlayHistory(tid, ctxPid) }
+            return
+        }
+        if (!Prefs.loggedIn) return
         val tok = token
         val st = stream
         val durSec = (duration / 1000L).toInt().coerceAtLeast(song.durationSec)
@@ -1424,14 +1436,51 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         dispatchWatchPing(sess, sess.flush(position, SystemClock.uptimeMillis(), nextState = "paused", isFinal = true))
     }
 
-    /** Hydrates likedIds from YouTube Music so heart icons reflect account state across restarts/switches. */
+    private var likedSyncGen = 0
+
+    /** Pure per-service merger for [likedIds] so account switches clear stale service likes while transient offline errors preserve known state. */
+    internal fun mergeSyncedLikes(
+        existing: Set<String>,
+        ytLogged: Boolean,
+        ytFetched: Set<String>?,
+        scLogged: Boolean,
+        scFetched: Set<String>?,
+    ): HashSet<String> {
+        val next = HashSet<String>()
+        for (id in existing) {
+            val isSc = SoundCloud.isTrack(id)
+            if (isSc && scLogged && scFetched == null) next.add(id)
+            else if (!isSc && ytLogged && ytFetched == null) next.add(id)
+        }
+        if (ytLogged && ytFetched != null) next.addAll(ytFetched)
+        if (scLogged && scFetched != null) next.addAll(scFetched)
+        return next
+    }
+
+    /** Hydrates likedIds from YouTube Music and SoundCloud so heart icons reflect account state across restarts/switches. */
     fun syncLikedIds() {
-        if (!Prefs.loggedIn) return
-        App.bg({ YTM.likedVideoIds() }) { r ->
-            r.onSuccess { ids ->
-                if (ids.isNotEmpty()) {
+        val gen = ++likedSyncGen
+        val ytOn = Prefs.loggedIn
+        val scOn = Prefs.scLoggedIn
+        var pruned = false
+        if (!ytOn && likedIds.removeAll { !SoundCloud.isTrack(it) }) pruned = true
+        if (!scOn && likedIds.removeAll { SoundCloud.isTrack(it) }) pruned = true
+        if (!ytOn && !scOn) {
+            if (pruned) notifyState()
+            return
+        }
+        if (pruned) notifyState()
+        App.bg({
+            val yt = if (ytOn) try { YTM.likedVideoIds() } catch (_: Throwable) { null } else null
+            val sc = if (scOn) try { SoundCloud.likedTrackIds() } catch (_: Throwable) { null } else null
+            yt to sc
+        }) { r ->
+            if (gen != likedSyncGen) return@bg
+            r.onSuccess { (ytIds, scIds) ->
+                val merged = mergeSyncedLikes(likedIds, Prefs.loggedIn, ytIds, Prefs.scLoggedIn, scIds)
+                if (merged != likedIds) {
                     likedIds.clear()
-                    likedIds.addAll(ids)
+                    likedIds.addAll(merged)
                     notifyState()
                 }
             }
@@ -1877,23 +1926,41 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         }
     }
 
-    private fun createMixEq(sessionId: Int): Equalizer? = try {
-        if (sessionId <= 0) null else Equalizer(0, sessionId).apply { enabled = true }
-    } catch (_: Throwable) { null }
+    private fun createMixEq(deck: AudioDeck): Any? {
+        if (deck is PcmDseeDeck) return deck
+        val sessionId = deck.audioSessionId
+        return try {
+            if (sessionId <= 0) null else Equalizer(0, sessionId).apply { enabled = true }
+        } catch (_: Throwable) { null }
+    }
 
-    private fun applyMixEq(eq: Equalizer?, lowLevel: Float, highLevel: Float) {
-        if (eq == null) return
+    private fun applyMixEq(eqObj: Any?, lowLevel: Float, highLevel: Float) {
+        if (eqObj == null) return
+        if (eqObj is AudioDeck) {
+            eqObj.setMixEqLevels(lowLevel, highLevel)
+            return
+        }
+        val eq = eqObj as? Equalizer ?: return
         try {
             val bands = eq.numberOfBands.toInt()
             if (bands < 2) return
             val range = eq.bandLevelRange
             val minMb = range[0].toInt()
-            val lowMb = (minMb * (1f - lowLevel.coerceIn(0f, 1f))).toInt().coerceIn(minMb, 0).toShort()
-            val highMb = (minMb * (1f - highLevel.coerceIn(0f, 1f))).toInt().coerceIn(minMb, 0).toShort()
+            val maxMb = range[1].toInt().coerceAtLeast(0)
+            val lowMb = (minMb * (1f - lowLevel.coerceIn(0f, 1f))).toInt().coerceIn(minMb, maxMb).toShort()
+            val highMb = (minMb * (1f - highLevel.coerceIn(0f, 1f))).toInt().coerceIn(minMb, maxMb).toShort()
             eq.setBandLevel(0, lowMb)
             if (bands >= 3) eq.setBandLevel(1, (lowMb / 2).toShort())
             eq.setBandLevel((bands - 1).toShort(), highMb)
         } catch (_: Throwable) { }
+    }
+
+    private fun releaseMixEq(eqObj: Any?) {
+        if (eqObj is AudioDeck) {
+            eqObj.setMixEqLevels(1f, 1f)
+            return
+        }
+        try { (eqObj as? Equalizer)?.release() } catch (_: Throwable) { }
     }
 
     fun refreshAudioEffects() {

@@ -3535,4 +3535,73 @@ class CoreCheckTest {
         assertTrue(b.spans.any { it.bold && it.text == "サブディスプレイ対応" })
         assertTrue(b.spans.any { it.code && it.text == "FORM 00.03.000-beta.1" })
     }
+
+    @Test
+    fun mixEqFilterSolidMixMorphAndSoundCloudSyncInvariants() {
+        // 1) Pure-Kotlin software DeckMixEqFilter attenuates bass / highs cleanly without native AudioEffect or NaN
+        val sr = 48000
+        val chunkFrames = 512
+        fun rmsTone(freqHz: Double, lowLvl: Float, highLvl: Float): Double {
+            val eq = app.soniva.player.DeckMixEqFilter(sr)
+            eq.setLevels(lowLvl, highLvl)
+            val buf = FloatArray(chunkFrames * 2)
+            var frameCursor = 0
+            repeat(14) {
+                for (f in 0 until chunkFrames) {
+                    val t = (frameCursor + f).toDouble() / sr
+                    val s = (kotlin.math.sin(2.0 * kotlin.math.PI * freqHz * t) * 0.5).toFloat()
+                    buf[f * 2] = s
+                    buf[f * 2 + 1] = s
+                }
+                frameCursor += chunkFrames
+                eq.processInPlace(buf, buf.size, channels = 2)
+            }
+            var sumSq = 0.0
+            for (v in buf) {
+                assertTrue("Mix EQ output must stay finite", v.isFinite())
+                sumSq += v * v
+            }
+            return kotlin.math.sqrt(sumSq / buf.size)
+        }
+        val flatBass = rmsTone(65.0, 1f, 1f)
+        val cutBass = rmsTone(65.0, 0f, 1f)
+        val highsDuringBassCut = rmsTone(5000.0, 0f, 1f)
+        assertTrue(cutBass < flatBass * 0.18 && highsDuringBassCut > 0.30)
+        val flatHigh = rmsTone(6500.0, 1f, 1f)
+        val cutHigh = rmsTone(6500.0, 1f, 0f)
+        assertTrue(cutHigh < flatHigh * 0.22)
+
+        // 2) SolidMixMorphMath: Solid -> Material dual-jacket ONLY during transition, smooth return on exit
+        val entryMid = app.soniva.screens.SolidMixMorphMath.compute(
+            expandP = 1f, xfVis = 0.30f, xfActive = true, xfProg = 0.1f,
+            solidArtP = 1f, portDrawerP = 0f, isCoverCompact = false,
+            matArtSide = 300f, solidFullSide = 412f, dualSide = 160f,
+        )
+        assertEquals(0f, entryMid.incomingArtSolidWeight, 0.0001f)
+        assertEquals(412f, entryMid.outgoingStartSide, 0.01f)
+        assertEquals(false, entryMid.shouldFlushDeferredBleed)
+
+        val exitMid = app.soniva.screens.SolidMixMorphMath.compute(
+            expandP = 1f, xfVis = 0.40f, xfActive = false, xfProg = 1f,
+            solidArtP = 1f, portDrawerP = 0f, isCoverCompact = false,
+            matArtSide = 300f, solidFullSide = 412f, dualSide = 160f,
+        )
+        assertEquals(app.soniva.ui.Shape.L, exitMid.outgoingRadiusDp, 0.001f)
+        assertEquals(0f, exitMid.outgoingFeatherWeight, 0.0001f)
+        assertEquals(0.60f, exitMid.incomingArtSolidWeight, 0.001f)
+
+        // 3) SoundCloud liked IDs, play-history payload, and per-service synced likes merge
+        val ids = app.soniva.net.SoundCloud.parseLikedIdsJson("""{"collection":[101, 202, 0, -9]}""")
+        assertEquals(setOf("sc:101", "sc:202"), ids)
+        val pPlain = app.soniva.net.SoundCloud.buildPlayHistoryPayload("555123", "sc_radio")
+        assertEquals("""{"track_urn":"soundcloud:tracks:555123"}""", pPlain)
+        val pCtx = app.soniva.net.SoundCloud.buildPlayHistoryPayload("555123", "sc_pl:998877")
+        assertEquals("""{"track_urn":"soundcloud:tracks:555123","context_urn":"soundcloud:playlists:998877"}""", pCtx)
+        val merged = app.soniva.player.Player.mergeSyncedLikes(
+            existing = setOf("yt_old_1", "sc:101"),
+            ytLogged = true, ytFetched = null,
+            scLogged = true, scFetched = emptySet(),
+        )
+        assertEquals(setOf("yt_old_1"), merged)
+    }
 }

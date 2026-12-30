@@ -534,9 +534,9 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
     /** Refreshes HomeScreen's pinned playlists/setlists section immediately above Speed Dial. */
     fun notifyPinnedChanged() {
         val home = tabRoots[0] as? HomeScreen
-        home?.refreshPinned()
+        home?.refreshPinned(animate = true)
         val top = stack.lastOrNull() as? HomeScreen
-        if (top != null && top !== home) top.refreshPinned()
+        if (top != null && top !== home) top.refreshPinned(animate = true)
     }
 
     /** Rebuilds root tabs & updates player source chip when service mode or source-chip setting changes. */

@@ -1132,9 +1132,10 @@ object StreamProxy {
 
     fun trimMemory() {
         val activeId = Player.current?.videoId
+        val outId = Player.outgoingSong?.videoId
         val nextId = Player.queue.getOrNull(Player.index + 1)?.videoId
         for ((k, pt) in tracks.entries.toList()) {
-            if (pt.videoId == activeId || pt.videoId == nextId) continue
+            if (pt.videoId == activeId || pt.videoId == outId || pt.videoId == nextId) continue
             if (pt.finished) {
                 pt.closeReader()
                 tracks.remove(k)

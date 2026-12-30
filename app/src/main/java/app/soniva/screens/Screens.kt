@@ -2,6 +2,7 @@ package app.soniva.screens
 
 import app.soniva.ui.bgd
 import app.soniva.ui.expandable
+import app.soniva.ui.fadeVisible
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -547,8 +548,9 @@ class HomeScreen(main: MainActivity) : ScrollScreen(main) {
         cachedMorePages.forEach { render(it, first = false, animate = false) }
     }
 
-    fun refreshPinned(landHint: Boolean = main.isLandscape) {
+    fun refreshPinned(landHint: Boolean = main.isLandscape, animate: Boolean = false) {
         if (!::pinnedBox.isInitialized) return
+        val hadVisible = pinnedBox.visibility == View.VISIBLE && pinnedBox.childCount > 0
         pinnedBox.removeAllViews()
         val items = PinnedStore.list()
         if (items.isEmpty()) {
@@ -585,6 +587,9 @@ class HomeScreen(main: MainActivity) : ScrollScreen(main) {
             }
             pinnedBox.addView(row)
             i += cols
+        }
+        if (animate || !hadVisible) {
+            app.soniva.ui.Reveal.cascade(pinnedBox, maxStaggerItems = 6, stepDelayMs = 24L)
         }
     }
 
@@ -3164,6 +3169,7 @@ class LibraryScreen(main: MainActivity) : ScrollScreen(main) {
             } else {
                 sls.forEach { list.addView(setlistRow(it)) }
             }
+            app.soniva.ui.Reveal.cascade(list, maxStaggerItems = 10, stepDelayMs = 22L)
             donePull()
             return
         }
@@ -3906,7 +3912,7 @@ class BrowseScreen(main: MainActivity, val browseId: String, val params: String?
 
 class HistoryScreen(main: MainActivity) : ScrollScreen(main) {
     private lateinit var list: LinearLayout
-    private var tabIdx = 0 // 0 = この端末, 1 = YouTube Music
+    private var tabKey = "local" // "local" | "ytm" | "sc"
     private var loadGen = 0
 
     override fun build(): View {
@@ -3925,7 +3931,7 @@ class HistoryScreen(main: MainActivity) : ScrollScreen(main) {
                     .button("消去", true) { d ->
                         d.dismiss()
                         History.clear()
-                        if (tabIdx == 0) load()
+                        if (tabKey == "local") load()
                         main.snack("再生履歴を消去しました")
                     }.show()
             }
@@ -3941,10 +3947,17 @@ class HistoryScreen(main: MainActivity) : ScrollScreen(main) {
         attachMorphTitle(titleAnchor, Type.HeadlineLargeE)
 
         val pullBody = ctx.vbox()
-        if (Prefs.loggedIn && ServicePolicy.ytmEnabled() && ServicePolicy.effectiveBrowseService() != ServicePolicy.SVC_LOCAL) {
-            val sw = ConnectedGroup(ctx, listOf("この端末" to Ic.HISTORY, "YouTube Music" to Ic.PLAY), 0) { i ->
-                tabIdx = i
-                clearBtn.visibility = if (i == 0) View.VISIBLE else View.GONE
+        val effSvc = ServicePolicy.effectiveBrowseService()
+        val showYtm = Prefs.loggedIn && ServicePolicy.ytmEnabled() && (effSvc == -1 || effSvc == ServicePolicy.SVC_YTM)
+        val showSc = Prefs.scLoggedIn && ServicePolicy.scEnabled() && (effSvc == -1 || effSvc == ServicePolicy.SVC_SC)
+        if (showYtm || showSc) {
+            val tabSpecs = ArrayList<Triple<String, String, String?>>()
+            tabSpecs.add(Triple("local", "この端末", Ic.HISTORY))
+            if (showYtm) tabSpecs.add(Triple("ytm", "YouTube Music", Ic.PLAY))
+            if (showSc) tabSpecs.add(Triple("sc", "SoundCloud", Ic.CLOUD))
+            val sw = ConnectedGroup(ctx, tabSpecs.map { it.second to it.third }, 0) { i ->
+                tabKey = tabSpecs.getOrNull(i)?.first ?: "local"
+                clearBtn.fadeVisible(tabKey == "local")
                 load()
             }
             pullBody.addView(sw, lp(MATCH, WRAP, l = dp(16), t = dp(4), r = dp(16), b = dp(10)))
@@ -3983,7 +3996,7 @@ class HistoryScreen(main: MainActivity) : ScrollScreen(main) {
         val gen = ++loadGen
         list.removeAllViews()
         fun donePull() { if (fromPull) pullRefresh?.finishRefreshing() }
-        if (tabIdx == 0) {
+        if (tabKey == "local") {
             val svc = ServicePolicy.effectiveBrowseService()
             val localOn = ServicePolicy.localEnabled()
             val rawHist = if (localOn) History.list() else History.list().filterNot { LocalMusic.isLocal(it.videoId) }
@@ -3994,8 +4007,28 @@ class HistoryScreen(main: MainActivity) : ScrollScreen(main) {
                 else -> rawHist
             }
             if (h.isEmpty()) list.addView(Rows.empty(ctx, Ic.HISTORY, "まだ履歴がありません", "再生した曲がここに表示されます"))
-            else h.forEachIndexed { i, sg -> list.addView(Rows.song(ctx, sg, main, h, i)) }
+            else {
+                h.forEachIndexed { i, sg -> list.addView(Rows.song(ctx, sg, main, h, i)) }
+                app.soniva.ui.Reveal.cascade(list, maxStaggerItems = 10, stepDelayMs = 20L)
+            }
             donePull()
+            return
+        }
+        if (tabKey == "sc") {
+            list.addView(Rows.loading(ctx))
+            App.bg({ SoundCloud.playHistoryTracks() }) { r ->
+                if (gen != loadGen) return@bg
+                list.removeAllViews()
+                donePull()
+                r.onSuccess { songs ->
+                    if (songs.isEmpty()) list.addView(Rows.empty(ctx, Ic.CLOUD, "履歴がありません", "SoundCloud の再生履歴がここに表示されます"))
+                    else {
+                        songs.forEachIndexed { i, sg -> list.addView(Rows.song(ctx, sg, main, songs, i)) }
+                        app.soniva.ui.Reveal.cascade(list, maxStaggerItems = 10, stepDelayMs = 20L)
+                    }
+                }
+                r.onFailure { list.addView(Rows.error(ctx, it.message ?: "") { load() }) }
+            }
             return
         }
         list.addView(Rows.loading(ctx))
@@ -4006,9 +4039,12 @@ class HistoryScreen(main: MainActivity) : ScrollScreen(main) {
             r.onSuccess { (items, _) ->
                 val songs = items.filterIsInstance<Song>()
                 if (items.isEmpty()) list.addView(Rows.empty(ctx, Ic.HISTORY, "履歴がありません", "YouTube Music の再生履歴がここに表示されます"))
-                items.forEach { item ->
-                    if (item is Song) list.addView(Rows.song(ctx, item, main, songs, songs.indexOf(item).coerceAtLeast(0)))
-                    else list.addView(Rows.item(ctx, item, main))
+                else {
+                    items.forEach { item ->
+                        if (item is Song) list.addView(Rows.song(ctx, item, main, songs, songs.indexOf(item).coerceAtLeast(0)))
+                        else list.addView(Rows.item(ctx, item, main))
+                    }
+                    app.soniva.ui.Reveal.cascade(list, maxStaggerItems = 10, stepDelayMs = 20L)
                 }
             }
             r.onFailure { list.addView(Rows.error(ctx, it.message ?: "") { load() }) }

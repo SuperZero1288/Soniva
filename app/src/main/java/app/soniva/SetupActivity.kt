@@ -1152,11 +1152,11 @@ class SetupActivity : Activity() {
         val s = Theme.scheme
         val anyLogged = Prefs.loggedIn || Prefs.scLoggedIn
         val ytmDone: (Result<String>) -> Unit = { r ->
-            r.onSuccess { refresh(); Snack.show(root, "$it としてログインしました") }
+            r.onSuccess { app.soniva.player.Player.syncLikedIds(); refresh(); Snack.show(root, "$it としてログインしました") }
             r.onFailure { if (it !is AccountUi.CancelledException) Snack.show(root, it.message ?: "ログインに失敗しました") }
         }
         val scDone: (Result<String>) -> Unit = { r ->
-            r.onSuccess { refresh(); Snack.show(root, "SoundCloud: $it としてログインしました") }
+            r.onSuccess { app.soniva.player.Player.syncLikedIds(); refresh(); Snack.show(root, "SoundCloud: $it としてログインしました") }
             r.onFailure { if (it !is AccountUi.CancelledException) Snack.show(root, it.message ?: "ログインに失敗しました") }
         }
         return scaffold(
@@ -1168,7 +1168,7 @@ class SetupActivity : Activity() {
         ) {
             if (Prefs.loggedIn) {
                 val sub = "YouTube Music 連携済み" + if (Prefs.ytHandle.isNotEmpty()) " • ${Prefs.ytHandle}" else ""
-                addView(accountCard(Ic.PLAY, Prefs.ytName, sub, Prefs.ytPhoto) { Accounts.signOutGoogle(); refresh() }, lp(b = dp(12)))
+                addView(accountCard(Ic.PLAY, Prefs.ytName, sub, Prefs.ytPhoto) { Accounts.signOutGoogle(); app.soniva.player.Player.syncLikedIds(); refresh() }, lp(b = dp(12)))
             } else {
                 addView(optionRow(Ic.PLAY, "YouTube Music にログイン", "Google・外部ブラウザ・QRコードなどから選択") {
                     showYtmLoginSheet(ytmDone)
@@ -1177,7 +1177,7 @@ class SetupActivity : Activity() {
 
             if (Prefs.scLoggedIn) {
                 addView(accountCard(Ic.CLOUD, Prefs.scName.ifEmpty { "SoundCloud" }, "SoundCloud 連携済み • いいね・プレイリスト同期", Prefs.scAvatar) {
-                    Accounts.signOutSoundCloud(); refresh()
+                    Accounts.signOutSoundCloud(); app.soniva.player.Player.syncLikedIds(); refresh()
                 }, lp(b = dp(12)))
             } else {
                 addView(optionRow(Ic.CLOUD, "SoundCloud にログイン", "アプリ内ログイン・OAuth トークン貼り付け") {
@@ -1222,11 +1222,11 @@ class SetupActivity : Activity() {
         return scaffold(Ic.ACCOUNT, "YouTube Music", "Google アカウントでログインするとライブラリ・高評価・プレイリストが同期されます。",
             primary = "次へ", secondary = if (logged) null else "スキップ") {
             if (logged) {
-                addView(accountCard(Ic.ACCOUNT, Prefs.ytName, Prefs.ytHandle.ifEmpty { "ログイン済み" }, Prefs.ytPhoto) { Accounts.signOutGoogle(); refresh() }, lp(b = dp(12)))
+                addView(accountCard(Ic.ACCOUNT, Prefs.ytName, Prefs.ytHandle.ifEmpty { "ログイン済み" }, Prefs.ytPhoto) { Accounts.signOutGoogle(); app.soniva.player.Player.syncLikedIds(); refresh() }, lp(b = dp(12)))
                 addView(text("✓ ライブラリを同期できます", Type.LabelLarge, s.primary))
             } else {
                 val done: (Result<String>) -> Unit = { r ->
-                    r.onSuccess { refresh(); Snack.show(root, "$it としてログインしました") }
+                    r.onSuccess { app.soniva.player.Player.syncLikedIds(); refresh(); Snack.show(root, "$it としてログインしました") }
                     r.onFailure { if (it !is AccountUi.CancelledException) Snack.show(root, it.message ?: "ログインに失敗しました") }
                 }
                 addView(
@@ -1251,12 +1251,12 @@ class SetupActivity : Activity() {
             primary = "次へ", secondary = if (logged) null else "スキップ") {
             if (logged) {
                 addView(accountCard(Ic.CLOUD, Prefs.scName.ifEmpty { "SoundCloud" }, "連携済み • いいね・プレイリスト同期", Prefs.scAvatar) {
-                    Accounts.signOutSoundCloud(); refresh()
+                    Accounts.signOutSoundCloud(); app.soniva.player.Player.syncLikedIds(); refresh()
                 }, lp(b = dp(12)))
                 addView(text("✓ SoundCloud ライブラリを同期できます", Type.LabelLarge, s.primary))
             } else {
                 val done: (Result<String>) -> Unit = { r ->
-                    r.onSuccess { refresh(); Snack.show(root, "SoundCloud: $it としてログインしました") }
+                    r.onSuccess { app.soniva.player.Player.syncLikedIds(); refresh(); Snack.show(root, "SoundCloud: $it としてログインしました") }
                     r.onFailure { if (it !is AccountUi.CancelledException) Snack.show(root, it.message ?: "ログインに失敗しました") }
                 }
                 addView(optionRow(Ic.CLOUD, "SoundCloud でログイン", if (Build.VERSION.SDK_INT >= 21) "アプリ内ブラウザでログイン" else "Android 5.0 以上推奨") {

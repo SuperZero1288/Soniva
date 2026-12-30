@@ -316,6 +316,65 @@ object CrossfadeStageMath {
     fun shouldTriggerTitleHandoff(xfProg: Float): Boolean = xfProg >= 0.80f
 }
 
+/**
+ * Pure-Kotlin Solid <-> Material dual-jacket morph schedule during Setlist MIX transitions (unit-tested on JVM):
+ * - Entry (`xfActive == true`, `xfVis: 0 -> 1`): outgoing Track A morphs smoothly from full-bleed Solid (`0dp` corners,
+ *   4-edge optical feather) into the left Material `Shape.L` card while incoming Track B enters directly as the right
+ *   Material `Shape.L` card (`incomingArtSolidWeight = 0f`), deferring Track B's full-bleed staging until hidden.
+ * - Exit (`xfActive == false`, `xfVis: 1 -> 0`): outgoing Track A exits left as a Material `Shape.L` card while incoming
+ *   Track B expands smoothly from the right Material `Shape.L` card into Track B's pre-composed full-bleed Solid artwork.
+ */
+object SolidMixMorphMath {
+    data class Pose(
+        val effSolidExpandP: Float,
+        val backdropSolidWeight: Float,
+        val incomingArtSolidWeight: Float,
+        val incomingCardScale: Float,
+        val outgoingStartSide: Float,
+        val outgoingRadiusDp: Float,
+        val outgoingFeatherWeight: Float,
+        val shouldFlushDeferredBleed: Boolean,
+    )
+
+    fun compute(
+        expandP: Float,
+        xfVis: Float,
+        xfActive: Boolean,
+        xfProg: Float,
+        solidArtP: Float,
+        portDrawerP: Float,
+        isCoverCompact: Boolean,
+        matArtSide: Float,
+        solidFullSide: Float,
+        dualSide: Float,
+    ): Pose {
+        val p = expandP.coerceIn(0f, 1f)
+        val xv = xfVis.coerceIn(0f, 1f)
+        val solidMode = if (isCoverCompact) 0f else (solidArtP * (1f - portDrawerP)).coerceIn(0f, 1f)
+        val effSolidP = (p * (1f - xv)).coerceIn(0f, 1f)
+        val backdropW = solidMode * (1f - xv)
+        val incomingSolidW = if (xfActive && xv > 0.001f) 0f else backdropW
+        val incomingScale = if (xfActive) {
+            (0.88f + 0.12f * xv) * (0.94f + 0.09f * xfProg.coerceIn(0f, 1f))
+        } else 1f
+        val outStartSide = matArtSide + (solidFullSide - matArtSide) * solidMode
+        val outStartRad = Shape.XL * (1f - solidMode)
+        val outRad = if (xfActive) (outStartRad + (Shape.L - outStartRad) * xv) else Shape.L
+        val outFeatherW = if (xfActive) solidMode * (1f - xv) else 0f
+        val flushDeferred = !xfActive || xv >= 0.88f || solidMode <= 0.01f
+        return Pose(
+            effSolidExpandP = effSolidP,
+            backdropSolidWeight = backdropW,
+            incomingArtSolidWeight = incomingSolidW,
+            incomingCardScale = incomingScale,
+            outgoingStartSide = outStartSide.coerceAtLeast(dualSide * 0.5f),
+            outgoingRadiusDp = outRad,
+            outgoingFeatherWeight = outFeatherW,
+            shouldFlushDeferredBleed = flushDeferred,
+        )
+    }
+}
+
 /** Pure-Kotlin vertical counter drum, text-only dim, and pause-style shrink math for BPM chip & popup (unit-tested on JVM). */
 object BpmCounterMath {
     class ColReel(
@@ -1856,16 +1915,28 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
     // Dual-jacket crossfade visual transition (0 = single jacket, 1 = dual left/right stage)
     private var xfStageP = 0f
-    private val xfStageSpring = Spring(0f, Motion.liquid) { v -> xfStageP = v.coerceIn(0f, 1f); applyMorphLayout() }
+    private val xfStageSpring = Spring(0f, Motion.liquid) { v ->
+        val next = v.coerceIn(0f, 1f)
+        val prevMatOpaque = !Prefs.blur && (solidArtP * (1f - xfStageP)) < 0.05f && evArtP < 0.05f
+        xfStageP = next
+        val nowMatOpaque = !Prefs.blur && (solidArtP * (1f - xfStageP)) < 0.05f && evArtP < 0.05f
+        if (prevMatOpaque != nowMatOpaque) applyColorBlend(curT)
+        applyMorphLayout()
+    }
     private var xfHandoffP = 1f
     private val xfHandoffSpring = Spring(1f, Motion.spatialDefault) { v -> xfHandoffP = v.coerceIn(0f, 1f); applyMorphLayout() }
     private var xfActive = false
     private var xfProg = 0f
     private var xfOutThumb: String? = null
+    private var deferredSolidBleedBmp: Bitmap? = null
+    private var deferredSolidBleedUpgrade = false
     private var lastOutTitleSp = -1f
     private var lastOutArtistSp = -1f
     private var outTitleNeedLayout = true
     private var outArtistNeedLayout = true
+
+    private fun mixStageSpringSpec(): SpringSpec =
+        if (solidArtP > 0.5f && !isCoverCompact) SpringSpec(145f, 0.94f) else Motion.liquid
 
     // Cached portrait & landscape anchor rects computed from W, H, Insets
     private val miniShell = RectF()
@@ -2394,7 +2465,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             invalidate()
         }
 
-        fun setBitmap(b: Bitmap, isUpgrade: Boolean = false) {
+        fun setBitmap(b: Bitmap, isUpgrade: Boolean = false, allowCrossfade: Boolean = true) {
             if (bmp === b && (cachedSharpComposite != null || composingInFlight)) return
             loadGen++
             composeGen++
@@ -2404,7 +2475,10 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             tiers = null
             recycleTiers(oldT)
             cacheDirty = true
-            if (!isUpgrade && cachedSharpComposite != null) {
+            if (!allowCrossfade) {
+                recyclePrev()
+                pendingCrossfade = false
+            } else if (!isUpgrade && cachedSharpComposite != null) {
                 // Keep the currently visible sharp & ambient composites untouched on GPU while the new track
                 // prepares tiers + composes completely off-thread (zero UI-thread stall, zero snap to blur!).
                 pendingCrossfade = true
@@ -4278,19 +4352,56 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val artW = art.width.toFloat().coerceAtLeast(1f)
         val swipeWeight = ((p - 0.90f) / 0.10f).coerceIn(0f, 1f) * (1f - portDrawerP)
         val xfVis = xfStageP * ((p - 0.80f) / 0.20f).coerceIn(0f, 1f) * (1f - portDrawerP)
-        val stageW = lerp((w - 2 * dp(sidePadDp)).toFloat(), fArtSide, lpF).coerceAtLeast(dpf(140f))
-        val stageTop = (fArtCY - fArtSide * 0.5f).coerceAtLeast(lerp(pTopBarRect.bottom, lTopBarRect.bottom, lpF) + dp(4))
-        val stageBot = fArtCY + fArtSide * 0.5f
+        val stageW = if (isCoverCompact) {
+            (w - 2 * dp(12)).toFloat().coerceAtLeast(dpf(140f))
+        } else {
+            lerp((w - 2 * dp(sidePadDp)).toFloat(), fArtSide, lpF).coerceAtLeast(dpf(140f))
+        }
+        val stageTop = if (isCoverCompact) {
+            (pTopBarRect.bottom + dp(2)).coerceAtLeast(dpf(32f))
+        } else {
+            (fArtCY - fArtSide * 0.5f).coerceAtLeast(lerp(pTopBarRect.bottom, lTopBarRect.bottom, lpF) + dp(4))
+        }
+        val stageBot = if (isCoverCompact) {
+            (pTitleRect.top - dp(4)).coerceAtLeast(stageTop + dpf(110f))
+        } else {
+            fArtCY + fArtSide * 0.5f
+        }
         val xfStage = CrossfadeStageMath.computeStage(
-            stageCX = fArtCX,
+            stageCX = if (isCoverCompact) w * 0.5f else fArtCX,
             stageTop = stageTop,
             stageBot = stageBot,
             stageW = stageW,
-            dualGap = dpf(12f),
-            topChipReserve = dpf(38f),
-            labelReserve = dpf(48f),
-            minSide = dpf(68f),
+            dualGap = dpf(if (isCoverCompact) 10f else 12f),
+            topChipReserve = dpf(if (isCoverCompact) 30f else 38f),
+            labelReserve = dpf(if (isCoverCompact) 40f else 48f),
+            minSide = dpf(if (isCoverCompact) 58f else 68f),
         )
+
+        val solidPortSide = w.toFloat().coerceAtLeast(dpf(120f))
+        val solidLandSide = min(h.toFloat(), w * 0.52f).coerceAtLeast(dpf(120f))
+        val solidFullSide = lerp(solidPortSide, solidLandSide, lpF)
+        val solidMixPose = SolidMixMorphMath.compute(
+            expandP = p,
+            xfVis = xfVis,
+            xfActive = xfActive,
+            xfProg = xfProg,
+            solidArtP = solidArtP,
+            portDrawerP = portDrawerP,
+            isCoverCompact = isCoverCompact,
+            matArtSide = fArtSide,
+            solidFullSide = solidFullSide,
+            dualSide = xfStage.dualSide,
+        )
+        if (solidMixPose.shouldFlushDeferredBleed && deferredSolidBleedBmp != null) {
+            val staged = deferredSolidBleedBmp
+            val stagedUpgrade = deferredSolidBleedUpgrade
+            deferredSolidBleedBmp = null
+            deferredSolidBleedUpgrade = false
+            if (staged != null && !staged.isRecycled && (PlayerTheme.isSolidArt() || solidArtP > 0.01f)) {
+                fullBleedArt.setBitmap(staged, isUpgrade = stagedUpgrade, allowCrossfade = false)
+            }
+        }
 
         val inXfMode = xfVis > 0.01f
         val targetFullCX = when {
@@ -4305,20 +4416,17 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         }
         val targetFullSide = when {
             !inXfMode -> fArtSide
-            xfActive -> xfStage.dualSide * lerp(0.94f, 1.03f, xfProg)
+            xfActive -> xfStage.dualSide * solidMixPose.incomingCardScale
             else -> lerp(fArtSide, xfStage.dualSide, xfVis)
         }
         // Solid Artwork shares the EXACT Material center (targetFullCX, targetFullCY).
-        // Linear p for BOTH scale and vertical travel keeps ArtView 100% INSIDE the shrinking shell at every frame (never pokes above mini bar!).
-        // On pause in Solid mode, full-bleed cover stays >= 1.0x (1.03x playing -> 1.00x paused) so left/right/top screen edges NEVER detach!
-        val solidBackdropWeight = if (isCoverCompact) 0f else solidArtP * (1f - xfVis) * (1f - portDrawerP)
-        val solidWeight = solidBackdropWeight
+        // During MIX Entry (xfActive), incoming Track B stays pure Material (solidWeight = 0) while Track A shrinks into the left Material card;
+        // During MIX Exit (!xfActive), incoming Track B expands smoothly from right Material card -> full-bleed Solid.
+        val solidBackdropWeight = solidMixPose.backdropSolidWeight
+        val solidWeight = solidMixPose.incomingArtSolidWeight
         val leanWeight = if (isCoverCompact) 0f else leanArtP * (1f - xfVis) * (1f - portDrawerP)
         val evArtWeight = if (isCoverCompact) 0f else evArtP * (1f - xfVis)
         val matWeight = (1f - solidWeight - leanWeight - evArtWeight).coerceIn(0f, 1f)
-        val solidPortSide = w.toFloat().coerceAtLeast(dpf(120f))
-        val solidLandSide = min(h.toFloat(), w * 0.52f).coerceAtLeast(dpf(120f))
-        val solidFullSide = lerp(solidPortSide, solidLandSide, lpF)
         val leanFullSide = targetFullSide * 0.94f
         val evFullSide = targetFullSide * lerp(0.89f, 1f, portDrawerP)
         val effArtSide = targetFullSide * matWeight + solidFullSide * solidWeight + leanFullSide * leanWeight + evFullSide * evArtWeight
@@ -4337,21 +4445,23 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         art.rotation = artSwipeRot * swipeWeight * matWeight
 
         val inArtFocusA = if (inXfMode && xfActive) (xfVis * lerp(0.76f, 1f, xfProg)) else 1f
-        val morph = SolidBleed.expandMorph(p)
+        val morph = SolidBleed.expandMorph(solidMixPose.effSolidExpandP)
         val solidArtVis = solidBackdropWeight * morph.bleedAlpha * artDrawerA
         val solidPauseBreath = 1f + 0.03f * (1f - pauseDimP) * ((p - 0.85f) / 0.15f).coerceIn(0f, 1f)
         val ambScale = lerp(1.04f, 1f, morph.bleedAlpha) * solidPauseBreath * (1f + 0.02f * solidSkipBlurP)
-        val shpScale = ((artW * finalArtSc) / solidFullSide.coerceAtLeast(1f)) * solidPauseBreath * (1f + 0.02f * solidSkipBlurP)
+        val bleedRefCX = if (xfActive && inXfMode) lerp(fArtCX, xfStage.leftCX, xfVis) else curArtCX
+        val bleedRefCY = if (xfActive && inXfMode) lerp(fArtCY, xfStage.artCY, xfVis) + artDrawerTy else curArtCY
+        val bleedRefSide = if (xfActive && inXfMode) lerp(solidFullSide, xfStage.dualSide, xfVis) else (artW * finalArtSc)
+        val shpScale = (bleedRefSide / solidFullSide.coerceAtLeast(1f)) * solidPauseBreath * (1f + 0.02f * solidSkipBlurP)
         val effPauseDim = SolidBleed.pauseDimForExpand(pauseDimP, p)
         scrim.setDim(effPauseDim)
-        scrim.setCoverMode(isCoverCompact, portDrawerP)
+        scrim.setCoverMode(isCoverCompact && xfVis < 0.995f, maxOf(portDrawerP, xfVis * 0.85f))
         scrim.setArtTheme(solidBackdropWeight * morph.bleedAlpha, evArtWeight * p, lpF, drawerP * lpF)
         if (isCoverCompact) {
-            // Smoothly dissolve the full-bleed cover photo into the clean dark lyrics backdrop as the drawer opens,
-            // and morph smoothly into a rounded floating cover card during horizontal swipe-to-skip!
+            // Smoothly dissolve the full-bleed cover photo into the clean dark backdrop as the drawer or dual-jacket MIX opens!
             val dOutRaw = (portDrawerP / 0.44f).coerceIn(0f, 1f)
             val dOutSmooth = dOutRaw * dOutRaw * (3f - 2f * dOutRaw)
-            val coverVis = ((p - 0.10f) / 0.72f).coerceIn(0f, 1f) * (1f - dOutSmooth)
+            val coverVis = ((p - 0.10f) / 0.72f).coerceIn(0f, 1f) * (1f - dOutSmooth) * (1f - xfVis)
             val swPull = (coverSwipePull * swipeWeight).coerceIn(0f, 1f)
             val effCoverAlpha = coverVis * lerp(1f, coverSwipeAlpha, swipeWeight)
             if (effCoverAlpha > 0.005f) {
@@ -4394,11 +4504,11 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             landFrac = lpF,
             ambScale = ambScale,
             shpScale = shpScale,
-            pivX = curArtCX,
-            pivY = curArtCY,
+            pivX = bleedRefCX,
+            pivY = bleedRefCY,
             blurP = maxOf(solidSkipBlurP, morph.bleedBlurMix),
         )
-        // ArtView progressively feathers ALL 4 edges (top/bottom AND left/right) during p=0.14..0.68 -> zero hard edges mid-flight!
+        // ArtView progressively feathers ALL 4 edges (top/bottom AND left/right) during Solid expand/exit -> zero hard edges mid-flight!
         val artHideForSolid = solidWeight * morph.artHide
         val artHideForCover = if (isCoverCompact) {
             val expHide = ((p - 0.20f) / 0.42f).coerceIn(0f, 1f)
@@ -4418,10 +4528,14 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val solidMiniArtRadDp = (9f * (artW / mArtSz.coerceAtLeast(1f))).coerceAtMost(circleRadDp)
         val miniArtRadDp = lerp(circleRadDp, solidMiniArtRadDp, solidAppP)
         val matRadDp = lerp(miniArtRadDp, lerp(if (isCoverCompact) Shape.M else Shape.XL, Shape.L, xfVis), p)
-        val solidRadDp = if (p >= 0.65f) {
-            lerp(Shape.XL, 0f, ((p - 0.65f) / 0.35f).coerceIn(0f, 1f))
+        val effSolidRadP = solidMixPose.effSolidExpandP
+        val solidEntryStartRadDp = if (inXfMode) Shape.L else Shape.XL
+        val solidRadDp = if (effSolidRadP >= 0.62f) {
+            lerp(solidEntryStartRadDp, 0f, ((effSolidRadP - 0.62f) / 0.38f).coerceIn(0f, 1f))
+        } else if (inXfMode) {
+            Shape.L
         } else {
-            val u = (1f - p / 0.65f).coerceIn(0f, 1f)
+            val u = (1f - effSolidRadP / 0.62f).coerceIn(0f, 1f)
             lerp(Shape.XL, miniArtRadDp, u * u)
         }
         val leanRadDp = lerp(miniArtRadDp, lerp(0f, Shape.S, xfVis), p)
@@ -4448,19 +4562,30 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             nothingArtHalo.playingGlow = 1f - pauseDimP
         }
 
-        // Outgoing previous song jacket (slides center -> left when crossfade starts, fades out left when done)
+        // Outgoing previous song jacket (in Solid mode: shrinks & rounds smoothly from full-bleed Solid -> left Material card; exits left as Material card)
         if (xfVis > 0.01f) {
-            val outArtCX = if (xfActive) lerp(fArtCX, xfStage.leftCX, xfVis) else (xfStage.leftCX - dpf(28f) * (1f - xfVis))
-            val outArtCY = if (xfActive) lerp(fArtCY, xfStage.artCY, xfVis) else xfStage.artCY
-            val outArtSide = (if (xfActive) lerp(fArtSide, xfStage.dualSide, xfVis) else xfStage.dualSide) * lerp(1f, 0.93f, xfProg)
+            val outBaseCX = if (isCoverCompact) w * 0.5f else fArtCX
+            val outBaseCY = if (isCoverCompact) xfStage.artCY else fArtCY
+            val outArtCX = if (xfActive) lerp(outBaseCX, xfStage.leftCX, xfVis) else (xfStage.leftCX - dpf(28f) * (1f - xfVis))
+            val outArtCY = if (xfActive) lerp(outBaseCY, xfStage.artCY, xfVis) else xfStage.artCY
+            val outArtSide = (if (xfActive) lerp(solidMixPose.outgoingStartSide, xfStage.dualSide, xfVis) else xfStage.dualSide) * lerp(1f, 0.93f, xfProg)
             val outSc = (outArtSide / artW) * artDrawerSc
+            val outFeatherW = solidMixPose.outgoingFeatherWeight
+            val outHideForSolid = if (xfActive) solidBackdropWeight * morph.artHide else 0f
             xfOutArt.visibility = View.VISIBLE
             xfOutArt.scaleX = outSc; xfOutArt.scaleY = outSc
             xfOutArt.translationX = outArtCX - artW / 2f
             xfOutArt.translationY = outArtCY - artW / 2f + artDrawerTy
-            xfOutArt.radiusDp = lerp(Shape.XL, Shape.L, xfVis)
-            xfOutArt.alpha = (if (xfActive) lerp(1f, 0.56f, xfProg) else xfVis * 0.56f) * artDrawerA
+            xfOutArt.radiusDp = solidMixPose.outgoingRadiusDp
+            xfOutArt.edgeFeatherLandscape = isArtLand
+            xfOutArt.edgeFeatherV = outFeatherW * (if (isArtLand) morph.artEdgeFeatherSecondary else morph.artEdgeFeatherPrimary)
+            xfOutArt.edgeFeatherH = outFeatherW * (if (isArtLand) morph.artEdgeFeatherPrimary else morph.artEdgeFeatherSecondary)
+            xfOutArt.edgeFeatherSpanV = if (isArtLand) morph.artSecondarySpan else 0.16f
+            xfOutArt.edgeFeatherSpanH = if (isArtLand) 0.16f else morph.artSecondarySpan
+            xfOutArt.alpha = (if (xfActive) lerp(1f, 0.56f, xfProg) else xfVis * 0.56f) * artDrawerA * (1f - outHideForSolid)
         } else {
+            xfOutArt.edgeFeatherV = 0f
+            xfOutArt.edgeFeatherH = 0f
             xfOutArt.visibility = View.GONE
         }
 
@@ -6117,7 +6242,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val onSurf = blended.onSurface
         val invSurf = blended.inverseSurface
 
-        val opaqueMatBackdrop = !Prefs.blur && solidArtP < 0.05f && evArtP < 0.05f
+        val effSolidBackdropP = solidArtP * (1f - xfStageP)
+        val opaqueMatBackdrop = !Prefs.blur && effSolidBackdropP < 0.05f && evArtP < 0.05f
         if (opaqueMatBackdrop) {
             if (bg.visibility != View.GONE) bg.visibility = View.GONE
             if (bg2.visibility != View.GONE) bg2.visibility = View.GONE
@@ -6270,15 +6396,19 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             xfOutTitle.text = outSg.title
             xfOutArtist.text = outSg.artistText
             outTitleNeedLayout = true; outArtistNeedLayout = true
-            if (outSg.thumb != xfOutThumb) {
+            val warmOutBmp = currentArtBitmap?.takeIf { outSg.thumb == artFor && !it.isRecycled }
+            if (warmOutBmp != null) {
                 xfOutThumb = outSg.thumb
-                xfOutArt.load(outSg.thumb, if (Build.VERSION.SDK_INT <= 28) 540 else 720)
+                xfOutArt.setBitmap(warmOutBmp, animate = false)
+            } else if (outSg.thumb != xfOutThumb) {
+                xfOutThumb = outSg.thumb
+                xfOutArt.loadImmediate(outSg.thumb, playerArtPx())
             }
-            xfStageSpring.animateTo(1f, Motion.liquid)
+            xfStageSpring.animateTo(1f, mixStageSpringSpec())
         } else if (!nowXf && xfActive) {
             xfActive = false
             if (xfHandoffSpring.target < 0.5f) xfHandoffSpring.animateTo(1f, Motion.spatialDefault)
-            xfStageSpring.animateTo(0f, Motion.liquid)
+            xfStageSpring.animateTo(0f, mixStageSpringSpec())
         }
         if (title.text != song.title) {
             title.text = song.title
@@ -6306,6 +6436,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             val thumb = song.thumb
             artFor = thumb
             currentArtBitmap = null
+            deferredSolidBleedBmp = null
+            deferredSolidBleedUpgrade = false
             var deliveredInitial = false
             art.onBitmap = { b ->
                 if (artFor == thumb) {
@@ -6314,12 +6446,25 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                         deliveredInitial = true
                         currentArtBitmap = b
                         coverFullArt.setImageBitmap(b)
-                        if (PlayerTheme.isSolidArt() || solidArtP > 0.01f) fullBleedArt.setBitmap(b, isUpgrade = isUpgrade)
+                        if (PlayerTheme.isSolidArt() || solidArtP > 0.01f) {
+                            val curXfVis = xfStageP * ((expandP - 0.80f) / 0.20f).coerceIn(0f, 1f) * (1f - drawerP * (1f - landP))
+                            if (xfActive && curXfVis < 0.88f) {
+                                // Keep outgoing Track A's full-bleed composite untouched while it shrinks/dissolves into the left Material card;
+                                // applyMorphLayout() stages Track B into fullBleedArt once invisible so Exit expands with zero flash!
+                                deferredSolidBleedBmp = b
+                                deferredSolidBleedUpgrade = isUpgrade
+                            } else {
+                                deferredSolidBleedBmp = null
+                                deferredSolidBleedUpgrade = false
+                                fullBleedArt.setBitmap(b, isUpgrade = isUpgrade, allowCrossfade = !xfActive)
+                            }
+                        }
                         if (!isUpgrade) {
                             main.applyArtworkSeed(thumb, b)
                             setBackdrop(b)
                         }
                     } else if (thumb.isNullOrEmpty()) {
+                        deferredSolidBleedBmp = null
                         coverFullArt.setImageBitmap(null)
                         fullBleedArt.clearBitmap()
                         main.clearArtworkSeed()
@@ -6368,7 +6513,9 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
     private fun setBackdrop(b: Bitmap) {
         val gen = ++backdropGen
-        val needBlurBg = Prefs.blur && !PlayerTheme.isSolidArt() && !PlayerTheme.isEverythingArt()
+        // Keep tiny 48x48 blurred Material backdrop ready even in Solid mode (~9 KB) so dual-jacket MIX transitions
+        // immediately reveal a rich Material blurred backdrop behind the twin cards without any blank gap.
+        val needBlurBg = Prefs.blur && !PlayerTheme.isEverythingArt()
         val needFrost = PlayerTheme.isEverythingArt()
         if (!needBlurBg) {
             bg.setImageDrawable(null)
@@ -6454,7 +6601,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         } else if (xfActive && !Player.isCrossfading) {
             xfActive = false
             if (xfHandoffSpring.target < 0.5f) xfHandoffSpring.animateTo(1f, Motion.spatialDefault)
-            xfStageSpring.animateTo(0f, Motion.liquid)
+            xfStageSpring.animateTo(0f, mixStageSpringSpec())
             refreshSourceChip()
         }
     }

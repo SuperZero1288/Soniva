@@ -1608,6 +1608,8 @@ interface AudioDeck {
     fun setSpeedIfPlaying(speed: Float): Boolean
     fun resetSpeedIfPlaying()
     fun setPreferredOutput(info: AudioDeviceInfo?): Boolean
+    fun setMixEqLevels(lowLevel: Float, highLevel: Float) {}
+    fun setSpectrumPrimary(primary: Boolean) {}
     fun refreshDseeSettings() {}
     /** Estimated unread software buffer latency (ms) before newly-processed DSP samples reach AudioFlinger HAL. */
     fun estimatedEffectApplyMs(): Long = 0L
@@ -1774,6 +1776,127 @@ class NativeMediaDeck(ctx: Context, private val attachLegacyEnhancer: Boolean = 
  * Supports live zero-gap DSEE toggle & preset switching mid-song, AudioSessionId effects, tempo matching (API 23+),
  * output device routing (API 28+), and automatic transparent fallback to NativeMediaDeck if any container fails MediaExtractor.
  */
+/** Pure-Kotlin 64-bit RBJ low/high shelf filter for Setlist Mix bass-swap & filter transitions (zero hardware Equalizer JNI). */
+internal class DeckMixEqFilter(sampleRate: Int = 48000) {
+    private class Shelf {
+        var b0 = 1.0; var b1 = 0.0; var b2 = 0.0; var a1 = 0.0; var a2 = 0.0
+        var z1L = 0.0; var z2L = 0.0; var z1R = 0.0; var z2R = 0.0
+
+        fun reset() {
+            b0 = 1.0; b1 = 0.0; b2 = 0.0; a1 = 0.0; a2 = 0.0
+            z1L = 0.0; z2L = 0.0; z1R = 0.0; z2R = 0.0
+        }
+
+        fun setLowShelf(fs: Double, fc: Double, gainDb: Double) {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * PI * fc.coerceIn(24.0, fs * 0.42) / fs
+            val cw = cos(w0); val sw = sin(w0)
+            val alpha = sw / sqrt(2.0)
+            val t = 2.0 * sqrt(a) * alpha
+            val a0 = (a + 1.0) + (a - 1.0) * cw + t
+            b0 = (a * ((a + 1.0) - (a - 1.0) * cw + t)) / a0
+            b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cw)) / a0
+            b2 = (a * ((a + 1.0) - (a - 1.0) * cw - t)) / a0
+            a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cw)) / a0
+            a2 = ((a + 1.0) + (a - 1.0) * cw - t) / a0
+        }
+
+        fun setHighShelf(fs: Double, fc: Double, gainDb: Double) {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * PI * fc.coerceIn(120.0, fs * 0.42) / fs
+            val cw = cos(w0); val sw = sin(w0)
+            val alpha = sw / sqrt(2.0)
+            val t = 2.0 * sqrt(a) * alpha
+            val a0 = (a + 1.0) - (a - 1.0) * cw + t
+            b0 = (a * ((a + 1.0) + (a - 1.0) * cw + t)) / a0
+            b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cw)) / a0
+            b2 = (a * ((a + 1.0) + (a - 1.0) * cw - t)) / a0
+            a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cw)) / a0
+            a2 = ((a + 1.0) - (a - 1.0) * cw - t) / a0
+        }
+
+        fun procL(x: Double): Double {
+            val y = b0 * x + z1L
+            z1L = b1 * x - a1 * y + z2L
+            z2L = b2 * x - a2 * y
+            return y
+        }
+
+        fun procR(x: Double): Double {
+            val y = b0 * x + z1R
+            z1R = b1 * x - a1 * y + z2R
+            z2R = b2 * x - a2 * y
+            return y
+        }
+    }
+
+    private var fs = sampleRate.coerceIn(16000, 192000).toDouble()
+    private val low = Shelf()
+    private val high = Shelf()
+    private var curLow = 1f
+    private var curHigh = 1f
+    @Volatile private var targetLow = 1f
+    @Volatile private var targetHigh = 1f
+
+    fun configure(sampleRate: Int) {
+        val nextFs = sampleRate.coerceIn(16000, 192000).toDouble()
+        if (abs(nextFs - fs) > 1.0) {
+            fs = nextFs
+            low.reset(); high.reset()
+        }
+    }
+
+    fun setLevels(lowLevel: Float, highLevel: Float) {
+        targetLow = lowLevel.coerceIn(0f, 1f)
+        targetHigh = highLevel.coerceIn(0f, 1f)
+    }
+
+    fun resetState() {
+        low.reset(); high.reset()
+    }
+
+    private fun levelToDb(lvl: Float): Double =
+        -36.0 * (1.0 - lvl.coerceIn(0f, 1f).toDouble()).pow(1.35)
+
+    fun processInPlace(buf: FloatArray, sampleCount: Int, channels: Int) {
+        val tL = targetLow; val tH = targetHigh
+        if (curLow >= 0.995f && curHigh >= 0.995f && tL >= 0.995f && tH >= 0.995f) return
+        val nl = curLow + (tL - curLow) * 0.35f
+        val nh = curHigh + (tH - curHigh) * 0.35f
+        val lowChanged = abs(nl - curLow) > 0.002f
+        val highChanged = abs(nh - curHigh) > 0.002f
+        curLow = if (abs(nl - tL) < 0.002f) tL else nl
+        curHigh = if (abs(nh - tH) < 0.002f) tH else nh
+        if (curLow >= 0.995f && curHigh >= 0.995f) return
+
+        val useLow = curLow < 0.995f
+        val useHigh = curHigh < 0.995f
+        if (useLow && (lowChanged || low.b0 == 1.0)) low.setLowShelf(fs, 220.0, levelToDb(curLow))
+        if (useHigh && (highChanged || high.b0 == 1.0)) high.setHighShelf(fs, 2600.0, levelToDb(curHigh))
+
+        val n = min(sampleCount, buf.size)
+        if (channels >= 2) {
+            var i = 0
+            while (i + 1 < n) {
+                var l = buf[i].toDouble()
+                var r = buf[i + 1].toDouble()
+                if (useLow) { l = low.procL(l); r = low.procR(r) }
+                if (useHigh) { l = high.procL(l); r = high.procR(r) }
+                buf[i] = l.toFloat().coerceIn(-0.998f, 0.998f)
+                buf[i + 1] = r.toFloat().coerceIn(-0.998f, 0.998f)
+                i += 2
+            }
+        } else {
+            for (i in 0 until n) {
+                var m = buf[i].toDouble()
+                if (useLow) m = low.procL(m)
+                if (useHigh) m = high.procL(m)
+                buf[i] = m.toFloat().coerceIn(-0.998f, 0.998f)
+            }
+        }
+    }
+}
+
 @TargetApi(21)
 class PcmDseeDeck(private val ctx: Context) : AudioDeck {
     private sealed class SourceSpec {
@@ -1784,8 +1907,11 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
     }
 
     private val lock = Object()
+    private val trackLock = Any()
+    private val mixEqFilter = DeckMixEqFilter()
     private var sourceSpec: SourceSpec? = null
     @Volatile private var fallback: NativeMediaDeck? = null
+    @Volatile private var spectrumPrimary = true
 
     @Volatile private var onPrep: ((AudioDeck) -> Unit)? = null
     @Volatile private var onComp: ((AudioDeck) -> Unit)? = null
@@ -1829,6 +1955,14 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
     override fun setOnInfoListener(l: ((AudioDeck, Int, Int) -> Boolean)?) { onInf = l; fallback?.setOnInfoListener(l) }
     override fun setOnSeekCompleteListener(l: ((AudioDeck) -> Unit)?) { onSeek = l; fallback?.setOnSeekCompleteListener(l) }
     override fun setOnRoutingChangedListener(l: (() -> Unit)?) { onRoute = l; fallback?.setOnRoutingChangedListener(l) }
+    override fun setMixEqLevels(lowLevel: Float, highLevel: Float) {
+        mixEqFilter.setLevels(lowLevel, highLevel)
+    }
+
+    override fun setSpectrumPrimary(primary: Boolean) {
+        spectrumPrimary = primary
+    }
+
     override fun refreshDseeSettings() {
         val fb = fallback
         if (fb != null) {
@@ -1865,7 +1999,12 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
         acquireWake()
         synchronized(lock) {
             playing = true
-            try { audioTrack?.play() } catch (_: Throwable) { }
+            synchronized(trackLock) {
+                val at = audioTrack
+                if (!released && !stopped && at != null && at.state == AudioTrack.STATE_INITIALIZED) {
+                    try { at.play() } catch (_: Throwable) { }
+                }
+            }
             lock.notifyAll()
         }
     }
@@ -1875,7 +2014,12 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
         if (fb != null) { fb.pause(); return }
         synchronized(lock) {
             playing = false
-            try { audioTrack?.pause() } catch (_: Throwable) { }
+            synchronized(trackLock) {
+                val at = audioTrack
+                if (!released && at != null && at.state == AudioTrack.STATE_INITIALIZED) {
+                    try { at.pause() } catch (_: Throwable) { }
+                }
+            }
             lock.notifyAll()
         }
         releaseWake()
@@ -1889,7 +2033,12 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
         synchronized(lock) {
             playing = false
             stopped = true
-            try { audioTrack?.pause(); audioTrack?.flush() } catch (_: Throwable) { }
+            synchronized(trackLock) {
+                val at = audioTrack
+                if (!released && at != null && at.state == AudioTrack.STATE_INITIALIZED) {
+                    try { at.pause(); at.flush() } catch (_: Throwable) { }
+                }
+            }
             lock.notifyAll()
         }
         releaseWake()
@@ -1909,7 +2058,12 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
             playing = false
             stopped = true
             released = true
-            try { audioTrack?.pause(); audioTrack?.flush() } catch (_: Throwable) { }
+            synchronized(trackLock) {
+                val at = audioTrack
+                if (at != null && at.state == AudioTrack.STATE_INITIALIZED) {
+                    try { at.pause(); at.flush() } catch (_: Throwable) { }
+                }
+            }
             lock.notifyAll()
         }
         releaseWake()
@@ -1924,14 +2078,16 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
         curPosMs = targetMs.toInt()
         synchronized(lock) {
             pendingSeekUs = targetMs * 1000L
-            try {
+            synchronized(trackLock) {
                 val at = audioTrack
-                if (at != null) {
-                    at.pause()
-                    at.flush()
-                    if (playing) at.play()
+                if (!released && !stopped && at != null && at.state == AudioTrack.STATE_INITIALIZED) {
+                    try {
+                        at.pause()
+                        at.flush()
+                        if (playing) at.play()
+                    } catch (_: Throwable) { }
                 }
-            } catch (_: Throwable) { }
+            }
             lock.notifyAll()
         }
     }
@@ -1940,18 +2096,31 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
         val fb = fallback
         if (fb != null) return fb.setSpeedIfPlaying(speed)
         if (Build.VERSION.SDK_INT < 23 || !isPlaying) return false
-        val at = audioTrack ?: return false
         val clamped = speed.coerceIn(0.50f, 2.00f)
-        val ok = Api23AtTempo.setSpeed(at, clamped)
-        if (ok) currentSpeed = clamped
-        return ok
+        if (abs(currentSpeed - clamped) < 0.003f) return true
+        return synchronized(trackLock) {
+            val at = audioTrack
+            if (released || stopped || !playing || at == null || at.state != AudioTrack.STATE_INITIALIZED) false
+            else {
+                val ok = Api23AtTempo.setSpeed(at, clamped)
+                if (ok) currentSpeed = clamped
+                ok
+            }
+        }
     }
 
     override fun resetSpeedIfPlaying() {
         val fb = fallback
         if (fb != null) { fb.resetSpeedIfPlaying(); return }
         if (Build.VERSION.SDK_INT >= 23 && abs(currentSpeed - 1f) > 0.002f) {
-            audioTrack?.let { if (Api23AtTempo.setSpeed(it, 1f)) currentSpeed = 1f }
+            synchronized(trackLock) {
+                val at = audioTrack
+                if (!released && !stopped && at != null && at.state == AudioTrack.STATE_INITIALIZED) {
+                    if (Api23AtTempo.setSpeed(at, 1f)) currentSpeed = 1f
+                } else {
+                    currentSpeed = 1f
+                }
+            }
         }
     }
 
@@ -2068,7 +2237,7 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
-                val leadFloorMs = if (Build.VERSION.SDK_INT <= 28) 320 else 220
+                val leadFloorMs = if (Build.VERSION.SDK_INT <= 28) 480 else 380
 
                 fun tryCreate(floatEnc: Boolean): AudioTrack? {
                     val enc = if (floatEnc) AudioFormat.ENCODING_PCM_FLOAT else AudioFormat.ENCODING_PCM_16BIT
@@ -2152,13 +2321,18 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
                     if (Build.VERSION.SDK_INT >= 24 && at != null && atRouteCookie != null) {
                         Api24AtRouteListener.detach(at!!, atRouteCookie); atRouteCookie = null
                     }
-                    try { at?.pause(); at?.flush(); at?.release() } catch (_: Throwable) { }
+                    synchronized(trackLock) {
+                        try { at?.pause(); at?.flush(); at?.release() } catch (_: Throwable) { }
+                        audioTrack = null
+                    }
                     sessionId = 0
                     resetHeadTracking()
                     val fresh = buildTrack(sampleRate, channels)
-                    at = fresh
-                    audioTrack = fresh
-                    if (playing) fresh.play()
+                    synchronized(trackLock) {
+                        at = fresh
+                        audioTrack = fresh
+                        if (playing && !released && !stopped) fresh.play()
+                    }
                     fresh
                 } catch (e: Throwable) {
                     Log.w("PcmDseeDeck", "Live AudioTrack rebuild failed", e)
@@ -2167,8 +2341,9 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
             }
 
             at = buildTrack(sampleRate, channels)
-            audioTrack = at
+            synchronized(trackLock) { audioTrack = at }
             val masterChain = MasterAudioChain(sampleRate)
+            mixEqFilter.configure(sampleRate)
             var pcmBuf = ShortArray(8192)
             var rawByteBuf = ByteArray(16384)
             val floatChunkBuf = FloatArray(4096)
@@ -2205,6 +2380,7 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
                         ex.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                         dec.flush()
                         masterChain.reset()
+                        mixEqFilter.resetState()
                         resetHeadTracking()
                         inputEos = false
                         outputEos = false
@@ -2279,8 +2455,9 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
                                 var written = 0
                                 val chSafe = channels.coerceAtLeast(1)
                                 val stepShorts = (chSafe * 1024).coerceAtMost(floatChunkBuf.size) // ~21.3ms slice: half the JNI/wakeup overhead
-                                val leadMs = if (Build.VERSION.SDK_INT <= 28) 220L else 150L      // underrun-proof on Snapdragon 810 / 2GB RAM
-                                val steadyLeadFrames = (sampleRate * leadMs) / 1000L
+                                val baseLeadMs = if (Build.VERSION.SDK_INT <= 28) 240L else 170L
+                                val spdScale = currentSpeed.coerceIn(1f, 2f)
+                                val steadyLeadFrames = ((sampleRate * baseLeadMs * spdScale) / 1000f).toLong()
                                 val paceWaitMs = if (Build.VERSION.SDK_INT <= 28) 12L else 8L
                                 while (written < nShorts && playing && pendingSeekUs < 0L && !released && !stopped) {
                                     var curAt = at!!
@@ -2312,8 +2489,13 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
                                         gainL = volL,
                                         gainR = volR,
                                     )
-                                    if (playing && curAt.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                                        try { curAt.play() } catch (_: Throwable) { }
+                                    mixEqFilter.processInPlace(floatChunkBuf, chunk, channels)
+                                    if (playing && !released && !stopped && curAt.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                        synchronized(trackLock) {
+                                            if (playing && !released && !stopped && audioTrack === curAt && curAt.state == AudioTrack.STATE_INITIALIZED) {
+                                                try { curAt.play() } catch (_: Throwable) { }
+                                            }
+                                        }
                                     }
                                     val w = try {
                                         if (useFloatTrack) {
@@ -2324,7 +2506,7 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
                                         }
                                     } catch (_: Throwable) { AudioTrack.ERROR_DEAD_OBJECT }
                                     if (w > 0) {
-                                        if (SpectrumTap.shouldCapture()) {
+                                        if (spectrumPrimary && SpectrumTap.shouldCapture()) {
                                             SpectrumTap.pushInterleaved(floatChunkBuf, w, chSafe, sampleRate, activeQueuedFrames)
                                         }
                                         written += w
@@ -2358,15 +2540,21 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
                         if (nSr != sampleRate || nCh != channels) {
                             sampleRate = nSr; channels = nCh
                             masterChain.configure(sampleRate)
+                            mixEqFilter.configure(sampleRate)
                             if (Build.VERSION.SDK_INT >= 24 && at != null && atRouteCookie != null) {
                                 Api24AtRouteListener.detach(at!!, atRouteCookie); atRouteCookie = null
                             }
-                            try { at?.pause(); at?.flush(); at?.release() } catch (_: Throwable) { }
+                            synchronized(trackLock) {
+                                try { at?.pause(); at?.flush(); at?.release() } catch (_: Throwable) { }
+                                audioTrack = null
+                            }
                             resetHeadTracking()
                             val newAt = buildTrack(sampleRate, channels)
-                            at = newAt
-                            audioTrack = newAt
-                            if (playing) newAt.play()
+                            synchronized(trackLock) {
+                                at = newAt
+                                audioTrack = newAt
+                                if (playing && !released && !stopped) newAt.play()
+                            }
                         }
                     }
                 }
@@ -2386,8 +2574,10 @@ class PcmDseeDeck(private val ctx: Context) : AudioDeck {
         } finally {
             activeExtractorSource = null
             releaseWake()
-            try { at?.pause(); at?.flush(); at?.release() } catch (_: Throwable) { }
-            if (audioTrack === at) audioTrack = null
+            synchronized(trackLock) {
+                if (audioTrack === at) audioTrack = null
+                try { at?.pause(); at?.flush(); at?.release() } catch (_: Throwable) { }
+            }
             try { codec?.stop(); codec?.release() } catch (_: Throwable) { }
             try { ex.release() } catch (_: Throwable) { }
             try { progDataSource?.close() } catch (_: Throwable) { }
