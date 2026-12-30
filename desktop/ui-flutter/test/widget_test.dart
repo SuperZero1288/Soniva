@@ -430,13 +430,32 @@ void main() {
     store.dispose();
   });
 
-  test('computeSonivaTransitionPose has strong non-linear ease and exact forward/back symmetry', () {
-    // Non-linear ease check: enter starts much faster than its final settle slope!
-    final enterStart = computeSonivaTransitionPose(0.55, true);
-    final enterEnd = computeSonivaTransitionPose(0.95, true);
-    final earlyGain = enterStart.opacity;
-    final lateGain = 1.0 - enterEnd.opacity;
-    expect(earlyGain, greaterThan(lateGain * 2.5));
+  test('computeSonivaTransitionPose uses one unified gentle mountain curve with exact forward/back symmetry', () {
+    // Unified single mountain bell: blur peaks cleanly at t=0.5, opacity hits 0 strictly at t=0.5 (zero overlap),
+    // and velocity is gentler at the start/end than near the mountain peak!
+    final start = computeSonivaTransitionPose(0.0, true);
+    final early = computeSonivaTransitionPose(0.10, true);
+    final peakPre = computeSonivaTransitionPose(0.499, true);
+    final peakPost = computeSonivaTransitionPose(0.501, true);
+    final end = computeSonivaTransitionPose(1.0, true);
+
+    expect(start.blurSigma, closeTo(0.0, 0.001));
+    expect(start.scale, closeTo(1.0, 0.001));
+    expect(start.opacity, closeTo(1.0, 0.001));
+    expect(peakPre.showingOutgoing, isTrue);
+    expect(peakPost.showingOutgoing, isFalse);
+    expect(peakPre.blurSigma, closeTo(8.5, 0.05));
+    expect(peakPost.blurSigma, closeTo(8.5, 0.05));
+    expect(peakPre.opacity, lessThan(0.02));
+    expect(peakPost.opacity, lessThan(0.02));
+    expect(end.opacity, closeTo(1.0, 0.001));
+    expect(end.blurSigma, closeTo(0.0, 0.001));
+
+    // Gentle mountain start: displacement in [0.0..0.10] is smaller than displacement near peak [0.40..0.50]
+    final dStart = (early.tx - start.tx).abs();
+    final p40 = computeSonivaTransitionPose(0.40, true);
+    final dPeak = (peakPre.tx - p40.tx).abs();
+    expect(dPeak, greaterThan(dStart * 2.0));
 
     // Exact mathematical reflection symmetry across forward & back at mirrored times
     for (final delta in const [0.05, 0.15, 0.25, 0.35, 0.45]) {
@@ -451,12 +470,14 @@ void main() {
     }
   });
 
-  test('homeCategoryBg UI order maps Accent(0->1), Gray(1->2), None(2->0)', () {
-    expect(homeCategoryBgToUiIndex(1), 0); // アクセント
-    expect(homeCategoryBgToUiIndex(2), 1); // グレー
+  test('homeCategoryBg defaults to Gray (2) and places Gray leftmost in UI order', () {
+    expect(const PrefsData().homeCategoryBg, 2);
+    expect(PrefsData.fromJson(const {}).homeCategoryBg, 2);
+    expect(homeCategoryBgToUiIndex(2), 0); // グレー (leftmost)
+    expect(homeCategoryBgToUiIndex(1), 1); // アクセント
     expect(homeCategoryBgToUiIndex(0), 2); // なし
-    expect(uiIndexToHomeCategoryBg(0), 1);
-    expect(uiIndexToHomeCategoryBg(1), 2);
+    expect(uiIndexToHomeCategoryBg(0), 2);
+    expect(uiIndexToHomeCategoryBg(1), 1);
     expect(uiIndexToHomeCategoryBg(2), 0);
   });
 
@@ -1060,6 +1081,139 @@ void main() {
       store.notifyListeners();
       await tester.pump(const Duration(milliseconds: 160));
     }
+    store.dispose();
+  });
+
+  test('Everything grain & dot RGBA tiles strictly satisfy Skia premultiplied invariant (zero TV static)', () {
+    final grain = generateNothingGrainRgba(64);
+    expect(grain.length, 64 * 64 * 4);
+    int maxA = 0;
+    for (int i = 0; i < grain.length; i += 4) {
+      final r = grain[i];
+      final g = grain[i + 1];
+      final b = grain[i + 2];
+      final a = grain[i + 3];
+      expect(r, lessThanOrEqualTo(a), reason: 'Non-premultiplied R=$r > A=$a causes TV static');
+      expect(g, lessThanOrEqualTo(a));
+      expect(b, lessThanOrEqualTo(a));
+      if (a > maxA) maxA = a;
+    }
+    expect(maxA, greaterThan(0));
+    expect(maxA, lessThanOrEqualTo(14));
+
+    final dot = generateNothingDotTileRgba(64, coreR: 2.0, fadeR: 3.1);
+    int litPixels = 0;
+    for (int i = 0; i < dot.length; i += 4) {
+      final r = dot[i];
+      final g = dot[i + 1];
+      final b = dot[i + 2];
+      final a = dot[i + 3];
+      expect(r, lessThanOrEqualTo(a));
+      expect(g, lessThanOrEqualTo(a));
+      expect(b, lessThanOrEqualTo(a));
+      if (a > 0) litPixels++;
+    }
+    expect(litPixels, greaterThan(8));
+    expect(litPixels, lessThan(80));
+    expect(computeNothingGridPitch(502.0), closeTo(125.5, 0.01)); // jp.nothing.tech 566px viewport parity
+    expect(computeNothingGridPitch(1216.0), closeTo(121.6, 0.01));
+  });
+
+  test('computeStageStripPalette guarantees crisp high-contrast labels on all 4 themes', () {
+    for (final ctrl in const [
+      PlayerThemeStyle.material,
+      PlayerThemeStyle.solid,
+      PlayerThemeStyle.lean,
+      PlayerThemeStyle.everything,
+    ]) {
+      final ps = SonivaScheme.fromJson({
+        'ctrlTheme': ctrl,
+        'dark': true,
+        'surfaceHigh': 0xFF26242C,
+        'onSurface': 0xFFE6E1E5,
+        'onSurfaceVariant': 0xFFCAC4D0,
+        'secondaryContainer': 0xFF4A4458,
+        'onSecondaryContainer': 0xFFE8DEF8,
+        'inverseSurface': 0xFFFFFFFF,
+        'inverseOnSurface': 0xFF0A0A0A,
+      });
+      final pal = computeStageStripPalette(ps, true);
+      expect(pal.inactiveFg.computeLuminance(), greaterThan(0.55));
+      if (ctrl == PlayerThemeStyle.lean) {
+        // Lean MUST NOT route white@14% through FrostedGlass (which turned it opaque light grey!)
+        expect(pal.useFrostedGlass, isFalse);
+        expect(pal.containerBg.computeLuminance(), lessThan(0.10));
+      } else if (ctrl == PlayerThemeStyle.solid) {
+        expect(pal.borderless, isTrue);
+      } else if (ctrl == PlayerThemeStyle.everything) {
+        expect(pal.useFrostedGlass, isFalse);
+        expect(pal.containerBg.computeLuminance(), lessThan(0.05));
+      }
+    }
+  });
+
+  test('SolidBleed edge-stretch math and expandMorph schedule guarantee flicker-free handoff', () {
+    // Mirrored axis map keeps seam continuous (srcEnd maps to dstStart when mirrored!)
+    final bot = solidAxisMap(0.8, 1.0, 400.0, 800.0, true);
+    expect(bot.scale * 1.0 + bot.translate, closeTo(400.0, 0.01));
+    expect(bot.scale * 0.8 + bot.translate, closeTo(800.0, 0.01));
+    expect(solidStripFrac(200, 400, 3.2, 0.12, 0.28), closeTo(0.15625, 0.001));
+
+    // expandMorph keeps sharp Solid hidden (bleedBlurMix == 1.0) until p >= 0.88 -> ZERO double-image!
+    final mid = computeSolidExpandMorph(0.55);
+    expect(mid.bleedAlpha, greaterThan(0.65));
+    expect(mid.bleedBlurMix, closeTo(1.0, 0.001));
+    expect(mid.artHide, closeTo(0.0, 0.001));
+    expect(mid.artEdgeFeatherPrimary, greaterThan(0.60));
+
+    final end = computeSolidExpandMorph(1.0);
+    expect(end.bleedAlpha, closeTo(1.0, 0.001));
+    expect(end.bleedBlurMix, closeTo(0.0, 0.001));
+    expect(end.artHide, closeTo(1.0, 0.001));
+  });
+
+  testWidgets('Narrow/vertical window compacts dock to icon-only + 64px pills with hover push-aside and zero overflow',
+      (tester) async {
+    const narrowWin = Size(480, 860);
+    final rest = computeDockMetrics(narrowWin, true);
+    expect(rest.narrow, isTrue);
+    expect(rest.showLabels, isFalse);
+    expect(rest.barW, kDockHeight);
+    expect(rest.volW, kDockHeight);
+    expect(rest.setW, kDockHeight);
+    expect(rest.tabRect.left, greaterThanOrEqualTo(14.0));
+    expect(rest.setRect.right, lessThanOrEqualTo(narrowWin.width - 14.0));
+
+    // Hover PlayBar -> expands & pushes Volume + Settings rightward while keeping resting rect strictly inside!
+    final barHov = computeDockMetrics(narrowWin, true, barHoverP: 1.0);
+    expect(barHov.barW, greaterThan(220.0));
+    expect(barHov.volRect.left, greaterThan(rest.volRect.left + 80.0));
+    expect(barHov.setRect.left, greaterThan(rest.setRect.left + 80.0));
+    expect(barHov.playbarRect.left, lessThanOrEqualTo(rest.playbarRect.left + 0.1));
+    expect(barHov.playbarRect.right, greaterThanOrEqualTo(rest.playbarRect.right - 0.1));
+
+    // Hover Volume -> expands & pushes PlayBar/Tabs leftward + Settings rightward, keeping resting Vol strictly inside!
+    final volHov = computeDockMetrics(narrowWin, true, volHoverP: 1.0);
+    expect(volHov.volW, greaterThan(160.0));
+    expect(volHov.playbarRect.left, lessThan(rest.playbarRect.left - 20.0));
+    expect(volHov.setRect.left, greaterThan(rest.setRect.left + 20.0));
+    expect(volHov.volRect.left, lessThanOrEqualTo(rest.volRect.left + 0.1));
+    expect(volHov.volRect.right, greaterThanOrEqualTo(rest.volRect.right - 0.1));
+
+    // Render full vertical app window with labels pref ON -> zero Flutter RenderFlex overflow!
+    tester.view.physicalSize = narrowWin;
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = const EngineState(
+        current: Song(v: 'v1', t: 'Narrow Track', artistText: 'Artist'),
+        prefs: PrefsData(desktopShowTabLabels: true),
+      );
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
     store.dispose();
   });
 }

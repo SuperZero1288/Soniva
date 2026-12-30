@@ -195,7 +195,7 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
                 child: SonivaTransitionSwitcher(
                   pageKey: isUpdate ? 'update_complete' : 'setup_step_$_step',
                   forward: _forward,
-                  duration: const Duration(milliseconds: 380),
+                  duration: const Duration(milliseconds: 460),
                   slidePx: 140.0,
                   maxBlur: 7.0,
                   child: isUpdate
@@ -806,7 +806,7 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
           _subLabel('カテゴリの背景', cs),
           const SizedBox(height: 6),
           M3ConnectedGroup(
-            labels: const ['アクセント', 'グレー', 'なし'],
+            labels: const ['グレー', 'アクセント', 'なし'],
             selected: homeCategoryBgToUiIndex(prefs.homeCategoryBg),
             cs: cs,
             onSelect: (i) =>

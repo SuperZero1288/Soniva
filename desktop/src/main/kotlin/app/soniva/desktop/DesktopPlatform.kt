@@ -231,6 +231,7 @@ object DesktopBootstrap {
         if (!store.contains("theme_mode")) store.putInt("theme_mode", 2) // Dark
         if (!store.contains("seed")) store.putInt("seed", 0xFF6750A4.toInt()) // Soniva signature purple fallback accent
         if (!store.contains("dyn_player")) store.putBoolean("dyn_player", true)
+        if (!store.contains("home_category_bg")) store.putInt("home_category_bg", 2) // Gray default on Desktop
         // Only mutate when actually different so we never trigger an unnecessary prefs.json flush on every boot!
         if (!store.contains("low_quality") || store.getBoolean("low_quality", false)) {
             store.putBoolean("low_quality", false)

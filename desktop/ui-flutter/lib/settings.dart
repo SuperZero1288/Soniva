@@ -35,12 +35,12 @@ const List<int> kEqCustomColors = [
   0xFFE91E63, 0xFFE53935, 0xFFFBC02D, 0xFF78909C,
 ];
 
-/// Home Category Background UI order: left = アクセント (1), middle = グレー (2), right = なし (0) (unit-tested).
-const List<int> kHomeCategoryBgOrder = [1, 2, 0];
+/// Home Category Background UI order: left = グレー (2), middle = アクセント (1), right = なし (0) (unit-tested).
+const List<int> kHomeCategoryBgOrder = [2, 1, 0];
 
 int homeCategoryBgToUiIndex(int prefVal) => switch (prefVal) {
-      1 => 0,
-      2 => 1,
+      2 => 0,
+      1 => 1,
       _ => 2,
     };
 
@@ -201,7 +201,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return SonivaTransitionSwitcher(
       pageKey: page ?? 'settings_hub',
       forward: store.settingsDirection >= 0,
-      duration: const Duration(milliseconds: 420),
+      duration: const Duration(milliseconds: 520),
       child: page == null
           ? _buildScrollWrapper(cs, _buildHub(store, cs))
           : page == SettingsPage.appearance
@@ -1397,7 +1397,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 6),
               M3ConnectedGroup(
-                labels: const ['アクセント', 'グレー', 'なし'],
+                labels: const ['グレー', 'アクセント', 'なし'],
                 selected: homeCategoryBgToUiIndex(prefs.homeCategoryBg),
                 cs: cs,
                 onSelect: (i) {
@@ -3730,6 +3730,68 @@ class _DualPreviewPainter extends CustomPainter {
     canvas.restore();
   }
 
+  /// Mirrored edge-stretched Solid watercolor bleed helper for live Appearance preview (`SolidBleed` parity).
+  static void _drawPreviewEdgeStretched(
+      Canvas canvas, ui.Image img, Rect pr, Rect art, double alpha) {
+    final a = alpha.clamp(0.0, 1.0);
+    if (a <= 0.01 || img.width <= 0 || img.height <= 0) return;
+    final bw = img.width.toDouble();
+    final bh = img.height.toDouble();
+    final sq = math.min(bw, bh);
+    final sL = (bw - sq) * 0.5;
+    final sT = (bh - sq) * 0.5;
+    final sR = sL + sq;
+    final sB = sT + sq;
+    final side = math.max(1.0, art.width);
+
+    void mapStrip(double x0, double y0, double x1, double y1,
+        Rect dst, bool flipX, bool flipY) {
+      if (dst.width <= 0.5 || dst.height <= 0.5) return;
+      final sx = math.max(1e-4, x1 - x0);
+      final sy = math.max(1e-4, y1 - y0);
+      final scX = flipX ? -dst.width / sx : dst.width / sx;
+      final tx = flipX ? dst.right - x0 * scX : dst.left - x0 * scX;
+      final scY = flipY ? -dst.height / sy : dst.height / sy;
+      final ty = flipY ? dst.bottom - y0 * scY : dst.top - y0 * scY;
+      final m = Float64List.fromList([
+        scX, 0, 0, 0,
+        0, scY, 0, 0,
+        0, 0, 1, 0,
+        tx, ty, 0, 1,
+      ]);
+      canvas.drawRect(
+        dst,
+        Paint()
+          ..shader = ImageShader(img, TileMode.clamp, TileMode.clamp, m)
+          ..filterQuality = FilterQuality.low
+          ..color = Colors.white.withValues(alpha: a),
+      );
+    }
+
+    mapStrip(sL, sT, sR, sB, pr, false, false);
+    mapStrip(sL, sT, sR, sB, art, false, false);
+    if (art.top > pr.top + 0.5) {
+      final tf = (((art.top - pr.top) / side) / 2.3).clamp(0.06, 0.16);
+      mapStrip(sL, sT, sR, sT + sq * tf,
+          Rect.fromLTRB(art.left, pr.top, art.right, art.top), false, true);
+    }
+    if (pr.bottom > art.bottom + 0.5) {
+      final bf = (((pr.bottom - art.bottom) / side) / 3.2).clamp(0.12, 0.28);
+      mapStrip(sL, sB - sq * bf, sR, sB,
+          Rect.fromLTRB(art.left, art.bottom, art.right, pr.bottom), false, true);
+    }
+    if (art.left > pr.left + 0.5) {
+      final lf = (((art.left - pr.left) / side) / 2.3).clamp(0.06, 0.16);
+      mapStrip(sL, sT, sL + sq * lf, sB,
+          Rect.fromLTRB(pr.left, art.top, art.left, art.bottom), true, false);
+    }
+    if (pr.right > art.right + 0.5) {
+      final rf = (((pr.right - art.right) / side) / 3.2).clamp(0.12, 0.28);
+      mapStrip(sR - sq * rf, sT, sR, sB,
+          Rect.fromLTRB(art.right, art.top, pr.right, art.bottom), true, false);
+    }
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final w = size.width;
@@ -4307,21 +4369,36 @@ class _DualPreviewPainter extends CustomPainter {
       );
     }
 
-    // 1b) Solid full-bleed optical melt (mobile PlayerThemePreviewView 2-stage ambient -> crisp bleed!)
+    // 1b) Solid full-bleed mirrored edge-stretched optical bleed (`SolidBleed` parity!)
     if (solArtW > 0.01) {
+      final sideP = math.min(pr.width, pr.height * 0.62);
+      final sideL = math.min(pr.height, pr.width * 0.52);
+      final portArt = Rect.fromCenter(
+        center: Offset(pr.left + pr.width * 0.5, pr.top + math.max(sideP * 0.5, pr.height * 0.31)),
+        width: sideP,
+        height: sideP,
+      );
+      final landArt = Rect.fromCenter(
+        center: Offset(pr.left + pr.width * 0.27, pr.top + pr.height * 0.50),
+        width: sideL,
+        height: sideL,
+      );
+      final solArtR = Rect.lerp(portArt, landArt, landP)!;
+
+      // Mirror-stretch blurred edge strips outward into controls & margins
+      final stretchSrc = artBlurred ?? artImage;
+      if (stretchSrc != null) {
+        _drawPreviewEdgeStretched(canvas, stretchSrc, pr, solArtR, solArtW);
+      }
+
       final sharpA = ((solArtW - 0.72) / 0.26).clamp(0.0, 1.0);
-      final bleedRect = Rect.lerp(
-        Rect.fromLTWH(pr.left, pr.top, pr.width, pr.height * 0.64),
-        Rect.fromLTWH(pr.left, pr.top, pr.width * 0.54, pr.height),
-        landP,
-      )!;
       if (sharpA > 0.01) {
         canvas.saveLayer(pr, Paint());
         if (artImage != null) {
-          _drawImageCover(canvas, artImage!, bleedRect, Radius.zero, sharpA);
+          _drawImageCover(canvas, artImage!, solArtR, Radius.zero, sharpA);
         } else {
           canvas.drawRect(
-            bleedRect,
+            solArtR,
             Paint()
               ..shader = LinearGradient(
                 begin: Alignment.topLeft,
@@ -4331,24 +4408,25 @@ class _DualPreviewPainter extends CustomPainter {
                   Color.lerp(ps.primary, ps.tertiary, 0.52)!
                       .withValues(alpha: sharpA),
                 ],
-              ).createShader(bleedRect),
+              ).createShader(solArtR),
           );
         }
         canvas.drawRect(
-          bleedRect,
+          solArtR,
           Paint()
             ..blendMode = BlendMode.dstIn
             ..shader = LinearGradient(
               begin: landP < 0.5 ? Alignment.topCenter : Alignment.centerLeft,
               end: landP < 0.5 ? Alignment.bottomCenter : Alignment.centerRight,
-              stops: const [0.0, 0.55, 0.80, 1.0],
+              stops: const [0.0, 0.08, 0.74, 0.90, 1.0],
               colors: const [
+                Color(0x55FFFFFF),
                 Colors.white,
                 Colors.white,
                 Color(0x88FFFFFF),
                 Colors.transparent,
               ],
-            ).createShader(bleedRect),
+            ).createShader(solArtR),
         );
         canvas.restore();
       }

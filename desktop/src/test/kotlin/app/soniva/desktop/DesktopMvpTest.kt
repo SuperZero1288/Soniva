@@ -290,6 +290,7 @@ class DesktopMvpTest {
         assertEquals(2, fresh.getInt("theme_mode", -1))
         assertEquals(0xFF6750A4.toInt(), fresh.getInt("seed", 0))
         assertTrue("Dynamic artwork accent must default to ON", fresh.getBoolean("dyn_player", false))
+        assertEquals("Home category background must default to Gray (2)", 2, fresh.getInt("home_category_bg", -1))
         assertFalse("PC stream quality must default to highest (low_quality = false)", fresh.getBoolean("low_quality", true))
         assertEquals("PC stream mode must lock to direct high quality (1)", 1, fresh.getInt("stream_mode", 0))
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
@@ -21,6 +22,259 @@ const double kDockBottomPad = 14.0;
 double _smoothstep(double edge0, double edge1, double x) {
   final t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
   return t * t * (3.0 - 2.0 * t);
+}
+
+// ============================================================================
+// Pure Mobile `SolidBleed` Optical Edge-Stretch & Expand Morph Math (unit-tested)
+// ============================================================================
+
+/// Pure edge-strip fraction matching mobile `SolidBleed.stripFrac` (`Blur.kt:462`).
+double solidStripFrac(
+  double marginPx,
+  double coverSide,
+  double stretch,
+  double minFrac,
+  double maxFrac,
+) {
+  if (marginPx <= 0.5 || coverSide <= 1.0 || stretch <= 0.1) return minFrac;
+  return ((marginPx / coverSide) / stretch).clamp(minFrac, maxFrac).toDouble();
+}
+
+/// Pure 1D affine map `[srcStart..srcEnd] -> [dstStart..dstEnd]` (mirrored for C0 edge continuity, `Blur.kt:468`).
+({double scale, double translate}) solidAxisMap(
+  double srcStart,
+  double srcEnd,
+  double dstStart,
+  double dstEnd,
+  bool mirrored,
+) {
+  final sSpan = math.max(1e-4, srcEnd - srcStart);
+  final dSpan = dstEnd - dstStart;
+  if (!mirrored) {
+    final sc = dSpan / sSpan;
+    return (scale: sc, translate: dstStart - srcStart * sc);
+  }
+  final sc = -dSpan / sSpan;
+  return (scale: sc, translate: dstEnd - srcStart * sc);
+}
+
+/// Coordinated Solid PlayBar <-> Now Playing morph schedule (`Blur.kt:502-514`):
+/// - Expanding jacket softens all 4 edges early (`p=0.14..0.68`) as stretched watercolor bleed blooms (`0.14..0.72`).
+/// - Sharp Solid composite stays ambient-only (`bleedBlurMix=1`) until `p=0.88`, then hands off cleanly at `0.88..0.99` -> ZERO flicker or double-image!
+class SolidExpandMorph {
+  final double artEdgeFeatherPrimary;
+  final double artEdgeFeatherSecondary;
+  final double artSecondarySpan;
+  final double bleedAlpha;
+  final double bleedBlurMix;
+  final double artHide;
+
+  const SolidExpandMorph({
+    required this.artEdgeFeatherPrimary,
+    required this.artEdgeFeatherSecondary,
+    required this.artSecondarySpan,
+    required this.bleedAlpha,
+    required this.bleedBlurMix,
+    required this.artHide,
+  });
+}
+
+SolidExpandMorph computeSolidExpandMorph(double expandP) {
+  final p = expandP.clamp(0.0, 1.0);
+  final f = _smoothstep(0.14, 0.68, p);
+  final settle = _smoothstep(0.76, 0.98, p);
+  return SolidExpandMorph(
+    artEdgeFeatherPrimary: f,
+    artEdgeFeatherSecondary: f,
+    artSecondarySpan: 0.14 - 0.07 * settle,
+    bleedAlpha: _smoothstep(0.14, 0.72, p),
+    bleedBlurMix: 1.0 - _smoothstep(0.88, 0.98, p),
+    artHide: _smoothstep(0.90, 0.99, p),
+  );
+}
+
+/// Shared 1:1 Solid artwork target box used identically by BOTH `_SolidBleedCache` off-screen composition
+/// AND `MorphNowPlayingOverlay`'s expanding jacket so handoff at `p=1` has 0.0px shift!
+Rect computeSolidArtRect(Size size, bool portrait) {
+  final wf = math.max(1.0, size.width);
+  final hf = math.max(1.0, size.height);
+  if (portrait) {
+    final side = math.min(wf, hf * 0.62);
+    final artL =
+        ((wf - side) * 0.5).clamp(0.0, math.max(0.0, wf - side)).toDouble();
+    final cy = hf * 0.31;
+    final artT =
+        (cy - side * 0.5).clamp(0.0, math.max(0.0, hf - side)).toDouble();
+    return Rect.fromLTWH(artL, artT, side, side);
+  }
+  final side = math.min(hf, wf * 0.52);
+  final cx = wf * 0.27;
+  final cy = hf * 0.50;
+  final artL =
+      (cx - side * 0.5).clamp(0.0, math.max(0.0, wf - side)).toDouble();
+  final artT =
+      (cy - side * 0.5).clamp(0.0, math.max(0.0, hf - side)).toDouble();
+  return Rect.fromLTWH(artL, artT, side, side);
+}
+
+/// Exact Flutter port of mobile `SolidBleed.drawEdgeStretched` (`Blur.kt:552-607`):
+/// Draws `img`'s center 1:1 square into `art` and seamlessly mirrors & stretches its 4 outer edge strips to `[0..wf, 0..hf]`.
+void paintSolidEdgeStretched(
+  Canvas canvas,
+  ui.Image img,
+  double wf,
+  double hf,
+  Rect art, {
+  double alpha = 1.0,
+}) {
+  if (img.width <= 0 || img.height <= 0 || wf <= 1 || hf <= 1) return;
+  final bw = img.width.toDouble();
+  final bh = img.height.toDouble();
+  final sq = math.min(bw, bh);
+  final srcL = (bw - sq) * 0.5;
+  final srcT = (bh - sq) * 0.5;
+  final srcR = srcL + sq;
+  final srcB = srcT + sq;
+  final side = math.max(1.0, art.width);
+
+  void drawMappedStrip(
+    double sL,
+    double sT,
+    double sR,
+    double sB,
+    double dL,
+    double dT,
+    double dR,
+    double dB,
+    bool flipX,
+    bool flipY,
+  ) {
+    if (dR - dL <= 0.5 || dB - dT <= 0.5) return;
+    final mx = solidAxisMap(sL, sR, dL, dR, flipX);
+    final my = solidAxisMap(sT, sB, dT, dB, flipY);
+    final matrix = Float64List.fromList([
+      mx.scale, 0, 0, 0,
+      0, my.scale, 0, 0,
+      0, 0, 1, 0,
+      mx.translate, my.translate, 0, 1,
+    ]);
+    canvas.drawRect(
+      Rect.fromLTRB(dL, dT, dR, dB),
+      Paint()
+        ..shader = ImageShader(img, TileMode.clamp, TileMode.clamp, matrix)
+        ..filterQuality = FilterQuality.medium
+        ..color = Colors.white.withValues(alpha: alpha.clamp(0.0, 1.0)),
+    );
+  }
+
+  // Corner quadrants fill if margins exist on both axes
+  if ((art.left > 0.5 || art.right < wf - 0.5) &&
+      (art.top > 0.5 || art.bottom < hf - 0.5)) {
+    drawMappedStrip(srcL, srcT, srcR, srcB, 0, 0, wf, hf, false, false);
+  }
+  // Center 1:1 square
+  drawMappedStrip(
+      srcL, srcT, srcR, srcB, art.left, art.top, art.right, art.bottom, false, false);
+  // Top mirrored stretched edge
+  if (art.top > 0.5) {
+    final tf = solidStripFrac(art.top, side, 2.3, 0.06, 0.16);
+    drawMappedStrip(
+        srcL, srcT, srcR, srcT + sq * tf, art.left, 0, art.right, art.top, false, true);
+  }
+  // Bottom mirrored stretched edge
+  final botH = hf - art.bottom;
+  if (botH > 0.5) {
+    final bf = solidStripFrac(botH, side, 3.2, 0.12, 0.28);
+    drawMappedStrip(
+        srcL, srcB - sq * bf, srcR, srcB, art.left, art.bottom, art.right, hf, false, true);
+  }
+  // Left mirrored stretched edge
+  if (art.left > 0.5) {
+    final lf = solidStripFrac(art.left, side, 2.3, 0.06, 0.16);
+    drawMappedStrip(
+        srcL, srcT, srcL + sq * lf, srcB, 0, art.top, art.left, art.bottom, true, false);
+  }
+  // Right mirrored stretched edge
+  final rightW = wf - art.right;
+  if (rightW > 0.5) {
+    final rf = solidStripFrac(rightW, side, 3.2, 0.12, 0.28);
+    drawMappedStrip(
+        srcR - sq * rf, srcT, srcR, srcB, art.right, art.top, wf, art.bottom, true, false);
+  }
+}
+
+/// High-contrast 3-tab (`次に再生 / 歌詞 / 関連`) strip palette across all 4 Controls themes (unit-tested).
+class StageStripPalette {
+  final Color containerBg;
+  final Color activePill;
+  final Color activeFg;
+  final Color inactiveFg;
+  final bool useFrostedGlass;
+  final bool useSoftBackdropBlur;
+  final bool borderless;
+
+  const StageStripPalette({
+    required this.containerBg,
+    required this.activePill,
+    required this.activeFg,
+    required this.inactiveFg,
+    required this.useFrostedGlass,
+    required this.useSoftBackdropBlur,
+    required this.borderless,
+  });
+}
+
+StageStripPalette computeStageStripPalette(SonivaScheme ps, bool blur) {
+  final ct = ps.ctrlStyle;
+  final fgInk = ps.dark ? Colors.white : ps.onSurface;
+  final isSolid = ct.sol > 0.5;
+  final isLean = ct.lean > 0.5;
+  final isEv = ct.ev > 0.5;
+
+  // NEVER pass translucent white (`fgInk@14%`) into `FrostedGlass` (which forces alpha -> 0.68 solid grey!).
+  final leanBg = (ps.dark ? const Color(0xFF141418) : const Color(0xFFF3F3F7))
+      .withValues(alpha: blur ? 0.46 : 0.76);
+  final evBg = ps.dark ? const Color(0xFF0E0E0E) : Colors.white;
+  final containerBg = isSolid
+      ? Colors.transparent
+      : Color.lerp(
+          Color.lerp(ps.surfaceHigh, leanBg, ct.lean)!,
+          evBg,
+          ct.ev,
+        )!;
+  final activePill = Color.lerp(
+    Color.lerp(
+      ps.secondaryContainer,
+      fgInk.withValues(alpha: 0.22),
+      (ct.sol + ct.lean).clamp(0.0, 1.0),
+    )!,
+    ps.inverseSurface,
+    ct.ev,
+  )!;
+  final activeFg = Color.lerp(
+    Color.lerp(
+      ps.onSecondaryContainer,
+      fgInk,
+      (ct.sol + ct.lean).clamp(0.0, 1.0),
+    )!,
+    ps.inverseOnSurface,
+    ct.ev,
+  )!;
+  final inactiveFg = Color.lerp(
+    ps.onSurface.withValues(alpha: 0.80),
+    fgInk.withValues(alpha: 0.90),
+    (ct.sol + ct.lean + ct.ev).clamp(0.0, 1.0),
+  )!;
+
+  return StageStripPalette(
+    containerBg: containerBg,
+    activePill: activePill,
+    activeFg: activeFg,
+    inactiveFg: inactiveFg,
+    useFrostedGlass: !isSolid && !isLean && !isEv,
+    useSoftBackdropBlur: isLean && blur,
+    borderless: isSolid,
+  );
 }
 
 /// Pure helper matching mobile `JacketSwipeMath` while tapering fully to 0.0 off-screen (unit-tested).
@@ -60,63 +314,82 @@ int findActiveLyricIndex(List<LyricLine> lines, int posMs) {
   return idx;
 }
 
-/// Shared dock layout metrics so PlayBar and Now Playing morph share exact pixel coordinates.
+/// Shared dock layout metrics so PlayBar, Bottom Dock, hover push-aside, and Now Playing morph
+/// all share 100% pixel-identical coordinates with ZERO overflow at any window width!
 class DockMetrics {
   final bool compact;
-  final bool ultra;
+  final bool narrow;
   final bool showLabels;
   final double showLabelsP;
+  final double narrowP;
+  final double barContentReveal;
+  final double volContentReveal;
   final double gap;
   final double tabSlotW;
   final double tabW;
   final double barW;
   final double volW;
   final double setW;
+  final Rect tabRect;
   final Rect playbarRect;
+  final Rect volRect;
+  final Rect setRect;
+  final double tabEdgeAlpha;
+  final double volEdgeAlpha;
+  final double setEdgeAlpha;
 
   const DockMetrics({
     required this.compact,
-    required this.ultra,
+    required this.narrow,
     required this.showLabels,
     required this.showLabelsP,
+    required this.narrowP,
+    required this.barContentReveal,
+    required this.volContentReveal,
     required this.gap,
     required this.tabSlotW,
     required this.tabW,
     required this.barW,
     required this.volW,
     required this.setW,
+    required this.tabRect,
     required this.playbarRect,
+    required this.volRect,
+    required this.setRect,
+    required this.tabEdgeAlpha,
+    required this.volEdgeAlpha,
+    required this.setEdgeAlpha,
   });
 
-  static DockMetrics lerp(DockMetrics a, DockMetrics b, double t) {
-    final tc = t.clamp(0.0, 1.0);
-    if (tc <= 0.0005) return a;
-    if (tc >= 0.9995) return b;
-    return DockMetrics(
-      compact: tc >= 0.5 ? b.compact : a.compact,
-      ultra: tc >= 0.5 ? b.ultra : a.ultra,
-      showLabels: tc >= 0.5 ? b.showLabels : a.showLabels,
-      showLabelsP: lerpDouble(a.showLabelsP, b.showLabelsP, tc)!,
-      gap: lerpDouble(a.gap, b.gap, tc)!,
-      tabSlotW: lerpDouble(a.tabSlotW, b.tabSlotW, tc)!,
-      tabW: lerpDouble(a.tabW, b.tabW, tc)!,
-      barW: lerpDouble(a.barW, b.barW, tc)!,
-      volW: lerpDouble(a.volW, b.volW, tc)!,
-      setW: lerpDouble(a.setW, b.setW, tc)!,
-      playbarRect: Rect.lerp(a.playbarRect, b.playbarRect, tc)!,
-    );
-  }
+  bool get ultra => narrow;
 }
 
-DockMetrics computeDockMetrics(Size win, bool showLabelsPref) {
+double _dockEdgeAlpha(double left, double width, double winW) {
+  if (width <= 1.0) return 0.0;
+  final visL = math.max(left, 6.0);
+  final visR = math.min(left + width, winW - 6.0);
+  final frac = ((visR - visL) / width).clamp(0.0, 1.0);
+  return _smoothstep(0.04, 0.50, frac);
+}
+
+DockMetrics computeDockMetrics(
+  Size win,
+  bool showLabelsPref, {
+  double barHoverP = 0.0,
+  double volHoverP = 0.0,
+  double expandP = 0.0,
+}) {
   final compact = win.width < 920;
-  final ultra = win.width < 660;
-  final showLabels = showLabelsPref && !compact;
+  final narrow = win.width < 770;
+  final showLabels = showLabelsPref && !compact && !narrow;
   return _buildDockMetrics(
     win: win,
     showLabelsP: showLabels ? 1.0 : 0.0,
     compactP: compact ? 1.0 : 0.0,
-    ultraP: ultra ? 1.0 : 0.0,
+    narrowP: narrow ? 1.0 : 0.0,
+    barHoverP: narrow ? barHoverP : 0.0,
+    volHoverP: narrow ? volHoverP : 0.0,
+    expandP: expandP,
   );
 }
 
@@ -124,37 +397,114 @@ DockMetrics _buildDockMetrics({
   required Size win,
   required double showLabelsP,
   required double compactP,
-  required double ultraP,
+  required double narrowP,
+  double barHoverP = 0.0,
+  double volHoverP = 0.0,
+  double expandP = 0.0,
 }) {
   final sp = showLabelsP.clamp(0.0, 1.0);
   final cp = compactP.clamp(0.0, 1.0);
-  final up = ultraP.clamp(0.0, 1.0);
-  final gap = lerpDouble(8.0, 6.0, up)!;
-  final tabSlotW = lerpDouble(66.0, 114.0, sp)!;
-  final tabW = tabSlotW * 3.0 + 16.0;
-  final barW = lerpDouble(lerpDouble(368.0, 276.0, cp)!, 214.0, up)!;
-  final volW = lerpDouble(164.0, 128.0, up)!;
+  final np = narrowP.clamp(0.0, 1.0);
+  final bh = barHoverP.clamp(0.0, 1.0);
+  final vh = volHoverP.clamp(0.0, 1.0);
+  final ep = expandP.clamp(0.0, 1.0);
+
+  final gap = lerpDouble(8.0, 6.0, np)!;
   const setW = kDockHeight;
-  final totalW = tabW + gap + barW + gap + volW + gap + setW;
-  final startX = math.max(14.0, (win.width - totalW) * 0.5);
-  final playbarRect = Rect.fromLTWH(
-    startX + tabW + gap,
-    math.max(0.0, win.height - kDockBottomPad - kDockHeight),
-    barW,
-    kDockHeight,
-  );
+  const margin = 14.0;
+  final availW = math.max(260.0, win.width - margin * 2.0);
+  // In ultra-narrow portrait windows (< 416px), scale narrow icon slot gently so resting dock NEVER overflows!
+  final narrowSlotCap =
+      ((availW - setW * 3.0 - gap * 3.0 - 16.0) / 3.0).clamp(40.0, 56.0);
+  final baseSlotW = lerpDouble(66.0, 114.0, sp)!;
+  final tabSlotW = lerpDouble(baseSlotW, narrowSlotCap, np)!;
+  final tabW = tabSlotW * 3.0 + 16.0;
+
+  final normalBarW = lerpDouble(368.0, 276.0, cp)!;
+  final expNarrowBarW = math.min(272.0, math.max(216.0, availW - 72.0));
+  final narrowBarW = lerpDouble(kDockHeight, expNarrowBarW, bh)!;
+  final barWAtRest = lerpDouble(normalBarW, narrowBarW, np)!;
+  final barW = lerpDouble(barWAtRest, kDockHeight, ep)!;
+
+  final narrowVolW = lerpDouble(kDockHeight, 176.0, vh)!;
+  final volW = lerpDouble(164.0, narrowVolW, np)!;
+
+  final topY = math.max(0.0, win.height - kDockBottomPad - kDockHeight);
+
+  // Base centered coordinates (when not pushed aside by narrow hover)
+  final restTotalW = tabW + gap + barW + gap + volW + gap + setW;
+  final baseStartX = math.max(margin, (win.width - restTotalW) * 0.5);
+  double tabX = baseStartX;
+  double barX = tabX + tabW + gap;
+  double volX = barX + barW + gap;
+  double setX = volX + volW + gap;
+
+  // Narrow-mode hover push-aside geometry:
+  // Keeps the hovered pill anchored as a strict superset of its resting 64px circle (ZERO cursor-leave jitter!)
+  // while smoothly pushing its neighbors aside!
+  final activeHover = (np * (1.0 - ep)).clamp(0.0, 1.0);
+  if (activeHover > 0.005 && (bh > 0.005 || vh > 0.005)) {
+    final restNarrowTotal = tabW + gap + kDockHeight + gap + kDockHeight + gap + setW;
+    final restStartX = (win.width - restNarrowTotal) * 0.5;
+    final restBarX = restStartX + tabW + gap;
+    final restVolX = restBarX + kDockHeight + gap;
+    final availR = win.width - margin;
+
+    if (bh >= vh) {
+      // Hovering PlayBar: expands rightward, pushing Volume & Settings right (shifts left only enough to keep bar on-screen)
+      final targetBarX = math.min(restBarX, availR - expNarrowBarW);
+      final hBarX = lerpDouble(restBarX, targetBarX, bh)!;
+      final hTabX = hBarX - gap - tabW;
+      final hVolX = hBarX + barW + gap;
+      final hSetX = hVolX + volW + gap;
+      tabX = lerpDouble(tabX, hTabX, activeHover)!;
+      barX = lerpDouble(barX, hBarX, activeHover)!;
+      volX = lerpDouble(volX, hVolX, activeHover)!;
+      setX = lerpDouble(setX, hSetX, activeHover)!;
+    } else {
+      // Hovering Volume: expands symmetrically around its resting circle, pushing PlayBar+Tabs left & Settings right!
+      final targetVolX = (restVolX - (176.0 - kDockHeight) * 0.5)
+          .clamp(margin, math.max(margin, availR - 176.0));
+      final hVolX = lerpDouble(restVolX, targetVolX, vh)!;
+      final hBarX = hVolX - gap - barW;
+      final hTabX = hBarX - gap - tabW;
+      final hSetX = hVolX + volW + gap;
+      tabX = lerpDouble(tabX, hTabX, activeHover)!;
+      barX = lerpDouble(barX, hBarX, activeHover)!;
+      volX = lerpDouble(volX, hVolX, activeHover)!;
+      setX = lerpDouble(setX, hSetX, activeHover)!;
+    }
+  }
+
+  final tabRect = Rect.fromLTWH(tabX, topY, tabW, kDockHeight);
+  final playbarRect = Rect.fromLTWH(barX, topY, barW, kDockHeight);
+  final volRect = Rect.fromLTWH(volX, topY, volW, kDockHeight);
+  final setRect = Rect.fromLTWH(setX, topY, setW, kDockHeight);
+
+  final barReveal = lerpDouble(1.0, bh, np)!.clamp(0.0, 1.0);
+  final volReveal = lerpDouble(1.0, vh, np)!.clamp(0.0, 1.0);
+
   return DockMetrics(
     compact: cp >= 0.5,
-    ultra: up >= 0.5,
+    narrow: np >= 0.5,
     showLabels: sp >= 0.5,
     showLabelsP: sp,
+    narrowP: np,
+    barContentReveal: barReveal,
+    volContentReveal: volReveal,
     gap: gap,
     tabSlotW: tabSlotW,
     tabW: tabW,
     barW: barW,
     volW: volW,
     setW: setW,
+    tabRect: tabRect,
     playbarRect: playbarRect,
+    volRect: volRect,
+    setRect: setRect,
+    tabEdgeAlpha: _dockEdgeAlpha(tabX, tabW, win.width),
+    volEdgeAlpha: _dockEdgeAlpha(volX, volW, win.width),
+    setEdgeAlpha: _dockEdgeAlpha(setX, setW, win.width),
   );
 }
 
@@ -551,13 +901,367 @@ ChipPopupMorphFrame computeChipPopupMorphFrame(
   );
 }
 
-/// GPU-cached blurred artwork backdrop with silky 650ms cross-fade on track changes!
-/// Keeps the previous blurred backdrop underneath until the new artwork decodes & dissolves in ->
-/// ZERO hard cut or dark flash when switching songs, and ZERO per-frame blur recompute during morph!
+/// Persistent 2-entry GPU cache of off-screen composed `(blurOut, sharpOut)` SolidBleed images
+/// so PlayBar <-> Now Playing morph NEVER flashes, flickers, or recomposes per frame!
+class _SolidBleedPair {
+  final ui.Image blurOut;
+  final ui.Image sharpOut;
+  const _SolidBleedPair(this.blurOut, this.sharpOut);
+  void dispose() {
+    blurOut.dispose();
+    sharpOut.dispose();
+  }
+}
+
+class _SolidBleedCache {
+  static final Map<String, _SolidBleedPair> _cache = {};
+  static final List<String> _order = [];
+  static final Set<String> _inFlight = {};
+  static final List<VoidCallback> _listeners = [];
+
+  static String keyFor(String url, bool portrait, Size size) {
+    final arBucket = ((size.width / math.max(1.0, size.height)) * 16).round();
+    return '$url|${portrait ? 'P' : 'L'}|$arBucket';
+  }
+
+  static _SolidBleedPair? get(String url, bool portrait, Size size) =>
+      url.isEmpty ? null : _cache[keyFor(url, portrait, size)];
+
+  static void addListener(VoidCallback cb) {
+    if (!_listeners.contains(cb)) _listeners.add(cb);
+  }
+
+  static void removeListener(VoidCallback cb) => _listeners.remove(cb);
+
+  static void _notify() {
+    for (final cb in List<VoidCallback>.of(_listeners)) {
+      cb();
+    }
+  }
+
+  /// Resolves `url` and composes `(blurOut, sharpOut)` off-screen via Skia `PictureRecorder` (`Blur.kt:638-738`).
+  static void ensure(
+    String url,
+    Map<String, String> headers,
+    bool portrait,
+    Size size,
+  ) {
+    if (url.isEmpty || size.width < 60 || size.height < 60) return;
+    final key = keyFor(url, portrait, size);
+    if (_cache.containsKey(key) || _inFlight.contains(key)) return;
+    _inFlight.add(key);
+
+    final stream = NetworkImage(url, headers: headers)
+        .resolve(const ImageConfiguration());
+    late final ImageStreamListener listener;
+    listener = ImageStreamListener(
+      (ImageInfo info, bool _) {
+        stream.removeListener(listener);
+        unawaited(_composeFromSource(key, info.image, portrait, size));
+      },
+      onError: (_, _) {
+        stream.removeListener(listener);
+        _inFlight.remove(key);
+      },
+    );
+    stream.addListener(listener);
+  }
+
+  static Future<ui.Image> _makeSquareBlur(
+    ui.Image src,
+    int dim,
+    double sigma, {
+    bool boostSat = false,
+  }) async {
+    final rec = ui.PictureRecorder();
+    final c = Canvas(rec);
+    final bw = src.width.toDouble();
+    final bh = src.height.toDouble();
+    final sq = math.min(bw, bh);
+    final sRect = Rect.fromLTWH((bw - sq) * 0.5, (bh - sq) * 0.5, sq, sq);
+    final dRect = Rect.fromLTWH(0, 0, dim.toDouble(), dim.toDouble());
+    final paint = Paint()
+      ..filterQuality = FilterQuality.medium
+      ..imageFilter = buildSmoothBlurFilter(sigma, boostSaturation: boostSat);
+    c.drawImageRect(src, sRect, dRect, paint);
+    final pic = rec.endRecording();
+    final out = await pic.toImage(dim, dim);
+    pic.dispose();
+    return out;
+  }
+
+  static void _drawMaskedLayer(
+    Canvas c,
+    double wf,
+    double hf,
+    bool landscape,
+    List<Color> colors,
+    List<double> stops,
+    void Function(Canvas) drawContent,
+  ) {
+    final bounds = Rect.fromLTWH(0, 0, wf, hf);
+    c.saveLayer(bounds, Paint());
+    drawContent(c);
+    c.drawRect(
+      bounds,
+      Paint()
+        ..blendMode = BlendMode.dstIn
+        ..shader = LinearGradient(
+          begin: landscape ? Alignment.centerLeft : Alignment.topCenter,
+          end: landscape ? Alignment.centerRight : Alignment.bottomCenter,
+          stops: stops,
+          colors: colors,
+        ).createShader(bounds),
+    );
+    c.restore();
+  }
+
+  static Future<void> _composeFromSource(
+    String key,
+    ui.Image src,
+    bool portrait,
+    Size winSize,
+  ) async {
+    ui.Image? deep;
+    ui.Image? mid;
+    ui.Image? soft;
+    try {
+      final landscape = !portrait;
+      final aspect = (winSize.width / math.max(1.0, winSize.height)).clamp(0.42, 2.4);
+      final int cw;
+      final int ch;
+      if (aspect >= 1.0) {
+        cw = 520;
+        ch = (520 / aspect).round().clamp(160, 520);
+      } else {
+        ch = 520;
+        cw = (520 * aspect).round().clamp(160, 520);
+      }
+      final wf = cw.toDouble();
+      final hf = ch.toDouble();
+      final art = computeSolidArtRect(Size(wf, hf), portrait);
+
+      // 3 progressive square-aligned blur tiers (exact mobile `SolidBleed.prepareTiers` spirit)
+      deep = await _makeSquareBlur(src, 64, 7.5, boostSat: true);
+      mid = await _makeSquareBlur(src, 128, 5.0, boostSat: true);
+      soft = await _makeSquareBlur(src, 220, 2.3);
+
+      // 1) blurOut: Tier 0 deep mirrored edge-stretched watercolor wash (ZERO sharp shapes!)
+      final bRec = ui.PictureRecorder();
+      final bc = Canvas(bRec);
+      paintSolidEdgeStretched(bc, deep, wf, hf, art);
+      final bPic = bRec.endRecording();
+      final blurOut = await bPic.toImage(cw, ch);
+      bPic.dispose();
+
+      // 2) sharpOut: blurOut + Tier 1 mid stretch + Tier 2 soft stretch + Tier 3 4-side feathered crisp 1:1 jacket!
+      final sRec = ui.PictureRecorder();
+      final sc = Canvas(sRec);
+      sc.drawImage(blurOut, Offset.zero, Paint());
+
+      final axisLen = landscape ? wf : hf;
+      final startPos = (landscape ? art.left : art.top) / axisLen;
+      final endPos = (landscape ? art.right : art.bottom) / axisLen;
+      final tailLen = math.max(0.01, 1.0 - endPos);
+
+      // Tier 1: mid edge-stretched watercolor melt across jacket & deep into title/controls
+      final midTail1 = math.min(0.96, endPos + tailLen * 0.36);
+      final midTail2 = math.min(0.99, endPos + tailLen * 0.72);
+      final midEnd = math.min(1.0, endPos + tailLen * 0.90);
+      _drawMaskedLayer(
+        sc,
+        wf,
+        hf,
+        landscape,
+        const [
+          Color(0xD8FFFFFF),
+          Colors.white,
+          Colors.white,
+          Color(0x9EFFFFFF),
+          Color(0x26FFFFFF),
+          Colors.transparent,
+        ],
+        [
+          0.0,
+          startPos.clamp(0.0, 0.45),
+          endPos.clamp(0.20, 0.94),
+          midTail1,
+          midTail2,
+          midEnd,
+        ],
+        (c) => paintSolidEdgeStretched(c, mid!, wf, hf, art),
+      );
+
+      // Tier 2: soft stretched melt right across the borders so petals/colors visibly stretch & dissolve
+      final softTail1 = math.min(0.96, endPos + tailLen * 0.16);
+      final softTail2 = math.min(0.98, endPos + tailLen * 0.34);
+      final softEnd = math.min(1.0, endPos + tailLen * 0.48);
+      _drawMaskedLayer(
+        sc,
+        wf,
+        hf,
+        landscape,
+        const [
+          Color(0x38FFFFFF),
+          Color(0xE6FFFFFF),
+          Colors.white,
+          Color(0x99FFFFFF),
+          Color(0x28FFFFFF),
+          Colors.transparent,
+        ],
+        [
+          0.0,
+          startPos.clamp(0.0, 0.45),
+          endPos.clamp(0.20, 0.94),
+          softTail1,
+          softTail2,
+          softEnd,
+        ],
+        (c) => paintSolidEdgeStretched(c, soft!, wf, hf, art),
+      );
+
+      // Tier 3: razor-sharp 1:1 jacket inside `art`, softly feathered on ALL 4 SIDES into stretched borders!
+      final sideFrac = math.max(0.10, art.width / axisLen);
+      final inStart = math.min(endPos - sideFrac * 0.20, startPos + sideFrac * 0.08);
+      final outStart = math.max(inStart + 0.05, endPos - sideFrac * 0.15);
+      final outMid = math.max(outStart + 0.02, endPos - sideFrac * 0.05);
+      final hasLeadMargin = startPos > 0.008;
+      final bw = src.width.toDouble();
+      final bh = src.height.toDouble();
+      final sq = math.min(bw, bh);
+      final srcSq = Rect.fromLTWH((bw - sq) * 0.5, (bh - sq) * 0.5, sq, sq);
+
+      _drawMaskedLayer(
+        sc,
+        wf,
+        hf,
+        landscape,
+        hasLeadMargin
+            ? const [
+                Colors.transparent,
+                Colors.transparent,
+                Colors.white,
+                Colors.white,
+                Color(0x8CFFFFFF),
+                Colors.transparent,
+              ]
+            : const [
+                Colors.white,
+                Colors.white,
+                Colors.white,
+                Color(0x8CFFFFFF),
+                Colors.transparent,
+              ],
+        hasLeadMargin
+            ? [0.0, startPos, inStart, outStart, outMid, endPos]
+            : [0.0, inStart, outStart, outMid, endPos],
+        (c) {
+          c.saveLayer(art, Paint());
+          c.drawImageRect(
+              src, srcSq, art, Paint()..filterQuality = FilterQuality.high);
+          // 7% perpendicular edge melt (L/R in Portrait, T/B in Landscape)
+          c.drawRect(
+            art,
+            Paint()
+              ..blendMode = BlendMode.dstIn
+              ..shader = LinearGradient(
+                begin: landscape ? Alignment.topCenter : Alignment.centerLeft,
+                end: landscape ? Alignment.bottomCenter : Alignment.centerRight,
+                stops: const [0.0, 0.07, 0.93, 1.0],
+                colors: const [
+                  Colors.transparent,
+                  Colors.white,
+                  Colors.white,
+                  Colors.transparent,
+                ],
+              ).createShader(art),
+          );
+          c.restore();
+        },
+      );
+
+      final sPic = sRec.endRecording();
+      final sharpOut = await sPic.toImage(cw, ch);
+      sPic.dispose();
+
+      final prev = _cache.remove(key);
+      _order.remove(key);
+      _cache[key] = _SolidBleedPair(blurOut, sharpOut);
+      _order.add(key);
+      if (prev != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => prev.dispose());
+      }
+      while (_order.length > 3) {
+        final evict = _order.removeAt(0);
+        final old = _cache.remove(evict);
+        if (old != null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+        }
+      }
+      _notify();
+    } catch (_) {
+      // Ignore network/decode cancellation cleanly; fallback blurred backdrop remains visible.
+    } finally {
+      deep?.dispose();
+      mid?.dispose();
+      soft?.dispose();
+      _inFlight.remove(key);
+    }
+  }
+}
+
+class _SolidBleedCanvas extends CustomPainter {
+  final _SolidBleedPair pair;
+  final double bleedAlpha;
+  final double sharpMix;
+
+  const _SolidBleedCanvas({
+    required this.pair,
+    required this.bleedAlpha,
+    required this.sharpMix,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final a = bleedAlpha.clamp(0.0, 1.0);
+    if (a <= 0.005 || size.width <= 1 || size.height <= 1) return;
+    final dst = Offset.zero & size;
+    final bSrc = Rect.fromLTWH(
+        0, 0, pair.blurOut.width.toDouble(), pair.blurOut.height.toDouble());
+    canvas.drawImageRect(
+      pair.blurOut,
+      bSrc,
+      dst,
+      Paint()
+        ..filterQuality = FilterQuality.medium
+        ..color = Colors.white.withValues(alpha: a),
+    );
+    final sm = (sharpMix * a).clamp(0.0, 1.0);
+    if (sm > 0.005) {
+      final sSrc = Rect.fromLTWH(
+          0, 0, pair.sharpOut.width.toDouble(), pair.sharpOut.height.toDouble());
+      canvas.drawImageRect(
+        pair.sharpOut,
+        sSrc,
+        dst,
+        Paint()
+          ..filterQuality = FilterQuality.high
+          ..color = Colors.white.withValues(alpha: sm),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SolidBleedCanvas old) =>
+      !identical(old.pair, pair) ||
+      (old.bleedAlpha - bleedAlpha).abs() > 0.003 ||
+      (old.sharpMix - sharpMix).abs() > 0.003;
+}
+
 /// GPU-cached blurred artwork backdrop with silky 650ms cross-fade + authentic 4-theme Jacket backdrops:
 /// - Material / Lean: creamy 2-pass blurred atmospheric gradient
-/// - Solid (`SolidBleed`): full-bleed optical watercolor melt across Portrait & Landscape with zero hard seam!
-/// - Everything (`NothingAtmosphere` + `NothingDotField`): deep moody graded frosted wash + 1px micro-grain + sparse dot field!
+/// - Solid (`SolidBleed`): mobile mirrored edge-stretched progressive watercolor bleed + zero-flicker `expandMorph(p)`!
+/// - Everything (`NothingAtmosphere` + `NothingDotField`): deep moody graded frosted wash + premultiplied micro-grain + sparse dot field!
 class _CachedBlurredBackdrop extends StatefulWidget {
   final String artUrl;
   final String artFullUrl;
@@ -566,7 +1270,10 @@ class _CachedBlurredBackdrop extends StatefulWidget {
   final bool dark;
   final PlayerThemeWeights artStyle;
   final bool portrait;
+  final Size stageSize;
+  final double expandP;
   final double drawerP;
+  final double solidDragMix;
   final bool fgInvertDots;
 
   const _CachedBlurredBackdrop({
@@ -577,7 +1284,10 @@ class _CachedBlurredBackdrop extends StatefulWidget {
     required this.dark,
     required this.artStyle,
     required this.portrait,
+    required this.stageSize,
+    required this.expandP,
     required this.drawerP,
+    required this.solidDragMix,
     required this.fgInvertDots,
   });
 
@@ -597,14 +1307,27 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
   String _prevUrl = '';
   bool _awaitingFrame = false;
 
+  void _onSolidCacheUpdate() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
+    _SolidBleedCache.addListener(_onSolidCacheUpdate);
     _fadeCtrl.addStatusListener((s) {
       if (s == AnimationStatus.completed && _prevUrl.isNotEmpty) {
         setState(() => _prevUrl = '');
       }
     });
+    _maybeEnsureSolid();
+  }
+
+  void _maybeEnsureSolid() {
+    if (widget.artStyle.sol > 0.01) {
+      final url = _curFullUrl.isNotEmpty ? _curFullUrl : _curUrl;
+      _SolidBleedCache.ensure(url, widget.headers, widget.portrait, widget.stageSize);
+    }
   }
 
   @override
@@ -628,6 +1351,7 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
     } else if (widget.artFullUrl != _curFullUrl) {
       _curFullUrl = widget.artFullUrl;
     }
+    _maybeEnsureSolid();
   }
 
   void _onNewArtFrameReady() {
@@ -638,6 +1362,7 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
 
   @override
   void dispose() {
+    _SolidBleedCache.removeListener(_onSolidCacheUpdate);
     _fadeCtrl.dispose();
     super.dispose();
   }
@@ -676,129 +1401,75 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
     );
   }
 
-  /// Authentic Solid full-bleed optical watercolor melt (`SolidBleed` parity):
-  /// Edge-to-edge crisp artwork dissolving via C1 smoothstep gradient directly into the saturated ambient wash!
+  /// Authentic mobile `SolidBleed` edge-stretched optical bleed coordinated with `expandMorph(p)` -> ZERO flicker!
   Widget _buildSolidFullBleedLayer(double solW) {
     final fullUrl = _curFullUrl.isNotEmpty ? _curFullUrl : _curUrl;
     if (fullUrl.isEmpty || solW <= 0.01) return const SizedBox.shrink();
-    final drawerFade = (1.0 - _smoothstep(0.05, 0.55, widget.drawerP)).clamp(0.0, 1.0);
-    final sharpVis = (solW * drawerFade).clamp(0.0, 1.0);
+    final sm = computeSolidExpandMorph(widget.expandP);
+    final drawerKeepBlur = _smoothstep(0.05, 0.50, widget.drawerP);
+    final dragKeepBlur = widget.solidDragMix.clamp(0.0, 1.0);
+    final sharpMix =
+        ((1.0 - sm.bleedBlurMix) * (1.0 - drawerKeepBlur) * (1.0 - dragKeepBlur))
+            .clamp(0.0, 1.0);
+    final bleedA = (solW * sm.bleedAlpha).clamp(0.0, 1.0);
+    if (bleedA <= 0.005) return const SizedBox.shrink();
 
-    return Opacity(
-      opacity: solW.clamp(0.0, 1.0),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          // 1) Lush saturated ambient wash covering the entire canvas
-          Transform.scale(
-            scale: 1.16,
-            child: _blurredLayer(_curUrl, isCurrent: false, boostSat: true),
+    final cached = _SolidBleedCache.get(fullUrl, widget.portrait, widget.stageSize);
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (cached != null)
+          RepaintBoundary(
+            child: CustomPaint(
+              painter: _SolidBleedCanvas(
+                pair: cached,
+                bleedAlpha: bleedA,
+                sharpMix: sharpMix,
+              ),
+              size: Size.infinite,
+            ),
+          )
+        else
+          Opacity(
+            opacity: bleedA,
+            child: Transform.scale(
+              scale: 1.16,
+              child: _blurredLayer(_curUrl, isCurrent: false, boostSat: true),
+            ),
           ),
 
-          // 2) Full-bleed edge-to-edge artwork melting via C1 smoothstep into the controls region
-          if (sharpVis > 0.01)
-            Opacity(
-              opacity: sharpVis,
-              child: LayoutBuilder(builder: (_, box) {
-                if (widget.portrait) {
-                  final coverH = math.min(box.maxHeight * 0.68, box.maxWidth * 1.15);
-                  return Align(
-                    alignment: Alignment.topCenter,
-                    child: SizedBox(
-                      width: box.maxWidth,
-                      height: coverH,
-                      child: ShaderMask(
-                        blendMode: BlendMode.dstIn,
-                        shaderCallback: (b) => const LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          stops: [0.0, 0.10, 0.64, 0.80, 0.92, 1.0],
-                          colors: [
-                            Color(0x55FFFFFF),
-                            Colors.white,
-                            Colors.white,
-                            Color(0xB8FFFFFF),
-                            Color(0x38FFFFFF),
-                            Colors.transparent,
-                          ],
-                        ).createShader(b),
-                        child: Image.network(
-                          fullUrl,
-                          headers: widget.headers,
-                          cacheWidth: 640,
-                          fit: BoxFit.cover,
-                          alignment: const Alignment(0, -0.15),
-                          gaplessPlayback: true,
-                          errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                        ),
-                      ),
-                    ),
-                  );
-                }
-                // Landscape: expansive left-half full-bleed cover melting cleanly rightward across center seam
-                final coverW = (box.maxWidth * 0.56).clamp(240.0, box.maxWidth);
-                return Align(
-                  alignment: Alignment.centerLeft,
-                  child: SizedBox(
-                    width: coverW,
-                    height: box.maxHeight,
-                    child: ShaderMask(
-                      blendMode: BlendMode.dstIn,
-                      shaderCallback: (b) => const LinearGradient(
-                        begin: Alignment.centerLeft,
-                        end: Alignment.centerRight,
-                        stops: [0.0, 0.56, 0.74, 0.89, 1.0],
-                        colors: [
-                          Colors.white,
-                          Colors.white,
-                          Color(0xBCFFFFFF),
-                          Color(0x36FFFFFF),
-                          Colors.transparent,
-                        ],
-                      ).createShader(b),
-                      child: Image.network(
-                        fullUrl,
-                        headers: widget.headers,
-                        cacheWidth: 640,
-                        fit: BoxFit.cover,
-                        gaplessPlayback: true,
-                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                      ),
-                    ),
-                  ),
-                );
-              }),
-            ),
-
-          // 3) Readability scrim strictly on controls region (artwork stays radiant!)
-          DecoratedBox(
+        // Soft readability scrim strictly on controls region (artwork stays radiant!)
+        Opacity(
+          opacity: bleedA,
+          child: DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 begin: widget.portrait ? Alignment.topCenter : Alignment.centerLeft,
                 end: widget.portrait ? Alignment.bottomCenter : Alignment.centerRight,
                 stops: widget.portrait
-                    ? const [0.0, 0.12, 0.44, 0.62, 0.82, 1.0]
-                    : const [0.0, 0.30, 0.54, 1.0],
+                    ? const [0.0, 0.10, 0.44, 0.62, 0.82, 1.0]
+                    : const [0.0, 0.36, 0.56, 1.0],
                 colors: widget.portrait
                     ? [
-                        Colors.black.withValues(alpha: 0.22),
+                        Colors.black.withValues(alpha: 0.20),
                         Colors.transparent,
                         Colors.transparent,
-                        widget.baseBg.withValues(alpha: 0.48),
-                        widget.baseBg.withValues(alpha: 0.76),
-                        widget.baseBg.withValues(alpha: 0.90),
+                        widget.baseBg.withValues(alpha: 0.36),
+                        widget.baseBg.withValues(alpha: 0.68),
+                        widget.baseBg.withValues(alpha: 0.86),
                       ]
                     : [
                         Colors.transparent,
                         Colors.transparent,
-                        widget.baseBg.withValues(alpha: 0.54),
-                        widget.baseBg.withValues(alpha: 0.84),
+                        widget.baseBg.withValues(alpha: 0.42),
+                        widget.baseBg.withValues(alpha: 0.78),
                       ],
               ),
             ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -960,10 +1631,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       AnimationController.unbounded(vsync: this, value: 0.0);
   bool _pauseDimTarget = false;
 
-  // Smooth non-overlapping track-skip transition (PlayBar swipe & Prev/Next buttons!)
+  // Smooth non-overlapping track-skip transition (unified mountain curve!)
   late final AnimationController _trackCtrl = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 360),
+    duration: const Duration(milliseconds: 420),
     value: 1.0,
   );
   // Smooth spring morph when window resize flips Now Playing between Landscape & Portrait!
@@ -971,16 +1642,26 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       AnimationController.unbounded(vsync: this, value: 0.0);
   bool? _lastPortraitTarget;
 
-  // Smooth spring morph when window resize crosses Bottom Dock compact/ultra/label breakpoints!
+  // Smooth spring morph when window resize crosses Bottom Dock compact/narrow/label breakpoints
+  // & hover push-aside springs in narrow/vertical mode!
   late final AnimationController _dockLblCtrl =
       AnimationController.unbounded(vsync: this, value: 1.0);
   late final AnimationController _dockCompactCtrl =
       AnimationController.unbounded(vsync: this, value: 0.0);
-  late final AnimationController _dockUltraCtrl =
+  late final AnimationController _dockNarrowCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  late final AnimationController _dockBarHoverCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  late final AnimationController _dockVolHoverCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  late final AnimationController _solidDragCtrl =
       AnimationController.unbounded(vsync: this, value: 0.0);
   bool? _lastDockLbl;
   bool? _lastDockCompact;
-  bool? _lastDockUltra;
+  bool? _lastDockNarrow;
+  bool _dockBarHovered = false;
+  bool _dockVolHovered = false;
+  DockMetrics? _lastDm;
   String _lastSongId = '';
   Song? _displaySong;
   Song? _outgoingSong;
@@ -992,9 +1673,53 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   int _seekHintSide = 0;
   Timer? _seekHintTimer;
 
+  void _onSolidCacheUpdated() {
+    if (mounted) setState(() {});
+  }
+
+  void _setDockHover({required bool bar, required bool vol}) {
+    if (bar == _dockBarHovered && vol == _dockVolHovered) return;
+    if (bar != _dockBarHovered) {
+      _dockBarHovered = bar;
+      _dockBarHoverCtrl.animateWith(SpringSimulation(
+        SonivaMotion.liquid,
+        _dockBarHoverCtrl.value,
+        bar ? 1.0 : 0.0,
+        _dockBarHoverCtrl.velocity,
+      ));
+    }
+    if (vol != _dockVolHovered) {
+      _dockVolHovered = vol;
+      _dockVolHoverCtrl.animateWith(SpringSimulation(
+        SonivaMotion.liquid,
+        _dockVolHoverCtrl.value,
+        vol ? 1.0 : 0.0,
+        _dockVolHoverCtrl.velocity,
+      ));
+    }
+  }
+
+  void _onDockPointerHover(Offset pos) {
+    final dm = _lastDm;
+    if (dm == null || !dm.narrow || widget.expandAnim.value >= 0.20) {
+      _setDockHover(bar: false, vol: false);
+      return;
+    }
+    final inBar = dm.playbarRect.inflate(6.0).contains(pos);
+    final inVol = dm.volRect.inflate(6.0).contains(pos);
+    if (inBar && !inVol) {
+      _setDockHover(bar: true, vol: false);
+    } else if (inVol && !inBar) {
+      _setDockHover(bar: false, vol: true);
+    } else if (!inBar && !inVol) {
+      _setDockHover(bar: false, vol: false);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _SolidBleedCache.addListener(_onSolidCacheUpdated);
     final cur = widget.store.state.current;
     _displaySong = cur;
     _lastSongId = cur?.v ?? '';
@@ -1178,13 +1903,17 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
   @override
   void dispose() {
+    _SolidBleedCache.removeListener(_onSolidCacheUpdated);
     _drawerCtrl.dispose();
     _pauseDimCtrl.dispose();
     _trackCtrl.dispose();
     _portraitCtrl.dispose();
     _dockLblCtrl.dispose();
     _dockCompactCtrl.dispose();
-    _dockUltraCtrl.dispose();
+    _dockNarrowCtrl.dispose();
+    _dockBarHoverCtrl.dispose();
+    _dockVolHoverCtrl.dispose();
+    _solidDragCtrl.dispose();
     _popupCtrl.dispose();
     _seekHintTimer?.cancel();
     super.dispose();
@@ -1202,474 +1931,524 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         cur != null ? widget.store.artUrl(cur.th, size: 512) : '';
     final backdropFullUrl =
         cur != null ? widget.store.artUrl(cur.th, size: 640) : '';
+    final mediaSize = MediaQuery.sizeOf(context);
+    if (ps.artStyle.sol > 0.01 && backdropFullUrl.isNotEmpty) {
+      _SolidBleedCache.ensure(
+        backdropFullUrl,
+        widget.store.authHeaders,
+        mediaSize.height > mediaSize.width,
+        mediaSize,
+      );
+    }
 
-    return AnimatedBuilder(
-      animation: Listenable.merge([
-        widget.expandAnim,
-        _drawerCtrl,
-        _pauseDimCtrl,
-        _trackCtrl,
-        _portraitCtrl,
-        _dockLblCtrl,
-        _dockCompactCtrl,
-        _dockUltraCtrl,
-        _popupCtrl,
-      ]),
-      builder: (context, _) {
-        final p = widget.expandAnim.value.clamp(0.0, 1.0);
-        final d = _drawerCtrl.value.clamp(0.0, 1.0);
-        final pauseDim = _pauseDimCtrl.value.clamp(0.0, 1.0);
-        final dockScheme = SonivaScheme.lerp(cs, ps, p);
+    return MouseRegion(
+      opaque: false,
+      onExit: (_) => _setDockHover(bar: false, vol: false),
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerHover: (ev) => _onDockPointerHover(ev.localPosition),
+        child: AnimatedBuilder(
+          animation: Listenable.merge([
+            widget.expandAnim,
+            _drawerCtrl,
+            _pauseDimCtrl,
+            _trackCtrl,
+            _portraitCtrl,
+            _dockLblCtrl,
+            _dockCompactCtrl,
+            _dockNarrowCtrl,
+            _dockBarHoverCtrl,
+            _dockVolHoverCtrl,
+            _solidDragCtrl,
+            _popupCtrl,
+          ]),
+          builder: (context, _) {
+            final p = widget.expandAnim.value.clamp(0.0, 1.0);
+            final d = _drawerCtrl.value.clamp(0.0, 1.0);
+            final pauseDim = _pauseDimCtrl.value.clamp(0.0, 1.0);
+            final solidDragMix = _solidDragCtrl.value.clamp(0.0, 1.0);
+            final dockScheme = SonivaScheme.lerp(cs, ps, p);
 
-        final size = MediaQuery.sizeOf(context);
-        final wantPortrait = size.height > size.width;
-        final cachedBackdrop = _CachedBlurredBackdrop(
-          artUrl: backdropArtUrl,
-          artFullUrl: backdropFullUrl,
-          headers: widget.store.authHeaders,
-          baseBg: baseBg,
-          dark: ps.dark,
-          artStyle: ps.artStyle,
-          portrait: wantPortrait,
-          drawerP: d,
-          fgInvertDots: prefs.desktopEvForegroundInvertDots,
-        );
-        if (_lastPortraitTarget == null) {
-          _lastPortraitTarget = wantPortrait;
-          _portraitCtrl.value = wantPortrait ? 1.0 : 0.0;
-        } else if (_lastPortraitTarget != wantPortrait) {
-          _lastPortraitTarget = wantPortrait;
-          _portraitCtrl.animateWith(SpringSimulation(
-            SonivaMotion.liquid,
-            _portraitCtrl.value,
-            wantPortrait ? 1.0 : 0.0,
-            _portraitCtrl.velocity,
-          ));
-        }
-        final portP = _portraitCtrl.value.clamp(0.0, 1.0);
+            final size = MediaQuery.sizeOf(context);
+            final wantPortrait = size.height > size.width;
+            final cachedBackdrop = _CachedBlurredBackdrop(
+              artUrl: backdropArtUrl,
+              artFullUrl: backdropFullUrl,
+              headers: widget.store.authHeaders,
+              baseBg: baseBg,
+              dark: ps.dark,
+              artStyle: ps.artStyle,
+              portrait: wantPortrait,
+              stageSize: size,
+              expandP: p,
+              drawerP: d,
+              solidDragMix: solidDragMix,
+              fgInvertDots: prefs.desktopEvForegroundInvertDots,
+            );
+            if (_lastPortraitTarget == null) {
+              _lastPortraitTarget = wantPortrait;
+              _portraitCtrl.value = wantPortrait ? 1.0 : 0.0;
+            } else if (_lastPortraitTarget != wantPortrait) {
+              _lastPortraitTarget = wantPortrait;
+              _portraitCtrl.animateWith(SpringSimulation(
+                SonivaMotion.liquid,
+                _portraitCtrl.value,
+                wantPortrait ? 1.0 : 0.0,
+                _portraitCtrl.velocity,
+              ));
+            }
+            final portP = _portraitCtrl.value.clamp(0.0, 1.0);
 
-        final wantCompact = size.width < 920;
-        final wantUltra = size.width < 660;
-        final wantLbl = prefs.desktopShowTabLabels && !wantCompact;
-        void syncDockSpring(
-            AnimationController ctrl,
-            bool? prev,
-            bool next,
-            void Function(bool) setPrev, {
-            SpringDescription? spec,
-          }) {
-          if (prev == null) {
-            setPrev(next);
-            ctrl.value = next ? 1.0 : 0.0;
-          } else if (prev != next) {
-            setPrev(next);
-            ctrl.animateWith(SpringSimulation(
-              spec ?? SonivaMotion.liquid,
-              ctrl.value,
-              next ? 1.0 : 0.0,
-              ctrl.velocity,
-            ));
-          }
-        }
+            final wantCompact = size.width < 920;
+            final wantNarrow = size.width < 770;
+            final wantLbl = prefs.desktopShowTabLabels && !wantCompact && !wantNarrow;
+            if ((!wantNarrow || p >= 0.20) && (_dockBarHovered || _dockVolHovered)) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _setDockHover(bar: false, vol: false);
+              });
+            }
+            void syncDockSpring(
+                AnimationController ctrl,
+                bool? prev,
+                bool next,
+                void Function(bool) setPrev, {
+                SpringDescription? spec,
+              }) {
+              if (prev == null) {
+                setPrev(next);
+                ctrl.value = next ? 1.0 : 0.0;
+              } else if (prev != next) {
+                setPrev(next);
+                ctrl.animateWith(SpringSimulation(
+                  spec ?? SonivaMotion.liquid,
+                  ctrl.value,
+                  next ? 1.0 : 0.0,
+                  ctrl.velocity,
+                ));
+              }
+            }
 
-        syncDockSpring(_dockLblCtrl, _lastDockLbl, wantLbl, (v) => _lastDockLbl = v,
-            spec: SonivaMotion.liquidSoft);
-        syncDockSpring(
-            _dockCompactCtrl, _lastDockCompact, wantCompact, (v) => _lastDockCompact = v);
-        syncDockSpring(_dockUltraCtrl, _lastDockUltra, wantUltra, (v) => _lastDockUltra = v);
+            syncDockSpring(_dockLblCtrl, _lastDockLbl, wantLbl, (v) => _lastDockLbl = v,
+                spec: SonivaMotion.liquidSoft);
+            syncDockSpring(
+                _dockCompactCtrl, _lastDockCompact, wantCompact, (v) => _lastDockCompact = v);
+            syncDockSpring(
+                _dockNarrowCtrl, _lastDockNarrow, wantNarrow, (v) => _lastDockNarrow = v);
 
-        final dm = _buildDockMetrics(
-          win: size,
-          showLabelsP: _dockLblCtrl.value,
-          compactP: _dockCompactCtrl.value,
-          ultraP: _dockUltraCtrl.value,
-        );
-        final origin = dm.playbarRect;
-        final full = Offset.zero & size;
-        final shellRect = Rect.lerp(origin, full, p)!;
-        final shellRadius = (kDockHeight * 0.5) * (1.0 - p);
-        final shellAlpha = _smoothstep(0.0, 0.12, p);
-        final chromeAlpha = _smoothstep(0.24, 0.86, p);
+            final dm = _buildDockMetrics(
+              win: size,
+              showLabelsP: _dockLblCtrl.value,
+              compactP: _dockCompactCtrl.value,
+              narrowP: _dockNarrowCtrl.value,
+              barHoverP: _dockBarHoverCtrl.value,
+              volHoverP: _dockVolHoverCtrl.value,
+              expandP: p,
+            );
+            _lastDm = dm;
+            final origin = dm.playbarRect;
+            final full = Offset.zero & size;
+            final shellRect = Rect.lerp(origin, full, p)!;
+            final shellRadius = (kDockHeight * 0.5) * (1.0 - p);
+            final shellAlpha = _smoothstep(0.0, 0.12, p);
+            final chromeAlpha = _smoothstep(0.24, 0.86, p);
 
-        final showWf = prefs.seekWaveform &&
-            (widget.store.state.waveform?.isNotEmpty ?? false);
-        final PlayerStageLayout st;
-        if (portP <= 0.001) {
-          st = computePlayerStageLayout(
-            size: size,
-            drawerP: d,
-            showWaveform: showWf,
-            forcePortrait: false,
-          );
-        } else if (portP >= 0.999) {
-          st = computePlayerStageLayout(
-            size: size,
-            drawerP: d,
-            showWaveform: showWf,
-            forcePortrait: true,
-          );
-        } else {
-          final landSt = computePlayerStageLayout(
-            size: size,
-            drawerP: d,
-            showWaveform: showWf,
-            forcePortrait: false,
-          );
-          final portSt = computePlayerStageLayout(
-            size: size,
-            drawerP: d,
-            showWaveform: showWf,
-            forcePortrait: true,
-          );
-          st = PlayerStageLayout.lerp(landSt, portSt, portP);
-        }
+            final showWf = prefs.seekWaveform &&
+                (widget.store.state.waveform?.isNotEmpty ?? false);
+            final PlayerStageLayout st;
+            if (portP <= 0.001) {
+              st = computePlayerStageLayout(
+                size: size,
+                drawerP: d,
+                showWaveform: showWf,
+                forcePortrait: false,
+              );
+            } else if (portP >= 0.999) {
+              st = computePlayerStageLayout(
+                size: size,
+                drawerP: d,
+                showWaveform: showWf,
+                forcePortrait: true,
+              );
+            } else {
+              final landSt = computePlayerStageLayout(
+                size: size,
+                drawerP: d,
+                showWaveform: showWf,
+                forcePortrait: false,
+              );
+              final portSt = computePlayerStageLayout(
+                size: size,
+                drawerP: d,
+                showWaveform: showWf,
+                forcePortrait: true,
+              );
+              st = PlayerStageLayout.lerp(landSt, portSt, portP);
+            }
 
-        // Exact PlayBar resting coordinates at p = 0!
-        final miniArtRect =
-            Rect.fromLTWH(origin.left + 10, origin.top + 10, 44, 44);
-        final miniTransportRect =
-            Rect.fromLTWH(origin.right - 122, origin.top + 10, 112, 42);
-        final miniTitleRect = Rect.fromLTWH(
-          origin.left + 64,
-          origin.top + 10,
-          math.max(40.0, origin.width - 190.0),
-          40,
-        );
-        final miniSeekRect = Rect.fromLTWH(
-          origin.left + 26,
-          origin.bottom - 6.0,
-          math.max(40.0, origin.width - 52.0),
-          4.0,
-        );
+            // Exact PlayBar resting coordinates at p = 0!
+            // In narrow collapsed mode (`barW == 64`), 44x44 art sits centered inside the 64x64 circle!
+            final miniArtRect =
+                Rect.fromLTWH(origin.left + 10, origin.top + 10, 44, 44);
+            final miniTransportRect = Rect.fromLTWH(
+                origin.right - 122, origin.top + 10, 112, 42);
+            final miniTitleRect = Rect.fromLTWH(
+              origin.left + 64,
+              origin.top + 10,
+              math.max(40.0, origin.width - 190.0),
+              40,
+            );
+            final miniSeekRect = Rect.fromLTWH(
+              origin.left + 26,
+              origin.bottom - 6.0,
+              math.max(40.0, origin.width - 52.0),
+              4.0,
+            );
 
-        // Graceful mobile curve decomposition: smoothstep scale + gentle vertical lift & transport arc!
-        final liftP = 1.0 - (1.0 - p) * (1.0 - p);
-        final scaleP = p * p * (3.0 - 2.0 * p);
-        final arcY = math.sin(p * math.pi) * (st.portrait ? 16.0 : 9.0);
+            // Graceful mobile curve decomposition: smoothstep scale + gentle vertical lift & transport arc!
+            final liftP = 1.0 - (1.0 - p) * (1.0 - p);
+            final scaleP = p * p * (3.0 - 2.0 * p);
+            final arcY = math.sin(p * math.pi) * (st.portrait ? 16.0 : 9.0);
 
-        final artSt = ps.artStyle;
-        final fullArtRad = 28.0 * artSt.mat + 0.0 * artSt.sol + 0.0 * artSt.lean + 14.0 * artSt.ev;
-        final themeArtScale =
-            1.0 * artSt.mat + 1.0 * artSt.sol + 0.95 * artSt.lean + 0.89 * artSt.ev;
-        final morphArtW =
-            lerpDouble(miniArtRect.width, st.artRect.width * themeArtScale, scaleP)!;
-        final morphArtRect = Rect.fromCenter(
-          center: Offset(
-            lerpDouble(miniArtRect.center.dx, st.artRect.center.dx, p)!,
-            lerpDouble(miniArtRect.center.dy, st.artRect.center.dy, liftP)!,
-          ),
-          width: morphArtW,
-          height: morphArtW,
-        );
-        final morphArtRad = lerpDouble(
-          22.0,
-          st.portrait ? lerpDouble(fullArtRad, 14.0, d)! : fullArtRad,
-          p,
-        )!;
-        final morphTitleRect = Rect.lerp(miniTitleRect, st.titleRect, p)!;
-        final morphSeekRect = Rect.lerp(miniSeekRect, st.seekRect, p)!;
-        final morphTransportRect =
-            Rect.lerp(miniTransportRect, st.transportRect, p)!
-                .shift(Offset(0, arcY));
+            final artSt = ps.artStyle;
+            final drawerKeepBlur = _smoothstep(0.05, 0.50, d);
+            final solidBlend = (artSt.sol * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0);
+            final solidTargetRect = computeSolidArtRect(size, st.portrait);
+            final baseArtTarget = Rect.lerp(st.artRect, solidTargetRect, solidBlend)!;
+            final fullArtRad =
+                28.0 * artSt.mat + 0.0 * artSt.sol + 0.0 * artSt.lean + 14.0 * artSt.ev;
+            final themeArtScale =
+                1.0 * artSt.mat + 1.0 * artSt.sol + 0.95 * artSt.lean + 0.89 * artSt.ev;
+            final targetArtW = lerpDouble(
+                st.artRect.width * themeArtScale, solidTargetRect.width, solidBlend)!;
+            final morphArtW = lerpDouble(miniArtRect.width, targetArtW, scaleP)!;
+            final morphArtRect = Rect.fromCenter(
+              center: Offset(
+                lerpDouble(miniArtRect.center.dx, baseArtTarget.center.dx, p)!,
+                lerpDouble(miniArtRect.center.dy, baseArtTarget.center.dy, liftP)!,
+              ),
+              width: morphArtW,
+              height: morphArtW,
+            );
+            final morphArtRad = lerpDouble(
+              22.0,
+              st.portrait ? lerpDouble(fullArtRad, 14.0, d)! : fullArtRad,
+              p,
+            )!;
+            final morphTitleRect = Rect.lerp(miniTitleRect, st.titleRect, p)!;
+            final morphSeekRect = Rect.lerp(miniSeekRect, st.seekRect, p)!;
+            final morphTransportRect =
+                Rect.lerp(miniTransportRect, st.transportRect, p)!
+                    .shift(Offset(0, arcY));
 
-        // Zero-overlap directional blur+slide pose for track skip (PlayBar swipe & Prev/Next!)
-        final bool trackAnimating =
-            _outgoingSong != null && _trackCtrl.value < 0.999;
-        final trackPose = trackAnimating
-            ? computeSonivaTransitionPose(
-                _trackCtrl.value,
-                _trackSkipDir >= 0,
-                slidePx: lerpDouble(24.0, 48.0, p)!,
-                maxBlur: lerpDouble(5.5, 8.0, p)!,
-                minScale: 0.93,
-              )
-            : null;
-        final shownSong =
-            (trackPose != null && trackPose.showingOutgoing) ? _outgoingSong : cur;
-        final shownArt512 =
-            shownSong != null ? widget.store.artUrl(shownSong.th, size: 512) : '';
-        final shownArt120 =
-            shownSong != null ? widget.store.artUrl(shownSong.th, size: 120) : '';
+            // Zero-overlap directional blur+slide pose for track skip (PlayBar swipe & Prev/Next!)
+            final bool trackAnimating =
+                _outgoingSong != null && _trackCtrl.value < 0.999;
+            final trackPose = trackAnimating
+                ? computeSonivaTransitionPose(
+                    _trackCtrl.value,
+                    _trackSkipDir >= 0,
+                    slidePx: lerpDouble(24.0, 48.0, p)!,
+                    maxBlur: lerpDouble(5.5, 8.0, p)!,
+                    minScale: 0.93,
+                  )
+                : null;
+            final shownSong =
+                (trackPose != null && trackPose.showingOutgoing) ? _outgoingSong : cur;
+            final shownArt512 =
+                shownSong != null ? widget.store.artUrl(shownSong.th, size: 512) : '';
+            final shownArt120 =
+                shownSong != null ? widget.store.artUrl(shownSong.th, size: 120) : '';
 
-        // Shrinking PlayBar Glass Shell inside Dock (NO Tooltip popup; smooth chevron fade-in!)
-        final barW = lerpDouble(dm.barW, kDockHeight, p)!;
-        final collapseBtnAlpha = _smoothstep(0.46, 0.92, p);
-        final dockShadow = [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.26),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
-          ),
-        ];
+            // Shrinking PlayBar Glass Shell inside Dock (NO Tooltip popup; smooth chevron fade-in!)
+            final barW = dm.barW;
+            final collapseBtnAlpha = _smoothstep(0.46, 0.92, p);
+            final dockShadow = [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.26),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ];
 
-        final Widget playBarShell = FrostedGlass(
-          borderRadius: BorderRadius.circular(kDockHeight * 0.5),
-          tint: dockScheme.dockFill(isPlaybar: true),
-          blur: prefs.blur,
-          width: barW,
-          height: kDockHeight,
-          boxShadow: dockShadow,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // PlayBar tap-to-expand + horizontal swipe-to-skip hit target (active when resting!)
-              if (p < 0.20)
-                Padding(
-                  padding: const EdgeInsets.only(right: 118),
-                  child: MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: GestureDetector(
-                      key: const Key('playbar_expand_area'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: widget.onExpand,
-                      onHorizontalDragEnd: (det) {
-                        final vx = det.primaryVelocity ?? 0;
-                        if (vx < -200) {
-                          _triggerTrackSkip(1);
-                        } else if (vx > 200) {
-                          _triggerTrackSkip(-1);
-                        }
-                      },
-                      child: const SizedBox.expand(),
+            final Widget playBarShell = FrostedGlass(
+              borderRadius: BorderRadius.circular(kDockHeight * 0.5),
+              tint: dockScheme.dockFill(isPlaybar: true),
+              blur: prefs.blur,
+              width: barW,
+              height: kDockHeight,
+              boxShadow: dockShadow,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  // PlayBar tap-to-expand + horizontal swipe-to-skip hit target (active when resting!)
+                  if (p < 0.20)
+                    Padding(
+                      padding: EdgeInsets.only(
+                        right: lerpDouble(0.0, 118.0, dm.barContentReveal)!,
+                      ),
+                      child: MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: GestureDetector(
+                          key: const Key('playbar_expand_area'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: widget.onExpand,
+                          onHorizontalDragEnd: (det) {
+                            final vx = det.primaryVelocity ?? 0;
+                            if (vx < -200) {
+                              _triggerTrackSkip(1);
+                            } else if (vx > 200) {
+                              _triggerTrackSkip(-1);
+                            }
+                          },
+                          child: const SizedBox.expand(),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
 
-              // 1-Icon Dock Collapse Pill when expanded (NO Tooltip hover box!)
-              if (collapseBtnAlpha > 0.01)
-                Opacity(
-                  opacity: collapseBtnAlpha,
-                  child: Transform.scale(
-                    scale: lerpDouble(0.76, 1.0, collapseBtnAlpha)!,
-                    child: Semantics(
-                      button: true,
-                      label: '再生バーへ戻す',
-                      child: SpringPress(
-                        key: const Key('dock_collapse_player'),
-                        scaleTo: 0.88,
-                        onTap: widget.onCollapse,
-                        child: Center(
-                          child: Container(
-                            width: 48,
-                            height: 48,
-                            decoration: BoxDecoration(
-                              color: dockScheme.secondaryContainer,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Icon(
-                              Icons.keyboard_arrow_down_rounded,
-                              size: 27,
-                              color: dockScheme.onSecondaryContainer,
+                  // 1-Icon Dock Collapse Pill when expanded (NO Tooltip hover box!)
+                  if (collapseBtnAlpha > 0.01)
+                    Opacity(
+                      opacity: collapseBtnAlpha,
+                      child: Transform.scale(
+                        scale: lerpDouble(0.76, 1.0, collapseBtnAlpha)!,
+                        child: Semantics(
+                          button: true,
+                          label: '再生バーへ戻す',
+                          child: SpringPress(
+                            key: const Key('dock_collapse_player'),
+                            scaleTo: 0.88,
+                            onTap: widget.onCollapse,
+                            child: Center(
+                              child: Container(
+                                width: 48,
+                                height: 48,
+                                decoration: BoxDecoration(
+                                  color: dockScheme.secondaryContainer,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  Icons.keyboard_arrow_down_rounded,
+                                  size: 27,
+                                  color: dockScheme.onSecondaryContainer,
+                                ),
+                              ),
                             ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-            ],
-          ),
-        );
+                ],
+              ),
+            );
 
-        final bool portraitDrawerActive = st.portrait && d > 0.45;
-        final double jacketMaskStrength =
-            _smoothstep(0.72, 0.98, p) *
-                (st.portrait ? (1.0 - _smoothstep(0.15, 0.45, d)) : 1.0);
-        final double jacketSwipeZoneW =
-            lerpDouble(size.width, st.swipeZoneW, _smoothstep(0.55, 0.95, p))!;
-        final double jacketPauseScale =
-            lerpDouble(1.0, 1.0 - 0.075 * pauseDim, p)!;
-        final double subTabReveal = _smoothstep(0.30, 0.96, d);
+            final bool portraitDrawerActive = st.portrait && d > 0.45;
+            final double jacketMaskStrength =
+                _smoothstep(0.72, 0.98, p) *
+                    (st.portrait ? (1.0 - _smoothstep(0.15, 0.45, d)) : 1.0);
+            final double jacketSwipeZoneW =
+                lerpDouble(size.width, st.swipeZoneW, _smoothstep(0.55, 0.95, p))!;
+            final double jacketPauseScale =
+                lerpDouble(1.0, 1.0 - 0.075 * pauseDim, p)!;
+            final double subTabReveal = _smoothstep(0.30, 0.96, d);
+            final bool solidSharpReady = backdropFullUrl.isNotEmpty &&
+                _SolidBleedCache.get(backdropFullUrl, wantPortrait, size) != null;
 
-        return Stack(
-          fit: StackFit.expand,
-          children: [
-            // ================================================================
-            // LAYER 1: Expanding Full-Screen Backdrop Shell & Full-Only Chrome
-            // ================================================================
-            if (p > 0.001)
-              Positioned.fromRect(
-                rect: shellRect,
-                child: Opacity(
-                  opacity: shellAlpha,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(shellRadius),
-                    child: IgnorePointer(
-                      ignoring: p < 0.35,
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          // 1a) Cached full-window smooth 2-pass blurred / SolidBleed / NothingAtmosphere backdrop
-                          Positioned(
-                            left: -shellRect.left,
-                            top: -shellRect.top,
-                            width: size.width,
-                            height: size.height,
-                            child: cachedBackdrop,
-                          ),
-
-                          // 1b) Smooth spring pause/scrub dark veil
-                          if (pauseDim > 0.005)
-                            ColoredBox(
-                              color: Colors.black
-                                  .withValues(alpha: 0.16 * pauseDim * p),
-                            ),
-
-                          // 1c) 144Hz GPU Audio Spectrum rising flush from window bottom edge!
-                          if (prefs.spectrumEnabled && p > 0.35 && d < 0.78)
-                            Positioned(
-                              key: const Key('now_playing_spectrum_slot'),
-                              left: 0,
-                              right: 0,
-                              bottom: 0,
-                              height: (size.height *
-                                      (prefs.spectrumHeight / 100.0) *
-                                      0.56)
-                                  .clamp(130.0, 420.0),
-                              child: IgnorePointer(
-                                child: Opacity(
-                                  opacity: chromeAlpha *
-                                      (1.0 - _smoothstep(0.0, 0.72, d)),
-                                  child: AudioSpectrumView(
-                                    tick: widget.store.tickNotifier,
-                                    color: Color.lerp(
-                                      ps.primary,
-                                      kNothingRed,
-                                      0.35 * math.max(ps.artStyle.ev, ps.ctrlStyle.ev),
-                                    )!,
-                                    motionBlur: prefs.spectrumMotionBlur,
-                                    opacityPct: prefs.spectrumOpacity,
-                                    gapPct: prefs.spectrumGap,
-                                    smoothPct: prefs.spectrumSmoothPct,
-                                  ),
-                                ),
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                // ================================================================
+                // LAYER 1: Expanding Full-Screen Backdrop Shell & Full-Only Chrome
+                // ================================================================
+                if (p > 0.001)
+                  Positioned.fromRect(
+                    rect: shellRect,
+                    child: Opacity(
+                      opacity: shellAlpha,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(shellRadius),
+                        child: IgnorePointer(
+                          ignoring: p < 0.35,
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              // 1a) Cached full-window smooth 2-pass blurred / SolidBleed / NothingAtmosphere backdrop
+                              Positioned(
+                                left: -shellRect.left,
+                                top: -shellRect.top,
+                                width: size.width,
+                                height: size.height,
+                                child: cachedBackdrop,
                               ),
-                            ),
 
-                          // 1d) Full-Window Coordinates Stage (Full-only chrome & 3-tab panel)
-                          Positioned(
-                            left: -shellRect.left,
-                            top: -shellRect.top,
-                            width: size.width,
-                            height: size.height,
-                            child: Opacity(
-                              opacity: chromeAlpha,
-                              child: Stack(
-                                children: [
-                                  // Top Header
-                                  Positioned(
-                                    left: st.padH,
-                                    right: st.padH,
-                                    top: st.padTop,
-                                    height: 42,
+                              // 1b) Smooth spring pause/scrub dark veil
+                              if (pauseDim > 0.005)
+                                ColoredBox(
+                                  color: Colors.black
+                                      .withValues(alpha: 0.16 * pauseDim * p),
+                                ),
+
+                              // 1c) 144Hz GPU Audio Spectrum rising flush from window bottom edge!
+                              if (prefs.spectrumEnabled && p > 0.35 && d < 0.78)
+                                Positioned(
+                                  key: const Key('now_playing_spectrum_slot'),
+                                  left: 0,
+                                  right: 0,
+                                  bottom: 0,
+                                  height: (size.height *
+                                          (prefs.spectrumHeight / 100.0) *
+                                          0.56)
+                                      .clamp(130.0, 420.0),
+                                  child: IgnorePointer(
                                     child: Opacity(
-                                      opacity: st.portrait
-                                          ? (1.0 - _smoothstep(0.0, 0.38, d))
-                                          : 1.0,
-                                      child: IgnorePointer(
-                                        ignoring: st.portrait && d > 0.32,
-                                        child: _buildTopHeader(ps, prefs),
+                                      opacity: chromeAlpha *
+                                          (1.0 - _smoothstep(0.0, 0.72, d)),
+                                      child: AudioSpectrumView(
+                                        tick: widget.store.tickNotifier,
+                                        color: Color.lerp(
+                                          ps.primary,
+                                          kNothingRed,
+                                          0.35 *
+                                              math.max(ps.artStyle.ev, ps.ctrlStyle.ev),
+                                        )!,
+                                        motionBlur: prefs.spectrumMotionBlur,
+                                        opacityPct: prefs.spectrumOpacity,
+                                        gapPct: prefs.spectrumGap,
+                                        smoothPct: prefs.spectrumSmoothPct,
                                       ),
                                     ),
                                   ),
+                                ),
 
-                                  // Full-only Control Extras (Actions, Chips, Timestamps, Shuffle/Repeat, Error)
-                                  ..._buildFullOnlyControlExtras(
-                                    st: st,
-                                    ps: ps,
-                                    chromeAlpha: chromeAlpha,
-                                  ),
-
-                                  // Frameless 3-Tab Panel (Queue / Lyrics / Related)
-                                  if (subTabReveal > 0.01 && _subTab != null)
-                                    Positioned.fromRect(
-                                      rect: st.subTabPanelRect,
-                                      child: Opacity(
-                                        opacity: subTabReveal,
-                                        child: Transform.translate(
-                                          offset: Offset(
-                                              0, (1.0 - subTabReveal) * 22.0),
-                                          child: Transform.scale(
-                                            scale: 0.96 + 0.04 * subTabReveal,
-                                            child: _buildAnimatedSubTabSwitcher(
-                                                _subTab!, ps),
+                              // 1d) Full-Window Coordinates Stage (Full-only chrome & 3-tab panel)
+                              Positioned(
+                                left: -shellRect.left,
+                                top: -shellRect.top,
+                                width: size.width,
+                                height: size.height,
+                                child: Opacity(
+                                  opacity: chromeAlpha,
+                                  child: Stack(
+                                    children: [
+                                      // Top Header
+                                      Positioned(
+                                        left: st.padH,
+                                        right: st.padH,
+                                        top: st.padTop,
+                                        height: 42,
+                                        child: Opacity(
+                                          opacity: st.portrait
+                                              ? (1.0 - _smoothstep(0.0, 0.38, d))
+                                              : 1.0,
+                                          child: IgnorePointer(
+                                            ignoring: st.portrait && d > 0.32,
+                                            child: _buildTopHeader(ps, prefs),
                                           ),
                                         ),
                                       ),
-                                    ),
 
-                                  // Bottom 3-Tab Liquid Pill Strip
-                                  Positioned(
-                                    left: st.padH,
-                                    right: st.padH,
-                                    bottom: st.padBot,
-                                    height: 48,
-                                    child: Center(
-                                      child: _buildStageStrip(ps, prefs.blur),
-                                    ),
+                                      // Full-only Control Extras (Actions, Chips, Timestamps, Shuffle/Repeat, Error)
+                                      ..._buildFullOnlyControlExtras(
+                                        st: st,
+                                        ps: ps,
+                                        chromeAlpha: chromeAlpha,
+                                      ),
+
+                                      // Frameless 3-Tab Panel (Queue / Lyrics / Related)
+                                      if (subTabReveal > 0.01 && _subTab != null)
+                                        Positioned.fromRect(
+                                          rect: st.subTabPanelRect,
+                                          child: Opacity(
+                                            opacity: subTabReveal,
+                                            child: Transform.translate(
+                                              offset: Offset(
+                                                  0, (1.0 - subTabReveal) * 22.0),
+                                              child: Transform.scale(
+                                                scale: 0.96 + 0.04 * subTabReveal,
+                                                child: _buildAnimatedSubTabSwitcher(
+                                                    _subTab!, ps),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+
+                                      // Bottom 3-Tab Liquid Pill Strip
+                                      Positioned(
+                                        left: st.padH,
+                                        right: st.padH,
+                                        bottom: st.padBot,
+                                        height: 48,
+                                        child: Center(
+                                          child: _buildStageStrip(ps, prefs.blur),
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                ],
+                                ),
                               ),
-                            ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
 
-            // ================================================================
-            // LAYER 2: Always-Visible Bottom Dock (with shrinking PlayBar shell)
-            // ================================================================
-            if (widget.showDock)
-              Align(
-                alignment: Alignment.bottomCenter,
-                child: Padding(
-                  padding:
-                      const EdgeInsets.fromLTRB(14, 0, 14, kDockBottomPad),
-                  child: widget.dockBuilder(
-                      context, p, dockScheme, dm, playBarShell),
-                ),
-              ),
+                // ================================================================
+                // LAYER 2: Always-Visible Bottom Dock (full-width bounded Stack!)
+                // ================================================================
+                if (widget.showDock)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: kDockHeight + kDockBottomPad + 48.0,
+                    child: widget.dockBuilder(
+                        context, p, dockScheme, dm, playBarShell),
+                  ),
 
-            // ================================================================
-            // LAYER 3: TRUE SINGLE-INSTANCE SHARED PARTS (ZERO DUPLICATES!)
-            //   1) ONE Jacket   2) ONE Title+Artist   3) ONE WavySeekBar   4) ONE Transport Trio
-            // ================================================================
-            if (widget.showDock)
-              ..._buildSingleInstanceSharedParts(
-                size: size,
-                p: p,
-                d: d,
-                pauseDim: pauseDim,
-                st: st,
-                cs: dockScheme,
-                ps: ps,
-                prefs: prefs,
-                shownSong: shownSong,
-                shownArt512: shownArt512,
-                shownArt120: shownArt120,
-                morphArtRect: morphArtRect,
-                morphArtRad: morphArtRad,
-                morphTitleRect: morphTitleRect,
-                morphSeekRect: morphSeekRect,
-                morphTransportRect: morphTransportRect,
-                jacketMaskStrength: jacketMaskStrength,
-                jacketSwipeZoneW: jacketSwipeZoneW,
-                jacketPauseScale: jacketPauseScale,
-                portraitDrawerActive: portraitDrawerActive,
-                trackPose: trackPose,
-              ),
+                // ================================================================
+                // LAYER 3: TRUE SINGLE-INSTANCE SHARED PARTS (ZERO DUPLICATES!)
+                //   1) ONE Jacket   2) ONE Title+Artist   3) ONE WavySeekBar   4) ONE Transport Trio
+                // ================================================================
+                if (widget.showDock)
+                  ..._buildSingleInstanceSharedParts(
+                    size: size,
+                    p: p,
+                    d: d,
+                    pauseDim: pauseDim,
+                    solidDragMix: solidDragMix,
+                    solidSharpReady: solidSharpReady,
+                    dm: dm,
+                    st: st,
+                    cs: dockScheme,
+                    ps: ps,
+                    prefs: prefs,
+                    shownSong: shownSong,
+                    shownArt512: shownArt512,
+                    shownArt120: shownArt120,
+                    morphArtRect: morphArtRect,
+                    morphArtRad: morphArtRad,
+                    morphTitleRect: morphTitleRect,
+                    morphSeekRect: morphSeekRect,
+                    morphTransportRect: morphTransportRect,
+                    jacketMaskStrength: jacketMaskStrength,
+                    jacketSwipeZoneW: jacketSwipeZoneW,
+                    jacketPauseScale: jacketPauseScale,
+                    portraitDrawerActive: portraitDrawerActive,
+                    trackPose: trackPose,
+                  ),
 
-            // ================================================================
-            // LAYER 4: Mobile-Ported Shared-Element ChipMorphPopup!
-            // ================================================================
-            if (_popup != null && (_popupOpen || _popupCtrl.value > 0.002) && p > 0.65)
-              _buildChipMorphPopupOverlay(_popup!, size, ps, prefs),
-          ],
-        );
-      },
+                // ================================================================
+                // LAYER 4: Mobile-Ported Shared-Element ChipMorphPopup!
+                // ================================================================
+                if (_popup != null &&
+                    (_popupOpen || _popupCtrl.value > 0.002) &&
+                    p > 0.65)
+                  _buildChipMorphPopupOverlay(_popup!, size, ps, prefs),
+              ],
+            );
+          },
+        ),
+      ),
     );
   }
 
@@ -1679,6 +2458,9 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     required double p,
     required double d,
     required double pauseDim,
+    required double solidDragMix,
+    required bool solidSharpReady,
+    required DockMetrics dm,
     required PlayerStageLayout st,
     required SonivaScheme cs,
     required SonivaScheme ps,
@@ -1699,6 +2481,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   }) {
     final cur = widget.store.state.current;
     final hasSong = cur != null;
+    // In narrow collapsed dock (`barW == 64`), only the centered circular jacket is visible at p=0;
+    // hovering PlayBar smoothly reveals title/seek/transport once width clears > 135px!
+    final double barItemVis = lerpDouble(
+            _smoothstep(0.32, 0.92, dm.barContentReveal),
+            1.0,
+            _smoothstep(0.0, 0.24, p))!
+        .clamp(0.0, 1.0);
 
     Widget wrapTrackPose(Widget child, {required bool apply}) {
       if (!apply || trackPose == null) return child;
@@ -1727,10 +2516,71 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final evHaloVis =
         (artSt.ev * _smoothstep(0.45, 0.92, p) * (st.portrait ? (1.0 - _smoothstep(0.10, 0.45, d)) : 1.0))
             .clamp(0.0, 1.0);
-    // In Solid mode when full-bleed backdrop covers resting jacket, melt floating card away cleanly (no double image!)
-    final solidRestFade =
-        1.0 - _smoothstep(0.55, 0.95, artSt.sol * p * (1.0 - _smoothstep(0.05, 0.45, d)));
+    // Exact mobile `SolidBleed.expandMorph(p)` handoff:
+    // Float card stays crisp & feathers its 4 edges smoothly into stretched watercolor bleed,
+    // then hands off ONLY at `p=0.90..0.99` when `sharpOut` is ALREADY rendered underneath -> ZERO flicker!
+    final sm = computeSolidExpandMorph(p);
+    final drawerKeepBlur = _smoothstep(0.05, 0.50, d);
+    final dragKeepBlur = solidDragMix.clamp(0.0, 1.0);
+    final solidHide = solidSharpReady
+        ? (sm.artHide * artSt.sol * (1.0 - drawerKeepBlur) * (1.0 - dragKeepBlur))
+            .clamp(0.0, 1.0)
+        : 0.0;
+    final solidRestFade = (1.0 - solidHide).clamp(0.0, 1.0);
     final shadowVis = (artSt.mat + 0.35 * artSt.lean).clamp(0.0, 1.0) * solidRestFade;
+
+    final solidFeatherStr =
+        (artSt.sol * sm.artEdgeFeatherPrimary * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0);
+
+    Widget artCard = DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(morphArtRad),
+        boxShadow: (p > 0.02 && shadowVis > 0.02)
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(
+                      alpha: 0.36 * p * shadowVis * (1.0 - 0.32 * pauseDim)),
+                  blurRadius: (34.0 - 10.0 * pauseDim) * p,
+                  offset: Offset(0, (14.0 - 4.0 * pauseDim) * p),
+                ),
+              ]
+            : const [],
+      ),
+      child: SonivaArt(
+        url: shownArt512,
+        lowResUrl: shownArt120,
+        headers: widget.store.authHeaders,
+        size: morphArtRect.width,
+        radius: morphArtRad,
+        cs: cs,
+        animateLoad: false,
+      ),
+    );
+
+    // Progressive 4-side soft edge feather in Solid mode during expand/collapse (mobile `ArtView` parity!)
+    if (solidFeatherStr > 0.02 && solidRestFade > 0.01) {
+      final edgeCol = Color.lerp(Colors.white, Colors.transparent, solidFeatherStr)!;
+      final secSpan = sm.artSecondarySpan.clamp(0.04, 0.20);
+      artCard = ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (b) => LinearGradient(
+          begin: st.portrait ? Alignment.topCenter : Alignment.centerLeft,
+          end: st.portrait ? Alignment.bottomCenter : Alignment.centerRight,
+          stops: const [0.0, 0.08, 0.85, 1.0],
+          colors: [edgeCol, Colors.white, Colors.white, edgeCol],
+        ).createShader(b),
+        child: ShaderMask(
+          blendMode: BlendMode.dstIn,
+          shaderCallback: (b) => LinearGradient(
+            begin: st.portrait ? Alignment.centerLeft : Alignment.topCenter,
+            end: st.portrait ? Alignment.centerRight : Alignment.bottomCenter,
+            stops: [0.0, secSpan, 1.0 - secSpan, 1.0],
+            colors: [edgeCol, Colors.white, Colors.white, edgeCol],
+          ).createShader(b),
+          child: artCard,
+        ),
+      );
+    }
 
     final Widget jacketVisual = Stack(
       clipBehavior: Clip.none,
@@ -1755,30 +2605,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           ),
         Opacity(
           opacity: (hasSong ? solidRestFade : 1.0).clamp(0.0, 1.0),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(morphArtRad),
-              boxShadow: (p > 0.02 && shadowVis > 0.02)
-                  ? [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                            alpha: 0.36 * p * shadowVis * (1.0 - 0.32 * pauseDim)),
-                        blurRadius: (34.0 - 10.0 * pauseDim) * p,
-                        offset: Offset(0, (14.0 - 4.0 * pauseDim) * p),
-                      ),
-                    ]
-                  : const [],
-            ),
-            child: SonivaArt(
-              url: shownArt512,
-              lowResUrl: shownArt120,
-              headers: widget.store.authHeaders,
-              size: morphArtRect.width,
-              radius: morphArtRad,
-              cs: cs,
-              animateLoad: false,
-            ),
-          ),
+          child: artCard,
         ),
         if (widget.store.state.state == 'LOADING' && p > 0.55)
           Center(
@@ -1842,6 +2669,14 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         onTapOverride: portraitDrawerActive && _subTab != null
             ? () => _toggleSubTab(_subTab!)
             : null,
+        onDragActiveChanged: (active) {
+          _solidDragCtrl.animateWith(SpringSimulation(
+            SonivaMotion.spatialFast,
+            _solidDragCtrl.value,
+            active ? 1.0 : 0.0,
+            _solidDragCtrl.velocity,
+          ));
+        },
         onSwipeCommit: (dir) => _triggerTrackSkip(dir, fromJacketSwipe: true),
         onDoubleTapSide: _triggerDoubleTapSeek,
         child: wrapTrackPose(jacketVisual, apply: !_skipJacketTrackAnim),
@@ -1910,11 +2745,15 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
     final Widget singleTitle = Positioned.fromRect(
       rect: morphTitleRect,
-      child: titleBody,
+      child: IgnorePointer(
+        ignoring: barItemVis < 0.35,
+        child: Opacity(opacity: barItemVis, child: titleBody),
+      ),
     );
 
     // 3) SINGLE WAVY SEEKBAR + 4) SINGLE TRANSPORT TRIO (live 60Hz tick listener!)
-    final seekAlpha = st.portrait ? (1.0 - _smoothstep(0.0, 0.36, d)) : 1.0;
+    final seekAlpha =
+        (st.portrait ? (1.0 - _smoothstep(0.0, 0.36, d)) : 1.0) * barItemVis;
     final skipVis = st.portrait ? (1.0 - _smoothstep(0.0, 0.36, d)) : 1.0;
 
     final fullSkipSz = st.portrait ? 54.0 : st.skipBtnSz;
@@ -1979,7 +2818,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         // 4) ONE Prev / Play / Next Transport Trio! (4 Control Themes: Material / Solid / Lean / Everything!)
         Positioned.fromRect(
           rect: morphTransportRect,
-          child: Builder(builder: (_) {
+          child: IgnorePointer(
+            ignoring: barItemVis < 0.35,
+            child: Opacity(
+              opacity: barItemVis,
+              child: Builder(builder: (_) {
             final ct = ps.ctrlStyle;
             final fgInk = cs.dark ? Colors.white : cs.onSurface;
             final effMat = ct.mat * p + (1.0 - p);
@@ -2102,6 +2945,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               ],
             );
           }),
+            ),
+          ),
         ),
       ],
     );
@@ -2506,12 +3351,12 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     ];
   }
 
-  /// Universal strictly non-overlapping blur-slide switcher between `次に再生 / 歌詞 / 関連`!
+  /// Universal strictly non-overlapping unified-mountain switcher between `次に再生 / 歌詞 / 関連`!
   Widget _buildAnimatedSubTabSwitcher(PlayerSubTab sub, SonivaScheme ps) {
     return SonivaTransitionSwitcher(
       pageKey: sub,
       forward: _subDir >= 0,
-      duration: const Duration(milliseconds: 360),
+      duration: const Duration(milliseconds: 460),
       slidePx: 140.0,
       maxBlur: 8.5,
       child: switch (sub) {
@@ -2621,31 +3466,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   Widget _buildStageStrip(SonivaScheme ps, bool blur) {
     final sel = _subTab?.index;
     final ct = ps.ctrlStyle;
-    final fgInk = ps.dark ? Colors.white : ps.onSurface;
-    final isSolid = ct.sol > 0.5;
-    final stripTint = Color.lerp(
-      Color.lerp(
-        ps.surfaceHigh,
-        fgInk.withValues(alpha: 0.14),
-        ct.lean,
-      )!,
-      ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
-      ct.ev,
-    )!;
-    final activePill = Color.lerp(
-      Color.lerp(
-        ps.secondaryContainer,
-        fgInk.withValues(alpha: 0.18),
-        (ct.sol + ct.lean).clamp(0.0, 1.0),
-      )!,
-      ps.inverseSurface,
-      ct.ev,
-    )!;
-    final activeFg = Color.lerp(
-      Color.lerp(ps.onSecondaryContainer, fgInk, (ct.sol + ct.lean).clamp(0.0, 1.0))!,
-      ps.inverseOnSurface,
-      ct.ev,
-    )!;
+    final pal = computeStageStripPalette(ps, blur);
 
     final bar = LiquidTabBar(
       items: const [
@@ -2669,24 +3490,45 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       slotWidth: 118,
       height: 48,
       pillHeight: 36,
-      pillColor: activePill,
-      activeFg: activeFg,
-      inactiveFg: isSolid ? fgInk.withValues(alpha: 0.85) : ps.onSurfaceVariant,
+      pillColor: pal.activePill,
+      activeFg: pal.activeFg,
+      inactiveFg: pal.inactiveFg,
       fontFamily: ct.ev > 0.5 ? kFontMono : kFontSans,
       onSelect: (i) => _toggleSubTab(PlayerSubTab.values[i]),
     );
 
-    if (isSolid) {
-      // Solid: clean borderless floating tabs matching Apple Music / mobile Solid screenshot!
+    if (pal.borderless) {
+      // Solid: clean borderless floating tabs matching mobile Solid screenshot!
       return SizedBox(height: 48, child: bar);
     }
-    return FrostedGlass(
-      borderRadius: BorderRadius.circular(24),
-      tint: stripTint,
-      blur: blur && ct.ev < 0.5,
+    if (pal.useFrostedGlass) {
+      return FrostedGlass(
+        borderRadius: BorderRadius.circular(24),
+        tint: pal.containerBg,
+        blur: blur,
+        height: 48,
+        child: bar,
+      );
+    }
+    // Lean (translucent dark/light glass with controlled alpha!) & Everything (matte opaque capsule)
+    final capsule = Container(
       height: 48,
+      decoration: BoxDecoration(
+        color: pal.containerBg,
+        borderRadius: BorderRadius.circular(24),
+      ),
       child: bar,
     );
+    if (pal.useSoftBackdropBlur) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(24),
+        child: BackdropFilter(
+          filter: buildSmoothBlurFilter(14.0),
+          child: capsule,
+        ),
+      );
+    }
+    return capsule;
   }
 
   Widget _fadeMaskVertical(Widget child) => ShaderMask(
@@ -3751,6 +4593,7 @@ class _JacketSwipeDeck extends StatefulWidget {
   final double maskStrength;
   final bool interactive;
   final VoidCallback? onTapOverride;
+  final ValueChanged<bool>? onDragActiveChanged;
   final Widget child;
   final ValueChanged<int> onSwipeCommit;
   final ValueChanged<int> onDoubleTapSide;
@@ -3762,6 +4605,7 @@ class _JacketSwipeDeck extends StatefulWidget {
     required this.maskStrength,
     required this.interactive,
     this.onTapOverride,
+    this.onDragActiveChanged,
     required this.child,
     required this.onSwipeCommit,
     required this.onDoubleTapSide,
@@ -3828,11 +4672,17 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
         _pendingDir = 0;
         widget.onSwipeCommit(dCommit);
         _txCtrl.value = dCommit > 0 ? artW * 0.85 : -artW * 0.85;
-        _txCtrl.animateWith(
-            SpringSimulation(SonivaMotion.spatialDefault, _txCtrl.value, 0, 0));
+        _txCtrl
+            .animateWith(
+                SpringSimulation(SonivaMotion.spatialDefault, _txCtrl.value, 0, 0))
+            .whenComplete(() => widget.onDragActiveChanged?.call(false));
       });
     } else {
-      _txCtrl.animateWith(SpringSimulation(SonivaMotion.liquid, dx, 0, vx));
+      _txCtrl
+          .animateWith(SpringSimulation(SonivaMotion.liquid, dx, 0, vx))
+          .whenComplete(() {
+        if (!_dragging) widget.onDragActiveChanged?.call(false);
+      });
     }
   }
 
@@ -3903,6 +4753,7 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
                   _pendingDir = 0;
                   _txCtrl.stop();
                   _setPressed(true);
+                  widget.onDragActiveChanged?.call(true);
                 },
                 onHorizontalDragUpdate: (d) {
                   _txCtrl.value += d.delta.dx;
@@ -3911,8 +4762,10 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
                 onHorizontalDragCancel: () {
                   _dragging = false;
                   _setPressed(false);
-                  _txCtrl.animateWith(
-                      SpringSimulation(SonivaMotion.liquid, _txCtrl.value, 0, 0));
+                  _txCtrl
+                      .animateWith(
+                          SpringSimulation(SonivaMotion.liquid, _txCtrl.value, 0, 0))
+                      .whenComplete(() => widget.onDragActiveChanged?.call(false));
                 },
                 child: artBox,
               ),

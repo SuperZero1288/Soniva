@@ -9,13 +9,79 @@ import 'package:flutter/scheduler.dart';
 
 import 'models.dart';
 
-/// Fixed sparse architectural dot-matrix grid matching mobile `NothingDotField` (`Blur.kt:990`).
-/// - Default (`invertForeground == false`): subtle fixed dots on the background canvas.
-/// - PC-exclusive (`invertForeground == true`): fixed foreground dots rendered with `BlendMode.difference`
-///   against pure white, computing the exact GPU inverse color of whatever sits behind every single dot!
+/// Fixed sparse architectural dot-matrix grid:
+/// - Background (`invertForeground == false`): mobile `NothingDotField` (`Blur.kt:990`) 60px pitch.
+/// - PC-exclusive Foreground (`invertForeground == true`): 1:1 reproduction of `https://jp.nothing.tech/`
+///   (`p-8` / 32px viewport inset, responsive `--cell-size` architectural grid, `radial-gradient(circle, white 1px, transparent 1.5px)`,
+///   `opacity: 0.32`, `mix-blend-mode: difference`) rendered via ONE single repeated `ImageShader` GPU draw call -> locked 120+ FPS!
 const double kNothingDotStep = 60.0;
 const double kNothingDotRadius = 1.05;
+const double kNothingFgPad = 32.0;
+const double kNothingFgOpacity = 0.32;
 
+/// Responsive architectural cell pitch matching `https://jp.nothing.tech/` `--cell-size` (unit-tested):
+/// At 566px layout width (`innerW = 502px`) -> 4 columns -> `125.5px`; at 1280px (`innerW = 1216px`) -> 10 columns -> `121.6px`.
+double computeNothingGridPitch(double innerW) {
+  final w = math.max(64.0, innerW);
+  final cols = (w / 120.0).round().clamp(4, 12);
+  return w / cols;
+}
+
+/// Pure premultiplied RGBA radial dot tile (`R <= A, G <= A, B <= A` invariant for `ui.decodeImageFromPixels`, unit-tested).
+Uint8List generateNothingDotTileRgba(int dim, {double coreR = 2.0, double fadeR = 3.2}) {
+  final rgba = Uint8List(dim * dim * 4);
+  final c = dim * 0.5;
+  final span = math.max(0.25, fadeR - coreR);
+  for (int y = 0; y < dim; y++) {
+    final dy = (y + 0.5) - c;
+    for (int x = 0; x < dim; x++) {
+      final dx = (x + 0.5) - c;
+      final dist = math.sqrt(dx * dx + dy * dy);
+      if (dist >= fadeR) continue;
+      final f = dist <= coreR ? 1.0 : (1.0 - (dist - coreR) / span).clamp(0.0, 1.0);
+      final a = (f * 255.0).round().clamp(0, 255);
+      final off = (y * dim + x) * 4;
+      rgba[off] = a;
+      rgba[off + 1] = a;
+      rgba[off + 2] = a;
+      rgba[off + 3] = a;
+    }
+  }
+  return rgba;
+}
+
+/// Pure premultiplied RGBA subtle film micro-grain (`Blur.kt:1121`, unit-tested so TV static can never recur!).
+Uint8List generateNothingGrainRgba(int dim) {
+  final rgba = Uint8List(dim * dim * 4);
+  int st = 0x4E544847;
+  double nextUnit() {
+    st = (st * 1664525 + 1013904223) & 0xFFFFFFFF;
+    return (st / 0x7FFFFFFF) - 1.0;
+  }
+
+  for (int i = 0; i < dim * dim; i++) {
+    final v = ((nextUnit() + nextUnit() + nextUnit()) * 0.57735).clamp(-1.4, 1.4);
+    final off = i * 4;
+    if (v >= 0) {
+      // Premultiplied white grain: RGB == A (NEVER 255 when A < 255, or Skia source-over produces blinding static!)
+      final a = (v * 0.036 * 255).round().clamp(0, 11);
+      rgba[off] = a;
+      rgba[off + 1] = a;
+      rgba[off + 2] = a;
+      rgba[off + 3] = a;
+    } else {
+      final a = (-v * 0.044 * 255).round().clamp(0, 14);
+      rgba[off] = 0;
+      rgba[off + 1] = 0;
+      rgba[off + 2] = 0;
+      rgba[off + 3] = a;
+    }
+  }
+  return rgba;
+}
+
+/// Preview-box / bounded dot-field painter: uses a single `saveLayer(BlendMode.difference)` for foreground
+/// inverted mode so tiny preview cards pay at most 1 difference composite (never N per-dot stalls!).
 void paintNothingDotField(
   Canvas canvas,
   Size size, {
@@ -31,15 +97,34 @@ void paintNothingDotField(
   final rect = bounds ?? (Offset.zero & size);
   if (rect.width <= 1.0 || rect.height <= 1.0) return;
 
-  final paint = Paint()..isAntiAlias = true;
   if (invertForeground) {
-    // Pure white under BlendMode.difference -> |dstRGB - 1| == exact pixel inverse behind every dot!
-    paint.blendMode = BlendMode.difference;
-    paint.color = Colors.white.withValues(alpha: a);
-  } else {
-    paint.color = (dark ? Colors.white : Colors.black)
-        .withValues(alpha: (dark ? 0.24 : 0.18) * a);
+    final pad = math.min(rect.width, rect.height) * 0.08;
+    final innerW = math.max(16.0, rect.width - pad * 2);
+    final cols = math.max(3, (innerW / math.max(18.0, step * 1.9)).round()).clamp(3, 6);
+    final pitch = innerW / cols;
+    final r = math.max(0.65, radius);
+    canvas.saveLayer(
+      rect,
+      Paint()
+        ..blendMode = BlendMode.difference
+        ..color = Colors.white.withValues(alpha: (kNothingFgOpacity + 0.04) * a),
+    );
+    final p = Paint()
+      ..isAntiAlias = true
+      ..color = Colors.white;
+    for (double y = rect.top + pad; y <= rect.bottom - pad + 0.5; y += pitch) {
+      for (double x = rect.left + pad; x <= rect.right - pad + 0.5; x += pitch) {
+        canvas.drawCircle(Offset(x, y), r, p);
+      }
+    }
+    canvas.restore();
+    return;
   }
+
+  final paint = Paint()
+    ..isAntiAlias = true
+    ..color = (dark ? Colors.white : Colors.black)
+        .withValues(alpha: (dark ? 0.24 : 0.18) * a);
 
   final s = math.max(8.0, step);
   final r = math.max(0.55, radius);
@@ -50,7 +135,7 @@ void paintNothingDotField(
   }
 }
 
-class NothingDotFieldOverlay extends StatelessWidget {
+class NothingDotFieldOverlay extends StatefulWidget {
   final bool dark;
   final double strength;
   final bool invertForeground;
@@ -63,15 +148,77 @@ class NothingDotFieldOverlay extends StatelessWidget {
   });
 
   @override
+  State<NothingDotFieldOverlay> createState() => _NothingDotFieldOverlayState();
+}
+
+class _NothingDotFieldOverlayState extends State<NothingDotFieldOverlay> {
+  static ui.Image? _fgTile;
+  static ui.Image? _bgTile;
+  static bool _building = false;
+  static final List<VoidCallback> _waiters = [];
+
+  @override
+  void initState() {
+    super.initState();
+    if (_fgTile == null || _bgTile == null) _ensureTiles();
+  }
+
+  void _onReady() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _waiters.remove(_onReady);
+    super.dispose();
+  }
+
+  static void _ensureTiles() {
+    if (_building) return;
+    _building = true;
+    int left = 2;
+    void done() {
+      left--;
+      if (left <= 0) {
+        _building = false;
+        for (final cb in List<VoidCallback>.of(_waiters)) {
+          cb();
+        }
+        _waiters.clear();
+      }
+    }
+
+    // 256x256 2x tile -> `radial-gradient(circle, white 1px, transparent 1.5px)` at ~120px pitch
+    final fgBytes = generateNothingDotTileRgba(256, coreR: 2.0, fadeR: 3.1);
+    ui.decodeImageFromPixels(fgBytes, 256, 256, ui.PixelFormat.rgba8888, (img) {
+      _fgTile = img;
+      done();
+    });
+    // 120x120 2x tile -> crisp 60px mobile background dot grid
+    final bgBytes = generateNothingDotTileRgba(120, coreR: 1.9, fadeR: 2.7);
+    ui.decodeImageFromPixels(bgBytes, 120, 120, ui.PixelFormat.rgba8888, (img) {
+      _bgTile = img;
+      done();
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (strength <= 0.01) return const SizedBox.shrink();
+    if (widget.strength <= 0.01) return const SizedBox.shrink();
+    final tile = widget.invertForeground ? _fgTile : _bgTile;
+    if (tile == null) {
+      if (!_waiters.contains(_onReady)) _waiters.add(_onReady);
+      _ensureTiles();
+      return const SizedBox.shrink();
+    }
     return IgnorePointer(
       child: RepaintBoundary(
         child: CustomPaint(
-          painter: _NothingDotFieldPainter(
-            dark: dark,
-            strength: strength,
-            invertForeground: invertForeground,
+          painter: _NothingDotTilePainter(
+            tile: tile,
+            dark: widget.dark,
+            strength: widget.strength,
+            invertForeground: widget.invertForeground,
           ),
           size: Size.infinite,
         ),
@@ -80,12 +227,14 @@ class NothingDotFieldOverlay extends StatelessWidget {
   }
 }
 
-class _NothingDotFieldPainter extends CustomPainter {
+class _NothingDotTilePainter extends CustomPainter {
+  final ui.Image tile;
   final bool dark;
   final double strength;
   final bool invertForeground;
 
-  const _NothingDotFieldPainter({
+  const _NothingDotTilePainter({
+    required this.tile,
     required this.dark,
     required this.strength,
     required this.invertForeground,
@@ -93,17 +242,62 @@ class _NothingDotFieldPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    paintNothingDotField(
-      canvas,
-      size,
-      dark: dark,
-      strength: strength,
-      invertForeground: invertForeground,
-    );
+    final a = strength.clamp(0.0, 1.0);
+    if (a <= 0.01 || size.width <= 4 || size.height <= 4) return;
+
+    if (invertForeground) {
+      // Exact 1-draw-call `https://jp.nothing.tech/` foreground difference dot-grid!
+      final pad = math.min(kNothingFgPad, math.min(size.width, size.height) * 0.12);
+      final innerW = math.max(64.0, size.width - pad * 2.0);
+      final cell = computeNothingGridPitch(innerW);
+      final sc = cell / tile.width;
+      final tx = pad - cell * 0.5;
+      final ty = pad - cell * 0.5;
+      final matrix = Float64List.fromList([
+        sc, 0, 0, 0,
+        0, sc, 0, 0,
+        0, 0, 1, 0,
+        tx, ty, 0, 1,
+      ]);
+      final clipRect = Rect.fromLTRB(
+        math.max(0.0, pad - 2.0),
+        math.max(0.0, pad - 2.0),
+        math.min(size.width, size.width - pad + 2.0),
+        math.min(size.height, size.height - pad + 2.0),
+      );
+      canvas.drawRect(
+        clipRect,
+        Paint()
+          ..shader = ImageShader(tile, TileMode.repeated, TileMode.repeated, matrix)
+          ..blendMode = BlendMode.difference
+          ..filterQuality = FilterQuality.low
+          ..color = Colors.white.withValues(alpha: kNothingFgOpacity * a),
+      );
+      return;
+    }
+
+    // Background fixed 60px dot grid (also 1 single repeated-tile draw call!)
+    final sc = kNothingDotStep / tile.width;
+    final matrix = Float64List.fromList([
+      sc, 0, 0, 0,
+      0, sc, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1,
+    ]);
+    final alpha = (dark ? 0.24 : 0.18) * a;
+    final paint = Paint()
+      ..shader = ImageShader(tile, TileMode.repeated, TileMode.repeated, matrix)
+      ..filterQuality = FilterQuality.low
+      ..color = Colors.white.withValues(alpha: alpha);
+    if (!dark) {
+      paint.colorFilter = const ColorFilter.mode(Colors.black, BlendMode.srcIn);
+    }
+    canvas.drawRect(Offset.zero & size, paint);
   }
 
   @override
-  bool shouldRepaint(covariant _NothingDotFieldPainter old) =>
+  bool shouldRepaint(covariant _NothingDotTilePainter old) =>
+      !identical(old.tile, tile) ||
       old.dark != dark ||
       (old.strength - strength).abs() > 0.005 ||
       old.invertForeground != invertForeground;
@@ -144,30 +338,7 @@ class _NothingGrainOverlayState extends State<NothingGrainOverlay> {
     if (_building) return;
     _building = true;
     const dim = 128;
-    final rgba = Uint8List(dim * dim * 4);
-    int st = 0x4E544847;
-    double nextUnit() {
-      st = (st * 1664525 + 1013904223) & 0xFFFFFFFF;
-      return (st / 0x7FFFFFFF) - 1.0;
-    }
-
-    for (int i = 0; i < dim * dim; i++) {
-      final v = ((nextUnit() + nextUnit() + nextUnit()) * 0.57735).clamp(-1.4, 1.4);
-      final off = i * 4;
-      if (v >= 0) {
-        final a = (v * 0.042 * 255).round().clamp(0, 14);
-        rgba[off] = 255;
-        rgba[off + 1] = 255;
-        rgba[off + 2] = 255;
-        rgba[off + 3] = a;
-      } else {
-        final a = (-v * 0.052 * 255).round().clamp(0, 18);
-        rgba[off] = 0;
-        rgba[off + 1] = 0;
-        rgba[off + 2] = 0;
-        rgba[off + 3] = a;
-      }
-    }
+    final rgba = generateNothingGrainRgba(dim);
     ui.decodeImageFromPixels(rgba, dim, dim, ui.PixelFormat.rgba8888, (img) {
       _sharedTile = img;
       _building = false;
@@ -289,10 +460,12 @@ double splitPhaseProgress(double animValue, bool isIncoming) {
   return ((v - (1.0 - kNonOverlapSplit)) / kNonOverlapSplit).clamp(0.0, 1.0);
 }
 
-/// Pure single-frame pose for Soniva's universal non-overlapping symmetric transition (unit-tested):
-/// - Exit curve `Cubic(0.42, 0.0, 0.88, 0.52)` and Enter curve `Cubic(0.12, 0.48, 0.58, 1.0)`
-///   are exact mathematical reflections: `enter(u) == 1 - exit(1 - u)`.
-/// - Forward (`forward == true`) and Back (`forward == false`) are 100% symmetric mirror images!
+/// Pure single-frame pose for Soniva's unified gentle mountain transition (unit-tested):
+/// - ONE continuous smooth cosine/sine curve spans the entire `t ∈ [0..1]` motion (no split exit/enter curves!):
+///   * Velocity `ds/dt = (π/2)·sin(πt)` forms ONE gentle mountain peaking at `t = 0.5` with exact C1 continuity!
+///   * Blur (`maxBlur·sin(πt)`) and Scale (`lerp(1, minScale, sin(πt))`) rise and fall as ONE smooth mountain!
+///   * Opacity (`|cos(πt)|^1.15`) eases softly to 0.0 strictly at the mountain peak `t = 0.5` (ZERO overlap!).
+/// - Forward (`forward == true`) and Back (`forward == false`) are 100% mathematically symmetric!
 class SonivaTransitionPose {
   final bool showingOutgoing;
   final double tx;
@@ -309,12 +482,6 @@ class SonivaTransitionPose {
   });
 }
 
-const Curve _kTransExitCurve = Cubic(0.62, 0.0, 0.94, 0.20);
-const Curve _kTransEnterCurve = Cubic(0.06, 0.80, 0.38, 1.0);
-// Exact mathematical mirror pair for wide visible horizontal glide while opacity is high!
-const Curve _kTransSlideExitCurve = Cubic(0.32, 0.0, 0.68, 0.40);
-const Curve _kTransSlideEnterCurve = Cubic(0.32, 0.60, 0.68, 1.0);
-
 SonivaTransitionPose computeSonivaTransitionPose(
   double t,
   bool forward, {
@@ -323,29 +490,49 @@ SonivaTransitionPose computeSonivaTransitionPose(
   double minScale = 0.94,
 }) {
   final tc = t.clamp(0.0, 1.0);
-  final dir = forward ? 1.0 : -1.0;
-  if (tc < kNonOverlapSplit) {
-    final raw = (tc / kNonOverlapSplit).clamp(0.0, 1.0);
-    final u = _kTransExitCurve.transform(raw);
-    final uSlide = _kTransSlideExitCurve.transform(raw);
-    return SonivaTransitionPose(
+  if (tc <= 0.0) {
+    return const SonivaTransitionPose(
       showingOutgoing: true,
-      tx: -dir * slidePx * uSlide,
-      scale: lerpDouble(1.0, minScale, u)!,
-      blurSigma: maxBlur * u,
-      opacity: (1.0 - u).clamp(0.0, 1.0),
+      tx: 0.0,
+      scale: 1.0,
+      blurSigma: 0.0,
+      opacity: 1.0,
     );
   }
-  final raw =
-      ((tc - kNonOverlapSplit) / (1.0 - kNonOverlapSplit)).clamp(0.0, 1.0);
-  final u = _kTransEnterCurve.transform(raw);
-  final uSlide = _kTransSlideEnterCurve.transform(raw);
+  if (tc >= 1.0) {
+    return const SonivaTransitionPose(
+      showingOutgoing: false,
+      tx: 0.0,
+      scale: 1.0,
+      blurSigma: 0.0,
+      opacity: 1.0,
+    );
+  }
+  final dir = forward ? 1.0 : -1.0;
+  final theta = math.pi * tc;
+  // Unified gentle mountain envelope: 0 -> 1 (at t=0.5) -> 0
+  final mountain = math.sin(theta).clamp(0.0, 1.0);
+  // Single continuous S-progression 0 -> 1 whose derivative is the same gentle mountain sin(πt)
+  final s = 0.5 * (1.0 - math.cos(theta));
+  final opacity = math.pow(math.cos(theta).abs(), 1.15).toDouble().clamp(0.0, 1.0);
+  final blurSigma = maxBlur * mountain;
+  final scale = lerpDouble(1.0, minScale, mountain)!;
+
+  if (tc < kNonOverlapSplit) {
+    return SonivaTransitionPose(
+      showingOutgoing: true,
+      tx: -dir * slidePx * (2.0 * s),
+      scale: scale,
+      blurSigma: blurSigma,
+      opacity: opacity,
+    );
+  }
   return SonivaTransitionPose(
     showingOutgoing: false,
-    tx: dir * slidePx * (1.0 - uSlide),
-    scale: lerpDouble(minScale, 1.0, u)!,
-    blurSigma: maxBlur * (1.0 - u),
-    opacity: u.clamp(0.0, 1.0),
+    tx: dir * slidePx * (2.0 * (1.0 - s)),
+    scale: scale,
+    blurSigma: blurSigma,
+    opacity: opacity,
   );
 }
 
@@ -369,7 +556,7 @@ class SonivaTransitionSwitcher extends StatefulWidget {
     required this.pageKey,
     required this.forward,
     required this.child,
-    this.duration = const Duration(milliseconds: 420),
+    this.duration = const Duration(milliseconds: 520),
     this.slidePx = 220.0,
     this.maxBlur = 8.5,
     this.minScale = 0.94,

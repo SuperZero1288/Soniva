@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -352,7 +353,7 @@ class _SonivaShellState extends State<SonivaShell>
                 forward: inBrowse
                     ? store.browseDirection >= 0
                     : store.tabDirection >= 0,
-                duration: const Duration(milliseconds: 420),
+                duration: const Duration(milliseconds: 520),
                 keepAliveKeys: const {
                   DesktopTab.home,
                   DesktopTab.search,
@@ -441,20 +442,8 @@ class _SonivaShellState extends State<SonivaShell>
                     },
                   ),
 
-                  // 7) Seamless Transparent 44px Titlebar pinned on top (isolated AnimatedBuilder!)
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: 44,
-                    child: AnimatedBuilder(
-                      animation: _expandCtrl,
-                      builder: (_, _) => _buildTitlebar(
-                          store, cs, ps, _expandCtrl.value.clamp(0.0, 1.0)),
-                    ),
-                  ),
-
-                  // 8) PC-Exclusive Foreground Inverted Everything Dots (`BlendMode.difference` over entire UI!)
+                  // 7) PC-Exclusive Foreground Inverted Everything Dots (`https://jp.nothing.tech/` 1-draw-call replica!)
+                  //    Sits in front of all app content, Now Playing & Dock, right below the fixed 44px Titlebar!
                   if (fgInvertDots)
                     Positioned.fill(
                       child: AnimatedBuilder(
@@ -476,6 +465,19 @@ class _SonivaShellState extends State<SonivaShell>
                         },
                       ),
                     ),
+
+                  // 8) Seamless Transparent 44px Titlebar pinned on top (isolated AnimatedBuilder!)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    height: 44,
+                    child: AnimatedBuilder(
+                      animation: _expandCtrl,
+                      builder: (_, _) => _buildTitlebar(
+                          store, cs, ps, _expandCtrl.value.clamp(0.0, 1.0)),
+                    ),
+                  ),
                 ],
               ),
             );
@@ -665,110 +667,113 @@ class _SonivaShellState extends State<SonivaShell>
       ),
     );
 
-    // (3) Volume Pill + Floating 3D Cylindrical Odometer Chip ABOVE!
+    // (3) Volume Pill (collapses cleanly to 1-icon circle in narrow mode & expands on hover!)
     final effVol = store.effectiveVolume;
     final isZero = store.muted || effVol < 0.005;
+    final volRev = dm.volContentReveal;
+    final volPadL = lerpDouble(14.0, 8.0, volRev)!;
+    final volPadR = lerpDouble(14.0, 14.0, volRev)!;
 
-    final volWidget = Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        ValueListenableBuilder<bool>(
-          valueListenable: _volHoverN,
-          builder: (_, volHover, _) => AnimatedOpacity(
-            duration: const Duration(milliseconds: 160),
-            opacity: volHover ? 1.0 : 0.0,
-            child: AnimatedSlide(
-              duration: const Duration(milliseconds: 200),
-              curve: SonivaMotion.sharpEnter,
-              offset: volHover ? Offset.zero : const Offset(0, 0.25),
-              child: IgnorePointer(
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: FrostedGlass(
-                    borderRadius: BorderRadius.circular(99),
-                    tint: cs.surfaceHighest,
-                    blur: blur && volHover,
-                    height: 33,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.24),
-                        blurRadius: 10,
-                        offset: const Offset(0, 3),
+    final volPill = MouseRegion(
+      key: const Key('dock_volume_hover_region'),
+      onEnter: (_) => _volHoverN.value = true,
+      onExit: (_) => _volHoverN.value = false,
+      child: Listener(
+        onPointerSignal: (ev) {
+          if (ev is PointerScrollEvent && ev.scrollDelta.dy.abs() > 0.01) {
+            final delta = ev.scrollDelta.dy < 0 ? 0.05 : -0.05;
+            store.setVolume((effVol + delta).clamp(0.0, 1.0));
+          }
+        },
+        child: FrostedGlass(
+          borderRadius: BorderRadius.circular(kDockHeight * 0.5),
+          tint: cs.dockFill(),
+          blur: blur,
+          width: dm.volW,
+          height: kDockHeight,
+          padding: EdgeInsets.only(left: volPadL, right: volPadR),
+          boxShadow: dockShadow,
+          child: Row(
+            children: [
+              M3IconBtn(
+                icon: isZero
+                    ? Icons.volume_off_rounded
+                    : Icons.volume_up_rounded,
+                size: 36,
+                iconSize: 20,
+                fg: isZero ? cs.error : cs.onSurfaceVariant,
+                onTap: store.toggleMute,
+              ),
+              if (volRev > 0.20)
+                Expanded(
+                  child: ClipRect(
+                    child: Opacity(
+                      opacity: ((volRev - 0.20) / 0.80).clamp(0.0, 1.0),
+                      child: SonivaSmoothVolumeSlider(
+                        value: effVol,
+                        cs: cs,
+                        muted: isZero,
+                        onChanged: store.setVolume,
                       ),
-                    ],
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          isZero
-                              ? Icons.volume_off_rounded
-                              : Icons.volume_up_rounded,
-                          size: 15,
-                          color: isZero ? cs.error : cs.signalAccent,
-                        ),
-                        const SizedBox(width: 4),
-                        OdometerText(
-                          value: effVol * 100.0,
-                          suffix: '%',
-                          fontSize: 12.5,
-                          color: isZero ? cs.error : cs.onSurface,
-                        ),
-                      ],
                     ),
                   ),
                 ),
-              ),
-            ),
+            ],
           ),
         ),
-        MouseRegion(
-          key: const Key('dock_volume_hover_region'),
-          onEnter: (_) => _volHoverN.value = true,
-          onExit: (_) => _volHoverN.value = false,
-          child: Listener(
-            onPointerSignal: (ev) {
-              if (ev is PointerScrollEvent && ev.scrollDelta.dy.abs() > 0.01) {
-                final delta = ev.scrollDelta.dy < 0 ? 0.05 : -0.05;
-                store.setVolume((effVol + delta).clamp(0.0, 1.0));
-              }
-            },
+      ),
+    );
+
+    // Floating 3D Cylindrical Odometer Volume Chip centered above `dm.volRect`!
+    final volChip = ValueListenableBuilder<bool>(
+      valueListenable: _volHoverN,
+      builder: (_, volHover, _) => AnimatedOpacity(
+        duration: const Duration(milliseconds: 160),
+        opacity: volHover ? 1.0 : 0.0,
+        child: AnimatedSlide(
+          duration: const Duration(milliseconds: 200),
+          curve: SonivaMotion.sharpEnter,
+          offset: volHover ? Offset.zero : const Offset(0, 0.25),
+          child: IgnorePointer(
             child: FrostedGlass(
-              borderRadius: BorderRadius.circular(kDockHeight * 0.5),
-              tint: cs.dockFill(),
-              blur: blur,
-              width: dm.volW,
-              height: kDockHeight,
-              padding: const EdgeInsets.only(left: 8, right: 14),
-              boxShadow: dockShadow,
+              borderRadius: BorderRadius.circular(99),
+              tint: cs.surfaceHighest,
+              blur: blur && volHover,
+              height: 33,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.24),
+                  blurRadius: 10,
+                  offset: const Offset(0, 3),
+                ),
+              ],
               child: Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  M3IconBtn(
-                    icon: isZero
+                  Icon(
+                    isZero
                         ? Icons.volume_off_rounded
                         : Icons.volume_up_rounded,
-                    size: 36,
-                    iconSize: 20,
-                    fg: isZero ? cs.error : cs.onSurfaceVariant,
-                    onTap: store.toggleMute,
+                    size: 15,
+                    color: isZero ? cs.error : cs.signalAccent,
                   ),
-                  Expanded(
-                    child: SonivaSmoothVolumeSlider(
-                      value: effVol,
-                      cs: cs,
-                      muted: isZero,
-                      onChanged: store.setVolume,
-                    ),
+                  const SizedBox(width: 4),
+                  OdometerText(
+                    value: effVol * 100.0,
+                    suffix: '%',
+                    fontSize: 12.5,
+                    color: isZero ? cs.error : cs.onSurface,
                   ),
                 ],
               ),
             ),
           ),
         ),
-      ],
+      ),
     );
 
-    // (4) Rightmost Settings Circle Button
+    // (4) Rightmost Settings Circle Button (remains fixed 64x64 even in narrow mode!)
     final setActive = p <= 0.55 && store.activeTab == DesktopTab.settings;
     final setBtn = SpringPress(
       scaleTo: 0.90,
@@ -802,22 +807,69 @@ class _SonivaShellState extends State<SonivaShell>
       ),
     );
 
-    return RepaintBoundary(
-      child: BackdropGroup(
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            tabPill,
-            SizedBox(width: dm.gap),
-            playBarShell,
-            SizedBox(width: dm.gap),
-            volWidget,
-            SizedBox(width: dm.gap),
-            setBtn,
-          ],
-        ),
-      ),
+    // Bounded full-width Stack using `DockMetrics` exact pixel coordinates -> ZERO overflow at any window width!
+    return LayoutBuilder(
+      builder: (_, box) {
+        final winW = box.maxWidth;
+        const chipW = 86.0;
+        final chipLeft = (dm.volRect.center.dx - chipW * 0.5)
+            .clamp(8.0, math.max(8.0, winW - chipW - 8.0))
+            .toDouble();
+        return RepaintBoundary(
+          child: ClipRect(
+            child: BackdropGroup(
+              child: Stack(
+                clipBehavior: Clip.hardEdge,
+                children: [
+                  Positioned(
+                    left: dm.tabRect.left,
+                    bottom: kDockBottomPad,
+                    width: dm.tabRect.width,
+                    height: kDockHeight,
+                    child: IgnorePointer(
+                      ignoring: dm.tabEdgeAlpha < 0.25,
+                      child: Opacity(opacity: dm.tabEdgeAlpha, child: tabPill),
+                    ),
+                  ),
+                  Positioned(
+                    left: dm.playbarRect.left,
+                    bottom: kDockBottomPad,
+                    width: dm.playbarRect.width,
+                    height: kDockHeight,
+                    child: playBarShell,
+                  ),
+                  Positioned(
+                    left: dm.volRect.left,
+                    bottom: kDockBottomPad,
+                    width: dm.volRect.width,
+                    height: kDockHeight,
+                    child: IgnorePointer(
+                      ignoring: dm.volEdgeAlpha < 0.25,
+                      child: Opacity(opacity: dm.volEdgeAlpha, child: volPill),
+                    ),
+                  ),
+                  Positioned(
+                    left: dm.setRect.left,
+                    bottom: kDockBottomPad,
+                    width: dm.setRect.width,
+                    height: kDockHeight,
+                    child: IgnorePointer(
+                      ignoring: dm.setEdgeAlpha < 0.25,
+                      child: Opacity(opacity: dm.setEdgeAlpha, child: setBtn),
+                    ),
+                  ),
+                  Positioned(
+                    left: chipLeft,
+                    bottom: kDockBottomPad + kDockHeight + 8.0,
+                    width: chipW,
+                    child: Center(child: volChip),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 
