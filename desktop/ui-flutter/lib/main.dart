@@ -162,6 +162,9 @@ class _SonivaShellState extends State<SonivaShell>
 
   // Debounce between native WM_APPCOMMAND/XBUTTON and Flutter Listener side-button events
   int _lastSideNavMs = 0;
+  final GlobalKey<MorphNowPlayingOverlayState> _playerOverlayKey = GlobalKey();
+  final GlobalKey _homeOutputBtnKey = GlobalKey();
+  GlobalKey? _activePopupAnchor;
 
   @override
   void initState() {
@@ -213,6 +216,10 @@ class _SonivaShellState extends State<SonivaShell>
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastSideNavMs < 120) return;
     _lastSideNavMs = now;
+    if (_playerOverlayKey.currentState?.hasOpenPopup == true) {
+      _playerOverlayKey.currentState?.dismissOpenPopup();
+      return;
+    }
     if (_playerOpen) {
       _setPlayerExpanded(false);
       return;
@@ -236,6 +243,7 @@ class _SonivaShellState extends State<SonivaShell>
 
   void _setPlayerExpanded(bool open) {
     if (open) {
+      _playerOverlayKey.currentState?.dismissOpenPopup();
       FocusManager.instance.primaryFocus?.unfocus();
     }
     _playerOpen = open;
@@ -260,6 +268,10 @@ class _SonivaShellState extends State<SonivaShell>
         HardwareKeyboard.instance.isMetaPressed;
     final alt = HardwareKeyboard.instance.isAltPressed;
     if (ev.logicalKey == LogicalKeyboardKey.escape) {
+      if (_playerOverlayKey.currentState?.hasOpenPopup == true) {
+        _playerOverlayKey.currentState?.dismissOpenPopup();
+        return KeyEventResult.handled;
+      }
       if (_playerOpen) {
         _setPlayerExpanded(false);
         return KeyEventResult.handled;
@@ -352,7 +364,14 @@ class _SonivaShellState extends State<SonivaShell>
             } else {
               screenKey = store.activeTab;
               activeScreen = switch (store.activeTab) {
-                DesktopTab.home => HomeScreen(store: store, cs: cs),
+                DesktopTab.home => HomeScreen(
+                  store: store,
+                  cs: cs,
+                  outputBtnKey: _homeOutputBtnKey,
+                  outputBtnHidden: _activePopupAnchor == _homeOutputBtnKey,
+                  onOpenOutput: () => _playerOverlayKey.currentState
+                      ?.openOutputPopupFrom(_homeOutputBtnKey),
+                ),
                 DesktopTab.search => SearchScreen(store: store, cs: cs),
                 DesktopTab.library => LibraryScreen(store: store, cs: cs),
                 DesktopTab.settings =>
@@ -416,12 +435,18 @@ class _SonivaShellState extends State<SonivaShell>
 
                   // 2) Unified TRUE SINGLE-INSTANCE Morph Now Playing + Always-Visible Dock!
                   MorphNowPlayingOverlay(
+                    key: _playerOverlayKey,
                     store: store,
                     cs: cs,
                     ps: ps,
                     expandAnim: _expandCtrl,
                     onExpand: () => _setPlayerExpanded(true),
                     onCollapse: () => _setPlayerExpanded(false),
+                    onPopupAnchorChanged: (anchor) {
+                      if (mounted && _activePopupAnchor != anchor) {
+                        setState(() => _activePopupAnchor = anchor);
+                      }
+                    },
                     showDock: true,
                     dockBuilder: (ctx, expandP, dockScheme, dm, playBarShell) =>
                         _buildBottomDock(

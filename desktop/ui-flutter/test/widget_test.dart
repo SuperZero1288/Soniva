@@ -1571,6 +1571,59 @@ void main() {
     expect(ctrl.offset, closeTo(0.0, 0.5));
     store.dispose();
   });
+
+  testWidgets('Home output device button opens shared morph popup with pinned active card and zero header overlap',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..state = const EngineState(
+        outputName: 'JBL Quantum Stream Analog Stereo',
+        outputBackend: 'PipeWire',
+        outputs: [
+          'JBL Quantum Stream Analog Stereo',
+          'HDA NVidia Digital Stereo (LCD-MF225X)',
+          'HD-Audio Generic ALC1220 Analog',
+        ],
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pumpAndSettle();
+
+    final homeOutBtn = find.byKey(const Key('home_output_device_btn'));
+    expect(homeOutBtn, findsOneWidget);
+
+    await tester.tap(homeOutBtn);
+    for (int i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+
+    expect(find.text('出力デバイス'), findsOneWidget);
+    expect(find.text('出力デバイスを選択'), findsOneWidget);
+    expect(find.text('PipeWire'), findsOneWidget);
+    expect(find.byKey(const Key('output_popup_active_card')), findsOneWidget);
+    expect(find.text('利用可能なデバイス'), findsOneWidget);
+
+    // Header subtitle MUST sit cleanly above the pinned active-device card (zero overlap!)
+    final subRect = tester.getRect(find.text('出力デバイスを選択'));
+    final activeCardRect =
+        tester.getRect(find.byKey(const Key('output_popup_active_card')));
+    expect(subRect.bottom, lessThan(activeCardRect.top));
+
+    // Close button dismisses cleanly back into Home button
+    await tester.tap(find.byKey(const Key('chip_popup_close')));
+    for (int i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(find.byKey(const Key('output_popup_active_card')), findsNothing);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {

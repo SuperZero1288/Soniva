@@ -734,4 +734,82 @@ class DesktopMvpTest {
                 kotlin.math.abs(recon - src[i].toDouble()) < 1e-5)
         }
     }
+
+    @Test
+    fun `LinuxAudioSystem parses PipeWire pactl JSON, legacy pactl text, and pw-dump sinks cleanly`() {
+        val pactlJson = """
+            [
+              {
+                "name": "alsa_output.usb-JBL_Quantum_Stream-00.analog-stereo",
+                "description": "JBL Quantum Stream Analog Stereo",
+                "active_port": "analog-output-headphones",
+                "ports": [
+                  {"name": "analog-output-headphones", "description": "Headphones"}
+                ],
+                "properties": {"object.id": "61"}
+              },
+              {
+                "name": "alsa_output.pci-0000_01_00.1.hdmi-stereo",
+                "description": "HDA NVidia Digital Stereo",
+                "active_port": "hdmi-output-0",
+                "ports": [
+                  {"name": "hdmi-output-0", "description": "LCD-MF225X"}
+                ],
+                "properties": {"object.id": "52"}
+              },
+              {
+                "name": "alsa_output.pci-0000_01_00.1.hdmi-stereo.monitor",
+                "description": "Monitor of HDA NVidia",
+                "properties": {"object.id": "53"}
+              }
+            ]
+        """.trimIndent()
+        val parsedJson = LinuxAudioSystem.parsePactlSinksJson(
+            pactlJson,
+            defaultSinkName = "alsa_output.usb-JBL_Quantum_Stream-00.analog-stereo",
+        )
+        assertEquals(2, parsedJson.size)
+        assertEquals("JBL Quantum Stream Analog Stereo (Headphones)", parsedJson[0].label)
+        assertTrue(parsedJson[0].isDefault)
+        assertEquals("61", parsedJson[0].pwNodeId)
+        assertEquals("HDA NVidia Digital Stereo (LCD-MF225X)", parsedJson[1].label)
+
+        val pactlText = """
+            Sink #52
+            	State: SUSPENDED
+            	Name: alsa_output.pci-0000_0c_00.4.analog-stereo
+            	Description: HD-Audio Generic ALC1220 Analog
+            	Properties:
+            		object.id = "55"
+            	Ports:
+            		analog-output-lineout: Line Out (type: Line, priority: 9000)
+            	Active Port: analog-output-lineout
+        """.trimIndent()
+        val parsedText = LinuxAudioSystem.parsePactlSinksText(pactlText)
+        assertEquals(1, parsedText.size)
+        assertEquals("HD-Audio Generic ALC1220 Analog (Line Out)", parsedText[0].label)
+        assertEquals("55", parsedText[0].pwNodeId)
+
+        val pwDump = """
+            [
+              {"id": 77, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "bluez_output.AA", "node.description": "WH-1000XM5"}}},
+              {"id": 78, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Source", "node.name": "mic_in", "node.description": "Mic"}}}
+            ]
+        """.trimIndent()
+        val parsedPw = LinuxAudioSystem.parsePwDumpSinksJson(pwDump)
+        assertEquals(1, parsedPw.size)
+        assertEquals("WH-1000XM5", parsedPw[0].label)
+        assertEquals("77", parsedPw[0].pwNodeId)
+
+        val pacatCmd = LinuxAudioSystem.buildPacatCommand("/usr/bin/pacat", "alsa_output.usb-JBL")
+        assertTrue(pacatCmd.contains("--format=s24le"))
+        assertTrue(pacatCmd.contains("--device=alsa_output.usb-JBL"))
+        assertTrue(pacatCmd.contains("--client-name=Soniva"))
+
+        val pwCmd = LinuxAudioSystem.buildPwCatCommand("/usr/bin/pw-cat", "61")
+        assertTrue(pwCmd.contains("s24"))
+        assertTrue(pwCmd.contains("--target"))
+        assertTrue(pwCmd.contains("61"))
+        assertEquals("-", pwCmd.last())
+    }
 }

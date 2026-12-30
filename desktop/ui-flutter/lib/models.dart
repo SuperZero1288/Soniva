@@ -1234,6 +1234,7 @@ class EngineState {
   final String error;
   final double volume;
   final String outputName;
+  final String outputBackend;
   final List<String> outputs;
   final bool hasLocalLyrics;
   final BpmInfo? bpm;
@@ -1269,6 +1270,7 @@ class EngineState {
     this.error = '',
     this.volume = 1.0,
     this.outputName = '',
+    this.outputBackend = '',
     this.outputs = const [],
     this.hasLocalLyrics = false,
     this.bpm,
@@ -1312,6 +1314,7 @@ class EngineState {
         error: (j['error'] ?? '').toString(),
         volume: (j['volume'] as num?)?.toDouble() ?? 1.0,
         outputName: (j['outputName'] ?? '').toString(),
+        outputBackend: (j['outputBackend'] ?? '').toString(),
         outputs: (j['outputs'] as List?)?.map((e) => e.toString()).toList() ??
             const [],
         hasLocalLyrics: j['hasLocalLyrics'] == true,

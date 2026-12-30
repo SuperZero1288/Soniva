@@ -14,11 +14,14 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioInputStream
 import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.DataLine
 import javax.sound.sampled.SourceDataLine
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -27,7 +30,413 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/** Discovers available OS audio output devices (Windows / macOS / Linux) via JDK Sound API with 5s cache. */
+internal data class LinuxSinkEntry(
+    val sinkId: String,
+    val label: String,
+    val pwNodeId: String? = null,
+    val isDefault: Boolean = false,
+)
+
+/**
+ * Native PipeWire / PulseAudio sink discovery & 24-bit PCM routing for Linux desktops (Arch/Hyprland/Ubuntu/Fedora).
+ * Avoids raw ALSA `plughw:*` devices exclusively locked by PipeWire/PulseAudio and exposes real user sinks
+ * (USB DACs, Bluetooth, Headphones, HDMI monitors) with live switching and proper `Soniva` mixer identity.
+ */
+internal object LinuxAudioSystem {
+    private const val CACHE_TTL_MS = 5_000L
+    @Volatile private var cachedSinks: List<LinuxSinkEntry> = emptyList()
+    @Volatile private var cachedBackend: String = ""
+    @Volatile private var cachedAtMs: Long = 0L
+
+    fun isLinuxHost(): Boolean = System.getProperty("os.name", "").lowercase().contains("linux")
+
+    fun invalidateCache() {
+        cachedAtMs = 0L
+    }
+
+    internal fun findBinary(name: String): String? {
+        val pathEnv = System.getenv("PATH").orEmpty()
+        for (dir in pathEnv.split(File.pathSeparatorChar)) {
+            if (dir.isBlank()) continue
+            val f = File(dir, name)
+            if (f.isFile && f.canExecute()) return f.absolutePath
+        }
+        for (p in listOf("/usr/bin/$name", "/usr/local/bin/$name", "/bin/$name")) {
+            val f = File(p)
+            if (f.isFile && f.canExecute()) return f.absolutePath
+        }
+        return null
+    }
+
+    fun hasPlaybackClient(): Boolean = findBinary("pacat") != null || findBinary("pw-cat") != null
+
+    internal fun buildPacatCommand(
+        binary: String,
+        targetSinkId: String?,
+        sampleRate: Int = DesktopMasterMixer.MASTER_SR,
+        channels: Int = DesktopMasterMixer.CHANNELS,
+        latencyMs: Int = 45,
+    ): List<String> = buildList {
+        add(binary)
+        add("--playback")
+        add("--raw")
+        add("--rate=$sampleRate")
+        add("--channels=$channels")
+        add("--format=s24le")
+        add("--latency-msec=$latencyMs")
+        add("--client-name=Soniva")
+        add("--stream-name=Soniva")
+        add("--property=media.role=music")
+        if (!targetSinkId.isNullOrBlank()) add("--device=$targetSinkId")
+    }
+
+    internal fun buildPwCatCommand(
+        binary: String,
+        targetNodeOrName: String?,
+        sampleRate: Int = DesktopMasterMixer.MASTER_SR,
+        channels: Int = DesktopMasterMixer.CHANNELS,
+        latencyMs: Int = 45,
+    ): List<String> = buildList {
+        add(binary)
+        add("--playback")
+        add("--raw")
+        add("--rate"); add(sampleRate.toString())
+        add("--channels"); add(channels.toString())
+        add("--format"); add("s24")
+        add("--latency"); add("${latencyMs}ms")
+        if (!targetNodeOrName.isNullOrBlank()) {
+            add("--target"); add(targetNodeOrName)
+        }
+        add("-")
+    }
+
+    private fun disambiguateLabels(raw: List<LinuxSinkEntry>): List<LinuxSinkEntry> {
+        val counts = HashMap<String, Int>()
+        for (e in raw) counts[e.label] = (counts[e.label] ?: 0) + 1
+        val seen = HashMap<String, Int>()
+        return raw.map { e ->
+            if ((counts[e.label] ?: 0) <= 1) e
+            else {
+                val n = (seen[e.label] ?: 0) + 1
+                seen[e.label] = n
+                e.copy(label = "${e.label} (#$n)")
+            }
+        }
+    }
+
+    internal fun parsePactlSinksJson(json: String, defaultSinkName: String = ""): List<LinuxSinkEntry> {
+        val trimmed = json.trim()
+        if (!trimmed.startsWith("[")) return emptyList()
+        val arr = try { JSONArray(trimmed) } catch (_: Throwable) { return emptyList() }
+        val out = ArrayList<LinuxSinkEntry>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val name = obj.optString("name", "").trim()
+            if (name.isEmpty() || name.endsWith(".monitor")) continue
+            val props = obj.optJSONObject("properties")
+            val baseDesc = obj.optString("description", "").trim()
+                .ifEmpty { props?.optString("device.description", "")?.trim().orEmpty() }
+                .ifEmpty { props?.optString("node.description", "")?.trim().orEmpty() }
+                .ifEmpty { name }
+            val activePort = obj.optString("active_port", "").trim()
+            var portDesc = ""
+            val ports = obj.optJSONArray("ports")
+            if (activePort.isNotEmpty() && ports != null) {
+                for (j in 0 until ports.length()) {
+                    val po = ports.optJSONObject(j) ?: continue
+                    if (po.optString("name", "") == activePort) {
+                        portDesc = po.optString("description", "").trim()
+                        break
+                    }
+                }
+            }
+            val label = if (portDesc.isNotEmpty() && !baseDesc.contains(portDesc, ignoreCase = true)) {
+                "$baseDesc ($portDesc)"
+            } else {
+                baseDesc
+            }
+            val pwId = props?.optString("object.id", "")?.trim()?.ifEmpty { null }
+            out.add(LinuxSinkEntry(sinkId = name, label = label, pwNodeId = pwId, isDefault = name == defaultSinkName))
+        }
+        return disambiguateLabels(out)
+    }
+
+    internal fun parsePactlSinksText(text: String, defaultSinkName: String = ""): List<LinuxSinkEntry> {
+        if (text.isBlank()) return emptyList()
+        val out = ArrayList<LinuxSinkEntry>()
+        var name = ""
+        var desc = ""
+        var activePort = ""
+        var pwId: String? = null
+        var inPorts = false
+        val portMap = HashMap<String, String>()
+
+        fun flush() {
+            if (name.isNotEmpty() && !name.endsWith(".monitor")) {
+                val baseDesc = desc.ifEmpty { name }
+                val portDesc = portMap[activePort].orEmpty()
+                val label = if (portDesc.isNotEmpty() && !baseDesc.contains(portDesc, ignoreCase = true)) {
+                    "$baseDesc ($portDesc)"
+                } else baseDesc
+                out.add(LinuxSinkEntry(sinkId = name, label = label, pwNodeId = pwId, isDefault = name == defaultSinkName))
+            }
+            name = ""; desc = ""; activePort = ""; pwId = null; inPorts = false; portMap.clear()
+        }
+
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.startsWith("Sink #")) {
+                flush()
+                continue
+            }
+            when {
+                line.startsWith("Name:") -> { inPorts = false; name = line.removePrefix("Name:").trim() }
+                line.startsWith("Description:") -> { inPorts = false; desc = line.removePrefix("Description:").trim() }
+                line.startsWith("Active Port:") -> { inPorts = false; activePort = line.removePrefix("Active Port:").trim() }
+                line.startsWith("Ports:") -> inPorts = true
+                line.startsWith("Formats:") || line.startsWith("Properties:") -> inPorts = false
+                line.startsWith("object.id =") -> {
+                    pwId = line.removePrefix("object.id =").trim().trim('"').ifEmpty { null }
+                }
+                inPorts -> {
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        val pk = line.substring(0, colon).trim()
+                        val pv = line.substring(colon + 1).trim().substringBefore(" (").trim()
+                        if (pk.isNotEmpty() && pv.isNotEmpty()) portMap[pk] = pv
+                    }
+                }
+            }
+        }
+        flush()
+        return disambiguateLabels(out)
+    }
+
+    internal fun parsePwDumpSinksJson(json: String): List<LinuxSinkEntry> {
+        val trimmed = json.trim()
+        if (!trimmed.startsWith("[")) return emptyList()
+        val arr = try { JSONArray(trimmed) } catch (_: Throwable) { return emptyList() }
+        val out = ArrayList<LinuxSinkEntry>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (obj.optString("type") != "PipeWire:Interface:Node") continue
+            val props = obj.optJSONObject("info")?.optJSONObject("props") ?: continue
+            if (props.optString("media.class") != "Audio/Sink") continue
+            val name = props.optString("node.name", "").trim()
+            if (name.isEmpty()) continue
+            val label = props.optString("node.description", "").trim()
+                .ifEmpty { props.optString("node.nick", "").trim() }
+                .ifEmpty { name }
+            val id = obj.optInt("id", -1).takeIf { it > 0 }?.toString()
+            out.add(LinuxSinkEntry(sinkId = name, label = label, pwNodeId = id))
+        }
+        return disambiguateLabels(out)
+    }
+
+    fun listSinks(forceRefresh: Boolean = false): List<LinuxSinkEntry> {
+        if (!isLinuxHost()) return emptyList()
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && cachedAtMs > 0L && (now - cachedAtMs) < CACHE_TTL_MS) {
+            return cachedSinks
+        }
+        var found: List<LinuxSinkEntry> = emptyList()
+        var backend = ""
+
+        val pactl = findBinary("pactl")
+        if (pactl != null) {
+            val infoOut = DesktopMediaProbe.runBoundedProcess(listOf(pactl, "info"), timeoutMs = 1500L, maxBytes = 16384)
+                ?.toString(Charsets.UTF_8).orEmpty()
+            if (infoOut.isNotBlank()) {
+                backend = if (infoOut.contains("PipeWire", ignoreCase = true)) "PipeWire" else "PulseAudio"
+            }
+            val defSink = DesktopMediaProbe.runBoundedProcess(listOf(pactl, "get-default-sink"), timeoutMs = 1500L, maxBytes = 4096)
+                ?.toString(Charsets.UTF_8)?.trim().orEmpty()
+            val jsonOut = DesktopMediaProbe.runBoundedProcess(listOf(pactl, "-f", "json", "list", "sinks"), timeoutMs = 2500L, maxBytes = 1024 * 1024)
+                ?.toString(Charsets.UTF_8).orEmpty()
+            if (jsonOut.trimStart().startsWith("[")) {
+                found = parsePactlSinksJson(jsonOut, defSink)
+            }
+            if (found.isEmpty()) {
+                val txtOut = DesktopMediaProbe.runBoundedProcess(listOf(pactl, "list", "sinks"), timeoutMs = 2500L, maxBytes = 1024 * 1024)
+                    ?.toString(Charsets.UTF_8).orEmpty()
+                found = parsePactlSinksText(txtOut, defSink)
+            }
+        }
+        if (found.isEmpty()) {
+            val pwDump = findBinary("pw-dump")
+            if (pwDump != null) {
+                val dumpOut = DesktopMediaProbe.runBoundedProcess(listOf(pwDump), timeoutMs = 2500L, maxBytes = 4 * 1024 * 1024)
+                    ?.toString(Charsets.UTF_8).orEmpty()
+                found = parsePwDumpSinksJson(dumpOut)
+                if (found.isNotEmpty() && backend.isEmpty()) backend = "PipeWire"
+            }
+        }
+        cachedSinks = found
+        cachedBackend = backend
+        cachedAtMs = now
+        return found
+    }
+
+    fun backendName(): String {
+        if (!isLinuxHost()) return ""
+        if (cachedAtMs == 0L) listSinks(forceRefresh = false)
+        return cachedBackend.ifEmpty { if (hasPlaybackClient()) "PipeWire / PulseAudio" else "ALSA" }
+    }
+
+    fun resolveSink(preferredLabelOrId: String?): LinuxSinkEntry? {
+        if (preferredLabelOrId.isNullOrBlank()) return null
+        val cur = listSinks(forceRefresh = false)
+        cur.firstOrNull { it.label == preferredLabelOrId || it.sinkId == preferredLabelOrId }?.let { return it }
+        return listSinks(forceRefresh = true)
+            .firstOrNull { it.label == preferredLabelOrId || it.sinkId == preferredLabelOrId }
+    }
+
+    fun openPipeSink(preferredLabelOrId: String?): PcmAudioSink? {
+        if (!isLinuxHost()) return null
+        val sinks = listSinks(forceRefresh = false)
+        val pacat = findBinary("pacat")
+        val pwCat = findBinary("pw-cat")
+        if (pacat == null && pwCat == null) return null
+        // When PipeWire/PulseAudio isn't active at all, let caller fall back cleanly to ALSA JavaSound
+        if (sinks.isEmpty() && cachedBackend.isEmpty()) return null
+
+        val entry = if (!preferredLabelOrId.isNullOrBlank()) {
+            resolveSink(preferredLabelOrId)
+                ?: throw IOException("Linux audio sink not found: $preferredLabelOrId")
+        } else null
+
+        val cmd = if (pacat != null) {
+            buildPacatCommand(pacat, entry?.sinkId)
+        } else {
+            buildPwCatCommand(pwCat!!, entry?.pwNodeId ?: entry?.sinkId)
+        }
+        return LinuxPipePcmSink(cmd).apply { start() }
+    }
+}
+
+/**
+ * Low-latency 24-bit Signed LE PCM sink streaming directly into Linux PipeWire (`pw-cat`) or PulseAudio (`pacat`).
+ * Uses a monotonic wall-clock pacer so the 64 KB kernel pipe never over-buffers beyond ~45 ms (crisp pause/seek/EQ/spectrum sync).
+ */
+private class LinuxPipePcmSink(
+    private val command: List<String>,
+    private val sampleRate: Int = DesktopMasterMixer.MASTER_SR,
+    private val channels: Int = DesktopMasterMixer.CHANNELS,
+    private val latencyMs: Int = 45,
+) : PcmAudioSink {
+    override val sampleBits: Int = 24
+    private val frameBytes: Int = channels * 3
+    override val bufferFrames: Int = ((sampleRate * latencyMs.toLong()) / 1000L).toInt().coerceAtLeast(1024)
+    @Volatile private var proc: Process? = null
+    @Volatile private var running: Boolean = false
+    private var startNs: Long = 0L
+    private var writtenFrames: Long = 0L
+
+    override val queuedFrames: Int
+        get() = if (running && proc?.isAlive == true) bufferFrames else 0
+
+    @Synchronized
+    override fun start() {
+        val cur = proc
+        if (cur != null && cur.isAlive) {
+            running = true
+            return
+        }
+        val p = ProcessBuilder(command)
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        // Fail fast if daemon rejected invalid/disconnected sink so DesktopMasterMixer auto-falls back to OS default!
+        if (p.waitFor(35L, TimeUnit.MILLISECONDS)) {
+            throw IOException("Linux audio sink exited immediately (code=${p.exitValue()})")
+        }
+        proc = p
+        running = true
+        startNs = 0L
+        writtenFrames = 0L
+    }
+
+    @Synchronized
+    override fun pause() {
+        running = false
+        stopProcessLocked()
+    }
+
+    @Synchronized
+    override fun flush() {
+        if (!running) stopProcessLocked()
+    }
+
+    override fun drain() {}
+
+    override fun writePcm16LE(bytes: ByteArray, offset: Int, length: Int): Int =
+        writePcmBytes(bytes, offset, length)
+
+    override fun writePcmBytes(bytes: ByteArray, offset: Int, length: Int): Int {
+        val p = synchronized(this) {
+            if (!running) return 0
+            val existing = proc
+            if (existing == null || !existing.isAlive) {
+                start()
+                proc
+            } else existing
+        } ?: throw IOException("Linux audio sink unavailable")
+
+        val frames = length / frameBytes
+        if (frames <= 0) return 0
+
+        // Pace writes to real-time + 45 ms lead so the 64 KB OS pipe never accumulates 200+ ms latency!
+        val now = System.nanoTime()
+        if (startNs == 0L) {
+            startNs = now
+            writtenFrames = 0L
+        } else {
+            val expectedNs = startNs + (writtenFrames * 1_000_000_000L) / sampleRate
+            val leadNs = expectedNs - now
+            val targetLeadNs = latencyMs * 1_000_000L
+            if (leadNs > targetLeadNs) {
+                val sleepMs = ((leadNs - targetLeadNs) / 1_000_000L).coerceAtMost(24L)
+                if (sleepMs > 0L) {
+                    try { Thread.sleep(sleepMs) } catch (_: InterruptedException) { }
+                }
+            } else if (now - expectedNs > 150_000_000L) {
+                // Re-anchor after scheduling stall so we never burst-flood the kernel pipe
+                startNs = now
+                writtenFrames = 0L
+            }
+        }
+
+        val out = p.outputStream
+        out.write(bytes, offset, length)
+        out.flush()
+        writtenFrames += frames
+        return length
+    }
+
+    @Synchronized
+    override fun close() {
+        running = false
+        stopProcessLocked()
+    }
+
+    private fun stopProcessLocked() {
+        val p = proc
+        proc = null
+        startNs = 0L
+        writtenFrames = 0L
+        if (p != null) {
+            try { p.outputStream.close() } catch (_: Throwable) { }
+            try { p.destroy() } catch (_: Throwable) { }
+            try {
+                if (!p.waitFor(80L, TimeUnit.MILLISECONDS)) p.destroyForcibly()
+            } catch (_: Throwable) {
+                try { p.destroyForcibly() } catch (_: Throwable) { }
+            }
+        }
+    }
+}
+
+/** Discovers available OS audio output devices (Windows / macOS / Linux PipeWire+PulseAudio) with 5s cache. */
 object DesktopAudioOutputs {
     val HI_RES_FORMAT = AudioFormat(48000f, 24, 2, true, false)
     val DEFAULT_FORMAT = AudioFormat(48000f, 16, 2, true, false)
@@ -37,12 +446,33 @@ object DesktopAudioOutputs {
 
     fun invalidateCache() {
         cachedAtMs = 0L
+        LinuxAudioSystem.invalidateCache()
+    }
+
+    fun backendName(): String {
+        val os = System.getProperty("os.name", "").lowercase()
+        return when {
+            "win" in os -> "Windows Audio"
+            "mac" in os -> "CoreAudio"
+            "linux" in os -> LinuxAudioSystem.backendName()
+            else -> "System Audio"
+        }
     }
 
     fun listOutputNames(forceRefresh: Boolean = false): List<String> {
         val now = System.currentTimeMillis()
         if (!forceRefresh && cachedAtMs > 0L && (now - cachedAtMs) < CACHE_TTL_MS) {
             return cachedNames
+        }
+        // On Linux with PipeWire/PulseAudio, expose real working sinks instead of busy raw ALSA `plughw:*` locks!
+        if (LinuxAudioSystem.isLinuxHost() && LinuxAudioSystem.hasPlaybackClient()) {
+            val linuxSinks = LinuxAudioSystem.listSinks(forceRefresh)
+            if (linuxSinks.isNotEmpty()) {
+                val names = linuxSinks.map { it.label }
+                cachedNames = names
+                cachedAtMs = now
+                return names
+            }
         }
         val info = DataLine.Info(SourceDataLine::class.java, DEFAULT_FORMAT)
         val fresh = AudioSystem.getMixerInfo().mapNotNull { mi ->
@@ -403,6 +833,9 @@ class DesktopMasterMixer(
         if (custom != null) {
             val fmt = AudioFormat(MASTER_SR.toFloat(), 16, CHANNELS, true, false)
             return custom(fmt, preferredOutputName, bufFrames * CHANNELS * 2)
+        }
+        if (LinuxAudioSystem.isLinuxHost()) {
+            LinuxAudioSystem.openPipeSink(preferredOutputName)?.let { return it }
         }
         val (line, bits) = DesktopAudioOutputs.openBestLine(preferredOutputName, bufFrames)
         val frameBytes = CHANNELS * (bits / 8)

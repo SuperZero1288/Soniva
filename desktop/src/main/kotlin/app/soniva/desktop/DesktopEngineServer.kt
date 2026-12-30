@@ -697,6 +697,9 @@ class DesktopEngineServer(
                 DesktopAudioOutputs.invalidateCache()
                 Player.setPreferredOutputName(name)
             }
+            "refresh_outputs" -> {
+                DesktopAudioOutputs.invalidateCache()
+            }
             "like" -> {
                 val s = songFromJson(req.getJSONObject("song"))
                 val targetLiked = req.optBoolean("liked", true)
@@ -1126,6 +1129,7 @@ class DesktopEngineServer(
             put("error", Player.error ?: "")
             put("volume", Player.masterVolume.toDouble())
             put("outputName", Player.preferredOutputName ?: "")
+            put("outputBackend", DesktopAudioOutputs.backendName())
             put("outputs", JSONArray(DesktopAudioOutputs.listOutputNames()))
             put("hasLocalLyrics", cur != null && LocalLyricsStore.has(cur.videoId))
 

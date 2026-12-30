@@ -584,8 +584,18 @@ List<HomeShelfRow> pairHomeShelves(List<Shelf> shelves) {
 class HomeScreen extends StatelessWidget {
   final SonivaStore store;
   final SonivaScheme cs;
+  final GlobalKey? outputBtnKey;
+  final bool outputBtnHidden;
+  final VoidCallback? onOpenOutput;
 
-  const HomeScreen({super.key, required this.store, required this.cs});
+  const HomeScreen({
+    super.key,
+    required this.store,
+    required this.cs,
+    this.outputBtnKey,
+    this.outputBtnHidden = false,
+    this.onOpenOutput,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -633,6 +643,31 @@ class HomeScreen extends StatelessWidget {
                     ],
                   ),
                   const Spacer(),
+                  if (onOpenOutput != null) ...[
+                    Opacity(
+                      opacity: outputBtnHidden ? 0.0 : 1.0,
+                      child: KeyedSubtree(
+                        key: outputBtnKey,
+                        child: M3IconBtn(
+                          key: const Key('home_output_device_btn'),
+                          icon: Icons.speaker_rounded,
+                          size: 42,
+                          iconSize: 20,
+                          bg: store.state.outputName.isNotEmpty
+                              ? cs.primaryContainer
+                              : cs.surfaceHigh,
+                          fg: store.state.outputName.isNotEmpty
+                              ? cs.onPrimaryContainer
+                              : cs.onSurface,
+                          tooltip: store.state.outputName.isNotEmpty
+                              ? '出力デバイス: ${store.state.outputName}'
+                              : '出力デバイス',
+                          onTap: onOpenOutput,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
                   M3IconBtn(
                     icon: Icons.refresh_rounded,
                     size: 42,

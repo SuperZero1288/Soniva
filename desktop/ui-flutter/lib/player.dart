@@ -1934,6 +1934,7 @@ class MorphNowPlayingOverlay extends StatefulWidget {
     SonivaScheme dockScheme,
     DockMetrics dm,
   )? dockOverlayBuilder;
+  final ValueChanged<GlobalKey?>? onPopupAnchorChanged;
 
   const MorphNowPlayingOverlay({
     super.key,
@@ -1946,18 +1947,20 @@ class MorphNowPlayingOverlay extends StatefulWidget {
     required this.showDock,
     required this.dockBuilder,
     this.dockOverlayBuilder,
+    this.onPopupAnchorChanged,
   });
 
   @override
-  State<MorphNowPlayingOverlay> createState() => _MorphNowPlayingOverlayState();
+  State<MorphNowPlayingOverlay> createState() => MorphNowPlayingOverlayState();
 }
 
-class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
+class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   PlayerSubTab? _subTab;
   int _subDir = 1;
   _PlayerPopup? _popup;
   bool _popupOpen = false;
+  bool _popupExternalAnchor = false;
   Rect? _popupAnchorRect;
   GlobalKey? _popupAnchorKey;
   double? _scrubFrac;
@@ -2384,18 +2387,33 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     return offset & box.size;
   }
 
-  void _openPopup(_PlayerPopup pop, GlobalKey? anchorKey) {
-    if (_popupOpen && _popup == pop) {
+  bool get hasOpenPopup => _popupOpen || _popup != null;
+
+  void openOutputPopupFrom(GlobalKey anchorKey) {
+    _popupExternalAnchor = true;
+    _openPopup(_PlayerPopup.output, anchorKey, external: true);
+  }
+
+  void dismissOpenPopup() => _dismissPopup();
+
+  void _openPopup(_PlayerPopup pop, GlobalKey? anchorKey,
+      {bool external = false}) {
+    if (_popupOpen && _popup == pop && _popupAnchorKey == anchorKey) {
       _dismissPopup();
       return;
+    }
+    if (pop == _PlayerPopup.output) {
+      unawaited(widget.store.postAction({'cmd': 'refresh_outputs'}));
     }
     final measured = _measureAnchorKey(anchorKey);
     setState(() {
       _popup = pop;
       _popupOpen = true;
+      _popupExternalAnchor = external;
       _popupAnchorKey = anchorKey;
       _popupAnchorRect = measured;
     });
+    widget.onPopupAnchorChanged?.call(anchorKey);
     _popupCtrl.stop();
     _popupCtrl.value = 0.0;
     _popupCtrl.animateWith(SpringSimulation(SonivaMotion.liquid, 0.0, 1.0, 0.0));
@@ -2409,9 +2427,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       _popupCtrl.value = 0.0;
       setState(() {
         _popup = null;
+        _popupExternalAnchor = false;
         _popupAnchorKey = null;
         _popupAnchorRect = null;
       });
+      widget.onPopupAnchorChanged?.call(null);
       return;
     }
     // Re-measure live anchor rect before closing so changes (device name / BPM width) land at 0.0px shift!
@@ -2425,9 +2445,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       if (mounted && !_popupOpen) {
         setState(() {
           _popup = null;
+          _popupExternalAnchor = false;
           _popupAnchorKey = null;
           _popupAnchorRect = null;
         });
+        widget.onPopupAnchorChanged?.call(null);
       }
     });
   }
@@ -2997,8 +3019,9 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 // ================================================================
                 if (_popup != null &&
                     (_popupOpen || _popupCtrl.value > 0.002) &&
-                    p > 0.65)
-                  _buildChipMorphPopupOverlay(_popup!, size, ps, prefs),
+                    (p > 0.65 || _popupExternalAnchor))
+                  _buildChipMorphPopupOverlay(
+                      _popup!, size, _popupExternalAnchor ? widget.cs : ps, prefs),
               ],
             );
           },
@@ -4689,7 +4712,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         : 'システム出力';
     final b = widget.store.state.bpm;
 
-    final double cardW = math.min(win.width - 48.0, centeredHero ? 360.0 : 430.0);
+    final double cardW = math.min(win.width - 48.0, centeredHero ? 360.0 : 444.0);
     double bpmCardH() {
       double h = 156.0;
       if (b != null) {
@@ -4706,8 +4729,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final double estCardH = switch (pop) {
       _PlayerPopup.bpm => bpmCardH(),
       _PlayerPopup.output =>
-        (114.0 + (widget.store.state.outputs.length + 1) * 48.0)
-            .clamp(190.0, math.min(460.0, win.height - 140.0)),
+        (214.0 + (widget.store.state.outputs.length + 1) * 56.0)
+            .clamp(276.0, math.min(520.0, win.height - 112.0)),
       _PlayerPopup.playlist =>
         (168.0 + widget.store.library.setlists.length * 48.0)
             .clamp(190.0, math.min(460.0, win.height - 140.0)),
@@ -4725,22 +4748,27 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final frame = computeChipPopupMorphFrame(t, anchorRect, targetRect);
 
     final chipPal = computePlayerChipPalette(ps, prefs.blur);
-    final bool isIconBtnAnchor = _popupAnchorKey == _headerOutputBtnKey ||
+    final bool isIconBtnAnchor = _popupExternalAnchor ||
+        _popupAnchorKey == _headerOutputBtnKey ||
         _popupAnchorKey == _headerQuickBtnKey ||
         _popupAnchorKey == _playlistBtnKey;
-    final Color startBg = switch (_popupAnchorKey) {
-      final k when k == _outputChipKey => chipPal.outputFill,
-      final k when k == _bpmChipKey => chipPal.bpmFill,
-      final k when k == _playlistBtnKey => Colors.transparent,
-      final k when k == _headerOutputBtnKey || k == _headerQuickBtnKey =>
-        ps.onSurface.withValues(alpha: 0.09),
-      _ => chipPal.popupBg,
-    };
+    final Color startBg = _popupExternalAnchor
+        ? (widget.store.state.outputName.isNotEmpty
+            ? ps.primaryContainer
+            : ps.surfaceHigh)
+        : switch (_popupAnchorKey) {
+            final k when k == _outputChipKey => chipPal.outputFill,
+            final k when k == _bpmChipKey => chipPal.bpmFill,
+            final k when k == _playlistBtnKey => Colors.transparent,
+            final k when k == _headerOutputBtnKey || k == _headerQuickBtnKey =>
+              ps.onSurface.withValues(alpha: 0.09),
+            _ => chipPal.popupBg,
+          };
     final Color endBg = chipPal.popupBg;
     final double blurRamp = chipPal.useBlur ? _smoothstep(0.06, 0.45, tc) : 0.0;
     final Color cardSurfaceCol = Color.lerp(
       startBg,
-      endBg.withValues(alpha: chipPal.useBlur ? 0.72 : 0.96),
+      endBg.withValues(alpha: chipPal.useBlur ? 0.76 : 0.96),
       _smoothstep(0.0, 0.55, tc),
     )!;
 
@@ -4748,63 +4776,152 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     Widget bodyContent;
     switch (pop) {
       case _PlayerPopup.output:
+        final activeName = widget.store.state.outputName;
+        final backend = widget.store.state.outputBackend;
         final devs = ['', ...widget.store.state.outputs];
         bodyContent = Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            for (final dev in devs) ...[
-              Builder(builder: (_) {
-                final active = (dev.isEmpty &&
-                        widget.store.state.outputName.isEmpty) ||
-                    (dev.isNotEmpty && dev == widget.store.state.outputName);
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: SpringPress(
-                    scaleTo: 0.98,
-                    onTap: () {
-                      _dismissPopup();
-                      widget.store.postAction(
-                        {'cmd': 'set_output', 'name': dev},
-                        snackOk: '出力デバイスを切り替えました',
-                      );
-                    },
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 10),
-                      decoration: BoxDecoration(
-                        color:
-                            active ? ps.primaryContainer : ps.surfaceContainer,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              dev.isEmpty ? 'システム既定のオーディオ出力' : dev,
-                              style: TextStyle(
-                                fontFamily: kFontSans,
-                                fontSize: 14,
-                                fontWeight: active
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                                color: active
-                                    ? ps.onPrimaryContainer
-                                    : ps.onSurface,
-                              ),
-                            ),
-                          ),
-                          if (active)
-                            Icon(Icons.check_rounded,
-                                size: 18, color: ps.onPrimaryContainer),
-                        ],
+            // Pinned top active-device card (never scrolls away!)
+            Row(
+              children: [
+                Text(
+                  '選択中',
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                    color: ps.onSurfaceVariant,
+                  ),
+                ),
+                const Spacer(),
+                if (backend.isNotEmpty)
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: ps.primaryContainer.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                    child: Text(
+                      backend,
+                      style: TextStyle(
+                        fontFamily: kFontMono,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: ps.primary,
                       ),
                     ),
                   ),
-                );
-              }),
-            ],
+              ],
+            ),
+            const SizedBox(height: 6),
+            Container(
+              key: const Key('output_popup_active_card'),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              decoration: BoxDecoration(
+                color: ps.primaryContainer,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 30,
+                    height: 30,
+                    decoration: BoxDecoration(
+                      color: ps.onPrimaryContainer.withValues(alpha: 0.14),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      _outputDeviceIcon(activeName),
+                      size: 17,
+                      color: ps.onPrimaryContainer,
+                    ),
+                  ),
+                  const SizedBox(width: 11),
+                  Expanded(
+                    child: Text(
+                      activeName.isEmpty
+                          ? 'システム既定のオーディオ出力'
+                          : activeName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: ps.onPrimaryContainer,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(
+                    Icons.check_circle_rounded,
+                    size: 19,
+                    color: ps.onPrimaryContainer,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Text(
+                  '利用可能なデバイス',
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                    color: ps.onSurfaceVariant,
+                  ),
+                ),
+                const Spacer(),
+                Text(
+                  '${devs.length} 件',
+                  style: TextStyle(
+                    fontFamily: kFontMono,
+                    fontSize: 11,
+                    color: ps.onSurfaceVariant.withValues(alpha: 0.78),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: SmoothDesktopScroll(
+                fadeSurface: Colors.white,
+                fadeStart: 14,
+                fadeEnd: 20,
+                padding: const EdgeInsets.only(top: 2, bottom: 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (int i = 0; i < devs.length; i++) ...[
+                      _OutputDeviceRow(
+                        label: devs[i].isEmpty
+                            ? 'システム既定のオーディオ出力'
+                            : devs[i],
+                        subtitle: devs[i].isEmpty ? 'OS の既定出力に自動追従' : null,
+                        icon: _outputDeviceIcon(devs[i]),
+                        active: (devs[i].isEmpty && activeName.isEmpty) ||
+                            (devs[i].isNotEmpty && devs[i] == activeName),
+                        ps: ps,
+                        onTap: () {
+                          _dismissPopup();
+                          widget.store.postAction(
+                            {'cmd': 'set_output', 'name': devs[i]},
+                            snackOk: '出力デバイスを切り替えました',
+                          );
+                        },
+                      ),
+                      if (i + 1 < devs.length) const SizedBox(height: 8),
+                    ],
+                  ],
+                ),
+              ),
+            ),
           ],
         );
 
@@ -5037,7 +5154,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final double startIconTop = (anchorRect.height - startIconSz) * 0.5;
     final double titleFade =
         isIconBtnAnchor ? _smoothstep(0.22, 0.74, tc) : 1.0;
-    final double bodyTop = centeredHero ? 124.0 : 66.0;
+    final double bodyTop = isOutput ? 76.0 : (centeredHero ? 124.0 : 66.0);
     final evCtrl = ps.ctrlStyle.ev;
 
     final Widget cardInner = Stack(
@@ -5060,11 +5177,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     scale: frame.bodyScale,
                     alignment: Alignment.topCenter,
                     child: Padding(
-                      padding: EdgeInsets.fromLTRB(20, bodyTop, 20, 16),
-                      child: isBpm
+                      padding: EdgeInsets.fromLTRB(20, bodyTop, 20, 18),
+                      child: (isBpm || isOutput)
                           ? bodyContent
-                          : SingleChildScrollView(
-                              physics: const BouncingScrollPhysics(),
+                          : SmoothDesktopScroll(
+                              fadeSurface: Colors.white,
+                              fadeStart: 12,
+                              fadeEnd: 18,
                               child: bodyContent,
                             ),
                     ),
@@ -5151,12 +5270,12 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               )!,
             ),
           ),
-          // Header title: fades out cleanly before collapsing into 40x40 icon buttons, or morphs directly from Output chip!
+          // Header title: fades out cleanly before collapsing into icon buttons, or morphs directly from Output chip!
           if (titleFade > 0.01)
             Positioned(
               left: lerpDouble(startIconLeft + startIconSz + 6.0, 51.0, tc)!,
-              top: lerpDouble((anchorRect.height - 16.0) * 0.5, 19.0, tc)!,
-              width: math.max(96.0, targetRect.width - 96.0),
+              top: lerpDouble((anchorRect.height - 16.0) * 0.5, 17.0, tc)!,
+              width: math.max(96.0, targetRect.width - (isOutput ? 136.0 : 96.0)),
               child: Opacity(
                 opacity: titleFade,
                 child: Column(
@@ -5165,7 +5284,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   children: [
                     Text(
                       switch (pop) {
-                        _PlayerPopup.output => outName,
+                        _PlayerPopup.output =>
+                          isIconBtnAnchor || tc > 0.55 ? '出力デバイス' : outName,
                         _PlayerPopup.playlist => '追加先を選択',
                         _PlayerPopup.quick => '音質・表示クイック設定',
                         _PlayerPopup.bpm => 'BPM・テンポ詳細',
@@ -5175,6 +5295,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       style: TextStyle(
                         fontFamily: evCtrl > 0.5 ? kFontMono : kFontSans,
                         fontSize: lerpDouble(12.0, 17.5, tc)!,
+                        height: 1.2,
                         fontWeight: FontWeight.w600,
                         color: Color.lerp(
                           isIconBtnAnchor ? ps.onSurface : chipPal.outputFg,
@@ -5183,41 +5304,65 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                         )!,
                       ),
                     ),
-                    if (isOutput && tc > 0.25)
+                    if (isOutput && tc > 0.25) ...[
+                      const SizedBox(height: 2),
                       Opacity(
                         opacity: ((tc - 0.25) / 0.55).clamp(0.0, 1.0),
                         child: Text(
                           '出力デバイスを選択',
                           maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontFamily: kFontSans,
                             fontSize: 12,
+                            height: 1.25,
                             color: ps.onSurfaceVariant,
                           ),
                         ),
                       ),
+                    ],
                   ],
                 ),
               ),
             ),
         ],
 
-        // 2c) Close button pinned to top-right
+        // 2c) Top-right header actions (refresh outputs + close button)
         if (frame.closeAlpha > 0.01)
           Positioned(
-            right: 12,
-            top: 12,
+            right: 14,
+            top: 14,
             child: IgnorePointer(
               ignoring: frame.closeAlpha < 0.35,
               child: Opacity(
                 opacity: frame.closeAlpha,
-                child: M3IconBtn(
-                  key: const Key('chip_popup_close'),
-                  icon: Icons.close_rounded,
-                  size: 34,
-                  iconSize: 19,
-                  fg: ps.onSurfaceVariant,
-                  onTap: _dismissPopup,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (isOutput) ...[
+                      M3IconBtn(
+                        key: const Key('output_popup_refresh'),
+                        icon: Icons.refresh_rounded,
+                        size: 34,
+                        iconSize: 18,
+                        fg: ps.onSurfaceVariant,
+                        tooltip: 'デバイス一覧を更新',
+                        onTap: () => widget.store.postAction(
+                          {'cmd': 'refresh_outputs'},
+                          snackOk: 'デバイス一覧を更新しました',
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                    M3IconBtn(
+                      key: const Key('chip_popup_close'),
+                      icon: Icons.close_rounded,
+                      size: 34,
+                      iconSize: 19,
+                      fg: ps.onSurfaceVariant,
+                      onTap: _dismissPopup,
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -6283,6 +6428,150 @@ class _SyncedLyricLineRow extends StatelessWidget {
                 ),
               ),
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+IconData _outputDeviceIcon(String deviceName) {
+  final low = deviceName.toLowerCase();
+  if (low.isEmpty) return Icons.settings_input_component_rounded;
+  if (low.contains('bluetooth') ||
+      low.contains('bluez') ||
+      low.contains('airpods') ||
+      low.contains('buds') ||
+      low.contains('wh-1000') ||
+      low.contains('wf-1000')) {
+    return Icons.bluetooth_audio_rounded;
+  }
+  if (low.contains('headphone') ||
+      low.contains('headset') ||
+      low.contains('earphone') ||
+      low.contains('ヘッドホン') ||
+      low.contains('イヤホン')) {
+    return Icons.headphones_rounded;
+  }
+  if (low.contains('hdmi') ||
+      low.contains('displayport') ||
+      low.contains('monitor') ||
+      low.contains('nvidia') ||
+      low.contains('lcd')) {
+    return Icons.monitor_rounded;
+  }
+  if (low.contains('usb') || low.contains('dac')) {
+    return Icons.usb_rounded;
+  }
+  return Icons.speaker_rounded;
+}
+
+class _OutputDeviceRow extends StatefulWidget {
+  final String label;
+  final String? subtitle;
+  final IconData icon;
+  final bool active;
+  final SonivaScheme ps;
+  final VoidCallback onTap;
+
+  const _OutputDeviceRow({
+    required this.label,
+    this.subtitle,
+    required this.icon,
+    required this.active,
+    required this.ps,
+    required this.onTap,
+  });
+
+  @override
+  State<_OutputDeviceRow> createState() => _OutputDeviceRowState();
+}
+
+class _OutputDeviceRowState extends State<_OutputDeviceRow> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final ps = widget.ps;
+    final active = widget.active;
+    final bg = active
+        ? ps.primaryContainer.withValues(alpha: _hover ? 0.80 : 0.68)
+        : _hover
+            ? ps.surfaceHigh
+            : ps.surfaceContainer.withValues(alpha: 0.88);
+    final fg = active ? ps.onPrimaryContainer : ps.onSurface;
+    final subFg = active
+        ? ps.onPrimaryContainer.withValues(alpha: 0.78)
+        : ps.onSurfaceVariant;
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: SpringPress(
+        scaleTo: 0.985,
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  color: active
+                      ? ps.onPrimaryContainer.withValues(alpha: 0.14)
+                      : ps.onSurface.withValues(alpha: 0.07),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(widget.icon, size: 16, color: fg),
+              ),
+              const SizedBox(width: 11),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 13.5,
+                        height: 1.28,
+                        fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                        color: fg,
+                      ),
+                    ),
+                    if (widget.subtitle != null) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        widget.subtitle!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 11.5,
+                          color: subFg,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (active) ...[
+                const SizedBox(width: 8),
+                Icon(Icons.check_rounded, size: 18, color: fg),
+              ],
+            ],
           ),
         ),
       ),
