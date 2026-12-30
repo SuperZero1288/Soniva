@@ -1128,9 +1128,9 @@ object StreamProxy {
         }
     }
 
-    fun trimMemory(activeId: String? = null, nextId: String? = null) {
+    fun trimMemory(activeId: String? = null, nextId: String? = null, outgoingId: String? = null) {
         for ((k, pt) in tracks.entries.toList()) {
-            if (pt.videoId == activeId || pt.videoId == nextId) continue
+            if (pt.videoId == activeId || pt.videoId == nextId || pt.videoId == outgoingId) continue
             if (pt.finished) {
                 pt.closeReader()
                 tracks.remove(k)

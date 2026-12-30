@@ -230,7 +230,12 @@ object DesktopDiscordIpc {
         if (buttons.isNotEmpty()) {
             val arr = JSONArray()
             for ((label, url) in buttons) {
-                arr.put(JSONObject().put("label", label.take(32)).put("url", url))
+                val safeUrl = if (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) {
+                    url
+                } else {
+                    "https://soundcloud.com"
+                }
+                arr.put(JSONObject().put("label", label.take(32)).put("url", safeUrl))
             }
             act.put("buttons", arr)
         }

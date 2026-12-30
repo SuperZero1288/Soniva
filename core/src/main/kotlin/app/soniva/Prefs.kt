@@ -42,6 +42,12 @@ object Prefs {
     var setupDone: Boolean get() = store.getBoolean("setup_done", false); set(v) = put("setup_done", v)
     var lastSetupStamp: Long get() = store.getLong("last_setup_stamp", 0L); set(v) = put("last_setup_stamp", v)
     var lastAppVersion: String get() = str("last_app_version"); set(v) = put("last_app_version", v)
+    /** Automatically check GitHub Releases for newer Soniva versions on app launch (default ON). */
+    var autoUpdateCheck: Boolean get() = store.getBoolean("auto_update_check", true); set(v) = put("auto_update_check", v)
+    /** Epoch millis of the last completed GitHub Releases update check (throttles background checks). */
+    var lastAutoUpdateCheckMs: Long get() = store.getLong("last_auto_update_check_ms", 0L); set(v) = put("last_auto_update_check_ms", v)
+    /** Release tag explicitly skipped by the user from an automatic update prompt (manual checks still display it). */
+    var skippedUpdateTag: String get() = str("skipped_update_tag"); set(v) = put("skipped_update_tag", v)
     var stopOnTaskKill: Boolean get() = store.getBoolean("stop_on_task_kill", true); set(v) = put("stop_on_task_kill", v)
     /** 0 = system, 1 = light, 2 = dark */
     var themeMode: Int get() = store.getInt("theme_mode", 2); set(v) = put("theme_mode", v)
@@ -174,6 +180,23 @@ object Prefs {
     var lyricsFontSize: Int
         get() = store.getInt("lyrics_font_size", 1).coerceIn(0, 3)
         set(v) = put("lyrics_font_size", v.coerceIn(0, 3))
+    /** Separate cover-display lyrics alignment (default true = centered on flip cover displays). */
+    var coverLyricsCenterAlign: Boolean
+        get() = store.getBoolean("cover_lyrics_center_align", true)
+        set(v) = put("cover_lyrics_center_align", v)
+    /** Separate cover-display lyrics font size level (0..3, default 1 = 標準). */
+    var coverLyricsFontSize: Int
+        get() = store.getInt("cover_lyrics_font_size", 1).coerceIn(0, 3)
+        set(v) = put("cover_lyrics_font_size", v.coerceIn(0, 3))
+
+    fun lyricsCenterAlignFor(cover: Boolean): Boolean = if (cover) coverLyricsCenterAlign else lyricsCenterAlign
+    fun setLyricsCenterAlignFor(cover: Boolean, v: Boolean) {
+        if (cover) coverLyricsCenterAlign = v else lyricsCenterAlign = v
+    }
+    fun lyricsFontSizeFor(cover: Boolean): Int = if (cover) coverLyricsFontSize else lyricsFontSize
+    fun setLyricsFontSizeFor(cover: Boolean, v: Int) {
+        if (cover) coverLyricsFontSize = v else lyricsFontSize = v
+    }
 
     var history: String get() = str("history", "[]"); set(v) = put("history", v)
     var lastQueue: String get() = str("last_queue", ""); set(v) = put("last_queue", v)

@@ -58,12 +58,123 @@ data class YtmChannel(
     val hasChannel: Boolean = true,
 )
 
+/**
+ * Tracks a single YouTube Music playback session's exact listened intervals (`[st, et]`)
+ * and monotonic real-time elapsed seconds (`rt`) for official-spec `/api/stats/playback`
+ * and `/api/stats/watchtime` pings (10s initial confirm -> 30s periodic heartbeats, plus
+ * flush on pause/seek/finish without prematurely closing the session on pause).
+ */
+class WatchtimeSession(
+    val videoId: String,
+    val cpn: String,
+    val playbackUrl: String?,
+    val watchtimeUrl: String?,
+    val durationSec: Int,
+    private val startUptimeMs: Long,
+    initialPosMs: Long = 0L,
+) {
+    data class Ping(
+        val isInitial: Boolean,
+        val startSec: Double,
+        val endSec: Double,
+        val cmtSec: Double,
+        val rtSec: Double,
+        val state: String,
+        val isFinal: Boolean,
+    )
+
+    private var segStartSec: Double = clampMediaSec(initialPosMs)
+    private var segStartUptimeMs: Long = startUptimeMs
+    private var playing: Boolean = true
+    private var totalReportedSec: Double = 0.0
+    var finished: Boolean = false
+        private set
+
+    fun initialPing(): Ping = Ping(
+        isInitial = true,
+        startSec = segStartSec,
+        endSec = segStartSec,
+        cmtSec = segStartSec,
+        rtSec = 0.0,
+        state = "playing",
+        isFinal = false,
+    )
+
+    /** Flushes elapsed playback since last flush if playing and >= [minDeltaSec]. */
+    fun flush(
+        posMs: Long,
+        nowMs: Long,
+        nextState: String = "playing",
+        isFinal: Boolean = false,
+        minDeltaSec: Double = 1.0,
+    ): Ping? {
+        if (finished) return null
+        val rt = ((nowMs - startUptimeMs).coerceAtLeast(1L)) / 1000.0
+        val rawPos = clampMediaSec(posMs)
+        val ping = if (playing) {
+            val wallDelta = ((nowMs - segStartUptimeMs).coerceAtLeast(0L)) / 1000.0
+            val rawEnd = rawPos.coerceAtLeast(segStartSec)
+            // Guard against spurious decoder/seek position jumps exceeding real elapsed time
+            val boundedEnd = if (wallDelta > 0.0 && rawEnd - segStartSec > wallDelta + 3.0) {
+                val cap = segStartSec + wallDelta
+                if (durationSec > 0) minOf(cap, durationSec.toDouble()) else cap
+            } else rawEnd
+            val delta = boundedEnd - segStartSec
+            if (delta >= minDeltaSec) {
+                val st = segStartSec
+                segStartSec = boundedEnd
+                segStartUptimeMs = nowMs
+                totalReportedSec += delta
+                Ping(false, st, boundedEnd, boundedEnd, rt, nextState, isFinal)
+            } else if (isFinal && totalReportedSec > 0.0) {
+                Ping(false, rawPos, rawPos, rawPos, rt, "paused", true)
+            } else null
+        } else if (isFinal && totalReportedSec > 0.0) {
+            Ping(false, rawPos, rawPos, rawPos, rt, "paused", true)
+        } else null
+
+        if (isFinal) {
+            finished = true
+            playing = false
+        } else if (nextState == "paused") {
+            playing = false
+        }
+        return ping
+    }
+
+    fun onResume(posMs: Long, nowMs: Long) {
+        if (finished) return
+        segStartSec = clampMediaSec(posMs)
+        segStartUptimeMs = nowMs
+        playing = true
+    }
+
+    fun onSeek(fromPosMs: Long, toPosMs: Long, nowMs: Long): Ping? {
+        if (finished) return null
+        val flushed = if (playing) flush(fromPosMs, nowMs, nextState = "playing", isFinal = false, minDeltaSec = 1.5) else null
+        segStartSec = clampMediaSec(toPosMs)
+        segStartUptimeMs = nowMs
+        return flushed
+    }
+
+    private fun clampMediaSec(posMs: Long): Double {
+        val s = (posMs.coerceAtLeast(0L)) / 1000.0
+        return if (durationSec > 0) minOf(s, durationSec.toDouble()) else s
+    }
+
+    companion object {
+        const val FIRST_HEARTBEAT_MS = 10_000L
+        const val PERIODIC_HEARTBEAT_MS = 30_000L
+    }
+}
+
 object YTM {
     private const val TAG = "YTM"
     private val JSON = MediaType.parse("application/json; charset=utf-8")
     const val WEB_REMIX_VERSION = "1.20251201.01.00"
-    const val VR_VERSION = "1.61.48"
-    const val VR_UA = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    const val VR_VERSION = "1.65.10"
+    const val VR_UA = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    const val VR_PICO_UA = "com.google.android.apps.youtube.vr.pico/1.65.10 (Linux; U; Android 12; A8110 Build/SQ3A.220605.009.A1) gzip"
     const val IOS_VERSION = "20.10.4"
     const val IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     const val VISIONOS_VERSION = "0.1"
@@ -96,26 +207,35 @@ object YTM {
     /** Warms visitorData in the background so the very first track play doesn't block on sw.js_data. */
     fun warmup() { ensureSwVisitor(force = false) }
 
+    private fun fetchFreshSwVisitor(): String {
+        for (swUrl in listOf("https://music.youtube.com/sw.js_data", "https://www.youtube.com/sw.js_data")) {
+            try {
+                val req = Request.Builder().url(swUrl)
+                    .cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+                    .header("User-Agent", Http.desktopUA)
+                    .build()
+                Http.client.newCall(req).execute().use { r ->
+                    val raw = r.body()?.string()?.removePrefix(")]}'")?.trim() ?: return@use
+                    val vd = JSONArray(raw).arr(0, 2, 0, 0)?.optString(13) ?: ""
+                    if (vd.length > 60) return vd
+                }
+            } catch (t: Throwable) {
+                SonivaRuntime.logW(TAG, "sw.js_data failed ($swUrl)", t)
+            }
+        }
+        return ""
+    }
+
     private fun ensureSwVisitor(force: Boolean = false): String {
         if (!force && swVisitorData.length > 60) return swVisitorData
         if (!force && Prefs.visitorData.length > 60) { swVisitorData = Prefs.visitorData; return swVisitorData }
-        return try {
-            val req = Request.Builder().url("https://music.youtube.com/sw.js_data")
-                .header("User-Agent", Http.desktopUA)
-                .build()
-            Http.client.newCall(req).execute().use { r ->
-                val raw = r.body()?.string()?.removePrefix(")]}'")?.trim() ?: return ""
-                val vd = JSONArray(raw).arr(0, 2, 0, 0)?.optString(13) ?: ""
-                if (vd.isNotEmpty()) {
-                    swVisitorData = vd
-                    Prefs.visitorData = vd
-                }
-                vd
-            }
-        } catch (t: Throwable) {
-            SonivaRuntime.logW(TAG, "sw.js_data failed", t)
-            Prefs.visitorData
+        val fresh = fetchFreshSwVisitor()
+        if (fresh.length > 60) {
+            swVisitorData = fresh
+            if (!force || Prefs.visitorData.length <= 60) Prefs.visitorData = fresh
+            return fresh
         }
+        return Prefs.visitorData
     }
 
     val hl: String
@@ -1097,6 +1217,9 @@ object YTM {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String?, String?>>?): Boolean = size > 16
     }
 
+    private fun fmtTrackSec(sec: Double): String =
+        String.format(Locale.US, "%.3f", sec.coerceAtLeast(0.0))
+
     fun buildTrackingUrl(
         baseUrl: String?,
         videoId: String,
@@ -1107,13 +1230,19 @@ object YTM {
         elapsedSec: Int? = null,
         durationSec: Int = 0,
         isFinal: Boolean = false,
+        startSec: Double? = null,
+        endSec: Double? = null,
+        cmtSec: Double? = null,
+        rtSec: Double? = null,
+        stateOverride: String? = null,
     ): String {
+        val isWatchtime = elapsedSec != null || (startSec != null && endSec != null)
         val host = if (useMusicHost) "music.youtube.com" else "www.youtube.com"
         var url = if (!baseUrl.isNullOrBlank()) {
             baseUrl.replace("https://s.youtube.com", "https://$host")
                 .replace("https://www.youtube.com", "https://$host")
         } else {
-            "https://$host/api/stats/${if (elapsedSec == null) "playback" else "watchtime"}?ns=yt&el=detailpage&docid=$videoId"
+            "https://$host/api/stats/${if (!isWatchtime) "playback" else "watchtime"}?ns=yt&el=detailpage&docid=$videoId"
         }
         fun setParam(k: String, v: String) {
             val encV = URLEncoder.encode(v, "UTF-8")
@@ -1132,16 +1261,163 @@ object YTM {
         setParam("docid", videoId)
         setParam("muted", "0")
         if (durationSec > 0) setParam("len", durationSec.toString())
-        if (elapsedSec != null) {
+        if (startSec != null && endSec != null) {
+            val st = fmtTrackSec(startSec)
+            val et = fmtTrackSec(endSec.coerceAtLeast(startSec))
+            val cmt = fmtTrackSec(cmtSec ?: endSec)
+            val rt = fmtTrackSec(rtSec ?: (endSec - startSec).coerceAtLeast(0.001))
+            setParam("st", st)
+            setParam("et", et)
+            setParam("cmt", cmt)
+            setParam("rt", rt)
+            setParam("state", stateOverride ?: if (isFinal) "paused" else "playing")
+            if (isFinal) setParam("final", "1")
+        } else if (elapsedSec != null) {
             val sec = elapsedSec.coerceAtLeast(1).toString()
             setParam("st", "0")
             setParam("et", sec)
             setParam("cmt", sec)
             setParam("rt", sec)
-            setParam("state", if (isFinal) "paused" else "playing")
+            setParam("state", stateOverride ?: if (isFinal) "paused" else "playing")
             if (isFinal) setParam("final", "1")
+        } else {
+            cmtSec?.let { setParam("cmt", fmtTrackSec(it)) }
+            rtSec?.let { setParam("rt", fmtTrackSec(it)) }
         }
         return url
+    }
+
+    /** Sends an official-spec segmented [WatchtimeSession.Ping] for [session]. */
+    fun reportPlaybackPing(session: WatchtimeSession, ping: WatchtimeSession.Ping) {
+        if (!Prefs.loggedIn || session.videoId.isBlank() || SoundCloud.isTrack(session.videoId) || session.videoId.startsWith("local:")) return
+        val cookie = Prefs.ytCookie
+        val useCookie = cookie.contains("SAPISID")
+        val bearer = if (!useCookie && Prefs.ytOAuthRefresh.isNotEmpty()) TvAuth.ensureAccessToken() else null
+        if (!useCookie && bearer == null) return
+        try {
+            val (authPb, authWt) = ensureAuthTrackingUrls(session.videoId, session.cpn, session.playbackUrl, session.watchtimeUrl)
+            val url = buildTrackingUrl(
+                baseUrl = if (ping.isInitial) authPb else authWt,
+                videoId = session.videoId,
+                cpn = session.cpn,
+                clientName = if (useCookie) "WEB_REMIX" else "TVHTML5",
+                clientVersion = if (useCookie) WEB_REMIX_VERSION else TvAuth.TV_VERSION,
+                useMusicHost = useCookie,
+                durationSec = session.durationSec,
+                isFinal = ping.isFinal,
+                startSec = if (ping.isInitial) null else ping.startSec,
+                endSec = if (ping.isInitial) null else ping.endSec,
+                cmtSec = ping.cmtSec,
+                rtSec = ping.rtSec,
+                stateOverride = ping.state,
+            )
+            val rb = Request.Builder().url(url).get()
+                .header("User-Agent", if (useCookie) Http.desktopUA else TvAuth.UA)
+            if (useCookie) {
+                rb.header("Origin", "https://music.youtube.com")
+                rb.header("Referer", "https://music.youtube.com/")
+                rb.header("Cookie", cookie)
+                authHeader(cookie, "https://music.youtube.com")?.let { rb.header("Authorization", it) }
+                rb.header("X-Goog-AuthUser", "0")
+                if (Prefs.ytPageId.isNotEmpty()) rb.header("X-Goog-PageId", Prefs.ytPageId)
+            } else if (bearer != null) {
+                rb.header("Authorization", "Bearer $bearer")
+                if (Prefs.ytPageId.isNotEmpty()) rb.header("X-Goog-PageId", Prefs.ytPageId)
+            }
+            Http.client.newCall(rb.build()).execute().use { r ->
+                if (!r.isSuccessful) SonivaRuntime.logW(TAG, "history ping HTTP ${r.code()}")
+            }
+        } catch (t: Throwable) {
+            SonivaRuntime.logW(TAG, "history ping failed", t)
+        }
+    }
+
+    /** Debug-only privacy-safe probe to check whether YouTube returns badge/recap pages for the signed-in session (logs zero secrets). */
+    fun probeBadgesDebug(): String {
+        val cookie = Prefs.ytCookie
+        val useCookie = cookie.contains("SAPISID")
+        val hasTv = Prefs.ytOAuthRefresh.isNotEmpty()
+        val sb = StringBuilder("auth: loggedIn=${Prefs.loggedIn} cookie=$useCookie tvOAuth=$hasTv\n")
+        if (!Prefs.loggedIn) return sb.toString()
+
+        fun summarize(tag: String, j: JSONObject) {
+            val keys = j.keys().asSequence().take(8).joinToString(",")
+            val browseIds = LinkedHashSet<String>()
+            val rendererHits = LinkedHashSet<String>()
+            fun walk(v: Any?, depth: Int) {
+                if (depth > 9 || v == null) return
+                when (v) {
+                    is JSONObject -> {
+                        val it = v.keys()
+                        while (it.hasNext()) {
+                            val k = it.next()
+                            if (k == "browseId") {
+                                val bid = v.optString(k)
+                                if (bid.contains("badge", true) || bid.contains("recap", true) || bid.contains("gamif", true)) browseIds.add(bid)
+                            }
+                            if (k.contains("badge", true) || k.contains("recap", true) || k.contains("gamif", true)) {
+                                rendererHits.add(k)
+                            }
+                            walk(v.opt(k), depth + 1)
+                        }
+                    }
+                    is JSONArray -> for (i in 0 until minOf(v.length(), 40)) walk(v.opt(i), depth + 1)
+                }
+            }
+            walk(j, 0)
+            val err = j.optJSONObject("error")?.let { "err=${it.optInt("code")}:${it.optString("status")}" } ?: "ok"
+            sb.append("$tag => $err keys=[$keys] hits=${rendererHits.take(8)} bids=${browseIds.take(8)}\n")
+        }
+
+        for (bid in listOf("FEbadges", "FEmusic_badges", "FEmusic_recap")) {
+            try {
+                summarize("WEB_REMIX/$bid", post("browse", JSONObject().put("browseId", bid), auth = true))
+            } catch (t: Throwable) {
+                sb.append("WEB_REMIX/$bid => EX: ${t.message}\n")
+            }
+        }
+        try {
+            summarize("WEB_REMIX/account_menu", post("account/account_menu", JSONObject(), auth = true))
+        } catch (t: Throwable) {
+            sb.append("WEB_REMIX/account_menu => EX: ${t.message}\n")
+        }
+        // Probe ANDROID_MUSIC client for FEbadges
+        try {
+            val payload = JSONObject()
+                .put("context", JSONObject().put("client", JSONObject()
+                    .put("clientName", "ANDROID_MUSIC")
+                    .put("clientVersion", "7.29.52")
+                    .put("androidSdkVersion", 34)
+                    .put("hl", hl)
+                    .put("gl", gl)))
+                .put("browseId", "FEbadges")
+            val rb = Request.Builder()
+                .url("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+                .post(RequestBody.create(JSON, payload.toString()))
+                .header("User-Agent", "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14)")
+                .header("X-YouTube-Client-Name", "21")
+                .header("X-YouTube-Client-Version", "7.29.52")
+            if (useCookie) {
+                rb.header("Origin", "https://music.youtube.com")
+                rb.header("Cookie", cookie)
+                authHeader(cookie, "https://music.youtube.com")?.let { rb.header("Authorization", it) }
+                rb.header("X-Goog-AuthUser", "0")
+                if (Prefs.ytPageId.isNotEmpty()) rb.header("X-Goog-PageId", Prefs.ytPageId)
+            } else if (hasTv) {
+                TvAuth.ensureAccessToken()?.let { rb.header("Authorization", "Bearer $it") }
+            }
+            Http.client.newCall(rb.build()).execute().use { resp ->
+                val raw = resp.body()?.string() ?: ""
+                if (resp.isSuccessful && raw.startsWith("{")) {
+                    summarize("ANDROID_MUSIC/FEbadges(HTTP ${resp.code()})", JSONObject(raw))
+                } else {
+                    sb.append("ANDROID_MUSIC/FEbadges => HTTP ${resp.code()} len=${raw.length}\n")
+                }
+            }
+        } catch (t: Throwable) {
+            sb.append("ANDROID_MUSIC/FEbadges => EX: ${t.message}\n")
+        }
+        return sb.toString()
     }
 
     /** Obtains user-authenticated playbackTracking URLs (bound to the logged-in account's plid/ei) so YouTube Music records history & updates recommendations. */
@@ -1220,7 +1496,12 @@ object YTM {
 
     // ---------- streams ----------
 
-    private data class StreamClient(val name: String, val ua: String, val call: (String, String) -> JSONObject)
+    private data class StreamClient(
+        val name: String,
+        val ua: String,
+        val supportsWebmFullTrack: Boolean,
+        val call: (String, String) -> JSONObject,
+    )
 
     private fun playerIOS(videoId: String, vd: String): JSONObject {
         val ctx = JSONObject().put("client", JSONObject().apply {
@@ -1253,6 +1534,17 @@ object YTM {
             if (vd.isNotEmpty()) put("visitorData", vd)
         })
         return playerCall(videoId, ctx, VR_UA, "28", VR_VERSION)
+    }
+
+    private fun playerVRPico(videoId: String, vd: String): JSONObject {
+        val ctx = JSONObject().put("client", JSONObject().apply {
+            put("clientName", "ANDROID_VR"); put("clientVersion", VR_VERSION)
+            put("deviceMake", "Pico"); put("deviceModel", "A8110")
+            put("androidSdkVersion", 31); put("osName", "Android"); put("osVersion", "12")
+            put("hl", hl); put("gl", gl)
+            if (vd.isNotEmpty()) put("visitorData", vd)
+        })
+        return playerCall(videoId, ctx, VR_PICO_UA, "28", VR_VERSION)
     }
 
     private fun playerCall(videoId: String, ctx: JSONObject, ua: String, clientId: String, ver: String): JSONObject {
@@ -1331,22 +1623,48 @@ object YTM {
     fun stream(videoId: String, allowWebm: Boolean, excludeClient: String? = null): PlayerResult {
         var lastErr = "再生できません"
         val all = listOf(
-            StreamClient("VISIONOS", VISIONOS_UA, ::playerVisionOS),
-            StreamClient("ANDROID_VR", VR_UA, ::playerVR),
-            StreamClient("IOS", IOS_UA, ::playerIOS),
+            StreamClient("VISIONOS", VISIONOS_UA, supportsWebmFullTrack = true, call = ::playerVisionOS),
+            // ANDROID_VR 1.65.10 mp4 (itag 140) streams full tracks cleanly; webm (251) 403s past 1MB on VR.
+            StreamClient("ANDROID_VR", VR_UA, supportsWebmFullTrack = false, call = ::playerVR),
+            StreamClient("ANDROID_VR_PICO", VR_PICO_UA, supportsWebmFullTrack = false, call = ::playerVRPico),
+            // shortcut: IOS dropped — its googlevideo URLs 403 past ~1 MB without a GVS PO token; re-add once poToken exists.
         )
         val pref = preferredClient
         val clients = (all.filter { it.name == pref } + all.filter { it.name != pref }).filter { it.name != excludeClient }
-        for (refreshVd in listOf(false, true)) {
-            val vd = ensureSwVisitor(force = refreshVd)
+        // Round 0 always uses the warm persisted visitorData (which passes YouTube's anti-bot trust checks).
+        // Only if every client fails on the warm visitorData do we probe fresh sw.js_data candidates —
+        // and we NEVER overwrite a warm Prefs.visitorData until a fresh candidate actually succeeds with status == "OK".
+        val triedVds = HashSet<String>()
+        for (round in 0..2) {
+            val vd = if (round == 0) {
+                ensureSwVisitor(force = false)
+            } else {
+                fetchFreshSwVisitor().ifEmpty { ensureSwVisitor(force = false) }
+            }
+            if (round > 0 && !triedVds.add(vd)) continue
+            triedVds.add(vd)
+            var sawBotBlock = false
             for (cl in clients) {
                 try {
                     val j = cl.call(videoId, vd)
                     val status = j.str("playabilityStatus", "status")
-                    if (status != "OK") { lastErr = j.str("playabilityStatus", "reason") ?: status ?: lastErr; continue }
+                    if (status != "OK") {
+                        val reason = j.str("playabilityStatus", "reason") ?: status ?: lastErr
+                        lastErr = reason
+                        if (status == "LOGIN_REQUIRED" || reason.contains("bot", ignoreCase = true) || reason.contains("ログイン")) {
+                            sawBotBlock = true
+                        }
+                        continue
+                    }
                     val formats = j.arr("streamingData", "adaptiveFormats").objs().filter { it.optString("mimeType").startsWith("audio/") && it.has("url") }
                     if (formats.isEmpty()) { lastErr = "音声ストリームが見つかりません"; continue }
-                    val f = pickBestAudioFormat(formats, allowWebm, Prefs.lowQuality) ?: continue
+                    val f = pickBestAudioFormat(formats, allowWebm && cl.supportsWebmFullTrack, Prefs.lowQuality)
+                        ?: pickBestAudioFormat(formats, allowWebm, Prefs.lowQuality)
+                        ?: continue
+                    if (vd.length > 60) {
+                        swVisitorData = vd
+                        Prefs.visitorData = vd
+                    }
                     val url = f.getString("url")
                     val expire = Regex("[?&]expire=(\\d+)").find(url)?.groupValues?.get(1)?.toLongOrNull()?.times(1000) ?: (System.currentTimeMillis() + 3600_000)
                     val vdObj = j.optJSONObject("videoDetails")
@@ -1396,6 +1714,7 @@ object YTM {
                     SonivaRuntime.logW(TAG, "player ${cl.name} failed", t); lastErr = t.message ?: lastErr
                 }
             }
+            if (!sawBotBlock) break
         }
         throw RuntimeException(lastErr)
     }

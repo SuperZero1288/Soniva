@@ -12,14 +12,17 @@ class WindowBridge {
   static const _ch = MethodChannel('soniva/window');
   static VoidCallback? _onNavBack;
   static VoidCallback? _onNavForward;
+  static VoidCallback? _onCloseRequested;
   static bool _handlerInstalled = false;
 
   static void setNavigationHandler({
     VoidCallback? onBack,
     VoidCallback? onForward,
+    VoidCallback? onCloseRequested,
   }) {
     _onNavBack = onBack;
     _onNavForward = onForward;
+    _onCloseRequested = onCloseRequested;
     if (!_handlerInstalled) {
       _handlerInstalled = true;
       _ch.setMethodCallHandler((call) async {
@@ -27,9 +30,17 @@ class WindowBridge {
           _onNavBack?.call();
         } else if (call.method == 'navForward') {
           _onNavForward?.call();
+        } else if (call.method == 'closeRequested') {
+          _onCloseRequested?.call();
         }
       });
     }
+  }
+
+  static Future<void> setConfirmClose(bool confirm) async {
+    try {
+      await _ch.invokeMethod('setConfirmClose', confirm);
+    } catch (_) {}
   }
 
   static Future<void> startDrag() async {
@@ -152,10 +163,12 @@ class SonivaStore extends ChangeNotifier {
   bool setupSkippable = false;
   String setupPrevVersion = '';
   bool showUpdateDialog = false;
+  bool showCloseConfirmDialog = false;
   String _dismissedUpdateTag = '';
   bool _setupChecked = false;
   bool? _lastWmManaged;
   bool? _lastDark;
+  bool? _lastConfirmClose;
   String _lastTitle = '';
   double? _optimisticUiScale;
   double? _optimisticVol;
@@ -180,6 +193,13 @@ class SonivaStore extends ChangeNotifier {
 
   BrowseData? browse;
   bool browseLoading = false;
+  SetlistItem? activeSetlistDetail;
+  int? mixEditorPairIdx;
+  Song? pendingAddToSetlistSong;
+  Song? pendingAddToPlaylistSong;
+  List<MediaItem> editablePlaylists = const [];
+  bool editablePlaylistsLoading = false;
+  Timer? _setlistBpmRefreshDebounce;
 
   String searchQuery = '';
   String searchSubmittedQuery = '';
@@ -608,6 +628,11 @@ class SonivaStore extends ChangeNotifier {
       _lastDark = state.coreScheme.dark;
       unawaited(WindowBridge.setDark(state.coreScheme.dark));
     }
+    final wantConfirmClose = shouldConfirmClose;
+    if (_lastConfirmClose != wantConfirmClose) {
+      _lastConfirmClose = wantConfirmClose;
+      unawaited(WindowBridge.setConfirmClose(wantConfirmClose));
+    }
     final nextTitle =
         state.current != null ? '${state.current!.t} — Soniva' : 'Soniva';
     if (_lastTitle != nextTitle) {
@@ -631,6 +656,8 @@ class SonivaStore extends ChangeNotifier {
       dur: state.dur,
       buf: state.buf,
       playing: state.playing,
+      crossfading: state.isCrossfading,
+      crossfadeProgress: state.crossfadeProgress,
       liveBpm: songChanged
           ? state.bpm?.value
           : (state.bpm?.value ?? tickNotifier.value.liveBpm),
@@ -639,6 +666,15 @@ class SonivaStore extends ChangeNotifier {
           : (state.bpm?.isEst ?? tickNotifier.value.liveBpmEst),
       spec: tickNotifier.value.spec,
     );
+    if (activeSetlistDetail != null) {
+      _setlistBpmRefreshDebounce?.cancel();
+      _setlistBpmRefreshDebounce =
+          Timer(const Duration(milliseconds: 500), () {
+        if (!_disposed && activeSetlistDetail != null) {
+          unawaited(refreshActiveSetlist());
+        }
+      });
+    }
     notifyListeners();
   }
 
@@ -732,16 +768,38 @@ class SonivaStore extends ChangeNotifier {
   }
 
   bool get canGoBack =>
+      pendingAddToSetlistSong != null ||
+      pendingAddToPlaylistSong != null ||
       _backStack.isNotEmpty ||
+      mixEditorPairIdx != null ||
+      activeSetlistDetail != null ||
       browse != null ||
       (activeTab == DesktopTab.settings && settingsPage != null);
 
   bool get canGoForward => _forwardStack.isNotEmpty;
 
   bool goBack() {
-    if (_backStack.isNotEmpty) {
-      _forwardStack.add(_curSnapshot);
+    if (pendingAddToSetlistSong != null) {
+      closeAddToSetlistModal();
+      return true;
+    }
+    if (pendingAddToPlaylistSong != null) {
+      closeAddToPlaylistModal();
+      return true;
+    }
+    if (mixEditorPairIdx != null) {
+      closeMixEditor();
+      return true;
+    }
+    if (activeSetlistDetail != null) {
+      closeSetlist();
+      return true;
+    }
+    final cur = _curSnapshot;
+    while (_backStack.isNotEmpty) {
       final prev = _backStack.removeLast();
+      if (prev.sameAs(cur)) continue;
+      _forwardStack.add(cur);
       _applySnapshot(prev, isForward: false);
       return true;
     }
@@ -784,7 +842,11 @@ class SonivaStore extends ChangeNotifier {
 
   void selectTab(DesktopTab tab) {
     if (activeTab == tab) {
-      if (browse != null) {
+      if (mixEditorPairIdx != null) {
+        closeMixEditor();
+      } else if (activeSetlistDetail != null) {
+        closeSetlist();
+      } else if (browse != null) {
         closeBrowse();
       } else if (tab == DesktopTab.settings && settingsPage != null) {
         openSettingsPage(null);
@@ -795,8 +857,278 @@ class SonivaStore extends ChangeNotifier {
     tabDirection = tab.index > activeTab.index ? 1 : -1;
     activeTab = tab;
     browse = null;
+    activeSetlistDetail = null;
+    mixEditorPairIdx = null;
     notifyListeners();
     if (tab == DesktopTab.library) unawaited(refreshLibrary());
+  }
+
+  // Setlist & Spotify-style Mix Studio helpers
+  void openSetlist(SetlistItem sl) {
+    browseDirection = 1;
+    activeSetlistDetail = sl;
+    mixEditorPairIdx = null;
+    notifyListeners();
+    unawaited(refreshActiveSetlist());
+  }
+
+  Future<void> refreshActiveSetlist() async {
+    final cur = activeSetlistDetail;
+    if (cur == null || port == 0) return;
+    try {
+      final j = await getJson(
+          '/api/setlist?id=${Uri.encodeQueryComponent(cur.id)}');
+      if (_disposed || activeSetlistDetail?.id != cur.id) return;
+      if (j['id'] != null) {
+        activeSetlistDetail = SetlistItem.fromJson(j);
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  void openMixEditor(int pairIdx) {
+    final sl = activeSetlistDetail;
+    if (sl == null || pairIdx < 0 || pairIdx >= sl.songs.length - 1) return;
+    browseDirection = 1;
+    mixEditorPairIdx = pairIdx;
+    notifyListeners();
+  }
+
+  void closeMixEditor() {
+    if (mixEditorPairIdx == null) return;
+    browseDirection = -1;
+    mixEditorPairIdx = null;
+    notifyListeners();
+  }
+
+  void closeSetlist() {
+    if (activeSetlistDetail == null && mixEditorPairIdx == null) return;
+    browseDirection = -1;
+    mixEditorPairIdx = null;
+    activeSetlistDetail = null;
+    notifyListeners();
+  }
+
+  void openAddToSetlistModal(Song song) {
+    pendingAddToPlaylistSong = null;
+    pendingAddToSetlistSong = song;
+    notifyListeners();
+    if (library.setlists.isEmpty) unawaited(refreshLibrary());
+  }
+
+  void closeAddToSetlistModal() {
+    if (pendingAddToSetlistSong == null) return;
+    pendingAddToSetlistSong = null;
+    notifyListeners();
+  }
+
+  void openAddToPlaylistModal(Song song) {
+    pendingAddToSetlistSong = null;
+    pendingAddToPlaylistSong = song;
+    notifyListeners();
+    unawaited(refreshEditablePlaylists());
+  }
+
+  void closeAddToPlaylistModal() {
+    if (pendingAddToPlaylistSong == null) return;
+    pendingAddToPlaylistSong = null;
+    notifyListeners();
+  }
+
+  Future<void> refreshEditablePlaylists() async {
+    if (!state.auth.ytmLoggedIn || port == 0) {
+      editablePlaylists = library.ytmPlaylists;
+      editablePlaylistsLoading = false;
+      notifyListeners();
+      return;
+    }
+    editablePlaylistsLoading = true;
+    notifyListeners();
+    try {
+      final j = await getJson('/api/playlists/editable');
+      if (_disposed) return;
+      final list = (j['playlists'] as List?)
+              ?.whereType<Map<String, dynamic>>()
+              .map(MediaItem.fromJson)
+              .toList() ??
+          const <MediaItem>[];
+      editablePlaylists = list.isNotEmpty ? list : library.ytmPlaylists;
+    } catch (_) {
+      if (_disposed) return;
+      editablePlaylists = library.ytmPlaylists;
+    }
+    editablePlaylistsLoading = false;
+    notifyListeners();
+  }
+
+  Future<bool> addSongToPlaylist(String playlistId, Song song) async {
+    final res = await postAction(
+      {
+        'cmd': 'playlist_add_song',
+        'playlistId': playlistId,
+        'song': song.toJson(),
+      },
+      snackOk: 'プレイリストに追加しました',
+    );
+    return res['ok'] != false;
+  }
+
+  Future<bool> createPlaylistAndAdd(String title, Song song) async {
+    final t = title.trim();
+    if (t.isEmpty) return false;
+    final res = await postAction(
+      {
+        'cmd': 'playlist_create',
+        'title': t,
+        'song': song.toJson(),
+      },
+      snackOk: 'プレイリスト「$t」を作成して追加しました',
+    );
+    if (res['ok'] != false) {
+      unawaited(refreshEditablePlaylists());
+      unawaited(refreshLibrary());
+      return true;
+    }
+    return false;
+  }
+
+  Future<SetlistItem?> createSetlist(String title) async {
+    final t = title.trim();
+    if (t.isEmpty) return null;
+    final res = await postAction(
+      {'cmd': 'setlist_create', 'title': t},
+      snackOk: 'セットリストを作成しました',
+    );
+    _applySetlistFromResp(res);
+    final slObj = res['setlist'];
+    if (slObj is Map<String, dynamic>) {
+      return SetlistItem.fromJson(slObj);
+    }
+    return null;
+  }
+
+  Future<void> deleteSetlist(String id) async {
+    final res = await postAction(
+      {'cmd': 'setlist_delete', 'id': id},
+      snackOk: 'セットリストを削除しました',
+    );
+    if (res['ok'] != false) {
+      if (activeSetlistDetail?.id == id) {
+        activeSetlistDetail = null;
+        mixEditorPairIdx = null;
+      }
+      final nextList = library.setlists.where((e) => e.id != id).toList();
+      library = LibraryData(
+        ytmPlaylists: library.ytmPlaylists,
+        ytmAlbums: library.ytmAlbums,
+        ytmArtists: library.ytmArtists,
+        ytmLiked: library.ytmLiked,
+        scPlaylists: library.scPlaylists,
+        scLiked: library.scLiked,
+        localSongs: library.localSongs,
+        history: library.history,
+        setlists: nextList,
+      );
+      notifyListeners();
+    }
+  }
+
+  void _applySetlistFromResp(Map<String, dynamic> res) {
+    final slObj = res['setlist'];
+    if (slObj is Map<String, dynamic>) {
+      final updated = SetlistItem.fromJson(slObj);
+      if (activeSetlistDetail?.id == updated.id) {
+        activeSetlistDetail = updated;
+      }
+      final nextList = library.setlists.map((e) => e.id == updated.id ? updated : e).toList();
+      if (!nextList.any((e) => e.id == updated.id)) nextList.insert(0, updated);
+      library = LibraryData(
+        ytmPlaylists: library.ytmPlaylists,
+        ytmAlbums: library.ytmAlbums,
+        ytmArtists: library.ytmArtists,
+        ytmLiked: library.ytmLiked,
+        scPlaylists: library.scPlaylists,
+        scLiked: library.scLiked,
+        localSongs: library.localSongs,
+        history: library.history,
+        setlists: nextList,
+      );
+      notifyListeners();
+    }
+  }
+
+  Future<void> renameSetlist(String id, String title) async {
+    final res = await postAction(
+      {'cmd': 'setlist_rename', 'id': id, 'title': title},
+      snackOk: 'セットリスト名を変更しました',
+    );
+    _applySetlistFromResp(res);
+  }
+
+  Future<void> addSongToSetlist(String id, Song song) async {
+    final res = await postAction(
+      {'cmd': 'setlist_add_song', 'id': id, 'song': song.toJson()},
+      snackOk: 'セットリストに追加しました',
+    );
+    _applySetlistFromResp(res);
+  }
+
+  Future<void> removeSongFromSetlist(String id, int index) async {
+    final res = await postAction(
+      {'cmd': 'setlist_remove_song', 'id': id, 'index': index},
+      snackOk: '曲をセットリストから削除しました',
+    );
+    _applySetlistFromResp(res);
+  }
+
+  Future<void> moveSongInSetlist(String id, int from, int to) async {
+    final res = await postAction(
+      {'cmd': 'setlist_move_song', 'id': id, 'from': from, 'to': to},
+    );
+    _applySetlistFromResp(res);
+  }
+
+  Future<void> autoMixSetlistAll(String id) async {
+    final res = await postAction(
+      {'cmd': 'setlist_auto_mix_all', 'id': id},
+      snackOk: '全曲に Auto Mix を適用しました',
+    );
+    _applySetlistFromResp(res);
+  }
+
+  Future<void> sortSetlistForMix(String id) async {
+    final res = await postAction(
+      {'cmd': 'setlist_sort_for_mix', 'id': id},
+      snackOk: 'BPM とキー相性順に並び替えました',
+    );
+    _applySetlistFromResp(res);
+  }
+
+  Future<void> saveSetlistTransition(
+      String id, int pairIdx, MixTransitionData tr) async {
+    final res = await postAction(
+      {
+        'cmd': 'setlist_set_transition',
+        'id': id,
+        'pairIdx': pairIdx,
+        'transition': tr.toJson(),
+      },
+      snackOk: 'Mix 設定を保存しました',
+    );
+    _applySetlistFromResp(res);
+  }
+
+  Future<void> previewSetlistTransition(
+      Song songA, Song songB, MixTransitionData tr) async {
+    await postAction(
+      {
+        'cmd': 'setlist_preview_mix',
+        'songA': songA.toJson(),
+        'songB': songB.toJson(),
+        'transition': tr.toJson(),
+      },
+      snackOk: 'つなぎをプレビュー再生中…',
+    );
   }
 
   void selectLibraryTab(LibraryTab tab) {
@@ -808,9 +1140,30 @@ class SonivaStore extends ChangeNotifier {
 
   void openSettingsPage(SettingsPage? page) {
     if (settingsPage == page) return;
+    if (page == null) {
+      closeSettingsPage();
+      return;
+    }
     _pushHistory();
-    settingsDirection = page != null ? 1 : -1;
+    settingsDirection = 1;
     settingsPage = page;
+    notifyListeners();
+  }
+
+  /// Returns cleanly from a Settings sub-page to the Settings Hub without creating
+  /// ping-pong entries on `_backStack`.
+  void closeSettingsPage() {
+    if (settingsPage == null) return;
+    if (_backStack.isNotEmpty &&
+        _backStack.last.tab == DesktopTab.settings &&
+        _backStack.last.settingsPage == null &&
+        _backStack.last.browse == null) {
+      goBack();
+      return;
+    }
+    _forwardStack.add(_curSnapshot);
+    settingsDirection = -1;
+    settingsPage = null;
     notifyListeners();
   }
 
@@ -1089,6 +1442,10 @@ class SonivaStore extends ChangeNotifier {
     if (key == 'desktop_wm_managed' && value is bool) {
       _lastWmManaged = value;
       unawaited(WindowBridge.setWmManaged(value));
+    } else if (key == 'desktop_confirm_close_playing' && value is bool) {
+      final want = state.playing && value;
+      _lastConfirmClose = want;
+      unawaited(WindowBridge.setConfirmClose(want));
     }
     await postAction({
       'cmd': 'set_prefs',
@@ -1133,6 +1490,32 @@ class SonivaStore extends ChangeNotifier {
     }
   }
 
+  bool get shouldConfirmClose =>
+      state.playing && state.prefs.desktopConfirmClosePlaying;
+
+  void requestAppClose() {
+    if (shouldConfirmClose) {
+      if (!showCloseConfirmDialog) {
+        showCloseConfirmDialog = true;
+        notifyListeners();
+      }
+      return;
+    }
+    unawaited(shutdownAndClose());
+  }
+
+  void dismissCloseConfirm() {
+    if (!showCloseConfirmDialog) return;
+    showCloseConfirmDialog = false;
+    notifyListeners();
+  }
+
+  Future<void> confirmAndClose() async {
+    showCloseConfirmDialog = false;
+    notifyListeners();
+    await shutdownAndClose();
+  }
+
   Future<void> shutdownAndClose() async {
     try {
       await postAction({'cmd': 'shutdown'}).timeout(const Duration(milliseconds: 500));
@@ -1151,6 +1534,7 @@ class SonivaStore extends ChangeNotifier {
     _volThrottle?.cancel();
     _eqThrottle?.cancel();
     _suggestDebounce?.cancel();
+    _setlistBpmRefreshDebounce?.cancel();
     tickNotifier.dispose();
     _http?.close(force: true);
     _sseHttp?.close(force: true);

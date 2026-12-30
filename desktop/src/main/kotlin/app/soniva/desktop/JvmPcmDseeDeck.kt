@@ -1699,10 +1699,16 @@ class JvmPcmDseeDeck(
     private fun runDecoder(spec: SourceSpec) {
         var stream: PcmStream? = null
         try {
-            stream = openStream(spec, 0L)
+            val initialStart = synchronized(decLock) {
+                val s = pendingSeekMs.coerceAtLeast(0L)
+                pendingSeekMs = -1L
+                s
+            }
+            stream = openStream(spec, initialStart)
             srcSampleRate = stream.sampleRate
             if (stream.durationMs > 0) durMs = stream.durationMs
-            baseTimeMs = 0L
+            baseTimeMs = initialStart
+            curPosMs = initialStart.toInt()
             curVolL = targetVolL
             curVolR = targetVolR
 

@@ -156,22 +156,34 @@ object SonivaRuntime {
 
     fun uptimeMs(): Long = System.nanoTime() / 1_000_000L
 
+    private class ScheduledUiEntry(
+        val cancelled: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
+        @Volatile var future: ScheduledFuture<*>? = null,
+    )
+
     private val uiScheduler by lazy {
         Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "soniva-ui-sched").apply { isDaemon = true }
         }
     }
-    private val scheduledUiTasks = ConcurrentHashMap<Runnable, ScheduledFuture<*>>()
+    private val scheduledUiTasks = ConcurrentHashMap<Runnable, ScheduledUiEntry>()
 
     fun ui(r: () -> Unit) = platform.runOnUi(r)
 
     fun postDelayed(r: Runnable, delayMs: Long) {
         removeCallbacks(r)
+        val entry = ScheduledUiEntry()
+        scheduledUiTasks[r] = entry
         val future = uiScheduler.schedule({
-            scheduledUiTasks.remove(r)
-            platform.runOnUi { r.run() }
+            scheduledUiTasks.remove(r, entry)
+            if (!entry.cancelled.get()) {
+                platform.runOnUi {
+                    if (!entry.cancelled.get()) r.run()
+                }
+            }
         }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
-        scheduledUiTasks[r] = future
+        entry.future = future
+        if (entry.cancelled.get()) future.cancel(false)
     }
 
     fun postDelayed(delayMs: Long, block: () -> Unit): Runnable {
@@ -181,7 +193,9 @@ object SonivaRuntime {
     }
 
     fun removeCallbacks(r: Runnable) {
-        scheduledUiTasks.remove(r)?.cancel(false)
+        val entry = scheduledUiTasks.remove(r) ?: return
+        entry.cancelled.set(true)
+        entry.future?.cancel(false)
     }
 
     fun <T> bg(work: () -> T, done: (Result<T>) -> Unit) {

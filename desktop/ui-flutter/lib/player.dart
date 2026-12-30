@@ -216,6 +216,157 @@ void paintSolidEdgeStretched(
   }
 }
 
+/// Pure dual-jacket Mix crossfade stage geometry mirroring mobile `CrossfadeStageMath` (unit-tested).
+class CrossfadeStageLayout {
+  final double dualSide;
+  final double leftCX;
+  final double rightCX;
+  final double artCY;
+  final double topChipBottom;
+  final double labelTop;
+
+  const CrossfadeStageLayout({
+    required this.dualSide,
+    required this.leftCX,
+    required this.rightCX,
+    required this.artCY,
+    required this.topChipBottom,
+    required this.labelTop,
+  });
+}
+
+CrossfadeStageLayout computeCrossfadeStage({
+  required double stageCX,
+  required double stageTop,
+  required double stageBot,
+  required double stageW,
+  double dualGap = 16.0,
+  double topChipReserve = 36.0,
+  double labelReserve = 48.0,
+  double minSide = 74.0,
+  double maxSide = 252.0,
+}) {
+  final stageH = math.max(minSide + topChipReserve + labelReserve, stageBot - stageTop);
+  final availW = math.max(minSide, (stageW - dualGap) * 0.5);
+  final availH = math.max(minSide, stageH - topChipReserve - labelReserve);
+  final dualSide = math.min(availW, availH).clamp(minSide, maxSide).toDouble();
+  final totalH = topChipReserve + dualSide + labelReserve;
+  final blockTop = stageTop + math.max(0.0, (stageH - totalH) * 0.5);
+  final dualArtTop = blockTop + topChipReserve;
+  return CrossfadeStageLayout(
+    dualSide: dualSide,
+    leftCX: stageCX - dualGap * 0.5 - dualSide * 0.5,
+    rightCX: stageCX + dualGap * 0.5 + dualSide * 0.5,
+    artCY: dualArtTop + dualSide * 0.5,
+    topChipBottom: dualArtTop - 8.0,
+    labelTop: dualArtTop + dualSide + 10.0,
+  );
+}
+
+/// Harmonizes outgoing (left) & incoming (right) jacket dominant colors for the Mix PlayBar gradient (unit-tested).
+(Color left, Color right) buildMixPlayBarGradientColors(
+  int outSeed,
+  int inSeed, {
+  required bool dark,
+  required bool blur,
+}) {
+  Color tune(int argb) {
+    final hsl = HSLColor.fromColor(Color(argb | 0xFF000000));
+    final sat = hsl.saturation.clamp(0.32, 0.78);
+    final light = dark
+        ? hsl.lightness.clamp(0.18, 0.34)
+        : hsl.lightness.clamp(0.76, 0.88);
+    final base = HSLColor.fromAHSL(1.0, hsl.hue, sat, light).toColor();
+    return base.withValues(alpha: blur ? 0.76 : 0.94);
+  }
+
+  return (tune(outSeed), tune(inSeed));
+}
+
+/// Computes the PlayBar incoming jacket rect during Mix crossfade (unit-tested):
+/// - Entering/active (`xfActiveNow == true`): enters strictly FROM THE RIGHT EDGE (`origin.right + 12 -> rightRect.left`).
+/// - Exiting (`xfActiveNow == false`): glides smoothly from `rightRect` -> `leftRect` to take the solo resting spot.
+Rect computeMixPlayBarInArtRect(
+  Rect origin,
+  Rect leftRect,
+  Rect rightRect,
+  double xfBarVis,
+  bool xfActiveNow,
+) {
+  final v = xfBarVis.clamp(0.0, 1.0);
+  if (v <= 0.001) return leftRect;
+  if (xfActiveNow) {
+    final offRight = Rect.fromLTWH(
+      origin.right + 12.0,
+      rightRect.top,
+      rightRect.width,
+      rightRect.height,
+    );
+    return Rect.lerp(offRight, rightRect, Curves.easeOutCubic.transform(v))!;
+  }
+  return Rect.lerp(leftRect, rightRect, Curves.easeInOutCubic.transform(v))!;
+}
+
+/// Computes the Now Playing incoming jacket/meta center-X fly-in position from the right edge (unit-tested):
+/// Uses Apple-style `easeOutQuart` deceleration driven by `xfVis` (not expand `p`) so expanding
+/// PlayBar mid-crossfade still glides directly right->right while live transitions fly in gracefully!
+double computeMixNowPlayingInFlyX({
+  required double rightCX,
+  required double stageRightEdge,
+  required double dualSide,
+  required double xfVis,
+  required bool xfActiveNow,
+}) {
+  final v = xfVis.clamp(0.0, 1.0);
+  if (!xfActiveNow || v >= 0.999) return rightCX;
+  final startX = math.max(rightCX + 180.0, stageRightEdge + dualSide * 0.44);
+  return lerpDouble(startX, rightCX, Curves.easeOutQuart.transform(v))!;
+}
+
+/// Computes the Now Playing outgoing (original) jacket's Apple-style glide from solo center -> left dual slot
+/// on entry (`xfActiveNow == true`), and smooth leftward fade-out exit (`xfActiveNow == false`) (unit-tested).
+({
+  Rect rect,
+  double radius,
+  double alpha,
+}) computeMixNowPlayingOutArtPose({
+  required Rect singleFullTarget,
+  required double rawFullArtRad,
+  required CrossfadeStageLayout xfStage,
+  required double fullOutSide,
+  required double xfVis,
+  required double xfProg,
+  required bool xfActiveNow,
+}) {
+  final v = xfVis.clamp(0.0, 1.0);
+  final dualLeftRect = Rect.fromCenter(
+    center: Offset(xfStage.leftCX, xfStage.artCY),
+    width: fullOutSide,
+    height: fullOutSide,
+  );
+  if (xfActiveNow) {
+    // Frame 0 (`v == 0`): starts at EXACT solo jacket rect & opacity 1.0 -> glides smoothly left!
+    final ease = Curves.easeOutQuart.transform(v);
+    final rect = Rect.lerp(singleFullTarget, dualLeftRect, ease)!;
+    final radius = lerpDouble(rawFullArtRad, 22.0, ease)!;
+    final dimTarget = lerpDouble(1.0, 0.58, xfProg.clamp(0.0, 1.0))!;
+    final alpha = lerpDouble(1.0, dimTarget, ease)!.clamp(0.0, 1.0);
+    return (rect: rect, radius: radius, alpha: alpha);
+  }
+  // Exiting crossfade: outgoing jacket glides gracefully further left while fading all the way to 0.0!
+  final exitEase = Curves.easeInOutCubic.transform(v);
+  final exitRect = Rect.fromCenter(
+    center: Offset(xfStage.leftCX - 120.0 * (1.0 - exitEase), xfStage.artCY),
+    width: fullOutSide * lerpDouble(0.90, 1.0, exitEase)!,
+    height: fullOutSide * lerpDouble(0.90, 1.0, exitEase)!,
+  );
+  return (
+    rect: exitRect,
+    radius: 22.0,
+    alpha: (0.58 * exitEase).clamp(0.0, 1.0),
+  );
+}
+
 /// High-contrast 3-tab (`次に再生 / 歌詞 / 関連`) strip palette across all 4 Controls themes (unit-tested).
 class StageStripPalette {
   final Color containerBg;
@@ -1567,6 +1718,7 @@ class _CachedBlurredBackdrop extends StatefulWidget {
   final double drawerP;
   final double solidDragMix;
   final bool fgInvertDots;
+  final double xfFullVis;
 
   const _CachedBlurredBackdrop({
     required this.artUrl,
@@ -1582,6 +1734,7 @@ class _CachedBlurredBackdrop extends StatefulWidget {
     required this.drawerP,
     required this.solidDragMix,
     required this.fgInvertDots,
+    this.xfFullVis = 0.0,
   });
 
   @override
@@ -1871,7 +2024,8 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
 
   @override
   Widget build(BuildContext context) {
-    final solW = widget.artStyle.sol.clamp(0.0, 1.0);
+    // In Solid theme, morph cleanly back to blurred Material backdrop while dual-jacket Mix crossfade is active!
+    final solW = (widget.artStyle.sol * (1.0 - widget.xfFullVis)).clamp(0.0, 1.0);
     final evW = widget.artStyle.ev.clamp(0.0, 1.0);
     final stdScrimW = (1.0 - solW - evW).clamp(0.0, 1.0);
 
@@ -2017,6 +2171,14 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       AnimationController.unbounded(vsync: this, value: 0.0);
   late final AnimationController _solidDragCtrl =
       AnimationController.unbounded(vsync: this, value: 0.0);
+  // Spring controller for Setlist Mix dual-jacket crossfade (`0 = normal single`, `1 = dual Mix UI`)!
+  late final AnimationController _xfCtrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  bool _xfTarget = false;
+  Song? _xfOutSong;
+  BpmInfo? _xfOutBpm;
+  int _xfOutSeed = 0xFF6750A4;
+  int _xfInSeed = 0xFF6750A4;
   bool? _lastDockLbl;
   bool? _lastDockCompact;
   bool? _lastDockNarrow;
@@ -2234,20 +2396,57 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       }
     });
     _syncPauseDim(immediate: true);
+    _syncCrossfade(immediate: true);
+  }
+
+  void _syncCrossfade({bool immediate = false}) {
+    final st = widget.store.state;
+    final active = st.isCrossfading && st.outgoingSong != null && st.current != null;
+    if (active) {
+      _xfOutSong = st.outgoingSong;
+      _xfOutBpm = st.outgoingBpm;
+      _xfOutSeed = st.outgoingSeed;
+      _xfInSeed = st.currentSeed;
+      // Suppress competing single-track skip animation while dual-jacket Mix crossfade owns the transition!
+      if (_outgoingSong != null || _trackCtrl.value < 1.0) {
+        _outgoingSong = null;
+        _trackCtrl.value = 1.0;
+      }
+    } else if (_xfCtrl.value <= 0.005) {
+      _xfOutSong = null;
+      _xfOutBpm = null;
+    }
+    if (immediate) {
+      _xfTarget = active;
+      _xfCtrl.value = active ? 1.0 : 0.0;
+      return;
+    }
+    if (active != _xfTarget) {
+      _xfTarget = active;
+      // Luxurious 720ms Apple critically-damped glide for Mix crossfade enter & exit!
+      _xfCtrl.animateWith(SpringSimulation(
+        SonivaMotion.mixMorph,
+        _xfCtrl.value,
+        active ? 1.0 : 0.0,
+        _xfCtrl.velocity,
+      ));
+    }
   }
 
   @override
   void didUpdateWidget(covariant MorphNowPlayingOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
     _syncPauseDim();
+    _syncCrossfade();
     final sz = MediaQuery.maybeSizeOf(context);
     if (sz != null) {
       _syncResponsiveTargets(sz, widget.store.state.prefs, widget.expandAnim.value);
     }
     final cur = widget.store.state.current;
     final nextId = cur?.v ?? '';
+    final inMixXf = widget.store.state.isCrossfading && widget.store.state.outgoingSong != null;
     if (nextId != _lastSongId) {
-      if (_lastSongId.isNotEmpty && _displaySong != null && cur != null) {
+      if (!inMixXf && _lastSongId.isNotEmpty && _displaySong != null && cur != null) {
         _outgoingSong = _displaySong;
         _displaySong = cur;
         _lastSongId = nextId;
@@ -2481,6 +2680,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     _dockBarHoverCtrl.dispose();
     _dockVolHoverCtrl.dispose();
     _solidDragCtrl.dispose();
+    _xfCtrl.dispose();
     _popupCtrl.dispose();
     _seekHintTimer?.cancel();
     super.dispose();
@@ -2535,6 +2735,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 : MediaQuery.sizeOf(context);
             _feedPredictiveSize(layoutSize);
             return AnimatedBuilder(
+              // `_popupCtrl` is isolated into Layer 4 so popup open/close NEVER rebuilds Dock, Backdrop, or Stage!
               animation: Listenable.merge([
                 widget.expandAnim,
                 _drawerCtrl,
@@ -2547,7 +2748,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 _dockBarHoverCtrl,
                 _dockVolHoverCtrl,
                 _solidDragCtrl,
-                _popupCtrl,
+                _xfCtrl,
                 _predSizeFrameN,
               ]),
               builder: (context, _) {
@@ -2567,6 +2768,12 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 final wantPortrait = layoutSize.height > layoutSize.width;
                 _syncResponsiveTargets(layoutSize, prefs, p);
                 final portP = _portraitCtrl.value.clamp(0.0, 1.0);
+                final double xfVis = _xfCtrl.value.clamp(0.0, 1.0);
+                final double xfFullVis = (xfVis *
+                        _smoothstep(0.50, 0.94, p) *
+                        (1.0 - _smoothstep(0.0, 0.35, d)))
+                    .clamp(0.0, 1.0);
+
                 final cachedBackdrop = _CachedBlurredBackdrop(
                   artUrl: backdropArtUrl,
                   artFullUrl: backdropFullUrl,
@@ -2581,6 +2788,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   drawerP: d,
                   solidDragMix: solidDragMix,
                   fgInvertDots: prefs.desktopEvForegroundInvertDots,
+                  xfFullVis: xfFullVis,
                 );
 
                 final dm = _buildDockMetrics(
@@ -2634,45 +2842,107 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             }
 
             // Exact PlayBar resting coordinates at p = 0!
-            // In narrow mode (expanded 204px == Settings right edge), fit Art(44) + Title + Transport(82) with zero overflow!
-            final miniArtRect = Rect.fromLTWH(
-                origin.left + lerpDouble(10.0, 9.0, dm.narrowP)!,
-                origin.top + 10,
-                44,
-                44);
+            // During a Mix crossfade (`xfBarVis > 0`), PlayBar morphs cleanly into Dual-Jacket Mix UI:
+            //   Left edge = Outgoing jacket | Center = Transport controls | Right edge = Incoming jacket
+            //   Synced SeekBar spans between the two jackets, over a Left->Right jacket color gradient!
+            final bool xfActiveNow = widget.store.state.isCrossfading;
+            final double xfBarVis = (xfVis *
+                    (1.0 - _smoothstep(0.0, 0.25, p)) *
+                    dm.barContentReveal *
+                    (_xfOutSong != null ? 1.0 : 0.0))
+                .clamp(0.0, 1.0);
+            final double barPadH = lerpDouble(10.0, 9.0, dm.narrowP)!;
+            final miniArtLeftRect =
+                Rect.fromLTWH(origin.left + barPadH, origin.top + 10, 44, 44);
+            final miniArtRightRect = Rect.fromLTWH(
+                origin.right - barPadH - 44.0, origin.top + 10, 44, 44);
+            final miniArtRect = computeMixPlayBarInArtRect(
+              origin,
+              miniArtLeftRect,
+              miniArtRightRect,
+              xfBarVis,
+              xfActiveNow,
+            );
+
             final miniTransW = lerpDouble(112.0, 82.0, dm.narrowP)!;
             final miniTransPadR = lerpDouble(8.0, 6.0, dm.narrowP)!;
-            final miniTransportRect = Rect.fromLTWH(
+            final normalMiniTransportRect = Rect.fromLTWH(
                 origin.right - miniTransW - miniTransPadR,
                 origin.top + 10,
                 miniTransW,
                 42);
+            final mixMiniTransW =
+                math.min(miniTransW, math.max(76.0, origin.width - 118.0));
+            final mixMiniTransportRect = Rect.fromLTWH(
+              origin.center.dx - mixMiniTransW * 0.5,
+              origin.top + 7,
+              mixMiniTransW,
+              40,
+            );
+            final miniTransportRect =
+                Rect.lerp(normalMiniTransportRect, mixMiniTransportRect, xfBarVis)!;
             final miniTitleLeft =
                 origin.left + lerpDouble(64.0, 57.0, dm.narrowP)!;
             final miniTitleRect = Rect.fromLTWH(
               miniTitleLeft,
               origin.top + 10,
-              math.max(36.0, miniTransportRect.left - miniTitleLeft - 4.0),
+              math.max(36.0, normalMiniTransportRect.left - miniTitleLeft - 4.0),
               40,
             );
-            final miniSeekRect = Rect.fromLTWH(
+            final normalMiniSeekRect = Rect.fromLTWH(
               origin.left + 26,
               origin.bottom - 6.0,
               math.max(40.0, origin.width - 52.0),
               4.0,
             );
+            final mixMiniSeekRect = Rect.fromLTWH(
+              origin.left + 60,
+              origin.bottom - 7.0,
+              math.max(40.0, origin.width - 120.0),
+              4.0,
+            );
+            final miniSeekRect =
+                Rect.lerp(normalMiniSeekRect, mixMiniSeekRect, xfBarVis)!;
 
             // Graceful mobile curve decomposition: smoothstep scale + gentle vertical lift & transport arc!
             final liftP = 1.0 - (1.0 - p) * (1.0 - p);
             final scaleP = p * p * (3.0 - 2.0 * p);
             final arcY = math.sin(p * math.pi) * (st.portrait ? 16.0 : 9.0);
 
+            // Mobile-parity Dual-Jacket Crossfade stage geometry (Landscape left hero OR Portrait full width!)
+            final double ctrlLeftX =
+                math.max(st.artRect.right + 16.0, st.titleRect.left);
+            final double xfStageW = st.portrait
+                ? math.max(180.0, size.width - st.padH * 2.0)
+                : math.max(
+                    st.artRect.width * 1.18,
+                    math.min(size.width * 0.48, ctrlLeftX - st.padH - 16.0),
+                  );
+            final double xfStageCX = st.portrait
+                ? size.width * 0.5
+                : (st.padH + xfStageW * 0.5)
+                    .clamp(st.padH + 100.0, math.max(st.padH + 100.0, ctrlLeftX - 100.0))
+                    .toDouble();
+            final xfStage = computeCrossfadeStage(
+              stageCX: xfStageCX,
+              stageTop: math.max(st.padTop + 46.0, st.artRect.top - 16.0),
+              stageBot: st.artRect.bottom + 24.0,
+              stageW: xfStageW,
+              dualGap: st.portrait ? 14.0 : 18.0,
+              topChipReserve: 36.0,
+              labelReserve: 48.0,
+              minSide: 76.0,
+              maxSide: st.portrait ? 200.0 : 236.0,
+            );
+
             final artSt = ps.artStyle;
             final hasCurSong = cur != null;
             final drawerKeepBlur = _smoothstep(0.05, 0.50, d);
-            // Only engage Solid full-bleed geometry when an actual track is loaded (prevents weird empty fog-square!)
-            final solidBlend =
-                hasCurSong ? (artSt.sol * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0) : 0.0;
+            // Solid theme morphs cleanly into Material rounded cards during Mix crossfade (`1 - xfFullVis`)!
+            final solidBlend = hasCurSong
+                ? (artSt.sol * (1.0 - drawerKeepBlur) * (1.0 - xfFullVis))
+                    .clamp(0.0, 1.0)
+                : 0.0;
             // Interpolate Solid target box continuously across Portrait <-> Landscape via `portP`!
             final solidTargetRect = Rect.lerp(
               computeSolidArtRect(size, false),
@@ -2680,19 +2950,74 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               portP,
             )!;
             final baseArtTarget = Rect.lerp(st.artRect, solidTargetRect, solidBlend)!;
-            final fullArtRad = hasCurSong
+            final rawFullArtRad = hasCurSong
                 ? (28.0 * artSt.mat + 0.0 * artSt.sol + 0.0 * artSt.lean + 14.0 * artSt.ev)
                 : 28.0;
+            final fullArtRad = lerpDouble(rawFullArtRad, 22.0, xfFullVis)!;
             final themeArtScale = hasCurSong
+                ? lerpDouble(
+                    (1.0 * artSt.mat + 1.0 * artSt.sol + 0.95 * artSt.lean + 0.89 * artSt.ev),
+                    1.0,
+                    xfFullVis,
+                  )!
+                : 1.0;
+            final double xfProg = widget.store.tickNotifier.value.crossfading
+                ? widget.store.tickNotifier.value.crossfadeProgress
+                : widget.store.state.crossfadeProgress;
+            final double xfInSide = xfStage.dualSide * lerpDouble(0.94, 1.03, xfProg)!;
+            final double xfStageMaskRight = math.min(
+              size.width,
+              xfStage.rightCX + xfStage.dualSide * 0.5 + 24.0,
+            );
+            final double xfInCenterX = computeMixNowPlayingInFlyX(
+              rightCX: xfStage.rightCX,
+              stageRightEdge: xfStageMaskRight,
+              dualSide: xfStage.dualSide,
+              xfVis: xfVis,
+              xfActiveNow: xfActiveNow,
+            );
+            final double xfInFlyDx =
+                xfActiveNow ? (xfInCenterX - xfStage.rightCX) : 0.0;
+            final Rect xfInTargetRect = Rect.fromCenter(
+              center: Offset(xfInCenterX, xfStage.artCY),
+              width: xfInSide,
+              height: xfInSide,
+            );
+            final double singleTargetW = lerpDouble(
+                st.artRect.width * themeArtScale, solidTargetRect.width, solidBlend)!;
+            final Rect singleFullTarget = Rect.fromCenter(
+              center: baseArtTarget.center,
+              width: singleTargetW,
+              height: singleTargetW,
+            );
+            // Stable solo resting rect (independent of `xfFullVis`) so outgoing jacket glides cleanly from
+            // the EXACT solo position even when transitioning out of Solid theme!
+            final double soloSolidBlend = hasCurSong
+                ? (artSt.sol * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0)
+                : 0.0;
+            final Rect soloBaseRect =
+                Rect.lerp(st.artRect, solidTargetRect, soloSolidBlend)!;
+            final double soloThemeScale = hasCurSong
                 ? (1.0 * artSt.mat + 1.0 * artSt.sol + 0.95 * artSt.lean + 0.89 * artSt.ev)
                 : 1.0;
-            final targetArtW = lerpDouble(
-                st.artRect.width * themeArtScale, solidTargetRect.width, solidBlend)!;
-            final morphArtW = lerpDouble(miniArtRect.width, targetArtW, scaleP)!;
+            final double soloW = lerpDouble(
+                st.artRect.width * soloThemeScale, solidTargetRect.width, soloSolidBlend)!;
+            final Rect soloRestingArtRect = Rect.fromCenter(
+              center: soloBaseRect.center,
+              width: soloW,
+              height: soloW,
+            );
+            // At frame 0 of crossfade on Now Playing (`xfActiveNow && p > 0.5`), place incoming jacket
+            // strictly at its off-right fly-in start so it NEVER flashes at center for 1 frame!
+            final Rect effFullArtTarget = (xfActiveNow && (p > 0.50 || xfFullVis > 0.001))
+                ? xfInTargetRect
+                : Rect.lerp(singleFullTarget, xfInTargetRect, xfFullVis)!;
+            final morphArtW =
+                lerpDouble(miniArtRect.width, effFullArtTarget.width, scaleP)!;
             final morphArtRect = Rect.fromCenter(
               center: Offset(
-                lerpDouble(miniArtRect.center.dx, baseArtTarget.center.dx, p)!,
-                lerpDouble(miniArtRect.center.dy, baseArtTarget.center.dy, liftP)!,
+                lerpDouble(miniArtRect.center.dx, effFullArtTarget.center.dx, p)!,
+                lerpDouble(miniArtRect.center.dy, effFullArtTarget.center.dy, liftP)!,
               ),
               width: morphArtW,
               height: morphArtW,
@@ -2709,6 +3034,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     .shift(Offset(0, arcY));
 
             // Zero-overlap directional blur+slide pose for track skip (PlayBar swipe & Prev/Next!)
+            final bool motionBlurOn = MotionBlurConfig.enabledOf(context);
             final bool trackAnimating =
                 _outgoingSong != null && _trackCtrl.value < 0.999;
             final trackPose = trackAnimating
@@ -2718,6 +3044,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     slidePx: lerpDouble(24.0, 48.0, p)!,
                     maxBlur: lerpDouble(5.5, 8.0, p)!,
                     minScale: 0.93,
+                    blurEnabled: motionBlurOn,
                   )
                 : null;
             final shownSong =
@@ -2738,6 +3065,13 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               ),
             ];
 
+            final (mixGradL, mixGradR) = buildMixPlayBarGradientColors(
+              _xfOutSeed,
+              _xfInSeed,
+              dark: dockScheme.dark,
+              blur: prefs.blur,
+            );
+
             final Widget playBarShell = FrostedGlass(
               borderRadius: BorderRadius.circular(kDockHeight * 0.5),
               tint: dockScheme.dockFill(isPlaybar: true),
@@ -2748,15 +3082,35 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               child: Stack(
                 fit: StackFit.expand,
                 children: [
+                  // Mix Dual-Jacket Left->Right Jacket Color Gradient Overlay!
+                  if (xfBarVis > 0.01)
+                    IgnorePointer(
+                      child: Opacity(
+                        opacity: xfBarVis,
+                        child: DecoratedBox(
+                          key: const Key('mix_playbar_gradient'),
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.centerLeft,
+                              end: Alignment.centerRight,
+                              colors: [mixGradL, mixGradR],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+
                   // PlayBar tap-to-expand + horizontal swipe-to-skip hit target (active when resting!)
                   if (p < 0.20)
                     Padding(
                       padding: EdgeInsets.only(
-                        right: lerpDouble(
-                          0.0,
-                          lerpDouble(118.0, 88.0, dm.narrowP)!,
-                          dm.barContentReveal,
-                        )!,
+                        right: xfBarVis > 0.45
+                            ? 0.0
+                            : lerpDouble(
+                                0.0,
+                                lerpDouble(118.0, 88.0, dm.narrowP)!,
+                                dm.barContentReveal,
+                              )!,
                       ),
                       child: MouseRegion(
                         cursor: SystemMouseCursors.click,
@@ -2888,10 +3242,10 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          // 1a) Seamless full-window smooth blurred / SolidBleed / NothingAtmosphere backdrop
+                          // 1a) Seamless full-window smooth blurred / SolidBleed / NothingAtmosphere backdrop (GPU-cached!)
                           Opacity(
                             opacity: backdropAlpha,
-                            child: cachedBackdrop,
+                            child: RepaintBoundary(child: cachedBackdrop),
                           ),
 
                           // 1b) Smooth spring pause/scrub dark veil
@@ -2944,6 +3298,16 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     jacketPauseScale: jacketPauseScale,
                     portraitDrawerActive: portraitDrawerActive,
                     trackPose: trackPose,
+                    xfVis: xfVis,
+                    xfFullVis: xfFullVis,
+                    xfBarVis: xfBarVis,
+                    xfStage: xfStage,
+                    xfInFlyDx: xfInFlyDx,
+                    xfStageMaskRight: xfStageMaskRight,
+                    singleFullTarget: soloRestingArtRect,
+                    rawFullArtRad: rawFullArtRad,
+                    miniArtLeftRect: miniArtLeftRect,
+                    playbarOrigin: origin,
                   ),
 
                 // LAYER 3.2: Solid Jacket ONLY — Audio Spectrum rises cleanly IN FRONT OF Solid jacket!
@@ -2951,8 +3315,8 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   audioSpectrumSlot,
 
                 // ================================================================
-                // LAYER 3.5: Full-Only Interactive Chrome (ABOVE `singleJacket` so
-                //            Portrait/Solid top 3 buttons, actions & chips NEVER get blocked!)
+                // LAYER 3.5: Full-Only Interactive Chrome grouped into ONE RepaintBoundary!
+                //            Expand/collapse translates & fades ONE cached GPU texture instead of 12+ loose widgets!
                 // ================================================================
                 if (p > 0.001)
                   Positioned.fromRect(
@@ -2963,71 +3327,76 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                         opacity: chromeAlpha,
                         child: Transform.translate(
                           offset: Offset(0, chromeRiseY),
-                          child: Stack(
-                            children: [
-                              // Top Header (`v`, title, EQ / Output / DSEE)
-                              Positioned(
-                                left: st.padH,
-                                right: st.padH,
-                                top: st.padTop,
-                                height: 42,
-                                child: Opacity(
-                                  opacity: st.portrait
-                                      ? (1.0 - _smoothstep(0.0, 0.38, d))
-                                      : 1.0,
-                                  child: IgnorePointer(
-                                    ignoring: st.portrait && d > 0.32,
-                                    child: _buildTopHeader(ps, prefs),
-                                  ),
-                                ),
-                              ),
-
-                              // Full-only Control Extras (Actions, Chips, Timestamps, Shuffle/Repeat, Error)
-                              ..._buildFullOnlyControlExtras(
-                                st: st,
-                                ps: ps,
-                                chromeAlpha: chromeAlpha,
-                              ),
-
-                              // Frameless 3-Tab Panel (Queue / Lyrics / Related) with soft horizontal bleed fade mask
-                              if (subTabReveal > 0.01 && _subTab != null)
-                                Positioned.fromRect(
-                                  rect: Rect.fromLTRB(
-                                    st.subTabPanelRect.left -
-                                        math.min(20.0, st.padH),
-                                    st.subTabPanelRect.top,
-                                    st.subTabPanelRect.right +
-                                        math.min(20.0, st.padH),
-                                    st.subTabPanelRect.bottom,
-                                  ),
+                          child: RepaintBoundary(
+                            child: Stack(
+                              children: [
+                                // Top Header (`v`, title, EQ / Output / DSEE)
+                                Positioned(
+                                  left: st.padH,
+                                  right: st.padH,
+                                  top: st.padTop,
+                                  height: 42,
                                   child: Opacity(
-                                    opacity: subTabReveal,
-                                    child: Transform.translate(
-                                      offset: Offset(
-                                          0, (1.0 - subTabReveal) * 22.0),
-                                      child: Transform.scale(
-                                        scale: 0.96 + 0.04 * subTabReveal,
-                                        child: _buildAnimatedSubTabSwitcher(
-                                          _subTab!,
-                                          ps,
-                                          edgeBleed: math.min(20.0, st.padH),
-                                        ),
-                                      ),
+                                    opacity: st.portrait
+                                        ? (1.0 - _smoothstep(0.0, 0.38, d))
+                                        : 1.0,
+                                    child: IgnorePointer(
+                                      ignoring: st.portrait && d > 0.32,
+                                      child: _buildTopHeader(ps, prefs),
                                     ),
                                   ),
                                 ),
 
-                              // Bottom 3-Tab Liquid Pill Strip
-                              Positioned(
-                                left: st.padH,
-                                right: st.padH,
-                                bottom: st.padBot,
-                                height: 48,
-                                child: Center(
-                                  child: _buildStageStrip(ps, prefs.blur),
+                                // Full-only Control Extras (Actions, Chips, Timestamps, Shuffle/Repeat, Error)
+                                ..._buildFullOnlyControlExtras(
+                                  st: st,
+                                  ps: ps,
+                                  chromeAlpha: chromeAlpha,
+                                  xfFullVis: xfFullVis,
                                 ),
-                              ),
-                            ],
+
+                                // Frameless 3-Tab Panel (Queue / Lyrics / Related) with soft horizontal bleed fade mask
+                                if (subTabReveal > 0.01 && _subTab != null)
+                                  Positioned.fromRect(
+                                    rect: Rect.fromLTRB(
+                                      st.subTabPanelRect.left -
+                                          math.min(20.0, st.padH),
+                                      st.subTabPanelRect.top,
+                                      st.subTabPanelRect.right +
+                                          math.min(20.0, st.padH),
+                                      st.subTabPanelRect.bottom,
+                                    ),
+                                    child: Opacity(
+                                      opacity: subTabReveal,
+                                      child: Transform.translate(
+                                        offset: Offset(
+                                            0, (1.0 - subTabReveal) * 22.0),
+                                        child: Transform.scale(
+                                          scale: 0.96 + 0.04 * subTabReveal,
+                                          child: RepaintBoundary(
+                                            child: _buildAnimatedSubTabSwitcher(
+                                              _subTab!,
+                                              ps,
+                                              edgeBleed: math.min(20.0, st.padH),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+
+                                // Bottom 3-Tab Liquid Pill Strip
+                                Positioned(
+                                  left: st.padH,
+                                  right: st.padH,
+                                  bottom: st.padBot,
+                                  height: 48,
+                                  child: Center(
+                                    child: _buildStageStrip(ps, prefs.blur),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -3057,13 +3426,24 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                   ),
 
                 // ================================================================
-                // LAYER 4: Mobile-Ported Shared-Element ChipMorphPopup!
+                // LAYER 4: Isolated ChipMorphPopup AnimatedBuilder (ZERO rebuilds of Dock/Stage!)
                 // ================================================================
-                if (_popup != null &&
-                    (_popupOpen || _popupCtrl.value > 0.002) &&
-                    (p > 0.65 || _popupExternalAnchor))
-                  _buildChipMorphPopupOverlay(
-                      _popup!, size, _popupExternalAnchor ? widget.cs : ps, prefs),
+                if (_popup != null)
+                  AnimatedBuilder(
+                    animation: _popupCtrl,
+                    builder: (_, _) {
+                      if (!(_popupOpen || _popupCtrl.value > 0.002) ||
+                          !(p > 0.65 || _popupExternalAnchor)) {
+                        return const SizedBox.shrink();
+                      }
+                      return _buildChipMorphPopupOverlay(
+                        _popup!,
+                        size,
+                        _popupExternalAnchor ? widget.cs : ps,
+                        prefs,
+                      );
+                    },
+                  ),
               ],
             );
           },
@@ -3100,6 +3480,16 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     required double jacketPauseScale,
     required bool portraitDrawerActive,
     required SonivaTransitionPose? trackPose,
+    required double xfVis,
+    required double xfFullVis,
+    required double xfBarVis,
+    required CrossfadeStageLayout xfStage,
+    required double xfInFlyDx,
+    required double xfStageMaskRight,
+    required Rect singleFullTarget,
+    required double rawFullArtRad,
+    required Rect miniArtLeftRect,
+    required Rect playbarOrigin,
   }) {
     final cur = widget.store.state.current;
     final hasSong = cur != null;
@@ -3120,22 +3510,15 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
     Widget wrapTrackPose(Widget child, {required bool apply}) {
       if (!apply || trackPose == null) return child;
-      Widget w = child;
-      if (trackPose.blurSigma > 0.12) {
-        w = ImageFiltered(
-          imageFilter: ImageFilter.blur(
-            sigmaX: trackPose.blurSigma,
-            sigmaY: trackPose.blurSigma,
-            tileMode: TileMode.decal,
+      return Transform.translate(
+        offset: Offset(trackPose.tx, 0),
+        child: Transform.scale(
+          scale: trackPose.scale,
+          child: MotionBlurOpacity(
+            opacity: trackPose.opacity,
+            blurSigma: quantizeBlurSigma(trackPose.blurSigma * 0.78, maxSigma: 6.0),
+            child: child,
           ),
-          child: w,
-        );
-      }
-      return Opacity(
-        opacity: trackPose.opacity,
-        child: Transform.translate(
-          offset: Offset(trackPose.tx, 0),
-          child: Transform.scale(scale: trackPose.scale, child: w),
         ),
       );
     }
@@ -3150,12 +3533,14 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final sm = computeSolidExpandMorph(p);
     final drawerKeepBlur = _smoothstep(0.05, 0.50, d);
     final double solidRestFade = 1.0;
-    final shadowVis =
-        (hasSong ? (artSt.mat + 0.35 * artSt.lean).clamp(0.0, 1.0) : 0.75);
+    final shadowVis = hasSong
+        ? lerpDouble((artSt.mat + 0.35 * artSt.lean).clamp(0.0, 1.0), 1.0, xfFullVis)!
+        : 0.75;
 
-    // NEVER fog-feather the empty grey placeholder when nothing is playing!
+    // NEVER fog-feather the empty grey placeholder, AND morph Solid into crisp Material card during Mix crossfade!
     final solidFeatherStr = hasSong
-        ? (artSt.sol * sm.artEdgeFeatherPrimary * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0)
+        ? (artSt.sol * sm.artEdgeFeatherPrimary * (1.0 - drawerKeepBlur) * (1.0 - xfFullVis))
+            .clamp(0.0, 1.0)
         : 0.0;
 
     final bool solidCrossDissolve =
@@ -3196,10 +3581,10 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       // Synchronized 620ms Solid watercolor dissolve: outgoing & incoming melt seamlessly in-place
       // in lockstep with the Solid background cross-fade (ZERO sideways slide or abrupt pop!)
       final ct = Curves.easeInOutCubic.transform(_trackCtrl.value.clamp(0.0, 1.0));
-      final bloomSigma = 6.5 * math.sin(math.pi * ct);
-      artInner = ImageFiltered(
-        enabled: bloomSigma > 0.10,
-        imageFilter: buildSmoothBlurFilter(bloomSigma, tileMode: TileMode.decal),
+      final bloomSigma = quantizeBlurSigma(6.0 * math.sin(math.pi * ct), maxSigma: 6.0);
+      artInner = MotionBlurOpacity(
+        opacity: 1.0,
+        blurSigma: bloomSigma,
         child: Stack(
           fit: StackFit.expand,
           children: [
@@ -3412,35 +3797,60 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       jacketVisual,
       apply: !_skipJacketTrackAnim && !(artSt.sol > 0.5 && p > 0.5),
     );
+    final bool motionBlurOn = prefs.desktopMotionBlur;
     if (jacketPushVis < 0.995) {
-      final pushAlpha = Curves.easeOutCubic.transform(jacketPushVis).clamp(0.0, 1.0);
-      final pushSigma = 5.5 * (1.0 - jacketPushVis);
-      singleJacketChild = Opacity(
+      final pushAlpha = (motionBlurOn
+              ? Curves.easeOutCubic.transform(jacketPushVis)
+              : Curves.easeInOutCubic.transform(jacketPushVis))
+          .clamp(0.0, 1.0);
+      final pushSigma = motionBlurOn ? (5.0 * (1.0 - jacketPushVis)) : 0.0;
+      singleJacketChild = MotionBlurOpacity(
         opacity: pushAlpha,
-        child: ImageFiltered(
-          enabled: pushSigma > 0.08,
-          imageFilter: ImageFilter.blur(
-            sigmaX: pushSigma,
-            sigmaY: pushSigma,
-            tileMode: TileMode.decal,
-          ),
-          child: singleJacketChild,
-        ),
+        blurSigma: pushSigma,
+        child: RepaintBoundary(child: singleJacketChild),
       );
     }
 
-    final bool solidSwipeMode = hasSong && artSt.sol > 0.5 && d < 0.15;
-    final bool materialSwipeMode = artSt.mat > 0.5;
+    final bool xfActiveNow = widget.store.state.isCrossfading;
+    // Fade incoming jacket smoothly during right-edge crossfade entry (both PlayBar & Now Playing!)
+    if (xfActiveNow && xfVis < 0.995 && (p > 0.45 || xfBarVis > 0.005 || xfFullVis > 0.005)) {
+      final enterA = Curves.easeOutCubic
+          .transform(((xfVis - 0.04) / 0.68).clamp(0.0, 1.0));
+      singleJacketChild = Opacity(opacity: enterA, child: singleJacketChild);
+    }
+
+    final bool solidSwipeMode = hasSong && artSt.sol > 0.5 && d < 0.15 && xfFullVis < 0.15;
+    final bool materialSwipeMode = artSt.mat > 0.5 || xfFullVis >= 0.15;
     // CRITICAL: Never clip the Solid feathered jacket at `st.swipeZoneW` (that caused the hard vertical edge line!)
-    final double effJacketZoneW = solidSwipeMode
+    final double effJacketZoneW = (solidSwipeMode || xfFullVis > 0.02)
         ? size.width
         : math.max(jacketSwipeZoneW, morphArtRect.right + 48.0).clamp(1.0, size.width);
 
-    final Widget singleJacket = Positioned(
-      left: 0,
-      top: 0,
-      width: effJacketZoneW,
-      height: size.height,
+    Widget applyRightFlyFadeMask(Widget child, {Key? key}) {
+      return ShaderMask(
+        key: key,
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (bounds) {
+          final w = math.max(1.0, bounds.width);
+          final edgeStop = (xfStageMaskRight / w).clamp(0.15, 1.0);
+          final fadeStart = ((xfStageMaskRight - 84.0) / w).clamp(0.0, edgeStop);
+          return LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            stops: [0.0, fadeStart, edgeStop, 1.0],
+            colors: const [
+              Colors.white,
+              Colors.white,
+              Colors.transparent,
+              Colors.transparent,
+            ],
+          ).createShader(bounds);
+        },
+        child: child,
+      );
+    }
+
+    Widget singleJacketDeck = RepaintBoundary(
       child: _JacketSwipeDeck(
         artRect: morphArtRect,
         portrait: st.portrait,
@@ -3466,6 +3876,31 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       ),
     );
 
+    // When entering Mix crossfade on Now Playing, apply horizontal right-edge fade mask as the jacket flies in!
+    if (xfActiveNow && xfFullVis > 0.005 && xfInFlyDx > 0.5 && p > 0.45) {
+      singleJacketDeck = applyRightFlyFadeMask(
+        singleJacketDeck,
+        key: const Key('mix_in_jacket_fade_mask'),
+      );
+    } else if (xfActiveNow && p < 0.08 && xfBarVis > 0.005 && xfVis < 0.995) {
+      // Clip right-entering PlayBar jacket cleanly to the PlayBar pill capsule so it glides in from the right edge!
+      singleJacketDeck = ClipPath(
+        clipper: _RRectClipper(RRect.fromRectAndRadius(
+          playbarOrigin,
+          const Radius.circular(kDockHeight * 0.5),
+        )),
+        child: singleJacketDeck,
+      );
+    }
+
+    final Widget singleJacket = Positioned(
+      left: 0,
+      top: 0,
+      width: effJacketZoneW,
+      height: size.height,
+      child: singleJacketDeck,
+    );
+
     // 2) SINGLE TITLE + ARTIST (smoothly scales with compact height; DraggableMarquee when expanded!)
     final baseTitleCap = (st.titleRect.height * 0.44).clamp(16.0, 26.0);
     final fullTitleSz = st.portrait
@@ -3489,19 +3924,22 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           mainAxisAlignment: MainAxisAlignment.center,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            DraggableMarquee(
-              text: shownSong?.t ?? '再生中の曲はありません',
-              enabled: p > 0.85 && !portraitDrawerActive,
-              style: TextStyle(
-                fontFamily: kFontSans,
-                fontSize: titleSz,
-                fontWeight: FontWeight.w600,
-                color: cs.onSurface,
-                height: 1.15,
+            Flexible(
+              child: DraggableMarquee(
+                text: shownSong?.t ?? '再生中の曲はありません',
+                enabled: p > 0.85 && !portraitDrawerActive,
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: titleSz,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                  height: 1.15,
+                ),
               ),
             ),
-            SizedBox(height: lerpDouble(1.0, 3.0, p)!),
-            _ClickableArtistText(
+            SizedBox(height: lerpDouble(0.5, 2.5, p)!),
+            Flexible(
+              child: _ClickableArtistText(
               key: const Key('now_playing_artist_link'),
               text: artistLine,
               enabled: p > 0.65 &&
@@ -3522,6 +3960,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       unawaited(widget.store.openArtistFromSong(shownSong));
                     }
                   : null,
+              ),
             ),
           ],
         ),
@@ -3539,13 +3978,353 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       titleBody = IgnorePointer(child: titleBody);
     }
 
+    final double titleXfFade =
+        (1.0 - math.max(xfBarVis, _smoothstep(0.08, 0.55, xfFullVis)))
+            .clamp(0.0, 1.0);
     final Widget singleTitle = Positioned.fromRect(
       rect: morphTitleRect,
       child: IgnorePointer(
-        ignoring: barItemVis < 0.35,
-        child: Opacity(opacity: barItemVis, child: titleBody),
+        ignoring: barItemVis * titleXfFade < 0.35,
+        child: Opacity(opacity: barItemVis * titleXfFade, child: titleBody),
       ),
     );
+
+    // 1b) DUAL-JACKET MIX CROSSFADE OVERLAY (Outgoing Left Jacket + Dual BPM Chips + Dual Titles + MIX Badge!)
+    final List<Widget> mixCrossfadeWidgets = [];
+    final outXfSong = _xfOutSong;
+    if ((xfVis > 0.005 || xfActiveNow) && outXfSong != null) {
+      final outArt512 = widget.store.artUrl(outXfSong.th, size: 512);
+      final outArt120 = widget.store.artUrl(outXfSong.th, size: 120);
+      final liftP = 1.0 - (1.0 - p) * (1.0 - p);
+      final scaleP = p * p * (3.0 - 2.0 * p);
+      final xfActiveNow = widget.store.state.isCrossfading;
+
+      mixCrossfadeWidgets.add(
+        Positioned.fill(
+          child: ValueListenableBuilder<TickFrame>(
+          valueListenable: widget.store.tickNotifier,
+          builder: (_, tk, _) {
+            final xfProg = tk.crossfading
+                ? tk.crossfadeProgress
+                : widget.store.state.crossfadeProgress;
+            final double fullOutSide =
+                xfStage.dualSide * lerpDouble(1.0, 0.93, xfProg)!;
+            final outFullPose = computeMixNowPlayingOutArtPose(
+              singleFullTarget: singleFullTarget,
+              rawFullArtRad: rawFullArtRad,
+              xfStage: xfStage,
+              fullOutSide: fullOutSide,
+              xfVis: xfVis,
+              xfProg: xfProg,
+              xfActiveNow: xfActiveNow,
+            );
+            final double outSide =
+                lerpDouble(miniArtLeftRect.width, outFullPose.rect.width, scaleP)!;
+            final double outCX =
+                lerpDouble(miniArtLeftRect.center.dx, outFullPose.rect.center.dx, p)!;
+            final double outCY =
+                lerpDouble(miniArtLeftRect.center.dy, outFullPose.rect.center.dy, liftP)!;
+            final double outRad = lerpDouble(22.0, outFullPose.radius, p)!;
+            final double outDrawerFade =
+                (1.0 - _smoothstep(0.0, 0.35, d)).clamp(0.0, 1.0);
+            final double outAlphaFull = outFullPose.alpha * outDrawerFade;
+            final double outAlphaBar =
+                xfBarVis * lerpDouble(1.0, 0.72, xfProg)!;
+            final double outAlpha =
+                lerpDouble(outAlphaBar, outAlphaFull, _smoothstep(0.10, 0.65, p))!
+                    .clamp(0.0, 1.0);
+            // Sync outgoing BPM + Title/Artist glide horizontally with the outgoing jacket!
+            final double outGlideDx = outFullPose.rect.center.dx - xfStage.leftCX;
+            final double outMetaAlpha = (xfActiveNow
+                    ? Curves.easeOutCubic.transform(xfFullVis)
+                    : Curves.easeInOutCubic.transform(xfFullVis))
+                .clamp(0.0, 1.0);
+            final double inMetaAlpha = (xfActiveNow
+                    ? Curves.easeOutCubic.transform(
+                        ((xfFullVis - 0.06) / 0.94).clamp(0.0, 1.0))
+                    : Curves.easeInOutCubic.transform(xfFullVis))
+                .clamp(0.0, 1.0);
+
+            final double curBpmVal =
+                tk.liveBpm ?? widget.store.state.bpm?.value ?? 0.0;
+            final bool curBpmEst =
+                tk.liveBpmEst || (widget.store.state.bpm?.isEst ?? false);
+            final double outBpmVal = _xfOutBpm?.value ?? 0.0;
+            final bool outBpmEst = _xfOutBpm?.isEst ?? false;
+
+            final chipPal =
+                computePlayerChipPalette(ps, widget.store.state.prefs.blur);
+            Widget bpmPill(Key key, double val, bool est, double alpha) {
+              if (alpha <= 0.01) return const SizedBox.shrink();
+              final hasB = val >= 25.0;
+              return Opacity(
+                opacity: alpha.clamp(0.0, 1.0),
+                child: Container(
+                  key: key,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: chipPal.bpmFill,
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        est
+                            ? Icons.warning_amber_rounded
+                            : Icons.music_note_rounded,
+                        size: 13.5,
+                        color: est ? kAmberWarn : ps.primary,
+                      ),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          hasB
+                              ? '${val.round()}${est ? ' BPM~' : ' BPM'}'
+                              : '-- BPM',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: kFontMono,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: ps.onSurface,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Widget trackMeta(Key key, Song sg, double alpha) {
+              if (alpha <= 0.01) return const SizedBox.shrink();
+              return Opacity(
+                opacity: alpha.clamp(0.0, 1.0),
+                child: Column(
+                  key: key,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      sg.t,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: ps.onSurface,
+                        height: 1.2,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      sg.displayArtist,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 12,
+                        color: ps.onSurfaceVariant,
+                        height: 1.2,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                // Outgoing Left Jacket (morphs seamlessly from PlayBar Left -> Now Playing Left!)
+                if (outAlpha > 0.01)
+                  Positioned(
+                    left: outCX - outSide * 0.5,
+                    top: outCY - outSide * 0.5,
+                    width: outSide,
+                    height: outSide,
+                    child: IgnorePointer(
+                      child: Opacity(
+                        opacity: outAlpha,
+                        child: DecoratedBox(
+                          key: const Key('mix_out_jacket'),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(outRad),
+                            boxShadow: p > 0.20
+                                ? [
+                                    BoxShadow(
+                                      color: Colors.black
+                                          .withValues(alpha: 0.34 * p),
+                                      blurRadius: 28.0 * p,
+                                      offset: Offset(0, 12.0 * p),
+                                    ),
+                                  ]
+                                : const [],
+                          ),
+                          child: SonivaArt(
+                            url: outArt512,
+                            lowResUrl: outArt120,
+                            headers: widget.store.authHeaders,
+                            size: outSide,
+                            radius: outRad,
+                            cs: ps,
+                            animateLoad: false,
+                            fixedCachePx: 512,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                // Full Now Playing Grouped Dual-Track BPM Chips + Dual Titles/Artists + Live MIX Badge!
+                if (xfFullVis > 0.02 && cur != null) ...[
+                  // GROUP 1: Outgoing BPM + Title/Artist glide together with the left-moving original jacket!
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: Transform.translate(
+                        offset: Offset(outGlideDx, 0),
+                        child: RepaintBoundary(
+                          key: const Key('mix_out_meta_group'),
+                          child: Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Positioned(
+                                left: xfStage.leftCX - xfStage.dualSide * 0.5,
+                                top: xfStage.topChipBottom - 26.0,
+                                width: xfStage.dualSide,
+                                child: Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: bpmPill(
+                                    const Key('mix_xf_out_bpm'),
+                                    outBpmVal,
+                                    outBpmEst,
+                                    outMetaAlpha * lerpDouble(1.0, 0.65, xfProg)!,
+                                  ),
+                                ),
+                              ),
+                              Positioned(
+                                left: xfStage.leftCX - xfStage.dualSide * 0.5,
+                                top: xfStage.labelTop,
+                                width: xfStage.dualSide,
+                                child: trackMeta(
+                                  const Key('mix_xf_out_meta'),
+                                  outXfSong,
+                                  outMetaAlpha * lerpDouble(1.0, 0.62, xfProg)!,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  // GROUP 2: Incoming BPM + Title/Artist grouped in ONE RepaintBoundary, flying in from the right!
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: () {
+                        final Widget inMetaGroup = Transform.translate(
+                          offset: Offset(xfInFlyDx, 0),
+                          child: RepaintBoundary(
+                            key: const Key('mix_in_meta_group'),
+                            child: Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                Positioned(
+                                  left: xfStage.rightCX - xfStage.dualSide * 0.5,
+                                  top: xfStage.topChipBottom - 26.0,
+                                  width: xfStage.dualSide,
+                                  child: Align(
+                                    alignment: Alignment.centerRight,
+                                    child: bpmPill(
+                                      const Key('mix_xf_in_bpm'),
+                                      curBpmVal,
+                                      curBpmEst,
+                                      inMetaAlpha * lerpDouble(0.75, 1.0, xfProg)!,
+                                    ),
+                                  ),
+                                ),
+                                Positioned(
+                                  left: xfStage.rightCX - xfStage.dualSide * 0.5,
+                                  top: xfStage.labelTop,
+                                  width: xfStage.dualSide,
+                                  child: trackMeta(
+                                    const Key('mix_xf_in_meta'),
+                                    cur,
+                                    inMetaAlpha * lerpDouble(0.78, 1.0, xfProg)!,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                        return (xfActiveNow && xfInFlyDx > 0.5)
+                            ? applyRightFlyFadeMask(
+                                inMetaGroup,
+                                key: const Key('mix_in_meta_fade_mask'),
+                              )
+                            : inMetaGroup;
+                      }(),
+                    ),
+                  ),
+                  // Center live MIX indicator pill above the dual-jacket pair
+                  Positioned(
+                    left: (xfStage.leftCX + xfStage.rightCX) * 0.5 - 75.0,
+                    top: math.max(st.padTop + 44.0, xfStage.topChipBottom - 54.0),
+                    width: 150.0,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Transform.scale(
+                          scale: lerpDouble(0.88, 1.0, Curves.easeOutCubic.transform(xfFullVis))!,
+                          child: Opacity(
+                            opacity: Curves.easeInOutCubic.transform(xfFullVis),
+                            child: Container(
+                            key: const Key('mix_xf_badge'),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: ps.primaryContainer
+                                  .withValues(alpha: ps.dark ? 0.72 : 0.85),
+                              borderRadius: BorderRadius.circular(99),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.graphic_eq_rounded,
+                                    size: 13, color: ps.onPrimaryContainer),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    'MIX ${(xfProg * 100).round()}%',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontFamily: kFontMono,
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: ps.onPrimaryContainer,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                ],
+              ],
+            );
+          },
+        ),
+      ),
+    );
+    }
 
     // 3) SINGLE WAVY SEEKBAR + 4) SINGLE TRANSPORT TRIO (live 60Hz tick listener!)
     final seekAlpha =
@@ -3751,7 +4530,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       ],
     );
 
-    return [singleJacket, singleTitle, singleSeekAndTransport];
+    return [singleJacket, ...mixCrossfadeWidgets, singleTitle, singleSeekAndTransport];
   }
 
   /// Full-only extras positioned using the EXACT same `PlayerStageLayout` coordinates!
@@ -3759,6 +4538,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     required PlayerStageLayout st,
     required SonivaScheme ps,
     required double chromeAlpha,
+    double xfFullVis = 0.0,
   }) {
     final cur = widget.store.state.current;
     final auth = widget.store.state.auth;
@@ -3986,9 +4766,12 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                         ],
                         const Spacer(),
                         // Instant 0-frame handoff `Opacity` while morphed into ChipMorphPopup
-                        // (separated from `hasBpm` arrival fade -> ZERO 240ms blank hole on popup close!)
+                        // (also fades smoothly when Dual-Jacket per-track BPM chips are active during Mix crossfade!)
                         Opacity(
-                          opacity: hideBpmChip ? 0.0 : 1.0,
+                          opacity: hideBpmChip
+                              ? 0.0
+                              : (1.0 - _smoothstep(0.10, 0.55, xfFullVis))
+                                  .clamp(0.0, 1.0),
                           child: AnimatedOpacity(
                             duration: const Duration(milliseconds: 240),
                             curve: Curves.easeOutCubic,
@@ -5458,9 +6241,10 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             ),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(frame.radius),
-              child: blurRamp > 0.02
+              child: quantizeBlurSigma(10.5 * blurRamp, maxSigma: 10.5) > 0.0
                   ? BackdropFilter(
-                      filter: buildSmoothBlurFilter(16.0 * blurRamp),
+                      filter: buildSmoothBlurFilter(
+                          quantizeBlurSigma(10.5 * blurRamp, maxSigma: 10.5)),
                       child: ColoredBox(color: cardSurfaceCol, child: cardInner),
                     )
                   : ColoredBox(color: cardSurfaceCol, child: cardInner),
@@ -5600,6 +6384,17 @@ class _InsetRectClipper extends CustomClipper<Rect> {
   @override
   bool shouldReclip(covariant _InsetRectClipper old) =>
       (old.inset - inset).abs() > 0.05;
+}
+
+class _RRectClipper extends CustomClipper<Path> {
+  final RRect rrect;
+  const _RRectClipper(this.rrect);
+
+  @override
+  Path getClip(Size size) => Path()..addRRect(rrect);
+
+  @override
+  bool shouldReclip(covariant _RRectClipper old) => old.rrect != rrect;
 }
 
 class _OutsideCutoutScrimPainter extends CustomPainter {
@@ -5926,17 +6721,17 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
                 widget.scale * _pressCtrl.value.clamp(0.84, 1.05);
             if (widget.isSolidSwipe) {
               final bp = _solidBlurCtrl.value.clamp(0.0, 1.0);
-              final sigma = 12.0 * bp;
-              final alpha = (1.0 - bp * 0.92).clamp(0.0, 1.0);
+              final blurOn = MotionBlurConfig.enabledOf(context);
+              final sigma = blurOn ? quantizeBlurSigma(9.5 * bp, maxSigma: 9.5) : 0.0;
+              final alpha = blurOn
+                  ? (1.0 - bp * 0.92).clamp(0.0, 1.0)
+                  : (1.0 - Curves.easeInOutCubic.transform(bp)).clamp(0.0, 1.0);
               return Transform.scale(
                 scale: effScale,
-                child: Opacity(
+                child: MotionBlurOpacity(
                   opacity: alpha,
-                  child: ImageFiltered(
-                    enabled: sigma > 0.10,
-                    imageFilter: buildSmoothBlurFilter(sigma, tileMode: TileMode.decal),
-                    child: child,
-                  ),
+                  blurSigma: sigma,
+                  child: child,
                 ),
               );
             }
@@ -6426,12 +7221,12 @@ class _SyncedLyricLineRow extends StatelessWidget {
         : passed
             ? (distance <= 1 ? 0.36 : 0.24)
             : (distance <= 1 ? 0.52 : 0.34);
-    final targetBlur = active
+    final bool motionBlurOn = MotionBlurConfig.enabledOf(context);
+    final targetBlur = (!motionBlurOn || active)
         ? 0.0
         : (distance == 1 ? 0.55 : (distance == 2 ? 1.25 : 2.0));
-    // Only engage GPU ImageFiltered blur on lines near the viewport (distance <= 4) so
-    // 100+ offscreen lyric lines never allocate simultaneous blur saveLayers!
-    final bool blurNear = distance <= 4;
+    // Only engage GPU blur on lines near the viewport (distance <= 4) when motion blur is ON!
+    final bool blurNear = motionBlurOn && distance <= 4;
 
     return RepaintBoundary(
       child: SpringPress(

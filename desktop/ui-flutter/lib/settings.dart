@@ -191,7 +191,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return SonivaTransitionSwitcher(
       pageKey: page ?? 'settings_hub',
       forward: store.settingsDirection >= 0,
-      duration: const Duration(milliseconds: 520),
+      duration: const Duration(milliseconds: 580),
       child: page == null
           ? _buildScrollWrapper(cs, _buildHub(store, cs))
           : page == SettingsPage.appearance
@@ -986,6 +986,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   store.setPref('blur', v);
                 },
               ),
+              _switchRow(
+                'アニメーションのぼかし',
+                '画面遷移や開閉アニメーションにぼかし効果を適用（オフで軽量化・フェードのみ）',
+                prefs.desktopMotionBlur,
+                cs,
+                (v) {
+                  _setFocus(PreviewFocus.tabBar);
+                  store.setPref('desktop_motion_blur', v);
+                },
+              ),
             ],
           ),
         ),
@@ -1447,6 +1457,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     cs,
                     (v) => store.setPref('stop_on_task_kill', v),
                   ),
+                  _switchRow(
+                    '再生中に閉じるとき確認する',
+                    '音楽の再生中にアプリを閉じようとした時、確認ポップアップを表示',
+                    prefs.desktopConfirmClosePlaying,
+                    cs,
+                    (v) => store.setPref('desktop_confirm_close_playing', v),
+                  ),
                 ],
               ),
             ),
@@ -1781,6 +1798,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _ => cur?.isSoundCloud == true ? 'Soniva・SC' : 'Soniva・YTM',
     };
 
+    final bool previewSc = cur?.isSoundCloud == true;
+    final String? previewBtnLabel = previewSc
+        ? (prefs.dcBtnSc ? 'SoundCloudで聴く' : null)
+        : (cur?.isLocal == true
+            ? null
+            : (prefs.dcBtnYtm ? 'YouTube Musicで聴く' : null));
+
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 840),
@@ -1858,6 +1882,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ),
                     ],
+                  ),
+                  CollapsibleSection(
+                    expanded: previewBtnLabel != null,
+                    child: Container(
+                      key: const Key('discord_preview_listen_btn'),
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(top: 12),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF4E5058),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        previewBtnLabel ?? 'YouTube Musicで聴く',
+                        style: const TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFFF2F3F5),
+                        ),
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -1959,6 +2007,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       (v) => store.setPref('dc_show_album', v)),
                   _switchRow('再生バー・経過時間', '', prefs.dcShowTs, cs,
                       (v) => store.setPref('dc_show_ts', v)),
+                  const SizedBox(height: 12),
+                  Text('ボタン設定',
+                      style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 4),
+                  _switchRow(
+                    '「YouTube Musicで聴く」ボタン',
+                    'YouTube Music の曲再生時にサービスで開くボタンを表示',
+                    prefs.dcBtnYtm,
+                    cs,
+                    (v) => store.setPref('dc_btn_ytm', v),
+                  ),
+                  _switchRow(
+                    '「SoundCloudで聴く」ボタン',
+                    'SoundCloud の曲再生時にサービスで開くボタンを表示',
+                    prefs.dcBtnSc,
+                    cs,
+                    (v) => store.setPref('dc_btn_sc', v),
+                  ),
                 ],
               ),
             ),

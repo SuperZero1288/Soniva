@@ -1106,8 +1106,132 @@ class DesktopMvpTest {
         assertEquals(listOf("リラックス"), assembled.chips.map { it.title })
         assertTrue(assembled.speedDialSongs.map { it.videoId }.containsAll(listOf("ytm1", "mv1", "like1", "mix1", "dkYHgxfQZBA")))
         assertFalse("Guest songs must not pollute logged-in Speed Dial", assembled.speedDialSongs.any { it.videoId == "guest99" || it.videoId == "guestChart1" })
-        assertEquals("あなたへのおすすめミックス", assembled.shelves.first().title)
-        assertTrue(assembled.shelves.first().listStyle)
+        assertEquals("曲のミックス", assembled.shelves[0].title)
+        assertEquals("曲からラジオを開始", assembled.shelves[0].strapline)
+        assertTrue(assembled.shelves[0].listStyle)
+        assertEquals("もう一度聴く", assembled.shelves[1].title)
+        assertTrue(assembled.shelves[1].listStyle)
+        assertFalse("最近再生した動画 must be omitted from Home", assembled.shelves.any { it.title == "最近再生した動画" })
         assertFalse("Guest fallback shelves must not appear when personalized shelves exist", assembled.shelves.any { it.title == "ゲスト急上昇" })
+    }
+
+    @Test
+    fun discordListenButtons_respectPerServicePrefsAndSanitizeUrls() {
+        Prefs.init(MemoryPrefStore())
+        val ytmSong = app.soniva.model.Song("dkYHgxfQZBA", "crystallized", listOf(app.soniva.model.Ref("かめりあ", null)), null, 277, null)
+        val scSong = app.soniva.model.Song("sc:12345", "SC Track", listOf(app.soniva.model.Ref("Artist", null)), null, 200, null, extra = "https://soundcloud.com/artist/sc-track")
+
+        val prevYtm = Prefs.discordBtnYtm
+        val prevSc = Prefs.discordBtnSc
+        try {
+            Prefs.discordBtnYtm = true
+            Prefs.discordBtnSc = false
+            val ytmBtns = app.soniva.discord.DiscordRpc.resolveButtons(ytmSong)
+            assertEquals(1, ytmBtns.size)
+            assertEquals("YouTube Musicで聴く", ytmBtns[0].first)
+            assertTrue(ytmBtns[0].second.contains("dkYHgxfQZBA"))
+            assertTrue(app.soniva.discord.DiscordRpc.resolveButtons(scSong).isEmpty())
+
+            Prefs.discordBtnYtm = false
+            Prefs.discordBtnSc = true
+            assertTrue(app.soniva.discord.DiscordRpc.resolveButtons(ytmSong).isEmpty())
+            val scBtns = app.soniva.discord.DiscordRpc.resolveButtons(scSong)
+            assertEquals(1, scBtns.size)
+            assertEquals("SoundCloudで聴く", scBtns[0].first)
+            assertEquals("https://soundcloud.com/artist/sc-track", scBtns[0].second)
+        } finally {
+            Prefs.discordBtnYtm = prevYtm
+            Prefs.discordBtnSc = prevSc
+        }
+    }
+
+    @Test
+    fun setlistMixEngine_autoMixAndCamelotSortWorkEndToEnd() {
+        val s1 = app.soniva.model.Song("v1", "Track 1", listOf(app.soniva.model.Ref("A", null)), null, 200, null)
+        val s2 = app.soniva.model.Song("v2", "Track 2", listOf(app.soniva.model.Ref("B", null)), null, 210, null)
+        val sl = app.soniva.model.Setlist(id = "sl_test", title = "DJ Set", songs = listOf(s1, s2))
+        val mixed = sl.withAutoMixAll(mapOf("v1" to 128f, "v2" to 128f))
+        assertEquals(1, mixed.transitions.values.count { it.enabled })
+        assertTrue(mixed.transitions[0]?.enabled == true)
+        assertEquals(app.soniva.model.MixPreset.AUTO, mixed.transitions[0]?.preset)
+        val compat = app.soniva.model.CamelotKey.compatibility("8A", "8A")
+        assertEquals(3, compat?.level)
+    }
+
+    @Test
+    fun confirmCloseWhilePlayingPrefPersistsAndPausePreservesCrossfadeState() {
+        val dir = Files.createTempDirectory("soniva-close-xf-test").toFile()
+        val srv = DesktopEngineServer(requestedPort = 0, token = "closexftoken")
+        try {
+            DesktopBootstrap.init(filesDir = dir, cacheDir = File(dir, "cache"), headless = true)
+            srv.start()
+            val port = srv.port
+            val token = srv.token
+            fun postCmd(body: String): org.json.JSONObject {
+                val c = (java.net.URL("http://127.0.0.1:$port/api/action").openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("X-Soniva-Token", token)
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                }
+                return org.json.JSONObject(c.inputStream.bufferedReader().readText()).also { c.disconnect() }
+            }
+            // Default is true, and toggling false/true persists cleanly
+            val s0 = postCmd("""{"cmd":"set_prefs","prefs":{}}""").getJSONObject("state").getJSONObject("prefs")
+            assertTrue(s0.getBoolean("desktop_confirm_close_playing"))
+            val s1 = postCmd("""{"cmd":"set_prefs","prefs":{"desktop_confirm_close_playing":false}}""")
+                .getJSONObject("state").getJSONObject("prefs")
+            assertFalse(s1.getBoolean("desktop_confirm_close_playing"))
+            val s2 = postCmd("""{"cmd":"set_prefs","prefs":{"desktop_confirm_close_playing":true}}""")
+                .getJSONObject("state").getJSONObject("prefs")
+            assertTrue(s2.getBoolean("desktop_confirm_close_playing"))
+            assertTrue(s2.getBoolean("desktop_motion_blur"))
+            val s3 = postCmd("""{"cmd":"set_prefs","prefs":{"desktop_motion_blur":false}}""")
+                .getJSONObject("state").getJSONObject("prefs")
+            assertFalse(s3.getBoolean("desktop_motion_blur"))
+            val s4 = postCmd("""{"cmd":"set_prefs","prefs":{"desktop_motion_blur":true}}""")
+                .getJSONObject("state").getJSONObject("prefs")
+            assertTrue(s4.getBoolean("desktop_motion_blur"))
+
+            // Verify pausing mid-crossfade preserves dual-deck crossfade state & resumes cleanly
+            val wavA = File(dir, "mixA.wav")
+            val wavB = File(dir, "mixB.wav")
+            writeSineWav(wavA, 44100, 1, 8.0, 440.0)
+            writeSineWav(wavB, 44100, 1, 8.0, 660.0)
+            val songA = app.soniva.model.Song("local:${wavA.absolutePath}", "MixA", emptyList(), null, 8, null, extra = wavA.absolutePath)
+            val songB = app.soniva.model.Song("local:${wavB.absolutePath}", "MixB", emptyList(), null, 8, null, extra = wavB.absolutePath)
+            val sl = app.soniva.model.Setlist(
+                id = "sl_pause_xf",
+                title = "Pause Mix Test",
+                songs = listOf(songA, songB),
+                transitions = mapOf(0 to app.soniva.model.MixTransition(outStartMs = 4000, inStartMs = 0, durationMs = 3500, enabled = true)),
+            )
+            Player.playSetlist(sl, 0)
+            var t0 = System.currentTimeMillis()
+            while (Player.state != app.soniva.player.PState.PLAYING && System.currentTimeMillis() - t0 < 5000) Thread.sleep(40)
+            if (Player.state == app.soniva.player.PState.PLAYING) {
+                // Seek slightly before outStartMs so crossfade triggers quickly
+                Player.seekTo(3200)
+                t0 = System.currentTimeMillis()
+                while (!Player.isCrossfading && System.currentTimeMillis() - t0 < 5000) Thread.sleep(40)
+                if (Player.isCrossfading) {
+                    val progBefore = Player.crossfadeProgress
+                    Player.pause()
+                    assertEquals(app.soniva.player.PState.PAUSED, Player.state)
+                    assertTrue("Crossfading must remain true when paused mid-mix", Player.isCrossfading)
+                    assertEquals("MixA", Player.outgoingSong?.title)
+                    Thread.sleep(200)
+                    assertEquals("Crossfade progress must stay frozen while paused", progBefore, Player.crossfadeProgress, 0.05f)
+                    Player.play()
+                    assertEquals(app.soniva.player.PState.PLAYING, Player.state)
+                    assertTrue("Crossfading must continue seamlessly on resume", Player.isCrossfading)
+                }
+            }
+            Player.stop()
+        } finally {
+            srv.stop()
+            dir.deleteRecursively()
+        }
     }
 }

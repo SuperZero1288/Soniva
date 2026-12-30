@@ -45,6 +45,7 @@ interface AudioDeck {
     fun resetSpeedIfPlaying()
     fun setPreferredOutputName(name: String?): Boolean = false
     fun setMixEqLevels(lowLevel: Float, highLevel: Float) {}
+    fun setSpectrumPrimary(primary: Boolean) {}
     fun refreshDseeSettings() {}
     /** Estimated unread software buffer latency (ms) before newly-processed DSP samples reach output hardware. */
     fun estimatedEffectApplyMs(): Long = 0L

@@ -14,11 +14,14 @@ import app.soniva.model.CamelotKey
 import app.soniva.model.Category
 import app.soniva.model.HomePage
 import app.soniva.model.Item
+import app.soniva.model.MixTransition
 import app.soniva.model.Playlist
+import app.soniva.model.Setlist
 import app.soniva.model.SetlistStore
 import app.soniva.model.Shelf
 import app.soniva.model.Song
 import app.soniva.model.TrackSource
+import app.soniva.net.BpmProvider
 import app.soniva.net.BpmSource
 import app.soniva.net.GitHubUpdater
 import app.soniva.net.Http
@@ -76,7 +79,7 @@ class DesktopEngineServer(
     private val version: String = ENGINE_VERSION,
 ) {
     companion object {
-        const val ENGINE_VERSION = "00.01.000-beta.3"
+        const val ENGINE_VERSION = "00.02.000-beta.1"
         const val DESKTOP_REPOSITORY = "SuperZero1288/Soniva-Desktop"
         const val DESKTOP_RELEASES_API = "https://api.github.com/repos/$DESKTOP_REPOSITORY/releases?per_page=15"
         const val DESKTOP_TRUSTED_DOWNLOAD_PREFIX = "https://github.com/$DESKTOP_REPOSITORY/releases/download/"
@@ -88,6 +91,8 @@ class DesktopEngineServer(
         private const val KEY_WM_MANAGED = "desktop_wm_managed"
         private const val KEY_UI_SCALE_IDX = "desktop_ui_scale_idx"
         private const val KEY_EV_FG_INVERT_DOTS = "desktop_ev_foreground_invert_dots"
+        private const val KEY_CONFIRM_CLOSE_PLAYING = "desktop_confirm_close_playing"
+        private const val KEY_MOTION_BLUR = "desktop_motion_blur"
 
         fun isTrustedDesktopDownloadUrl(url: String): Boolean =
             url.startsWith(DESKTOP_TRUSTED_DOWNLOAD_PREFIX) && !url.contains("..")
@@ -364,6 +369,24 @@ class DesktopEngineServer(
         }
     }
 
+    private fun ensureSeedAsync(rawThumb: String?) {
+        val u = rawThumb?.trim().orEmpty()
+        if (u.isEmpty() || seedCache.containsKey(u)) return
+        SonivaRuntime.io.execute {
+            try {
+                val bytes = fetchArtworkBytes(u, 160) ?: return@execute
+                val s = extractSeedHeadless(bytes) ?: return@execute
+                putSeedCached(u, s)
+                broadcastStateAsync()
+            } catch (_: Throwable) { }
+        }
+    }
+
+    private fun runOnActor(block: () -> Unit) {
+        val bridge = SonivaRuntime.platform as? DesktopPlatformBridge
+        if (bridge != null) bridge.callOnActorSync(block) else block()
+    }
+
     private val playerListener = object : PlayerListener {
         override fun onPlayerState() {
             val cur = Player.current
@@ -376,7 +399,13 @@ class DesktopEngineServer(
                 if (cur == null) {
                     adaptiveSeed = null
                     monochromeAdaptive = false
+                } else {
+                    ensureSeedAsync(cur.thumb)
                 }
+            }
+            if (Player.isCrossfading) {
+                ensureSeedAsync(Player.outgoingSong?.thumb)
+                ensureSeedAsync(cur?.thumb)
             }
             monochromeAdaptive = Player.currentLyrics?.subeanaStyle == true
             broadcastStateAsync()
@@ -397,6 +426,8 @@ class DesktopEngineServer(
         server.createContext("/api/browse") { ex -> handleAuth(ex) { handleGetBrowse(ex) } }
         server.createContext("/api/related") { ex -> handleAuth(ex) { handleGetRelated(ex) } }
         server.createContext("/api/library") { ex -> handleAuth(ex) { handleGetLibrary(ex) } }
+        server.createContext("/api/setlist") { ex -> handleAuth(ex) { handleGetSetlist(ex) } }
+        server.createContext("/api/playlists/editable") { ex -> handleAuth(ex) { handleGetEditablePlaylists(ex) } }
         server.createContext("/api/action") { ex -> handleAuth(ex) { handlePostAction(ex) } }
         server.start()
 
@@ -829,13 +860,76 @@ class DesktopEngineServer(
             put("localSongs", JSONArray().apply { localSongs.forEach { put(songToJson(it)) } })
             put("history", JSONArray().apply { hist.forEach { put(songToJson(it)) } })
             put("setlists", JSONArray().apply {
-                setlists.forEach { sl ->
-                    put(JSONObject().put("id", sl.id).put("name", sl.title).put("count", sl.songs.size)
-                        .put("songs", JSONArray().apply { sl.songs.forEach { put(songToJson(it)) } }))
-                }
+                setlists.forEach { sl -> put(setlistToJson(sl)) }
             })
         }
         sendJson(ex, 200, root)
+    }
+
+    private fun handleGetSetlist(ex: HttpExchange) {
+        DesktopBootstrap.awaitServicesReady()
+        val id = parseQuery(ex.requestURI.rawQuery)["id"].orEmpty().trim()
+        val sl = SetlistStore.get(id)
+        if (sl == null) {
+            sendJson(ex, 404, JSONObject().put("error", "setlist not found"))
+            return
+        }
+        resolveSetlistBpmsAsync(sl)
+        sendJson(ex, 200, setlistToJson(sl))
+    }
+
+    private fun handleGetEditablePlaylists(ex: HttpExchange) {
+        DesktopBootstrap.awaitServicesReady()
+        val list = if (Prefs.loggedIn && ServicePolicy.ytmEnabled()) {
+            try { YTM.editablePlaylists() } catch (_: Throwable) { emptyList() }
+        } else emptyList()
+        sendJson(ex, 200, JSONObject().put("playlists", JSONArray().apply {
+            list.forEach { put(itemToJson(it)) }
+        }))
+    }
+
+    private fun resolveSetlistBpmsAsync(sl: Setlist) {
+        for (sg in sl.songs) {
+            if (BpmProvider.getCached(sg.videoId) == null) {
+                BpmProvider.resolveAsync(sg) { res ->
+                    if (res != null) broadcastStateAsync()
+                }
+            }
+        }
+    }
+
+    private fun setlistToJson(sl: Setlist): JSONObject = JSONObject().apply {
+        put("id", sl.id)
+        put("name", sl.title)
+        put("count", sl.songs.size)
+        put("activeMixCount", sl.transitions.values.count { it.enabled })
+        put("songs", JSONArray().apply {
+            sl.songs.forEach { sg ->
+                val b = BpmProvider.getCached(sg.videoId)
+                val cam = CamelotKey.toCamelot(b?.key)
+                put(songToJson(sg).apply {
+                    if (b != null) put("bpm", b.bpm.toDouble())
+                    if (!b?.key.isNullOrEmpty()) put("key", b!!.key)
+                    if (cam.isNotEmpty()) {
+                        put("camelot", cam)
+                        put("camelotColor", CamelotKey.badgeColor(cam))
+                    }
+                })
+            }
+        })
+        put("transitions", JSONObject().apply {
+            sl.transitions.forEach { (k, tr) -> put(k.toString(), tr.toJson()) }
+        })
+        put("compat", JSONObject().apply {
+            for (i in 0 until sl.songs.lastIndex) {
+                val a = BpmProvider.getCached(sl.songs[i].videoId)
+                val b = BpmProvider.getCached(sl.songs[i + 1].videoId)
+                val c = CamelotKey.compatibility(a?.key, b?.key)
+                if (c != null) {
+                    put(i.toString(), JSONObject().put("level", c.level).put("label", c.label))
+                }
+            }
+        })
     }
 
     private fun readBodyBounded(ex: HttpExchange, maxBytes: Int = 4 * 1024 * 1024): String {
@@ -866,31 +960,78 @@ class DesktopEngineServer(
                 val songs = (0 until arr.length()).map { songFromJson(arr.getJSONObject(it)) }
                 val idx = req.optInt("index", 0).coerceIn(0, (songs.size - 1).coerceAtLeast(0))
                 val title = req.optString("title", "")
-                if (songs.isNotEmpty()) Player.playQueue(songs, idx, title)
+                if (songs.isNotEmpty()) runOnActor { Player.playQueue(songs, idx, title) }
             }
             "play_radio" -> {
                 val s = songFromJson(req.getJSONObject("song"))
-                Player.playRadio(s, title = req.optString("title", s.title))
+                val title = req.optString("title", s.title)
+                runOnActor { Player.playRadio(s, title = title) }
             }
             "play_setlist" -> {
                 val id = req.optString("id")
-                SetlistStore.list().firstOrNull { it.id == id }?.let { Player.playSetlist(it, req.optInt("index", 0)) }
+                val idx = req.optInt("index", 0)
+                SetlistStore.list().firstOrNull { it.id == id }?.let { sl ->
+                    runOnActor { Player.playSetlist(sl, idx) }
+                }
             }
-            "toggle" -> Player.toggle()
-            "next" -> Player.next()
-            "prev" -> Player.previous()
-            "seek" -> Player.seekTo(req.optLong("ms", 0L))
+            "toggle" -> runOnActor { Player.toggle() }
+            "next" -> runOnActor { Player.next() }
+            "prev" -> runOnActor { Player.previous() }
+            "seek" -> {
+                val ms = req.optLong("ms", 0L)
+                runOnActor { Player.seekTo(ms) }
+            }
             "volume" -> {
                 val vol = req.optDouble("value", 1.0).toFloat().coerceIn(0f, 1f)
-                Player.setMasterVolume(vol)
+                runOnActor { Player.setMasterVolume(vol) }
                 Prefs.prefStore.putFloat(KEY_MASTER_VOLUME, vol)
             }
-            "shuffle" -> Player.toggleShuffle()
-            "repeat" -> Player.cycleRepeat()
-            "queue_jump" -> Player.playAt(req.optInt("index", 0))
-            "queue_remove" -> Player.removeAt(req.optInt("index", 0))
-            "queue_next" -> Player.playNext(songFromJson(req.getJSONObject("song")))
-            "queue_add" -> Player.addToQueue(songFromJson(req.getJSONObject("song")))
+            "shuffle" -> runOnActor { Player.toggleShuffle() }
+            "repeat" -> runOnActor { Player.cycleRepeat() }
+            "queue_jump" -> {
+                val idx = req.optInt("index", 0)
+                runOnActor { Player.playAt(idx) }
+            }
+            "queue_remove" -> {
+                val idx = req.optInt("index", 0)
+                runOnActor { Player.removeAt(idx) }
+            }
+            "queue_next" -> {
+                val s = songFromJson(req.getJSONObject("song"))
+                runOnActor { Player.playNext(s) }
+            }
+            "queue_add" -> {
+                val s = songFromJson(req.getJSONObject("song"))
+                runOnActor { Player.addToQueue(s) }
+            }
+            "playlist_add_song" -> {
+                val pid = req.optString("playlistId").trim()
+                val songObj = req.optJSONObject("song")
+                if (!Prefs.loggedIn) {
+                    res.put("ok", false).put("error", "YouTube Music にログインしてください")
+                } else if (pid.isNotEmpty() && songObj != null) {
+                    val sg = songFromJson(songObj)
+                    if (SoundCloud.isTrack(sg.videoId) || LocalTrackMeta.isLocal(sg.videoId)) {
+                        res.put("ok", false).put("error", "YouTube Music の曲のみプレイリストに追加できます")
+                    } else {
+                        YTM.addToPlaylist(pid, sg.videoId, sg.thumb)
+                    }
+                }
+            }
+            "playlist_create" -> {
+                val title = req.optString("title").trim()
+                val songObj = req.optJSONObject("song")
+                if (!Prefs.loggedIn) {
+                    res.put("ok", false).put("error", "YouTube Music にログインしてください")
+                } else if (title.isNotEmpty()) {
+                    val sg = songObj?.let(::songFromJson)
+                    val vids = if (sg != null && !SoundCloud.isTrack(sg.videoId) && !LocalTrackMeta.isLocal(sg.videoId)) {
+                        listOf(sg.videoId)
+                    } else emptyList()
+                    val pid = YTM.createPlaylist(title, "", "PRIVATE", vids, sg?.thumb)
+                    res.put("playlistId", pid)
+                }
+            }
             "set_output" -> {
                 val name = req.optString("name", "").takeIf { it.isNotBlank() }
                 DesktopAudioOutputs.invalidateCache()
@@ -902,9 +1043,15 @@ class DesktopEngineServer(
             "like" -> {
                 val s = songFromJson(req.getJSONObject("song"))
                 val targetLiked = req.optBoolean("liked", true)
-                if (SoundCloud.isTrack(s.videoId)) SoundCloud.like(SoundCloud.trackId(s.videoId), targetLiked)
-                else YTM.like(s.videoId, targetLiked)
-                if (targetLiked) Player.likedIds.add(s.videoId) else Player.likedIds.remove(s.videoId)
+                try {
+                    if (SoundCloud.isTrack(s.videoId)) SoundCloud.like(SoundCloud.trackId(s.videoId), targetLiked)
+                    else YTM.like(s.videoId, targetLiked)
+                    runOnActor {
+                        if (targetLiked) Player.likedIds.add(s.videoId) else Player.likedIds.remove(s.videoId)
+                    }
+                } catch (e: Throwable) {
+                    res.put("ok", false).put("error", e.message ?: "高評価の更新に失敗しました")
+                }
             }
             "ensure_lyrics" -> Player.ensureLyrics()
             "reload_lyrics" -> {
@@ -986,6 +1133,8 @@ class DesktopEngineServer(
                         "dc_show_artist" -> { Prefs.discordShowArtist = p.optBoolean(k); discordChanged = true }
                         "dc_show_album" -> { Prefs.discordShowAlbum = p.optBoolean(k); discordChanged = true }
                         "dc_show_ts" -> { Prefs.discordShowTimestamps = p.optBoolean(k); discordChanged = true }
+                        "dc_btn_ytm" -> { Prefs.discordBtnYtm = p.optBoolean(k); discordChanged = true }
+                        "dc_btn_sc" -> { Prefs.discordBtnSc = p.optBoolean(k); discordChanged = true }
                         KEY_AUTO_UPDATE_CHECK -> Prefs.prefStore.putBoolean(KEY_AUTO_UPDATE_CHECK, p.optBoolean(k))
                         "stop_on_task_kill" -> Prefs.stopOnTaskKill = p.optBoolean(k)
                         "setup_done" -> {
@@ -998,6 +1147,8 @@ class DesktopEngineServer(
                         KEY_UI_SCALE_IDX -> Prefs.prefStore.putInt(KEY_UI_SCALE_IDX, p.optInt(k).coerceIn(0, 2))
                         KEY_UI_SCALE -> Prefs.prefStore.putFloat(KEY_UI_SCALE, p.optDouble(k, 1.15).toFloat().coerceIn(0.85f, 1.40f))
                         KEY_EV_FG_INVERT_DOTS -> Prefs.prefStore.putBoolean(KEY_EV_FG_INVERT_DOTS, p.optBoolean(k))
+                        KEY_CONFIRM_CLOSE_PLAYING -> Prefs.prefStore.putBoolean(KEY_CONFIRM_CLOSE_PLAYING, p.optBoolean(k))
+                        KEY_MOTION_BLUR -> Prefs.prefStore.putBoolean(KEY_MOTION_BLUR, p.optBoolean(k))
                     }
                 }
                 if (audioChanged) {
@@ -1113,7 +1264,19 @@ class DesktopEngineServer(
             "setlist_create" -> {
                 val title = req.optString("title").trim()
                 if (title.isNotEmpty()) {
-                    SetlistStore.create(title)
+                    val created = SetlistStore.create(title)
+                    res.put("setlist", setlistToJson(created))
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "setlist_rename" -> {
+                val id = req.optString("id").trim()
+                val title = req.optString("title").trim()
+                val sl = if (id.isNotEmpty() && title.isNotEmpty()) SetlistStore.get(id) else null
+                if (sl != null) {
+                    val updated = SetlistStore.save(sl.copy(title = title))
+                    Player.updateActiveSetlist(updated)
+                    res.put("setlist", setlistToJson(updated))
                     DesktopBootstrap.flushPrefs()
                 }
             }
@@ -1128,9 +1291,93 @@ class DesktopEngineServer(
                 val id = req.optString("id").trim()
                 val songObj = req.optJSONObject("song")
                 if (id.isNotEmpty() && songObj != null) {
-                    SetlistStore.addSong(id, songFromJson(songObj))
+                    val sg = songFromJson(songObj)
+                    SetlistStore.addSong(id, sg)?.let { updated ->
+                        Player.updateActiveSetlist(updated)
+                        resolveSetlistBpmsAsync(updated)
+                        res.put("setlist", setlistToJson(updated))
+                    }
                     DesktopBootstrap.flushPrefs()
                 }
+            }
+            "setlist_remove_song" -> {
+                val id = req.optString("id").trim()
+                val idx = req.optInt("index", -1)
+                val sl = if (id.isNotEmpty() && idx >= 0) SetlistStore.get(id) else null
+                if (sl != null) {
+                    val updated = SetlistStore.save(sl.withSongRemoved(idx))
+                    Player.updateActiveSetlist(updated)
+                    res.put("setlist", setlistToJson(updated))
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "setlist_move_song" -> {
+                val id = req.optString("id").trim()
+                val from = req.optInt("from", -1)
+                val to = req.optInt("to", -1)
+                val sl = if (id.isNotEmpty() && from >= 0 && to >= 0) SetlistStore.get(id) else null
+                if (sl != null) {
+                    val updated = SetlistStore.save(sl.withSongMoved(from, to))
+                    Player.updateActiveSetlist(updated)
+                    res.put("setlist", setlistToJson(updated))
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "setlist_auto_mix_all" -> {
+                val id = req.optString("id").trim()
+                val sl = if (id.isNotEmpty()) SetlistStore.get(id) else null
+                if (sl != null) {
+                    val bpmMap = sl.songs.mapNotNull { sg -> BpmProvider.getCached(sg.videoId)?.bpm?.let { sg.videoId to it } }.toMap()
+                    val updated = SetlistStore.save(sl.withAutoMixAll(bpmMap))
+                    Player.updateActiveSetlist(updated)
+                    res.put("setlist", setlistToJson(updated))
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "setlist_sort_for_mix" -> {
+                val id = req.optString("id").trim()
+                val sl = if (id.isNotEmpty()) SetlistStore.get(id) else null
+                if (sl != null) {
+                    val bpmMap = sl.songs.mapNotNull { sg -> BpmProvider.getCached(sg.videoId)?.bpm?.let { sg.videoId to it } }.toMap()
+                    val keyMap = sl.songs.mapNotNull { sg -> BpmProvider.getCached(sg.videoId)?.key?.takeIf { it.isNotEmpty() }?.let { sg.videoId to it } }.toMap()
+                    if (bpmMap.size < 2) {
+                        resolveSetlistBpmsAsync(sl)
+                        res.put("ok", false).put("error", "BPM を解析中です。少し待ってからお試しください")
+                    } else {
+                        val updated = SetlistStore.save(sl.sortedForMix(bpmMap, keyMap))
+                        Player.updateActiveSetlist(updated)
+                        res.put("setlist", setlistToJson(updated))
+                        DesktopBootstrap.flushPrefs()
+                    }
+                }
+            }
+            "setlist_set_transition" -> {
+                val id = req.optString("id").trim()
+                val pairIdx = req.optInt("pairIdx", -1)
+                val trObj = req.optJSONObject("transition")
+                val sl = if (id.isNotEmpty() && pairIdx >= 0) SetlistStore.get(id) else null
+                if (sl != null) {
+                    val tr = trObj?.let { MixTransition.fromJson(it) }
+                    val updated = SetlistStore.save(sl.withTransition(pairIdx, tr))
+                    Player.updateActiveSetlist(updated)
+                    res.put("setlist", setlistToJson(updated))
+                    DesktopBootstrap.flushPrefs()
+                }
+            }
+            "setlist_preview_mix" -> {
+                val aObj = req.optJSONObject("songA")
+                val bObj = req.optJSONObject("songB")
+                val trObj = req.optJSONObject("transition")
+                if (aObj != null && bObj != null && trObj != null) {
+                    val sa = songFromJson(aObj)
+                    val sb = songFromJson(bObj)
+                    val tr = MixTransition.fromJson(trObj)
+                    runOnActor { Player.previewSetlistTransition(sa, sb, tr) }
+                }
+            }
+            "setlist_resolve_bpms" -> {
+                val id = req.optString("id").trim()
+                SetlistStore.get(id)?.let { resolveSetlistBpmsAsync(it) }
             }
             "auth_sc_start" -> {
                 authScHandle?.cancel()
@@ -1153,6 +1400,7 @@ class DesktopEngineServer(
                         }
                         r.onSuccess {
                             setScAuthError(null)
+                            Player.syncLikedIds()
                             DesktopBootstrap.flushPrefs()
                         }
                         broadcastStateAsync()
@@ -1255,6 +1503,10 @@ class DesktopEngineServer(
         sb.append(",\"dur\":").append(Player.duration)
         sb.append(",\"buf\":").append((Player.bufferedFraction * 1000f).roundToInt() / 1000.0)
         sb.append(",\"playing\":").append(playing)
+        if (Player.isCrossfading) {
+            sb.append(",\"crossfading\":true,\"crossfadeProgress\":")
+                .append((Player.crossfadeProgress * 1000f).roundToInt() / 1000.0)
+        }
         if (bpmVal != null) {
             sb.append(",\"liveBpm\":").append((bpmVal * 10f).roundToInt() / 10.0)
             sb.append(",\"liveBpmEst\":").append(bpmEst)
@@ -1363,6 +1615,24 @@ class DesktopEngineServer(
             put("version", version)
             put("os", System.getProperty("os.name", "Desktop"))
             put("current", cur?.let(::songToJson) ?: JSONObject.NULL)
+            put("activeSetlistId", Player.activeSetlistId ?: "")
+            put("isCrossfading", Player.isCrossfading)
+            put("crossfadeProgress", Player.crossfadeProgress.toDouble())
+            put("isTempoMatched", Player.isTempoMatched)
+            val outSg = Player.outgoingSong
+            outSg?.let { put("outgoingSong", songToJson(it)) }
+            Player.outgoingBpm?.let { ob ->
+                put("outgoingBpm", JSONObject().apply {
+                    put("value", ob.bpm.toDouble())
+                    put("isEst", ob.source.isLocal)
+                    put("key", ob.key)
+                    put("camelot", CamelotKey.toCamelot(ob.key))
+                })
+            }
+            val outSeed = outSg?.thumb?.let { seedCache[it] } ?: adaptiveSeed ?: Prefs.seedColor
+            val curSeed = cur?.thumb?.let { seedCache[it] } ?: adaptiveSeed ?: Prefs.seedColor
+            put("outgoingSeed", outSeed)
+            put("currentSeed", curSeed)
             put("state", Player.state.name)
             put("playing", Player.isPlaying)
             put("pos", pos)
@@ -1463,6 +1733,8 @@ class DesktopEngineServer(
                 put("dc_show_artist", Prefs.discordShowArtist)
                 put("dc_show_album", Prefs.discordShowAlbum)
                 put("dc_show_ts", Prefs.discordShowTimestamps)
+                put("dc_btn_ytm", Prefs.discordBtnYtm)
+                put("dc_btn_sc", Prefs.discordBtnSc)
                 put(KEY_AUTO_UPDATE_CHECK, Prefs.prefStore.getBoolean(KEY_AUTO_UPDATE_CHECK, true))
                 put("stop_on_task_kill", Prefs.stopOnTaskKill)
                 put("setup_done", Prefs.setupDone)
@@ -1473,6 +1745,8 @@ class DesktopEngineServer(
                 put(KEY_UI_SCALE_IDX, Prefs.prefStore.getInt(KEY_UI_SCALE_IDX, 1))
                 put(KEY_UI_SCALE, resolveDesktopUiScale().toDouble())
                 put(KEY_EV_FG_INVERT_DOTS, Prefs.prefStore.getBoolean(KEY_EV_FG_INVERT_DOTS, false))
+                put(KEY_CONFIRM_CLOSE_PLAYING, Prefs.prefStore.getBoolean(KEY_CONFIRM_CLOSE_PLAYING, true))
+                put(KEY_MOTION_BLUR, Prefs.prefStore.getBoolean(KEY_MOTION_BLUR, true))
             })
 
             put("eqBuiltins", JSONArray().apply {

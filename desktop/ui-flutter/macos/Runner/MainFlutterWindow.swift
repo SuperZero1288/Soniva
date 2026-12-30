@@ -1,10 +1,13 @@
 import Cocoa
 import FlutterMacOS
 
-class MainFlutterWindow: NSWindow {
+class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var windowChannel: FlutterMethodChannel?
+  private var confirmClose = false
+  private var forceClosing = false
 
   override func awakeFromNib() {
+    self.delegate = self
     let flutterViewController = FlutterViewController()
     self.contentViewController = flutterViewController
     self.setContentSize(NSSize(width: 1360, height: 840))
@@ -35,7 +38,13 @@ class MainFlutterWindow: NSWindow {
         win.zoom(nil)
         result(nil)
       case "close":
+        win.forceClosing = true
         win.close()
+        result(nil)
+      case "setConfirmClose":
+        if let confirm = call.arguments as? Bool {
+          win.confirmClose = confirm
+        }
         result(nil)
       case "setTitle":
         if let t = call.arguments as? String { win.title = t }
@@ -68,5 +77,13 @@ class MainFlutterWindow: NSWindow {
     }
 
     super.awakeFromNib()
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if confirmClose && !forceClosing {
+      windowChannel?.invokeMethod("closeRequested", arguments: nil)
+      return false
+    }
+    return true
   }
 }

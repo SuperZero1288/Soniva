@@ -2,8 +2,10 @@ import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 
 import 'engine.dart';
+import 'mix_studio.dart';
 import 'models.dart';
 import 'motion_kit.dart';
 
@@ -121,6 +123,35 @@ Widget sourceBadge(Song song, SonivaScheme cs) {
   );
 }
 
+/// Two-phase borderless circle -> unified pill overlay morph for `SongRowTile` actions (unit-tested):
+/// - Phase 1 (`p ∈ [0.00..0.34]`): circular backdrop softly wraps `⋯` as `⋯` morphs into `×`.
+/// - Phase 2 (`p ∈ [0.22..1.00]`): that SAME borderless circle expands leftward over duration & source chip
+///   into ONE unified pill carrying the 4 action buttons + `×` (ZERO outline, ZERO row layout shift!).
+({
+  double circleAlpha,
+  double circleScale,
+  double iconMorph,
+  double pillWidth,
+  double actionsAlpha,
+}) computeSongActionsPillMorph(
+  double p, {
+  double collapsedW = 32.0,
+  double expandedW = 164.0,
+}) {
+  final v = p.clamp(0.0, 1.0);
+  final circleP = Curves.easeOutCubic.transform((v / 0.34).clamp(0.0, 1.0));
+  final expandP =
+      Curves.easeOutCubic.transform(((v - 0.22) / 0.78).clamp(0.0, 1.0));
+  final actionsP = Curves.easeInOutCubic.transform(expandP);
+  return (
+    circleAlpha: circleP,
+    circleScale: lerpDouble(0.58, 1.0, circleP)!,
+    iconMorph: circleP,
+    pillWidth: lerpDouble(collapsedW, expandedW, expandP)!,
+    actionsAlpha: actionsP,
+  );
+}
+
 class SongRowTile extends StatefulWidget {
   final SonivaStore store;
   final Song song;
@@ -129,6 +160,7 @@ class SongRowTile extends StatefulWidget {
   final String queueTitle;
   final SonivaScheme cs;
   final bool compact;
+  final bool radioOnTap;
 
   const SongRowTile({
     super.key,
@@ -139,21 +171,50 @@ class SongRowTile extends StatefulWidget {
     required this.queueTitle,
     required this.cs,
     this.compact = false,
+    this.radioOnTap = false,
   });
 
   @override
   State<SongRowTile> createState() => _SongRowTileState();
 }
 
-class _SongRowTileState extends State<SongRowTile> {
+class _SongRowTileState extends State<SongRowTile>
+    with SingleTickerProviderStateMixin {
   bool _hovered = false;
+  bool _actionsOpen = false;
+  late final AnimationController _actCtrl = AnimationController.unbounded(
+    vsync: this,
+    value: 0.0,
+  );
+
+  @override
+  void dispose() {
+    _actCtrl.dispose();
+    super.dispose();
+  }
+
+  void _setActionsOpen(bool open) {
+    if (_actionsOpen == open) return;
+    setState(() => _actionsOpen = open);
+    _actCtrl.animateWith(SpringSimulation(
+      SonivaMotion.spatialFast,
+      _actCtrl.value,
+      open ? 1.0 : 0.0,
+      _actCtrl.velocity,
+    ));
+  }
+
+  void _runAndClose(VoidCallback action) {
+    _setActionsOpen(false);
+    action();
+  }
 
   @override
   Widget build(BuildContext context) {
     final cs = widget.cs;
     final evP = cs.style.ev;
     final isCur = widget.store.state.current?.v == widget.song.v;
-    final artSz = widget.compact ? 48.0 : 52.0;
+    final artSz = widget.compact ? 44.0 : 52.0;
     final curBg = Color.lerp(
       cs.primaryContainer.withValues(alpha: cs.dark ? 0.45 : 0.55),
       cs.surfaceHigh,
@@ -161,140 +222,342 @@ class _SongRowTileState extends State<SongRowTile> {
     )!;
     final bg = isCur
         ? curBg
-        : _hovered
+        : _hovered || _actionsOpen
             ? cs.onSurface.withValues(alpha: 0.06)
             : Colors.transparent;
 
+    final pillFill = Color.lerp(
+      cs.surfaceHigh,
+      cs.surfaceHighest,
+      cs.dark ? 0.42 : 0.25,
+    )!;
+
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: Row(
+      onExit: (_) {
+        setState(() => _hovered = false);
+        if (_actionsOpen) _setActionsOpen(false);
+      },
+      child: Stack(
+        alignment: Alignment.centerRight,
         children: [
-          Expanded(
-            child: SpringPress(
-              scaleTo: 0.985,
-              onTap: () => widget.store.playQueue(
-                widget.queueSongs,
-                widget.index,
-                widget.queueTitle,
+          SpringPress(
+            scaleTo: 0.985,
+            onTap: () {
+              if (_actionsOpen) {
+                _setActionsOpen(false);
+                return;
+              }
+              if (widget.radioOnTap && !widget.song.isLocal) {
+                widget.store.postAction({
+                  'cmd': 'play_radio',
+                  'song': widget.song.toJson(),
+                  'title': widget.queueTitle,
+                });
+              } else {
+                widget.store.playQueue(
+                  widget.queueSongs,
+                  widget.index,
+                  widget.queueTitle,
+                );
+              }
+            },
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              padding: EdgeInsets.fromLTRB(
+                widget.compact ? 8 : 10,
+                widget.compact ? 5.5 : 9,
+                42, // Fixed right slot for `⋯` so duration & source chip NEVER jump/reflow!
+                widget.compact ? 5.5 : 9,
               ),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 160),
-                padding: EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: widget.compact ? 7 : 9,
-                ),
-                decoration: BoxDecoration(
-                  color: bg,
-                  borderRadius: BorderRadius.circular(
-                      (cs.cardRadius * 0.62).clamp(10.0, 16.0)),
-                ),
-                child: Row(
-                  children: [
-                    SonivaArt(
-                      url: widget.store.artUrl(widget.song.th, size: 160),
-                      headers: widget.store.authHeaders,
-                      size: artSz,
-                      radius: evP > 0.5 ? 8 : 12,
-                      cs: cs,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Row(
-                            children: [
-                              if (isCur && evP > 0.5) ...[
-                                Container(
-                                  width: 6,
-                                  height: 6,
-                                  margin: const EdgeInsets.only(right: 7),
-                                  decoration: const BoxDecoration(
-                                    color: kNothingRed,
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                              ],
-                              Expanded(
-                                child: Text(
-                                  widget.song.t,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontFamily: kFontSans,
-                                    fontSize: widget.compact ? 14 : 15,
-                                    fontWeight: FontWeight.w600,
-                                    color: isCur ? cs.primary : cs.onSurface,
-                                  ),
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(
+                    (cs.cardRadius * 0.62).clamp(10.0, 16.0)),
+              ),
+              child: Row(
+                children: [
+                  SonivaArt(
+                    url: widget.store.artUrl(widget.song.th, size: 160),
+                    headers: widget.store.authHeaders,
+                    size: artSz,
+                    radius: evP > 0.5 ? 8 : 12,
+                    cs: cs,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            if (isCur && evP > 0.5) ...[
+                              Container(
+                                width: 6,
+                                height: 6,
+                                margin: const EdgeInsets.only(right: 7),
+                                decoration: const BoxDecoration(
+                                  color: kNothingRed,
+                                  shape: BoxShape.circle,
                                 ),
                               ),
                             ],
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            widget.song.displayArtist,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: kFontSans,
-                              fontSize: widget.compact ? 12 : 13,
-                              color: cs.onSurfaceVariant,
+                            Expanded(
+                              child: Text(
+                                widget.song.t,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: kFontSans,
+                                  fontSize: widget.compact ? 14 : 15,
+                                  fontWeight: FontWeight.w600,
+                                  color: isCur ? cs.primary : cs.onSurface,
+                                ),
+                              ),
                             ),
+                          ],
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          widget.song.displayArtist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: kFontSans,
+                            fontSize: widget.compact ? 12 : 13,
+                            color: cs.onSurfaceVariant,
                           ),
-                        ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (widget.store.state.prefs.showSourceChip) ...[
+                    const SizedBox(width: 8),
+                    sourceBadge(widget.song, cs),
+                  ],
+                  if (widget.song.d > 0) ...[
+                    const SizedBox(width: 10),
+                    Text(
+                      fmtTimeMs(widget.song.d * 1000),
+                      style: TextStyle(
+                        fontFamily: kFontMono,
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
-                    if (widget.store.state.prefs.showSourceChip) ...[
-                      const SizedBox(width: 8),
-                      sourceBadge(widget.song, cs),
-                    ],
-                    if (widget.song.d > 0) ...[
-                      const SizedBox(width: 10),
-                      Text(
-                        fmtTimeMs(widget.song.d * 1000),
-                        style: TextStyle(
-                          fontFamily: kFontMono,
-                          fontSize: 12,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
                   ],
-                ),
+                ],
               ),
             ),
           ),
-          AnimatedOpacity(
-            duration: const Duration(milliseconds: 140),
-            opacity: _hovered || isCur ? 1.0 : 0.45,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                M3IconBtn(
-                  icon: Icons.queue_play_next_rounded,
-                  size: 32,
-                  iconSize: 17,
-                  fg: cs.onSurfaceVariant,
-                  tooltip: '次に再生',
-                  onTap: () => widget.store.postAction(
-                    {'cmd': 'queue_next', 'song': widget.song.toJson()},
-                    snackOk: '次に再生へ追加しました',
+          // Floating overlay pill: `⋯` is wrapped by a borderless circle as it morphs into `×`,
+          // then that EXACT circle expands leftward OVER duration & source chip carrying the 4 buttons!
+          Positioned(
+            right: 6,
+            child: AnimatedBuilder(
+              animation: _actCtrl,
+              builder: (_, _) {
+                final p = _actCtrl.value.clamp(0.0, 1.0);
+                final m = computeSongActionsPillMorph(p);
+                final showActions = p > 0.22;
+                final triggerAlpha =
+                    _hovered || isCur || _actionsOpen || p > 0.01 ? 1.0 : 0.48;
+                final iconFg = Color.lerp(
+                  cs.onSurfaceVariant,
+                  cs.onSurface,
+                  m.iconMorph,
+                )!;
+                final circleBgAlpha = m.circleAlpha;
+
+                return SizedBox(
+                  width: m.pillWidth,
+                  height: 32,
+                  child: Stack(
+                    alignment: Alignment.centerRight,
+                    clipBehavior: Clip.none,
+                    children: [
+                      // Single borderless circle -> pill backdrop (ZERO outline!)
+                      if (circleBgAlpha > 0.01)
+                        Positioned.fill(
+                          child: Transform.scale(
+                            scale: m.pillWidth <= 32.5 ? m.circleScale : 1.0,
+                            alignment: Alignment.centerRight,
+                            child: DecoratedBox(
+                              key: const Key('song_actions_pill'),
+                              decoration: BoxDecoration(
+                                color: pillFill.withValues(alpha: circleBgAlpha),
+                                borderRadius: BorderRadius.circular(16),
+                                boxShadow: circleBgAlpha > 0.15
+                                    ? [
+                                        BoxShadow(
+                                          color: Colors.black.withValues(
+                                            alpha: 0.22 * circleBgAlpha,
+                                          ),
+                                          blurRadius: 10,
+                                          offset: const Offset(0, 2),
+                                        ),
+                                      ]
+                                    : const [],
+                              ),
+                            ),
+                          ),
+                        ),
+                      // Clipped unified pill contents: 4 action buttons on the left + morphing `⋯`/`×` on the right!
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(16),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          mainAxisSize: MainAxisSize.max,
+                          children: [
+                            if (showActions)
+                              Flexible(
+                                child: SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  physics: const NeverScrollableScrollPhysics(),
+                                  reverse: true,
+                                  child: Opacity(
+                                    opacity: m.actionsAlpha,
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(left: 6),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          M3IconBtn(
+                                            key: const Key('song_act_next'),
+                                            icon: Icons.queue_play_next_rounded,
+                                            size: 30,
+                                            iconSize: 16.5,
+                                            fg: cs.onSurface,
+                                            tooltip: '次に再生',
+                                            onTap: () => _runAndClose(
+                                              () => widget.store.postAction(
+                                                {
+                                                  'cmd': 'queue_next',
+                                                  'song': widget.song.toJson(),
+                                                },
+                                                snackOk: '次に再生へ追加しました',
+                                              ),
+                                            ),
+                                          ),
+                                          M3IconBtn(
+                                            key: const Key('song_act_queue'),
+                                            icon: Icons.playlist_add_rounded,
+                                            size: 30,
+                                            iconSize: 16.5,
+                                            fg: cs.onSurface,
+                                            tooltip: 'キューに追加',
+                                            onTap: () => _runAndClose(
+                                              () => widget.store.postAction(
+                                                {
+                                                  'cmd': 'queue_add',
+                                                  'song': widget.song.toJson(),
+                                                },
+                                                snackOk: 'キューの末尾に追加しました',
+                                              ),
+                                            ),
+                                          ),
+                                          M3IconBtn(
+                                            key: const Key('song_act_setlist'),
+                                            icon: Icons.equalizer_rounded,
+                                            size: 30,
+                                            iconSize: 16,
+                                            fg: cs.primary,
+                                            tooltip: 'セットリスト (Mix) に追加',
+                                            onTap: () => _runAndClose(
+                                              () => widget.store
+                                                  .openAddToSetlistModal(
+                                                      widget.song),
+                                            ),
+                                          ),
+                                          M3IconBtn(
+                                            key: const Key('song_act_playlist'),
+                                            icon: Icons.library_add_rounded,
+                                            size: 30,
+                                            iconSize: 16,
+                                            fg: cs.onSurface,
+                                            tooltip: 'プレイリストに追加',
+                                            onTap: () => _runAndClose(
+                                              () => widget.store
+                                                  .openAddToPlaylistModal(
+                                                      widget.song),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            Tooltip(
+                              message: _actionsOpen ? 'メニューを閉じる' : '曲メニュー',
+                              child: MouseRegion(
+                                cursor: SystemMouseCursors.click,
+                                child: GestureDetector(
+                                  key: const Key('song_row_actions_btn'),
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () => _setActionsOpen(!_actionsOpen),
+                                  child: SizedBox(
+                                    width: 32,
+                                    height: 32,
+                                    child: AnimatedOpacity(
+                                      duration: const Duration(milliseconds: 140),
+                                      opacity: triggerAlpha,
+                                      child: Stack(
+                                        alignment: Alignment.center,
+                                        children: [
+                                          if (m.iconMorph < 0.99)
+                                            Opacity(
+                                              opacity: (1.0 - m.iconMorph)
+                                                  .clamp(0.0, 1.0),
+                                              child: Transform.rotate(
+                                                angle: m.iconMorph *
+                                                    math.pi *
+                                                    0.5,
+                                                child: Transform.scale(
+                                                  scale: lerpDouble(
+                                                      1.0, 0.55, m.iconMorph)!,
+                                                  child: Icon(
+                                                    Icons.more_horiz_rounded,
+                                                    size: 18,
+                                                    color: iconFg,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          if (m.iconMorph > 0.01)
+                                            Opacity(
+                                              opacity: m.iconMorph
+                                                  .clamp(0.0, 1.0),
+                                              child: Transform.rotate(
+                                                angle: (m.iconMorph - 1.0) *
+                                                    math.pi *
+                                                    0.5,
+                                                child: Transform.scale(
+                                                  scale: lerpDouble(
+                                                      0.55, 1.0, m.iconMorph)!,
+                                                  child: Icon(
+                                                    Icons.close_rounded,
+                                                    size: 17.5,
+                                                    color: iconFg,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-                M3IconBtn(
-                  icon: Icons.playlist_add_rounded,
-                  size: 32,
-                  iconSize: 17,
-                  fg: cs.onSurfaceVariant,
-                  tooltip: 'キューに追加',
-                  onTap: () => widget.store.postAction(
-                    {'cmd': 'queue_add', 'song': widget.song.toJson()},
-                    snackOk: 'キューの末尾に追加しました',
-                  ),
-                ),
-              ],
+                );
+              },
             ),
           ),
         ],
@@ -523,52 +786,138 @@ class _MediaCardTileState extends State<MediaCardTile> {
   }
 }
 
-/// Pure shelf-row pairing helper (unit-tested):
-/// Pairs an adjacent Song Mix / Trending Tracks list shelf (`flex: 62`, larger) side-by-side
-/// with a Carousel / Trending Playlists shelf (`flex: 38`), for BOTH YouTube Music and SoundCloud!
+/// Alternating PC Bento shelf pairing helper (unit-tested):
+/// - Drops `最近再生した動画`
+/// - Row 1 (Wide-L | Narrow-R Jacket): `曲のミックス` (2 cols, 64%) + `カバーとリミックス` (Jacket Carousel, 36%)
+/// - Row 2 (Full-width 1 block): `もう一度聴く` (unpaired, spans full width)
+/// - Row 3+ (Alternating pairs): `おすすめのプレイリスト` (Left 36%) + `おすすめ` (Right 2 cols, 64%),
+///   then next Carousel+List pair flips back to Wide-L (64%) | Narrow-R (36%), alternating down the page.
 class HomeShelfRow {
   final int primaryIdx;
   final Shelf primaryShelf;
+  final int? primaryMaxCols;
   final int? secondaryIdx;
   final Shelf? secondaryShelf;
+  final int? secondaryMaxCols;
+  final double leftFraction;
 
   const HomeShelfRow({
     required this.primaryIdx,
     required this.primaryShelf,
+    this.primaryMaxCols,
     this.secondaryIdx,
     this.secondaryShelf,
+    this.secondaryMaxCols,
+    this.leftFraction = 0.64,
   });
 
   bool get isPaired => secondaryIdx != null && secondaryShelf != null;
 }
 
 bool _isSongListShelf(Shelf s) =>
-    (s.isSongList || s.listStyle) && s.items.any((e) => e.asSong != null);
+    !_isCoverRemixTitle(s.title) &&
+    (s.isSongList || s.listStyle) &&
+    s.items.any((e) => e.asSong != null);
+
+bool isQuickPicksShelfTitle(String title) {
+  final t = title.trim().toLowerCase();
+  return t.contains('曲のミックス') || t.contains('quick picks');
+}
+
+bool _isListenAgainTitle(String title) {
+  final t = title.trim().toLowerCase();
+  return t.contains('もう一度聴く') || t.contains('listen again');
+}
+
+bool _isRecentVideosTitle(String title) {
+  final t = title.trim().toLowerCase();
+  return t.contains('最近再生した動画') || t.contains('recently played videos');
+}
+
+bool _isCoverRemixTitle(String title) {
+  final t = title.trim().toLowerCase();
+  return t.contains('カバーとリミックス') || t.contains('covers and remixes');
+}
 
 List<HomeShelfRow> pairHomeShelves(List<Shelf> shelves) {
   final nonEmpty = <(int, Shelf)>[
     for (int i = 0; i < shelves.length; i++)
-      if (shelves[i].items.isNotEmpty) (i, shelves[i]),
+      if (shelves[i].items.isNotEmpty && !_isRecentVideosTitle(shelves[i].title))
+        (i, shelves[i]),
   ];
+  // Ensure カバーとリミックス pairs immediately beside 曲のミックス even when WEB_REMIX returns another order.
+  final qpPos = nonEmpty.indexWhere((e) => isQuickPicksShelfTitle(e.$2.title));
+  final crPos = nonEmpty.indexWhere((e) => _isCoverRemixTitle(e.$2.title));
+  if (qpPos >= 0 && crPos >= 0 && crPos != qpPos + 1) {
+    final crEntry = nonEmpty.removeAt(crPos);
+    final insertAt = crPos < qpPos ? qpPos : qpPos + 1;
+    nonEmpty.insert(insertAt, crEntry);
+  }
+
   final out = <HomeShelfRow>[];
   int i = 0;
+  int pairFlip = 0;
   while (i < nonEmpty.length) {
     final (idxA, shA) = nonEmpty[i];
+
+    // もう一度聴く ALWAYS takes 1 full-width block on its own row
+    if (_isListenAgainTitle(shA.title)) {
+      out.add(HomeShelfRow(primaryIdx: idxA, primaryShelf: shA));
+      i += 1;
+      continue;
+    }
+
     if (i + 1 < nonEmpty.length) {
       final (idxB, shB) = nonEmpty[i + 1];
-      final aIsMix = _isSongListShelf(shA);
-      final bIsMix = _isSongListShelf(shB);
-      if (aIsMix != bIsMix) {
-        // Always place the Song Mix / Track List shelf on the larger left slot (62%)
-        // and the Carousel / Trending shelf right next to it (38%)!
-        out.add(HomeShelfRow(
-          primaryIdx: aIsMix ? idxA : idxB,
-          primaryShelf: aIsMix ? shA : shB,
-          secondaryIdx: aIsMix ? idxB : idxA,
-          secondaryShelf: aIsMix ? shB : shA,
-        ));
-        i += 2;
-        continue;
+      if (!_isListenAgainTitle(shB.title)) {
+        final aIsList = _isSongListShelf(shA);
+        final bIsList = _isSongListShelf(shB);
+
+        // Alternating Carousel + Song List pair (Wide-L | Narrow-R <-> Narrow-L | Wide-R)
+        if (aIsList != bIsList) {
+          final listIdx = aIsList ? idxA : idxB;
+          final listSh = aIsList ? shA : shB;
+          final carouselIdx = aIsList ? idxB : idxA;
+          final carouselSh = aIsList ? shB : shA;
+          final listOnLeft = (pairFlip++ % 2) == 0;
+          if (listOnLeft) {
+            out.add(HomeShelfRow(
+              primaryIdx: listIdx,
+              primaryShelf: listSh,
+              primaryMaxCols: 2,
+              secondaryIdx: carouselIdx,
+              secondaryShelf: carouselSh,
+              leftFraction: 0.64,
+            ));
+          } else {
+            out.add(HomeShelfRow(
+              primaryIdx: carouselIdx,
+              primaryShelf: carouselSh,
+              secondaryIdx: listIdx,
+              secondaryShelf: listSh,
+              secondaryMaxCols: 2,
+              leftFraction: 0.36,
+            ));
+          }
+          i += 2;
+          continue;
+        }
+
+        // Two adjacent Song Lists also alternate 2:1 / 1:2
+        if (aIsList && bIsList) {
+          final leftWide = (pairFlip++ % 2) == 0;
+          out.add(HomeShelfRow(
+            primaryIdx: idxA,
+            primaryShelf: shA,
+            primaryMaxCols: leftWide ? 2 : 1,
+            secondaryIdx: idxB,
+            secondaryShelf: shB,
+            secondaryMaxCols: leftWide ? 1 : 2,
+            leftFraction: leftWide ? 0.66 : 0.34,
+          ));
+          i += 2;
+          continue;
+        }
       }
     }
     out.add(HomeShelfRow(primaryIdx: idxA, primaryShelf: shA));
@@ -610,10 +959,10 @@ class HomeScreen extends StatelessWidget {
       fadeSurface: cs.surface,
       fadeStart: 22,
       fadeEnd: 64,
-      padding: const EdgeInsets.fromLTRB(28, 12, 28, 114),
+      padding: const EdgeInsets.fromLTRB(24, 10, 24, 110),
       child: LayoutBuilder(
         builder: (_, box) {
-          final wide = box.maxWidth >= 1020;
+          final wide = box.maxWidth >= 960;
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -643,6 +992,10 @@ class HomeScreen extends StatelessWidget {
                     ],
                   ),
                   const Spacer(),
+                  if (auth.ytmLoggedIn || auth.scLoggedIn) ...[
+                    _HomeAccountAvatars(store: store, cs: cs),
+                    const SizedBox(width: 8),
+                  ],
                   if (onOpenOutput != null) ...[
                     Opacity(
                       opacity: outputBtnHidden ? 0.0 : 1.0,
@@ -679,7 +1032,7 @@ class HomeScreen extends StatelessWidget {
                   ),
                 ],
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 14),
 
               // Mood Chips
               if (store.home.chips.isNotEmpty) ...[
@@ -708,7 +1061,7 @@ class HomeScreen extends StatelessWidget {
                     ),
                   ),
                 ),
-                const SizedBox(height: 18),
+                const SizedBox(height: 14),
               ],
 
               if (store.homeLoading &&
@@ -731,33 +1084,45 @@ class HomeScreen extends StatelessWidget {
               // Speed Dial Card (1–4 dynamic rows expanding smoothly + 5-pip Dice)
               if (store.home.speedDial.isNotEmpty) ...[
                 _SpeedDialCard(store: store, cs: cs),
-                const SizedBox(height: 22),
+                const SizedBox(height: 14),
               ],
 
-              // Shelves (edge-to-edge backgrounds + Mix/Trending side-by-side paired bento w/ smooth resize morph!)
+              // Dense Packed Bento Shelves (2:1 / 1:2 / Swapped Carousel+List w/ smooth resize morph!)
               for (final row in rows) ...[
                 if (row.isPaired)
                   AnimatedSplitPair(
                     maxWidth: box.maxWidth,
                     sideBySide: wide,
-                    leftFraction: 0.62,
-                    gap: 18.0,
-                    sideHeight: 404.0,
-                    stackedTopHeight: 404.0,
-                    stackedBottomHeight: 332.0,
+                    leftFraction: row.leftFraction,
+                    gap: 12.0,
+                    sideHeight: 368.0,
+                    stackedTopHeight:
+                        _isSongListShelf(row.primaryShelf) ? 368.0 : 312.0,
+                    stackedBottomHeight:
+                        _isSongListShelf(row.secondaryShelf!) ? 368.0 : 312.0,
                     first: _HomeShelfSection(
                       store: store,
                       shelfIdx: row.primaryIdx,
                       shelf: row.primaryShelf,
                       cs: cs,
-                      fixedBoxHeight: 404.0,
+                      fixedBoxHeight: wide
+                          ? 368.0
+                          : (_isSongListShelf(row.primaryShelf)
+                              ? 368.0
+                              : 312.0),
+                      maxListCols: row.primaryMaxCols,
                     ),
                     second: _HomeShelfSection(
                       store: store,
                       shelfIdx: row.secondaryIdx!,
                       shelf: row.secondaryShelf!,
                       cs: cs,
-                      fixedBoxHeight: wide ? 404.0 : 332.0,
+                      fixedBoxHeight: wide
+                          ? 368.0
+                          : (_isSongListShelf(row.secondaryShelf!)
+                              ? 368.0
+                              : 312.0),
+                      maxListCols: row.secondaryMaxCols,
                     ),
                   )
                 else
@@ -767,12 +1132,114 @@ class HomeScreen extends StatelessWidget {
                     shelf: row.primaryShelf,
                     cs: cs,
                   ),
-                const SizedBox(height: 22),
+                const SizedBox(height: 14),
               ],
             ],
           );
         },
       ),
+    );
+  }
+}
+
+/// Logged-in YTM / SoundCloud circular avatar button(s) shown immediately left of the Home output-device button.
+class _HomeAccountAvatars extends StatelessWidget {
+  final SonivaStore store;
+  final SonivaScheme cs;
+
+  const _HomeAccountAvatars({required this.store, required this.cs});
+
+  Widget _badge({
+    required Key key,
+    required String photoUrl,
+    required String tooltip,
+    required IconData serviceIcon,
+    required Color badgeBg,
+    required Color badgeFg,
+  }) {
+    final hasPhoto = photoUrl.isNotEmpty;
+    return Tooltip(
+      message: tooltip,
+      child: SpringPress(
+        scaleTo: 0.92,
+        onTap: store.openSettingsAccounts,
+        child: SizedBox(
+          key: key,
+          width: 40,
+          height: 40,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(
+                child: hasPhoto
+                    ? SonivaArt(
+                        url: store.artUrl(photoUrl, size: 96),
+                        headers: store.authHeaders,
+                        size: 40,
+                        radius: 20,
+                        cs: cs,
+                      )
+                    : Container(
+                        decoration: BoxDecoration(
+                          color: badgeBg,
+                          shape: BoxShape.circle,
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(serviceIcon, size: 20, color: badgeFg),
+                      ),
+              ),
+              Positioned(
+                right: -1,
+                bottom: -1,
+                child: Container(
+                  width: 16,
+                  height: 16,
+                  decoration: BoxDecoration(
+                    color: badgeBg,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: cs.surface, width: 1.8),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(serviceIcon, size: 9.5, color: badgeFg),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final auth = store.state.auth;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (auth.ytmLoggedIn)
+          _badge(
+            key: const Key('home_auth_ytm_icon'),
+            photoUrl: auth.ytmPhoto,
+            tooltip: auth.ytmName.isNotEmpty
+                ? 'YouTube Music: ${auth.ytmName}'
+                : 'YouTube Music 接続済み',
+            serviceIcon: trackSourceIcon(TrackSourceKind.ytm),
+            badgeBg: cs.primaryContainer,
+            badgeFg: cs.onPrimaryContainer,
+          ),
+        if (auth.ytmLoggedIn && auth.scLoggedIn) const SizedBox(width: 6),
+        if (auth.scLoggedIn)
+          _badge(
+            key: const Key('home_auth_sc_icon'),
+            photoUrl: auth.scAvatar,
+            tooltip: auth.scName.isNotEmpty
+                ? 'SoundCloud: ${auth.scName}'
+                : 'SoundCloud 接続済み',
+            serviceIcon: trackSourceIcon(TrackSourceKind.soundCloud),
+            badgeBg: cs.tertiaryContainer,
+            badgeFg: cs.onTertiaryContainer,
+          ),
+      ],
     );
   }
 }
@@ -957,6 +1424,7 @@ class _HomeShelfSection extends StatelessWidget {
   final Shelf shelf;
   final SonivaScheme cs;
   final double? fixedBoxHeight;
+  final int? maxListCols;
 
   const _HomeShelfSection({
     required this.store,
@@ -964,6 +1432,7 @@ class _HomeShelfSection extends StatelessWidget {
     required this.shelf,
     required this.cs,
     this.fixedBoxHeight,
+    this.maxListCols,
   });
 
   @override
@@ -1030,7 +1499,7 @@ class _HomeShelfSection extends StatelessWidget {
     );
 
     Widget body;
-    if ((shelf.isSongList || shelf.listStyle) && shelfSongs.isNotEmpty) {
+    if (_isSongListShelf(shelf) && shelfSongs.isNotEmpty) {
       body = _MixHorizontalPager(
         store: store,
         shelfIdx: shelfIdx,
@@ -1038,6 +1507,8 @@ class _HomeShelfSection extends StatelessWidget {
         songs: shelfSongs,
         titleBlock: titleBlock,
         cs: cs,
+        maxCols: maxListCols,
+        radioOnTap: isQuickPicksShelfTitle(shelf.title),
       );
     } else {
       final carousel = SizedBox(
@@ -1088,7 +1559,7 @@ class _HomeShelfSection extends StatelessWidget {
     return Container(
       width: double.infinity,
       height: fixedBoxHeight,
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: season == null ? shelfBg : null,
         gradient: season != null
@@ -1114,6 +1585,8 @@ class _MixHorizontalPager extends StatefulWidget {
   final List<Song> songs;
   final Widget titleBlock;
   final SonivaScheme cs;
+  final int? maxCols;
+  final bool radioOnTap;
 
   const _MixHorizontalPager({
     required this.store,
@@ -1122,6 +1595,8 @@ class _MixHorizontalPager extends StatefulWidget {
     required this.songs,
     required this.titleBlock,
     required this.cs,
+    this.maxCols,
+    this.radioOnTap = false,
   });
 
   @override
@@ -1163,7 +1638,10 @@ class _MixHorizontalPagerState extends State<_MixHorizontalPager> {
   Widget build(BuildContext context) {
     final cs = widget.cs;
     return LayoutBuilder(builder: (_, box) {
-      final cols = box.maxWidth >= 980 ? 3 : box.maxWidth >= 580 ? 2 : 1;
+      final naturalCols = box.maxWidth >= 980 ? 3 : box.maxWidth >= 520 ? 2 : 1;
+      final cols = widget.maxCols != null
+          ? math.min(naturalCols, widget.maxCols!.clamp(1, 3))
+          : naturalCols;
       const rowsPerCol = 4;
       final perPage = cols * rowsPerCol;
       final totalPages =
@@ -1179,8 +1657,8 @@ class _MixHorizontalPagerState extends State<_MixHorizontalPager> {
               if (totalPages > 1) ...[
                 M3IconBtn(
                   icon: Icons.chevron_left_rounded,
-                  size: 34,
-                  iconSize: 20,
+                  size: 32,
+                  iconSize: 19,
                   bg: cs.surfaceHigh,
                   fg: activePage > 0
                       ? cs.onSurface
@@ -1190,11 +1668,11 @@ class _MixHorizontalPagerState extends State<_MixHorizontalPager> {
                     totalPages,
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 5),
                 M3IconBtn(
                   icon: Icons.chevron_right_rounded,
-                  size: 34,
-                  iconSize: 20,
+                  size: 32,
+                  iconSize: 19,
                   bg: cs.surfaceHigh,
                   fg: activePage < totalPages - 1
                       ? cs.onSurface
@@ -1207,9 +1685,9 @@ class _MixHorizontalPagerState extends State<_MixHorizontalPager> {
               ],
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           SizedBox(
-            height: 280,
+            height: 248,
             child: PageView.builder(
               controller: _pageCtrl,
               itemCount: totalPages,
@@ -1225,14 +1703,14 @@ class _MixHorizontalPagerState extends State<_MixHorizontalPager> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     for (int c = 0; c < cols; c++) ...[
-                      if (c > 0) const SizedBox(width: 12),
+                      if (c > 0) const SizedBox(width: 10),
                       Expanded(
                         child: Column(
                           children: [
                             for (int r = 0; r < rowsPerCol; r++)
                               if (start + c * rowsPerCol + r < end)
                                 Padding(
-                                  padding: const EdgeInsets.only(bottom: 4),
+                                  padding: const EdgeInsets.only(bottom: 3),
                                   child: SongRowTile(
                                     store: widget.store,
                                     song: widget.songs[start + c * rowsPerCol + r],
@@ -1241,6 +1719,7 @@ class _MixHorizontalPagerState extends State<_MixHorizontalPager> {
                                     queueTitle: widget.shelfTitle,
                                     cs: cs,
                                     compact: true,
+                                    radioOnTap: widget.radioOnTap,
                                   ),
                                 ),
                           ],
@@ -1999,14 +2478,6 @@ class LibraryScreen extends StatefulWidget {
 }
 
 class _LibraryScreenState extends State<LibraryScreen> {
-  final TextEditingController _setlistCtrl = TextEditingController();
-
-  @override
-  void dispose() {
-    _setlistCtrl.dispose();
-    super.dispose();
-  }
-
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
@@ -2458,49 +2929,48 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 actionIcon: Icons.login_rounded,
                 onAction: store.openSettingsAccounts,
               ),
-              if (lib.history.isNotEmpty || lib.setlists.isNotEmpty) ...[
-                const SizedBox(height: 18),
-                LayoutBuilder(builder: (_, box) {
-                  final wide = box.maxWidth >= 680;
-                  final cards = <Widget>[
-                    if (lib.history.isNotEmpty)
-                      _quickJumpCard(
-                        icon: Icons.history_rounded,
-                        title: '最近再生した曲',
-                        subtitle: '${lib.history.length} 曲の履歴',
-                        store: store,
-                        cs: cs,
-                        onTap: () => store.selectLibraryTab(LibraryTab.history),
-                      ),
-                    if (lib.setlists.isNotEmpty)
-                      _quickJumpCard(
-                        icon: Icons.queue_music_rounded,
-                        title: 'セットリスト',
-                        subtitle: '${lib.setlists.length} 件の Mix',
-                        store: store,
-                        cs: cs,
-                        onTap: () => store.selectLibraryTab(LibraryTab.setlists),
-                      ),
-                  ];
-                  if (wide && cards.length > 1) {
-                    return Row(
-                      children: [
-                        Expanded(child: cards[0]),
-                        const SizedBox(width: 14),
-                        Expanded(child: cards[1]),
-                      ],
-                    );
-                  }
-                  return Column(
+              const SizedBox(height: 18),
+              LayoutBuilder(builder: (_, box) {
+                final wide = box.maxWidth >= 680;
+                final cards = <Widget>[
+                  if (lib.history.isNotEmpty)
+                    _quickJumpCard(
+                      icon: Icons.history_rounded,
+                      title: '最近再生した曲',
+                      subtitle: '${lib.history.length} 曲の履歴',
+                      store: store,
+                      cs: cs,
+                      onTap: () => store.selectLibraryTab(LibraryTab.history),
+                    ),
+                  _quickJumpCard(
+                    icon: Icons.equalizer_rounded,
+                    title: 'セットリスト (Mix)',
+                    subtitle: lib.setlists.isEmpty
+                        ? '曲間を繋いだ Mix を作成'
+                        : '${lib.setlists.length} 件の Mix',
+                    store: store,
+                    cs: cs,
+                    onTap: () => store.selectLibraryTab(LibraryTab.setlists),
+                  ),
+                ];
+                if (wide && cards.length > 1) {
+                  return Row(
                     children: [
-                      for (int i = 0; i < cards.length; i++) ...[
-                        if (i > 0) const SizedBox(height: 12),
-                        cards[i],
-                      ],
+                      Expanded(child: cards[0]),
+                      const SizedBox(width: 14),
+                      Expanded(child: cards[1]),
                     ],
                   );
-                }),
-              ],
+                }
+                return Column(
+                  children: [
+                    for (int i = 0; i < cards.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 12),
+                      cards[i],
+                    ],
+                  ],
+                );
+              }),
             ],
           );
         }
@@ -2937,63 +3407,37 @@ class _LibraryScreenState extends State<LibraryScreen> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    decoration: BoxDecoration(
-                      color: cs.surfaceHigh,
-                      borderRadius: BorderRadius.circular(24),
-                    ),
-                    child: TextField(
-                      controller: _setlistCtrl,
-                      onSubmitted: (_) => _createSetlist(),
-                      style: TextStyle(
-                        fontFamily: kFontSans,
-                        fontSize: 14,
-                        color: cs.onSurface,
-                      ),
-                      decoration: InputDecoration(
-                        border: InputBorder.none,
-                        hintText: '新しいセットリスト名…',
-                        hintStyle: TextStyle(
-                          fontFamily: kFontSans,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                M3PillButton(
-                  label: '作成',
-                  icon: Icons.add_rounded,
-                  primary: true,
-                  cs: cs,
-                  onTap: _createSetlist,
-                ),
-              ],
+            MorphingCreateBar(
+              cs: cs,
+              keyPrefix: 'lib_setlist',
+              createLabel: '新しいセットリストを作成',
+              hintText: '新しいセットリスト名を入力…',
+              fullWidthCollapsed: false,
+              onCreate: (name) async {
+                await store.createSetlist(name);
+              },
             ),
             const SizedBox(height: 16),
             if (lib.setlists.isEmpty)
               _emptyHint(
-                Icons.queue_music_rounded,
+                Icons.equalizer_rounded,
                 'セットリストはまだありません',
-                'お気に入りの曲を並べて、曲間を自由に繋ぐオリジナルセットリストを作成できます。',
+                '「新しいセットリストを作成」から、曲間を自由に繋ぐオリジナル Mix セットリストを作成できます。',
                 cs,
               )
             else
-              for (final sl in lib.setlists)
-                Padding(
+              AnimatedItemColumn<SetlistItem>(
+                key: const Key('library_setlists_list'),
+                items: lib.setlists,
+                keyOf: (sl) => sl.id,
+                itemBuilder: (_, sl, _) => Padding(
                   padding: const EdgeInsets.only(bottom: 10),
                   child: SpringPress(
                     scaleTo: 0.985,
-                    onTap: sl.songs.isNotEmpty
-                        ? () => store.postAction(
-                            {'cmd': 'play_setlist', 'id': sl.id, 'index': 0})
-                        : null,
-                    child: Container(
+                    onTap: () => store.openSetlist(sl),
+                    child: AnimatedContainer(
+                      key: Key('setlist_card_${sl.id}'),
+                      duration: const Duration(milliseconds: 220),
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
                         color: bgFill,
@@ -3002,25 +3446,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       ),
                       child: Row(
                         children: [
-                          if (sl.songs.isNotEmpty && sl.songs.first.th.isNotEmpty)
-                            SonivaArt(
-                              url: store.artUrl(sl.songs.first.th, size: 160),
-                              headers: store.authHeaders,
-                              size: 52,
-                              radius: 14,
-                              cs: cs,
-                            )
-                          else
-                            Container(
-                              width: 52,
-                              height: 52,
-                              decoration: BoxDecoration(
-                                color: cs.primaryContainer,
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              child: Icon(Icons.queue_music_rounded,
-                                  color: cs.onPrimaryContainer),
-                            ),
+                          _buildSetlistCoverArt(store, sl, cs),
                           const SizedBox(width: 14),
                           Expanded(
                             child: Column(
@@ -3037,20 +3463,54 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                     color: cs.onSurface,
                                   ),
                                 ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  'セットリスト • ${sl.count} 曲',
-                                  style: TextStyle(
-                                    fontFamily: cs.style.ev > 0.5
-                                        ? kFontMono
-                                        : kFontSans,
-                                    fontSize: 12.5,
-                                    color: cs.onSurfaceVariant,
-                                  ),
+                                const SizedBox(height: 3),
+                                Row(
+                                  children: [
+                                    Text(
+                                      'セットリスト • ${sl.count} 曲',
+                                      style: TextStyle(
+                                        fontFamily: cs.style.ev > 0.5
+                                            ? kFontMono
+                                            : kFontSans,
+                                        fontSize: 12.5,
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                    if (sl.activeMixCount > 0) ...[
+                                      const SizedBox(width: 8),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 7, vertical: 1.5),
+                                        decoration: BoxDecoration(
+                                          color: cs.primaryContainer
+                                              .withValues(alpha: 0.72),
+                                          borderRadius:
+                                              BorderRadius.circular(99),
+                                        ),
+                                        child: Text(
+                                          'Mix ${sl.activeMixCount}箇所',
+                                          style: TextStyle(
+                                            fontFamily: kFontMono,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: cs.onPrimaryContainer,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                               ],
                             ),
                           ),
+                          M3PillButton(
+                            label: 'Mix 編集',
+                            icon: Icons.tune_rounded,
+                            tonal: true,
+                            cs: cs,
+                            onTap: () => store.openSetlist(sl),
+                          ),
+                          const SizedBox(width: 6),
                           M3PillButton(
                             label: '再生',
                             icon: Icons.play_arrow_rounded,
@@ -3068,33 +3528,94 @@ class _LibraryScreenState extends State<LibraryScreen> {
                             size: 38,
                             fg: cs.error,
                             tooltip: '削除',
-                            onTap: () async {
-                              await store.postAction(
-                                {'cmd': 'setlist_delete', 'id': sl.id},
-                                snackOk: 'セットリストを削除しました',
-                              );
-                              await store.refreshLibrary();
-                            },
+                            onTap: () => store.deleteSetlist(sl.id),
                           ),
                         ],
                       ),
                     ),
                   ),
                 ),
+              ),
           ],
         );
     }
   }
 
-  Future<void> _createSetlist() async {
-    final t = _setlistCtrl.text.trim();
-    if (t.isEmpty) return;
-    _setlistCtrl.clear();
-    await widget.store.postAction(
-      {'cmd': 'setlist_create', 'title': t},
-      snackOk: 'セットリストを作成しました',
+  Widget _buildSetlistCoverArt(
+      SonivaStore store, SetlistItem sl, SonivaScheme cs) {
+    final thumbs = sl.songs
+        .map((s) => s.th)
+        .where((t) => t.isNotEmpty)
+        .toSet()
+        .take(4)
+        .toList();
+    if (thumbs.length >= 4) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: SizedBox(
+          width: 54,
+          height: 54,
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  SonivaArt(
+                      url: store.artUrl(thumbs[0], size: 96),
+                      headers: store.authHeaders,
+                      size: 27,
+                      radius: 0,
+                      cs: cs),
+                  SonivaArt(
+                      url: store.artUrl(thumbs[1], size: 96),
+                      headers: store.authHeaders,
+                      size: 27,
+                      radius: 0,
+                      cs: cs),
+                ],
+              ),
+              Row(
+                children: [
+                  SonivaArt(
+                      url: store.artUrl(thumbs[2], size: 96),
+                      headers: store.authHeaders,
+                      size: 27,
+                      radius: 0,
+                      cs: cs),
+                  SonivaArt(
+                      url: store.artUrl(thumbs[3], size: 96),
+                      headers: store.authHeaders,
+                      size: 27,
+                      radius: 0,
+                      cs: cs),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (thumbs.isNotEmpty) {
+      return SonivaArt(
+        url: store.artUrl(thumbs.first, size: 160),
+        headers: store.authHeaders,
+        size: 54,
+        radius: 14,
+        cs: cs,
+      );
+    }
+    return Container(
+      width: 54,
+      height: 54,
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [cs.primaryContainer, cs.tertiaryContainer],
+        ),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Icon(Icons.equalizer_rounded, color: cs.onPrimaryContainer),
     );
-    await widget.store.refreshLibrary();
   }
 
   Widget _emptyHint(

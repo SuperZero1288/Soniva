@@ -62,9 +62,17 @@ bool FlutterWindow::OnCreate() {
           ToggleMaximize();
           result->Success();
         } else if (method == "close") {
+          force_closing_ = true;
           if (GetHandle()) {
             PostMessageW(GetHandle(), WM_CLOSE, 0, 0);
           }
+          result->Success();
+        } else if (method == "setConfirmClose") {
+          bool confirm = false;
+          if (const auto* b = std::get_if<bool>(call.arguments())) {
+            confirm = *b;
+          }
+          confirm_close_ = confirm;
           result->Success();
         } else if (method == "setWmManaged") {
           bool managed = false;
@@ -142,6 +150,13 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Intercept OS close requests (Alt+F4 / taskbar close) when playback close confirmation is enabled.
+  if (message == WM_CLOSE && confirm_close_ && !force_closing_ &&
+      window_channel_) {
+    window_channel_->InvokeMethod("closeRequested", nullptr);
+    return 0;
+  }
+
   // Forward mouse Back/Forward side buttons (XBUTTON1/2) & browser keys directly to Dart.
   if (message == WM_XBUTTONUP && window_channel_) {
     const WORD btn = GET_XBUTTON_WPARAM(wparam);

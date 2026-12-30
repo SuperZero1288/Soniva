@@ -108,9 +108,23 @@ object DesktopTvHome {
         return GENERIC_CHART_PATTERNS.any { it in low }
     }
 
-    private fun isListenAgainShelf(title: String): Boolean {
+    private val COVER_REMIX_PATTERNS = listOf(
+        "カバーとリミックス",
+        "covers and remixes",
+        "リミックス",
+        "カバー",
+        "remixes",
+    )
+
+    private fun isCoverRemixShelf(title: String): Boolean {
         val low = title.trim().lowercase(Locale.ROOT)
-        return LISTEN_AGAIN_PATTERNS.any { it in low }
+        return COVER_REMIX_PATTERNS.any { it in low }
+    }
+
+    private fun isRecentVideosShelf(title: String): Boolean {
+        val low = title.trim().lowercase(Locale.ROOT)
+        return low.contains("最近再生した動画") || low.contains("recently played videos") ||
+            low.contains("ミュージック ビデオ") || low.contains("music videos")
     }
 
     private fun bestThumb(thumbs: JSONArray?): String? {
@@ -382,9 +396,17 @@ object DesktopTvHome {
         return out
     }
 
+    private fun isListenAgainShelf(title: String): Boolean {
+        val low = title.trim().lowercase(Locale.ROOT)
+        return LISTEN_AGAIN_PATTERNS.any { it in low }
+    }
+
     /**
      * Pure deterministic assembler (unit-tested): combines authenticated user signals into
-     * personalized Speed Dial tracks & Home shelves without letting generic guest charts take over.
+     * personalized Speed Dial tracks & alternating PC Bento Home shelves:
+     *   Row 1 (2:1): 曲のミックス (2 cols) + カバーとリミックス (jacket carousel)
+     *   Row 2 (full-width 1 block): もう一度聴く
+     *   Row 3 (1:2 alternating): おすすめのプレイリスト (jacket carousel) + おすすめ (2 cols)
      */
     fun assembleHome(
         chips: List<Chip>,
@@ -397,6 +419,8 @@ object DesktopTvHome {
         tvTopicsShelves: List<Shelf>,
         tvMixedShelves: List<Shelf>,
         guestFallback: HomePage? = null,
+        @Suppress("UNUSED_PARAMETER") recentVideoSongs: List<Song> = emptyList(),
+        coverRemixSongs: List<Song> = emptyList(),
     ): TvAuthHomeResult {
         val personalTvShelves = ArrayList<Shelf>()
         val genericTvShelves = ArrayList<Shelf>()
@@ -421,7 +445,50 @@ object DesktopTvHome {
         tvMixedShelves.forEach { it.items.filterIsInstance<Song>().forEach(::addSd) }
         personalTvShelves.forEach { it.items.filterIsInstance<Song>().forEach(::addSd) }
 
-        // 2) Personalized Home shelves (ordered for clean Mix+Carousel bento pairing)
+        // Helper to deduplicate songs preserving order
+        fun distinctSongs(vararg lists: List<Song>, limit: Int = 24): List<Song> {
+            val out = ArrayList<Song>(limit)
+            val seen = HashSet<String>()
+            for (lst in lists) {
+                for (s in lst) {
+                    if (out.size >= limit) return out
+                    if (s.videoId.isNotBlank() && seen.add(s.videoId)) out.add(s)
+                }
+            }
+            return out
+        }
+
+        // Extract specialized shelves if TV/related already returned them
+        val tvListenAgainSongs = personalTvShelves
+            .filter { isListenAgainShelf(it.title) }
+            .flatMap { it.items.filterIsInstance<Song>() }
+        val tvCoverSongs = (personalTvShelves + relatedShelves)
+            .filter { isCoverRemixShelf(it.title) }
+            .flatMap { it.items.filterIsInstance<Song>() }
+
+        // Row 1 Left (2 cols): 曲のミックス (mobile Quick Picks parity, taps play Radio)
+        val quickPicksSongs = distinctSongs(
+            mixSongs,
+            tvMixedShelves.flatMap { it.items.filterIsInstance<Song>() },
+            likedSongs,
+            limit = 24,
+        )
+        // Row 2 (full-width 1 block, up to 3 cols): もう一度聴く
+        val listenAgainSongs = distinctSongs(
+            localHistory.filter { !it.videoId.startsWith("local:") && !it.videoId.startsWith("sc:") },
+            musicHistory,
+            tvListenAgainSongs,
+            likedSongs,
+            limit = 24,
+        )
+        // Block 1 Right (jacket carousel): カバーとリミックス
+        val coversRemixesList = distinctSongs(
+            tvCoverSongs,
+            coverRemixSongs,
+            limit = 24,
+        )
+
+        // 2) Personalized Home shelves ordered for the alternating Bento grid!
         val shelves = ArrayList<Shelf>()
         val usedTitles = HashSet<String>()
         fun addShelf(sh: Shelf) {
@@ -431,27 +498,64 @@ object DesktopTvHome {
             shelves.add(sh)
         }
 
-        if (mixSongs.isNotEmpty()) {
-            addShelf(Shelf("あなたへのおすすめミックス", mixSongs.take(24), listStyle = true))
+        // Row 1 (2:1 — Wide List Left, Jacket Carousel Right): 曲のミックス + カバーとリミックス
+        if (quickPicksSongs.isNotEmpty()) {
+            addShelf(Shelf("曲のミックス", quickPicksSongs, strapline = "曲からラジオを開始", listStyle = true))
         }
-        tvMixedShelves.forEach(::addShelf)
+        if (coversRemixesList.isNotEmpty()) {
+            addShelf(Shelf("カバーとリミックス", coversRemixesList, listStyle = false))
+        }
 
-        val tvAlreadyHasListenAgain = personalTvShelves.any { isListenAgainShelf(it.title) }
-        if (!tvAlreadyHasListenAgain && musicHistory.size >= 3) {
-            addShelf(Shelf("もう一度聴く", musicHistory.take(18), listStyle = false))
+        // Row 2 (full-width 1 block): もう一度聴く
+        if (listenAgainSongs.isNotEmpty()) {
+            addShelf(Shelf("もう一度聴く", listenAgainSongs, listStyle = true))
         }
-        personalTvShelves.forEach(::addShelf)
 
-        if (likedSongs.isNotEmpty()) {
-            addShelf(Shelf("高く評価した曲", likedSongs.take(16), listStyle = true))
+        // Row 3 (1:2 swapped — Carousel Left, Song List Right): おすすめのプレイリスト + おすすめ
+        val recPlaylists = ArrayList<Item>()
+        val seenPl = HashSet<String>()
+        fun addPlItem(it: Item) {
+            val k = when (it) {
+                is Playlist -> "p:${it.browseId}"
+                is Album -> "a:${it.browseId}"
+                else -> return
+            }
+            if (seenPl.add(k)) recPlaylists.add(it)
         }
+        relatedShelves.filter { !it.isSongList && !isCoverRemixShelf(it.title) }
+            .forEach { it.items.forEach(::addPlItem) }
+        tvMixedShelves.forEach { it.items.forEach(::addPlItem) }
+        userPlaylists.forEach(::addPlItem)
+
+        if (recPlaylists.isNotEmpty()) {
+            addShelf(Shelf("おすすめのプレイリスト", recPlaylists.take(16), listStyle = false))
+        }
+        val recSongs = distinctSongs(
+            likedSongs,
+            relatedShelves.filter { it.isSongList && !isCoverRemixShelf(it.title) }.flatMap { it.items.filterIsInstance<Song>() },
+            limit = 20,
+        )
+        if (recSongs.isNotEmpty()) {
+            addShelf(Shelf("おすすめ", recSongs, listStyle = true))
+        }
+
+        // Remaining personal TV / Related / Playlist shelves
         if (userPlaylists.isNotEmpty()) {
             addShelf(Shelf("あなたのプレイリスト", userPlaylists.take(16), listStyle = false))
+        }
+        for (sh in personalTvShelves) {
+            if (isListenAgainShelf(sh.title) || isCoverRemixShelf(sh.title) || isRecentVideosShelf(sh.title)) continue
+            addShelf(sh)
+        }
+        for (sh in tvMixedShelves) {
+            if (isRecentVideosShelf(sh.title)) continue
+            addShelf(sh)
         }
         for (rel in relatedShelves) {
             if (rel.items.isEmpty()) continue
             val t = rel.title.trim()
             if (t.isEmpty() || t == "曲について" || t.equals("About the song", ignoreCase = true)) continue
+            if (isCoverRemixShelf(t) || isRecentVideosShelf(t)) continue
             addShelf(rel)
         }
 
@@ -581,9 +685,37 @@ object DesktopTvHome {
 
         val mixSongs = interleaveDistinctSongs(mixQueues.map { it.songs }, limit = 24)
         val relatedId = mixQueues.firstNotNullOfOrNull { it.relatedId }
-        val relatedShelves = if (relatedId != null) {
-            try { YTM.related(relatedId) } catch (_: Throwable) { emptyList() }
-        } else emptyList()
+        val relatedF = CompletableFuture.supplyAsync({
+            if (relatedId != null) {
+                try { YTM.related(relatedId) } catch (_: Throwable) { emptyList() }
+            } else emptyList()
+        }, SonivaRuntime.io)
+
+        // Fetch personalized covers & remixes in parallel with YTM.related from the user's top seed artist/title
+        val coverF = CompletableFuture.supplyAsync({
+            val s0 = seeds.firstOrNull() ?: return@supplyAsync emptyList<Song>()
+            val seedIds = seeds.mapTo(HashSet()) { it.videoId }
+            val query = when {
+                s0.artistText.isNotBlank() && s0.title.isNotBlank() -> "${s0.artistText} remix cover"
+                s0.title.isNotBlank() -> "${s0.title} remix cover"
+                else -> return@supplyAsync emptyList<Song>()
+            }
+            try {
+                YTM.search(query, null).items
+                    .filterIsInstance<Song>()
+                    .filter { it.videoId !in seedIds }
+                    .take(24)
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }, SonivaRuntime.io)
+
+        val relatedShelves = joinSafe(relatedF, emptyList())
+        val coverRemixSongs = joinSafe(coverF, emptyList())
+        val recentVideoSongs = rawHistory.filter {
+            !it.videoId.startsWith("local:") && !it.videoId.startsWith("sc:") &&
+                (it.isVideo || it.thumb?.contains("ytimg.com", ignoreCase = true) == true)
+        }.take(16)
 
         val guestPage = joinSafe(guestChipsF, null)
         return assembleHome(
@@ -597,6 +729,8 @@ object DesktopTvHome {
             tvTopicsShelves = tvTopics,
             tvMixedShelves = tvMixed,
             guestFallback = guestPage,
+            recentVideoSongs = recentVideoSongs,
+            coverRemixSongs = coverRemixSongs,
         )
     }
 }

@@ -24,6 +24,7 @@ object SpectrumTap {
     private const val RING_MASK = RING_SIZE - 1
 
     private val ring = FloatArray(RING_SIZE)
+    private val writeLock = Any()
     @Volatile private var writePos: Long = 0L
     @Volatile private var sampleRateHz: Int = 44100
     @Volatile private var queuedFrames: Long = 0L
@@ -38,26 +39,28 @@ object SpectrumTap {
         val ch = channels.coerceAtLeast(1)
         val frames = sampleCount / ch
         if (frames <= 0) return
-        var wp = writePos
-        var idx = 0
-        if (ch == 1) {
-            for (f in 0 until frames) {
-                ring[(wp and RING_MASK.toLong()).toInt()] = buf[idx++]
-                wp++
+        synchronized(writeLock) {
+            var wp = writePos
+            var idx = 0
+            if (ch == 1) {
+                for (f in 0 until frames) {
+                    ring[(wp and RING_MASK.toLong()).toInt()] = buf[idx++]
+                    wp++
+                }
+            } else {
+                val invCh = 1f / ch.toFloat()
+                for (f in 0 until frames) {
+                    var sum = 0f
+                    for (c in 0 until ch) sum += buf[idx++]
+                    ring[(wp and RING_MASK.toLong()).toInt()] = sum * invCh
+                    wp++
+                }
             }
-        } else {
-            val invCh = 1f / ch.toFloat()
-            for (f in 0 until frames) {
-                var sum = 0f
-                for (c in 0 until ch) sum += buf[idx++]
-                ring[(wp and RING_MASK.toLong()).toInt()] = sum * invCh
-                wp++
-            }
+            sampleRateHz = sampleRate.coerceIn(16000, 192000)
+            queuedFrames = queuedOutFrames.coerceAtLeast(0L)
+            writePos = wp
+            lastPushUptimeMs = SonivaRuntime.uptimeMs()
         }
-        sampleRateHz = sampleRate.coerceIn(16000, 192000)
-        queuedFrames = queuedOutFrames.coerceAtLeast(0L)
-        writePos = wp
-        lastPushUptimeMs = SonivaRuntime.uptimeMs()
     }
 
     /** Copies the [windowSize] mono samples currently reaching the speaker into [dst]. Returns sample rate (>0) or 0 if stale. */

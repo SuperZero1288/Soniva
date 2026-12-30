@@ -18,6 +18,8 @@ object GitHubUpdater {
     private const val TRUSTED_DOWNLOAD_PREFIX = "https://github.com/$REPOSITORY/releases/download/"
     private const val MAX_JSON_BYTES = 512 * 1024
     const val AUTHORITY = "app.soniva.apkprovider"
+    /** Minimum interval between automatic background update checks (6 hours; stays well under GitHub API limits). */
+    const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
 
     sealed class UpdateResult {
         data class Available(
@@ -52,9 +54,19 @@ object GitHubUpdater {
         val assets: List<AssetInfo>,
     )
 
+    data class VersionBadge(
+        val base: String,
+        val chip: String?,
+        val channel: String,
+    )
+
     private val channels = listOf("dev", "alpha", "beta", "rc", "")
     private val versionRegex = Regex(
         """([0-9]{1,9}(?:\.[0-9]{1,9}){1,3})(?:-(dev|alpha|beta|rc)\.([1-9][0-9]{0,8}))?""",
+    )
+    private val loosePrereleaseRegex = Regex(
+        """^(.*?)-(dev|alpha|beta|rc)(?:\.([0-9]+))?$""",
+        RegexOption.IGNORE_CASE,
     )
 
     data class ParsedVersion(
@@ -64,6 +76,11 @@ object GitHubUpdater {
     ) : Comparable<ParsedVersion> {
         val maturity: Int get() = channels.indexOf(channel)
         val channelLabel: String get() = if (channel.isEmpty()) "STABLE" else channel.uppercase()
+        val prereleaseChip: String? get() = when {
+            channel.isEmpty() -> null
+            revision > 0 -> "${channel.uppercase()} $revision"
+            else -> channel.uppercase()
+        }
 
         override fun compareTo(other: ParsedVersion): Int {
             val len = maxOf(parts.size, other.parts.size, 3)
@@ -76,18 +93,27 @@ object GitHubUpdater {
             return revision.compareTo(other.revision)
         }
 
+        /** Canonical SemVer 2.0.0 core string without prerelease suffix (e.g. 1.4.2, 0.1.0). */
+        fun displayCanonicalCore(): String = parts.joinToString(".")
+
         /** Canonical SemVer 2.0.0 string without FORM prefix or leading zeroes (e.g. 1.4.2, 0.1.0-beta.1). */
         fun displayCanonical(): String {
-            val core = parts.joinToString(".")
+            val core = displayCanonicalCore()
             return if (channel.isEmpty()) core else "$core-$channel.$revision"
         }
 
-        /** User-facing FORM display string with 2/2/3 minimum digit widths (e.g. FORM 01.04.002-beta.1). */
-        fun displayForm(includePrefix: Boolean = true): String {
+        /** User-facing FORM core string with 2/2/3 minimum digit widths and no prerelease suffix (e.g. FORM 01.04.002). */
+        fun displayFormCore(includePrefix: Boolean = true): String {
             val widths = intArrayOf(2, 2, 3)
             val core = (0 until 3).joinToString(".") { i ->
                 (parts.getOrNull(i) ?: 0).toString().padStart(widths[i], '0')
             }
+            return if (includePrefix) "FORM $core" else core
+        }
+
+        /** User-facing FORM display string with 2/2/3 minimum digit widths (e.g. FORM 01.04.002-beta.1). */
+        fun displayForm(includePrefix: Boolean = true): String {
+            val core = displayFormCore(includePrefix = false)
             val body = if (channel.isEmpty()) core else "$core-$channel.$revision"
             return if (includePrefix) "FORM $body" else body
         }
@@ -146,6 +172,46 @@ object GitHubUpdater {
     fun formatCompact(ver: String): String {
         val t = ver.trim()
         return if (t.startsWith("FORM ")) t.removePrefix("FORM ") else formatDisplay(t)
+    }
+
+    /**
+     * Splits a version string into its clean base version (no inline `-beta.1` suffix) and an optional
+     * prerelease chip label (e.g. `"BETA 1"`, `"ALPHA 2"`, `"DEV 12"`, `"RC 1"`). Stable builds return `chip = null`.
+     */
+    fun splitDisplay(ver: String, compact: Boolean = false, addVPrefix: Boolean = true): VersionBadge {
+        val t = ver.trim()
+        val isForm = t.startsWith("FORM ")
+        val parsed = parseVersion(t)
+        if (parsed != null) {
+            val base = when {
+                isForm -> parsed.displayFormCore(includePrefix = !compact)
+                compact -> parsed.displayCanonicalCore()
+                addVPrefix -> if (t.startsWith("v", ignoreCase = true)) "v${parsed.displayCanonicalCore()}" else "v${parsed.displayCanonicalCore()}"
+                else -> if (t.startsWith("v", ignoreCase = true)) "v${parsed.displayCanonicalCore()}" else parsed.displayCanonicalCore()
+            }
+            return VersionBadge(base = base, chip = parsed.prereleaseChip, channel = parsed.channel)
+        }
+        val loose = loosePrereleaseRegex.matchEntire(t)
+        if (loose != null) {
+            val rawBase = loose.groupValues[1].trim()
+            val ch = loose.groupValues[2].lowercase()
+            val rev = loose.groupValues[3]
+            val base = when {
+                rawBase.startsWith("FORM ") -> if (compact) rawBase.removePrefix("FORM ") else rawBase
+                compact -> rawBase.removePrefix("v").removePrefix("V")
+                addVPrefix -> formatDisplay(rawBase)
+                else -> rawBase
+            }
+            val chip = if (rev.isNotEmpty()) "${ch.uppercase()} $rev" else ch.uppercase()
+            return VersionBadge(base = base, chip = chip, channel = ch)
+        }
+        val base = when {
+            isForm && compact -> t.removePrefix("FORM ")
+            compact -> t.removePrefix("v").removePrefix("V")
+            addVPrefix -> formatDisplay(t)
+            else -> t
+        }
+        return VersionBadge(base = base, chip = null, channel = "")
     }
 
     fun channelLabelOf(ver: String): String = parseVersion(ver)?.channelLabel ?: "STABLE"
@@ -266,6 +332,26 @@ object GitHubUpdater {
         else -> UpdateResult.Failed("HTTP $code")
     }
 
+    /** Returns true when an automatic startup check is allowed and the cooldown window has elapsed. */
+    fun shouldAutoCheck(
+        enabled: Boolean,
+        lastCheckedMs: Long,
+        nowMs: Long,
+        intervalMs: Long = AUTO_CHECK_INTERVAL_MS,
+    ): Boolean {
+        if (!enabled) return false
+        if (lastCheckedMs <= 0L) return true
+        val elapsed = nowMs - lastCheckedMs
+        return elapsed < 0L || elapsed >= intervalMs
+    }
+
+    /** Filters an automatic check result, returning the update only when it is available and not user-skipped. */
+    fun shouldNotifyAutoUpdate(result: UpdateResult, skippedTag: String): UpdateResult.Available? =
+        (result as? UpdateResult.Available)?.takeIf { it.tag.isNotEmpty() && it.tag != skippedTag }
+
+    /** Avoid stamping cooldown on transient offline/network failures so the next launch retries cleanly. */
+    fun shouldRecordCheckTimestamp(result: UpdateResult): Boolean = result !is UpdateResult.Failed
+
     /** Blocking network check. Call from a background thread (SonivaRuntime.io). */
     fun checkForUpdate(
         installedVersion: String,
@@ -337,5 +423,204 @@ object GitHubUpdater {
             tmp.delete()
         }
         return outFile
+    }
+}
+
+/**
+ * Lightweight zero-dependency Markdown parser for GitHub Release notes.
+ * Pure Kotlin so it is shared cleanly across Android & Desktop and unit-tested on JVM.
+ */
+object ReleaseNotesMarkdown {
+    data class Span(
+        val text: String,
+        val bold: Boolean = false,
+        val italic: Boolean = false,
+        val code: Boolean = false,
+        val linkUrl: String? = null,
+    )
+
+    sealed class Block {
+        data class Heading(val level: Int, val spans: List<Span>) : Block()
+        data class Paragraph(val spans: List<Span>) : Block()
+        data class Bullet(val indent: Int, val spans: List<Span>) : Block()
+        data class Numbered(val number: String, val indent: Int, val spans: List<Span>) : Block()
+        data class CodeBlock(val code: String) : Block()
+        object Divider : Block()
+    }
+
+    data class ParsedNotes(
+        val blocks: List<Block>,
+        val truncated: Boolean,
+    )
+
+    private val detailsRegex = Regex("""(?is)<details\b[^>]*>.*?</details>""")
+    private val brRegex = Regex("""(?i)<br\s*/?>""")
+    private val htmlTagRegex = Regex("""</?[a-zA-Z][^>]*>""")
+    private val headingRegex = Regex("""^(#{1,3})\s+(.+?)\s*#*$""")
+    private val dividerRegex = Regex("""^\s*(?:-{3,}|\*{3,}|_{3,})\s*$""")
+    private val bulletRegex = Regex("""^(\s*)[-*•]\s+(.+)$""")
+    private val numberedRegex = Regex("""^(\s*)([0-9]{1,3})\.\s+(.+)$""")
+
+    fun parse(raw: String, maxBlocks: Int = 40): ParsedNotes {
+        if (raw.isBlank()) return ParsedNotes(emptyList(), false)
+        val cleaned = raw
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .replace(detailsRegex, "")
+            .replace(brRegex, "\n")
+            .replace(htmlTagRegex, "")
+            .trim()
+        if (cleaned.isEmpty()) return ParsedNotes(emptyList(), false)
+
+        val blocks = ArrayList<Block>()
+        var truncated = false
+        val paraLines = ArrayList<String>()
+        var inCodeFence = false
+        val codeLines = ArrayList<String>()
+
+        fun pushBlock(b: Block): Boolean {
+            if (blocks.size >= maxBlocks) {
+                truncated = true
+                return false
+            }
+            blocks.add(b)
+            return true
+        }
+
+        fun flushParagraph(): Boolean {
+            if (paraLines.isEmpty()) return true
+            val text = paraLines.joinToString("\n").trim()
+            paraLines.clear()
+            if (text.isEmpty()) return true
+            return pushBlock(Block.Paragraph(parseInline(text)))
+        }
+
+        for (line in cleaned.split('\n')) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("```")) {
+                if (!flushParagraph()) break
+                if (inCodeFence) {
+                    inCodeFence = false
+                    val code = codeLines.joinToString("\n").trim()
+                    codeLines.clear()
+                    if (code.isNotEmpty() && !pushBlock(Block.CodeBlock(code))) break
+                } else {
+                    inCodeFence = true
+                    codeLines.clear()
+                }
+                continue
+            }
+            if (inCodeFence) {
+                codeLines.add(line)
+                continue
+            }
+            if (trimmed.isEmpty()) {
+                if (!flushParagraph()) break
+                continue
+            }
+            if (dividerRegex.matches(trimmed)) {
+                if (!flushParagraph()) break
+                if (!pushBlock(Block.Divider)) break
+                continue
+            }
+            val hm = headingRegex.matchEntire(trimmed)
+            if (hm != null) {
+                if (!flushParagraph()) break
+                if (!pushBlock(Block.Heading(hm.groupValues[1].length, parseInline(hm.groupValues[2].trim())))) break
+                continue
+            }
+            val bm = bulletRegex.matchEntire(line)
+            if (bm != null) {
+                if (!flushParagraph()) break
+                val indent = if (bm.groupValues[1].length >= 2) 1 else 0
+                if (!pushBlock(Block.Bullet(indent, parseInline(bm.groupValues[2].trim())))) break
+                continue
+            }
+            val nm = numberedRegex.matchEntire(line)
+            if (nm != null) {
+                if (!flushParagraph()) break
+                val indent = if (nm.groupValues[1].length >= 2) 1 else 0
+                if (!pushBlock(Block.Numbered(nm.groupValues[2], indent, parseInline(nm.groupValues[3].trim())))) break
+                continue
+            }
+            paraLines.add(trimmed)
+        }
+        if (!truncated) {
+            if (inCodeFence && codeLines.isNotEmpty()) {
+                val code = codeLines.joinToString("\n").trim()
+                if (code.isNotEmpty()) pushBlock(Block.CodeBlock(code))
+            } else {
+                flushParagraph()
+            }
+        }
+        return ParsedNotes(blocks, truncated)
+    }
+
+    fun parseInline(text: String, bold: Boolean = false, italic: Boolean = false): List<Span> {
+        val out = ArrayList<Span>()
+        val plain = StringBuilder()
+        fun flushPlain() {
+            if (plain.isNotEmpty()) {
+                out.add(Span(plain.toString(), bold = bold, italic = italic))
+                plain.setLength(0)
+            }
+        }
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            val ch = text[i]
+            // 1) Inline code `...`
+            if (ch == '`') {
+                val end = text.indexOf('`', i + 1)
+                if (end > i + 1) {
+                    flushPlain()
+                    out.add(Span(text.substring(i + 1, end), bold = bold, italic = italic, code = true))
+                    i = end + 1
+                    continue
+                }
+            }
+            // 2) Markdown link [label](https://...)
+            if (ch == '[') {
+                val closeBracket = text.indexOf(']', i + 1)
+                if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
+                    val closeParen = text.indexOf(')', closeBracket + 2)
+                    if (closeParen > closeBracket + 2) {
+                        val label = text.substring(i + 1, closeBracket)
+                        val url = text.substring(closeBracket + 2, closeParen).trim()
+                        if (url.startsWith("https://") || url.startsWith("http://")) {
+                            flushPlain()
+                            out.add(Span(label, bold = bold, italic = italic, linkUrl = url))
+                            i = closeParen + 1
+                            continue
+                        }
+                    }
+                }
+            }
+            // 3) Bold **...** or __...__
+            if (!bold && i + 1 < n && ((ch == '*' && text[i + 1] == '*') || (ch == '_' && text[i + 1] == '_'))) {
+                val marker = text.substring(i, i + 2)
+                val end = text.indexOf(marker, i + 2)
+                if (end > i + 2) {
+                    flushPlain()
+                    out.addAll(parseInline(text.substring(i + 2, end), bold = true, italic = italic))
+                    i = end + 2
+                    continue
+                }
+            }
+            // 4) Italic *...* (single asterisk without adjacent spaces)
+            if (!italic && ch == '*' && (i + 1 < n && text[i + 1] != '*' && text[i + 1] != ' ')) {
+                val end = text.indexOf('*', i + 1)
+                if (end > i + 1 && text[end - 1] != ' ') {
+                    flushPlain()
+                    out.addAll(parseInline(text.substring(i + 1, end), bold = bold, italic = true))
+                    i = end + 1
+                    continue
+                }
+            }
+            plain.append(ch)
+            i++
+        }
+        flushPlain()
+        return out
     }
 }

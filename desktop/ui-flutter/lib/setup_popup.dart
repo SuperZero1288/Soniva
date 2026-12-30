@@ -97,16 +97,16 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
       animation: _enterCtrl,
       builder: (_, child) {
         final t = Curves.easeOutCubic.transform(_enterCtrl.value);
-        final blurSig = 20.0 * t;
+        final blurSig = quantizeBlurSigma(10.5 * t, maxSigma: 10.5);
         return Stack(
           fit: StackFit.expand,
           children: [
-            // Smooth 2-pass blurred backdrop showing the live app softly behind the popup
+            // Single-pass smooth blurred backdrop (<= 10.5 -> zero pixel blocks, 2x+ lighter CPU/GPU!)
             // (absorbs pointer events so background dock cannot be accidentally clicked!)
             GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: () {},
-              child: blurSig > 0.2
+              child: blurSig > 0.0
                   ? ClipRect(
                       child: BackdropFilter(
                         filter: buildSmoothBlurFilter(blurSig),
@@ -1064,6 +1064,29 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
                 color: Color(0xFFB5BAC1),
               ),
             ),
+            CollapsibleSection(
+              expanded: prefs.dcBtnYtm,
+              child: Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(top: 8),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF4E5058),
+                  borderRadius: BorderRadius.circular(7),
+                ),
+                alignment: Alignment.center,
+                child: const Text(
+                  'YouTube Musicで聴く',
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFFF2F3F5),
+                  ),
+                ),
+              ),
+            ),
           ],
         ),
       ),
@@ -1133,6 +1156,21 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
                         ],
                       ),
                     ),
+                  ),
+                  const SizedBox(height: 8),
+                  _toggleRow(
+                    '「YouTube Musicで聴く」ボタン',
+                    'YTM 再生時にリンクボタンを表示',
+                    prefs.dcBtnYtm,
+                    cs,
+                    (v) => store.setPref('dc_btn_ytm', v),
+                  ),
+                  _toggleRow(
+                    '「SoundCloudで聴く」ボタン',
+                    'SC 再生時にリンクボタンを表示',
+                    prefs.dcBtnSc,
+                    cs,
+                    (v) => store.setPref('dc_btn_sc', v),
                   ),
                 ],
               ),
@@ -1754,18 +1792,20 @@ class _SonivaUpdateDialogState extends State<SonivaUpdateDialog>
         final t = _ctrl.value.clamp(0.0, 1.05);
         final tc = t.clamp(0.0, 1.0);
         final blurSigma =
-            store.state.prefs.blur ? (12.0 * tc) : 0.0;
+            store.state.prefs.blur ? quantizeBlurSigma(10.0 * tc, maxSigma: 10.0) : 0.0;
         return Stack(
           fit: StackFit.expand,
           children: [
             GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _dismiss,
-              child: blurSigma > 0.2
-                  ? BackdropFilter(
-                      filter: buildSmoothBlurFilter(blurSigma),
-                      child: ColoredBox(
-                        color: Colors.black.withValues(alpha: 0.52 * tc),
+              child: blurSigma > 0.0
+                  ? ClipRect(
+                      child: BackdropFilter(
+                        filter: buildSmoothBlurFilter(blurSigma),
+                        child: ColoredBox(
+                          color: Colors.black.withValues(alpha: 0.52 * tc),
+                        ),
                       ),
                     )
                   : ColoredBox(

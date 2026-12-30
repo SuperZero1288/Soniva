@@ -49,14 +49,15 @@ fun main(args: Array<String>) {
     println("SONIVA_ENGINE_READY $ready")
     System.out.flush()
 
-    // Warm up remaining stores, restore last queue & sync likes safely on the actor off the startup path
+    // Warm up remaining stores, visitorData, last queue & likes safely off the startup path
     SonivaRuntime.io.execute {
         DesktopBootstrap.awaitServicesReady(5000L)
+        try { app.soniva.net.YTM.warmup() } catch (_: Throwable) { }
         try { DesktopLocalLibrary.hydratePathIndexAsync() } catch (_: Throwable) { }
         SonivaRuntime.ui {
             try {
                 Player.restore()
-                if (Prefs.loggedIn) Player.syncLikedIds()
+                if (Prefs.loggedIn || Prefs.scLoggedIn) Player.syncLikedIds()
             } catch (_: Throwable) { }
         }
     }

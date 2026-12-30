@@ -5,6 +5,7 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 
 import 'models.dart';
@@ -391,29 +392,35 @@ class SonivaMotion {
   static const Duration pageTransitionDur = Duration(milliseconds: 260);
   static const Duration subTabTransitionDur = Duration(milliseconds: 240);
 
-  /// Silky Apple/mobile Player expand/collapse spring (critically damped, zero end snap!).
-  static final SpringDescription playerExpand = _from(250, 0.98);
-  /// Exact SwiftUI-matched Apple list disclosure springs (520ms open / 440ms close, zero bounce).
+  /// Silky Apple/mobile Player expand/collapse spring (calmer critically damped luxury bloom!).
+  static final SpringDescription playerExpand = _from(200, 0.99);
+  /// Luxurious Apple Music-style critically-damped Mix crossfade transition glide (720ms, zero bounce).
+  static final SpringDescription mixMorph =
+      SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 720),
+    bounce: 0.0,
+  );
+  /// Exact SwiftUI-matched Apple list disclosure springs (560ms open / 480ms close, zero bounce).
   static final SpringDescription appleExpand =
       SpringDescription.withDurationAndBounce(
-    duration: const Duration(milliseconds: 520),
+    duration: const Duration(milliseconds: 560),
     bounce: 0.0,
   );
   static final SpringDescription appleCollapse =
       SpringDescription.withDurationAndBounce(
-    duration: const Duration(milliseconds: 440),
+    duration: const Duration(milliseconds: 480),
     bounce: 0.0,
   );
-  static final SpringDescription pauseShrink = _from(185, 0.92);
-  static final SpringDescription spatialFast = _from(480, 0.94);
-  static final SpringDescription spatialDefault = _from(290, 0.94);
-  static final SpringDescription spatialSlow = _from(175, 0.95);
-  static final SpringDescription effectsFast = _from(1100, 1.0);
-  static final SpringDescription effectsDefault = _from(480, 1.0);
-  static final SpringDescription effectsSlow = _from(240, 1.0);
-  static final SpringDescription liquid = _from(220, 0.93);
-  static final SpringDescription liquidSoft = _from(165, 0.94);
-  static final SpringDescription themeMorph = _from(210, 0.96);
+  static final SpringDescription pauseShrink = _from(165, 0.94);
+  static final SpringDescription spatialFast = _from(370, 0.96);
+  static final SpringDescription spatialDefault = _from(235, 0.96);
+  static final SpringDescription spatialSlow = _from(155, 0.96);
+  static final SpringDescription effectsFast = _from(980, 1.0);
+  static final SpringDescription effectsDefault = _from(420, 1.0);
+  static final SpringDescription effectsSlow = _from(210, 1.0);
+  static final SpringDescription liquid = _from(185, 0.95);
+  static final SpringDescription liquidSoft = _from(140, 0.96);
+  static final SpringDescription themeMorph = _from(190, 0.97);
 }
 
 /// Exact 50/50 split-phase non-overlapping transition math (unit-tested):
@@ -459,6 +466,7 @@ SonivaTransitionPose computeSonivaTransitionPose(
   double slidePx = 220.0,
   double maxBlur = 8.5,
   double minScale = 0.94,
+  bool blurEnabled = true,
 }) {
   final tc = t.clamp(0.0, 1.0);
   if (tc <= 0.0) {
@@ -485,8 +493,13 @@ SonivaTransitionPose computeSonivaTransitionPose(
   final mountain = math.sin(theta).clamp(0.0, 1.0);
   // Single continuous S-progression 0 -> 1 whose derivative is the same gentle mountain sin(πt)
   final s = 0.5 * (1.0 - math.cos(theta));
-  final opacity = math.pow(math.cos(theta).abs(), 1.15).toDouble().clamp(0.0, 1.0);
-  final blurSigma = maxBlur * mountain;
+  final cosAbs = math.cos(theta).abs();
+  // When motion blur is OFF, play a complete smooth C1 fade-out all the way to 0.0 (`cos²`) with zero blur!
+  final opacity = (blurEnabled
+          ? math.pow(cosAbs, 1.15).toDouble()
+          : (cosAbs * cosAbs))
+      .clamp(0.0, 1.0);
+  final blurSigma = blurEnabled ? (maxBlur * mountain) : 0.0;
   final scale = lerpDouble(1.0, minScale, mountain)!;
 
   if (tc < kNonOverlapSplit) {
@@ -529,7 +542,7 @@ class SonivaTransitionSwitcher extends StatefulWidget {
     required this.pageKey,
     required this.forward,
     required this.child,
-    this.duration = const Duration(milliseconds: 520),
+    this.duration = const Duration(milliseconds: 580),
     this.slidePx = 220.0,
     this.maxBlur = 8.5,
     this.minScale = 0.94,
@@ -562,13 +575,16 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
     _cached[widget.pageKey] = widget.child;
     _forward = widget.forward;
     _ctrl.addStatusListener((s) {
-      if (s == AnimationStatus.completed && _outgoingKey != null) {
-        final doneKey = _outgoingKey!;
+      if (s == AnimationStatus.completed) {
+        final hadOut = _outgoingKey != null;
         _outgoingKey = null;
-        if (!widget.keepAliveKeys.contains(doneKey) && doneKey != _currentKey) {
-          _cached.remove(doneKey);
+        final stale = _cached.keys
+            .where((k) => k != _currentKey && !widget.keepAliveKeys.contains(k))
+            .toList(growable: false);
+        for (final k in stale) {
+          _cached.remove(k);
         }
-        if (mounted) setState(() {});
+        if ((hadOut || stale.isNotEmpty) && mounted) setState(() {});
       }
     });
   }
@@ -579,20 +595,29 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
     if (widget.duration != oldWidget.duration) {
       _ctrl.duration = widget.duration;
     }
-    _cached[widget.pageKey] = widget.child;
-    if (widget.pageKey != _currentKey) {
+    final nextKey = widget.pageKey;
+    if (nextKey != _currentKey) {
       if (!_ctrl.isAnimating || _ctrl.value >= kNonOverlapSplit) {
-        // Evict any previously exited non-keepAlive page before capturing the new outgoing page.
-        if (_outgoingKey != null &&
-            !widget.keepAliveKeys.contains(_outgoingKey) &&
-            _outgoingKey != _currentKey) {
-          _cached.remove(_outgoingKey);
+        final prevOut = _outgoingKey;
+        _outgoingKey = _currentKey;
+        // CRITICAL: Never evict `nextKey` (e.g. rapid A -> B -> A while t >= 0.5) or `_outgoingKey`!
+        if (prevOut != null &&
+            prevOut != _outgoingKey &&
+            prevOut != nextKey &&
+            !widget.keepAliveKeys.contains(prevOut)) {
+          _cached.remove(prevOut);
         }
+      } else if (_outgoingKey == nextKey) {
+        // Rapidly bounced back to the still-exiting page during the first half of the transition:
+        // hand off cleanly to `nextKey` entering from the opposite half so `_outgoingKey != _currentKey`.
         _outgoingKey = _currentKey;
       }
-      _currentKey = widget.pageKey;
+      _currentKey = nextKey;
       _forward = widget.forward;
+      _cached[nextKey] = widget.child;
       _ctrl.forward(from: 0.0);
+    } else {
+      _cached[nextKey] = widget.child;
     }
   }
 
@@ -604,10 +629,15 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
 
   @override
   Widget build(BuildContext context) {
+    // Guarantee `_currentKey` is ALWAYS present in `_cached` so a blank frame is impossible.
+    _cached.putIfAbsent(_currentKey, () => widget.child);
+    final bool blurEnabled = MotionBlurConfig.enabledOf(context);
     return AnimatedBuilder(
       animation: _ctrl,
       builder: (_, _) {
-        final bool animating = _outgoingKey != null && _ctrl.value < 0.999;
+        final bool canShowOut =
+            _outgoingKey != null && _cached.containsKey(_outgoingKey);
+        final bool animating = canShowOut && _ctrl.value < 0.999;
         final SonivaTransitionPose? pose = animating
             ? computeSonivaTransitionPose(
                 _ctrl.value,
@@ -615,10 +645,13 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
                 slidePx: widget.slidePx,
                 maxBlur: widget.maxBlur,
                 minScale: widget.minScale,
+                blurEnabled: blurEnabled,
               )
             : null;
         final Object visibleKey =
-            (pose != null && pose.showingOutgoing) ? _outgoingKey! : _currentKey;
+            (pose != null && pose.showingOutgoing && canShowOut)
+                ? _outgoingKey!
+                : _currentKey;
 
         // Always keep identical Stack -> Offstage -> TickerMode -> _decorate -> RepaintBoundary depth
         // so adding a 2nd tab or toggling visibility/blur NEVER remounts any screen's State!
@@ -631,6 +664,7 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
               child: entry.value,
             ),
             isVis ? pose : null,
+            blurEnabled,
           );
           children.add(
             Offstage(
@@ -655,30 +689,24 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
     );
   }
 
-  Widget _decorate(Widget active, SonivaTransitionPose? pose) {
-    final bool blurOn = pose != null && pose.blurSigma > 0.14;
-    final double sigma = blurOn ? pose.blurSigma : 0.0;
-    // Keep wrapper depth 100% INVARIANT across idle / blur / unblur frames using
-    // `ImageFiltered(enabled: blurOn)` so Flutter NEVER reparents or remounts `active`'s State!
-    final Widget filtered = ImageFiltered(
-      enabled: blurOn,
-      imageFilter: ImageFilter.blur(
-        sigmaX: sigma,
-        sigmaY: sigma,
-        tileMode: TileMode.decal,
-      ),
-      child: active,
-    );
+  Widget _decorate(
+      Widget active, SonivaTransitionPose? pose, bool blurEnabled) {
+    // Hardware GPU-composited grouped transform + opacity + optional quantized blur:
+    // Moves ONE cached `RepaintBoundary` texture per page with ZERO per-widget re-layout!
+    final double sigma = (blurEnabled && pose != null)
+        ? quantizeBlurSigma(pose.blurSigma * 0.72, maxSigma: 6.0)
+        : 0.0;
     final Widget transformed = IgnorePointer(
       ignoring: pose?.showingOutgoing ?? false,
-      child: Opacity(
-        opacity: pose?.opacity ?? 1.0,
-        child: Transform.translate(
-          offset: Offset(pose?.tx ?? 0.0, 0.0),
-          child: Transform.scale(
-            scale: pose?.scale ?? 1.0,
-            alignment: Alignment.center,
-            child: filtered,
+      child: Transform.translate(
+        offset: Offset(pose?.tx ?? 0.0, 0.0),
+        child: Transform.scale(
+          scale: pose?.scale ?? 1.0,
+          alignment: Alignment.center,
+          child: MotionBlurOpacity(
+            opacity: pose?.opacity ?? 1.0,
+            blurSigma: sigma,
+            child: active,
           ),
         ),
       ),
@@ -695,26 +723,12 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
         (math.max(widget.edgeFadePx, widget.activeEdgeFadePx) -
                 widget.edgeFadePx) *
             activeP;
-    return ShaderMask(
-      blendMode: BlendMode.dstIn,
-      shaderCallback: (bounds) {
-        if (fadePx <= 0.5 || bounds.width <= 4.0) {
-          return const LinearGradient(colors: [Colors.white, Colors.white])
-              .createShader(bounds);
-        }
-        final stop = (fadePx / bounds.width).clamp(0.0, 0.35);
-        return LinearGradient(
-          begin: Alignment.centerLeft,
-          end: Alignment.centerRight,
-          stops: [0.0, stop, 1.0 - stop, 1.0],
-          colors: const [
-            Colors.transparent,
-            Colors.white,
-            Colors.white,
-            Colors.transparent,
-          ],
-        ).createShader(bounds);
-      },
+    return _ConditionalEdgeFade(
+      axis: Axis.horizontal,
+      fadeStartPx: fadePx,
+      fadeEndPx: fadePx,
+      startAlpha: fadePx > 0.5 ? 1.0 : 0.0,
+      endAlpha: fadePx > 0.5 ? 1.0 : 0.0,
       child: clipped,
     );
   }
@@ -1079,8 +1093,8 @@ class _SmoothDesktopScrollState extends State<SmoothDesktopScroll> {
     }
 
     if (widget.fadeSurface != null) {
-      // True alpha dstIn ShaderMask (NOT an opaque surface bar!) so parent Opacity/Blur
-      // transitions NEVER flicker the fade edge on tab switches!
+      // Zero-saveLayer-when-idle conditional alpha mask: keeps the RenderObject tree 100% invariant
+      // (zero child State remount!) while completely skipping offscreen `saveLayer` when edges are opaque!
       view = NotificationListener<ScrollMetricsNotification>(
         onNotification: (_) {
           _syncFadeFlags();
@@ -1089,50 +1103,331 @@ class _SmoothDesktopScrollState extends State<SmoothDesktopScroll> {
         child: ValueListenableBuilder<(double, double)>(
           valueListenable: _edgeAlpha,
           child: view,
-          builder: (_, pair, child) {
-            final sA = pair.$1;
-            final eA = pair.$2;
-            // ALWAYS keep ShaderMask in the tree (solid white when sA==0 & eA==0!)
-            // so crossing maxScrollExtent == 0 NEVER destroys/remounts child State
-            // (fixing CollapsibleSection's 1-frame open teleport when Settings grows!).
-            return ShaderMask(
-              blendMode: BlendMode.dstIn,
-              shaderCallback: (bounds) {
-                if (sA <= 0.005 && eA <= 0.005) {
-                  return const LinearGradient(
-                    colors: [Colors.white, Colors.white],
-                  ).createShader(bounds);
-                }
-                final extent = widget.axis == Axis.vertical
-                    ? bounds.height
-                    : bounds.width;
-                final safeExt = math.max(1.0, extent);
-                final sStop =
-                    (widget.fadeStart / safeExt).clamp(0.0, 0.35);
-                final eStop =
-                    1.0 - (widget.fadeEnd / safeExt).clamp(0.0, 0.35);
-                final startCol =
-                    Colors.white.withValues(alpha: (1.0 - sA).clamp(0.0, 1.0));
-                final endCol =
-                    Colors.white.withValues(alpha: (1.0 - eA).clamp(0.0, 1.0));
-                return LinearGradient(
-                  begin: widget.axis == Axis.vertical
-                      ? Alignment.topCenter
-                      : Alignment.centerLeft,
-                  end: widget.axis == Axis.vertical
-                      ? Alignment.bottomCenter
-                      : Alignment.centerRight,
-                  stops: [0.0, sStop, eStop, 1.0],
-                  colors: [startCol, Colors.white, Colors.white, endCol],
-                ).createShader(bounds);
-              },
-              child: child,
-            );
-          },
+          builder: (_, pair, child) => _ConditionalEdgeFade(
+            axis: widget.axis,
+            fadeStartPx: widget.fadeStart,
+            fadeEndPx: widget.fadeEnd,
+            startAlpha: pair.$1,
+            endAlpha: pair.$2,
+            child: child,
+          ),
         ),
       );
     }
     return view;
+  }
+}
+
+/// Quantizes animated blur sigma to clean discrete steps (`step = 0.5`) so Skia does NOT recompile
+/// or churn Gaussian kernel caches on every fractional micro-step during 60–144Hz animations (unit-tested).
+double quantizeBlurSigma(
+  double sigma, {
+  double step = 0.5,
+  double maxSigma = 24.0,
+}) {
+  if (!sigma.isFinite || sigma <= 0.20) return 0.0;
+  final clamped = sigma.clamp(0.0, maxSigma);
+  final q = (clamped / step).round() * step;
+  return q <= 0.20 ? 0.0 : q.clamp(0.0, maxSigma);
+}
+
+/// App-wide toggle for transition & disclosure motion blur (placed directly below Material Blur in Settings).
+/// - ON (default): Smooth GPU-composited quantized motion blur during UI animations.
+/// - OFF: Zero motion blur (`blurSigma == 0.0`); every animation plays its fade-out cleanly to `0.0`!
+class MotionBlurConfig extends InheritedWidget {
+  final bool enabled;
+
+  const MotionBlurConfig({
+    super.key,
+    required this.enabled,
+    required super.child,
+  });
+
+  static bool enabledOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<MotionBlurConfig>()?.enabled ??
+      true;
+
+  @override
+  bool updateShouldNotify(covariant MotionBlurConfig oldWidget) =>
+      oldWidget.enabled != enabled;
+}
+
+/// Hardware GPU-composited Opacity + optional quantized Motion Blur (`OpacityLayer` + `ImageFilterLayer`):
+/// - Keeps descendant `RepaintBoundary` textures 100% GPU-cached across animation frames (ZERO CPU flatten/repaint!).
+/// - Automatically honors `MotionBlurConfig.enabledOf(context)` (when OFF: pure zero-blur GPU `OpacityLayer`!).
+/// - When idle (`opacity >= 0.995 && effSigma == 0.0`): drops all compositing layers for zero idle overhead!
+class MotionBlurOpacity extends SingleChildRenderObjectWidget {
+  final double opacity;
+  final double blurSigma;
+
+  const MotionBlurOpacity({
+    super.key,
+    required this.opacity,
+    required this.blurSigma,
+    super.child,
+  });
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderMotionBlurOpacity(
+        opacity: opacity,
+        blurSigma: MotionBlurConfig.enabledOf(context) ? blurSigma : 0.0,
+      );
+
+  @override
+  void updateRenderObject(BuildContext context, RenderObject renderObject) {
+    final effSigma = MotionBlurConfig.enabledOf(context) ? blurSigma : 0.0;
+    (renderObject as _RenderMotionBlurOpacity)
+      ..opacity = opacity
+      ..blurSigma = effSigma;
+  }
+}
+
+class _RenderMotionBlurOpacity extends RenderProxyBox {
+  _RenderMotionBlurOpacity({
+    required double opacity,
+    required double blurSigma,
+  })  : _opacity = opacity.clamp(0.0, 1.0),
+        _blurSigma = quantizeBlurSigma(blurSigma, maxSigma: 10.0);
+
+  double _opacity;
+  double _blurSigma;
+  ImageFilter? _cachedFilter;
+  double _cachedFilterSigma = -1.0;
+  final LayerHandle<OpacityLayer> _opacityHandle = LayerHandle<OpacityLayer>();
+  final LayerHandle<ImageFilterLayer> _filterHandle =
+      LayerHandle<ImageFilterLayer>();
+
+  bool get _needsFade => _opacity < 0.995;
+  bool get _needsBlur => _blurSigma > 0.0;
+
+  set opacity(double v) {
+    final c = v.clamp(0.0, 1.0);
+    if ((_opacity - c).abs() < 0.002) return;
+    final wasComp = alwaysNeedsCompositing;
+    _opacity = c;
+    if (wasComp != alwaysNeedsCompositing) markNeedsCompositingBitsUpdate();
+    markNeedsPaint();
+  }
+
+  set blurSigma(double v) {
+    final q = quantizeBlurSigma(v, maxSigma: 10.0);
+    if ((_blurSigma - q).abs() < 0.01) return;
+    final wasComp = alwaysNeedsCompositing;
+    _blurSigma = q;
+    if (wasComp != alwaysNeedsCompositing) markNeedsCompositingBitsUpdate();
+    markNeedsPaint();
+  }
+
+  @override
+  bool get alwaysNeedsCompositing => _needsFade || _needsBlur;
+
+  @override
+  void dispose() {
+    _opacityHandle.layer = null;
+    _filterHandle.layer = null;
+    super.dispose();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final c = child;
+    if (c == null) return;
+    if (_opacity <= 0.003) {
+      _opacityHandle.layer = null;
+      _filterHandle.layer = null;
+      return;
+    }
+    if (!_needsFade && !_needsBlur) {
+      _opacityHandle.layer = null;
+      _filterHandle.layer = null;
+      context.paintChild(c, offset);
+      return;
+    }
+
+    if (!_needsBlur) {
+      _filterHandle.layer = null;
+      final alpha = (_opacity * 255.0).round().clamp(0, 255);
+      _opacityHandle.layer = context.pushOpacity(
+        offset,
+        alpha,
+        super.paint,
+        oldLayer: _opacityHandle.layer,
+      );
+      return;
+    }
+
+    if (_cachedFilter == null || (_cachedFilterSigma - _blurSigma).abs() > 0.01) {
+      _cachedFilterSigma = _blurSigma;
+      _cachedFilter = ImageFilter.blur(
+        sigmaX: _blurSigma,
+        sigmaY: _blurSigma,
+        tileMode: TileMode.decal,
+      );
+    }
+    final filterLayer = (_filterHandle.layer ?? ImageFilterLayer())
+      ..imageFilter = _cachedFilter
+      ..offset = offset;
+    _filterHandle.layer = filterLayer;
+
+    if (!_needsFade) {
+      _opacityHandle.layer = null;
+      context.pushLayer(filterLayer, (ctx, off) => ctx.paintChild(c, off), Offset.zero);
+      return;
+    }
+
+    final alpha = (_opacity * 255.0).round().clamp(0, 255);
+    _opacityHandle.layer = context.pushOpacity(
+      Offset.zero,
+      alpha,
+      (ctx, _) => ctx.pushLayer(
+        filterLayer,
+        (innerCtx, innerOff) => innerCtx.paintChild(c, innerOff),
+        Offset.zero,
+      ),
+      oldLayer: _opacityHandle.layer,
+    );
+  }
+}
+
+/// Tree-invariant `dstIn` edge-fade mask that skips offscreen `ShaderMaskLayer` completely
+/// whenever both edges are opaque (`startAlpha <= 0.005 && endAlpha <= 0.005`), eliminating
+/// redundant full-screen `saveLayer`s on non-scrolling or resting views!
+class _ConditionalEdgeFade extends SingleChildRenderObjectWidget {
+  final Axis axis;
+  final double fadeStartPx;
+  final double fadeEndPx;
+  final double startAlpha;
+  final double endAlpha;
+
+  const _ConditionalEdgeFade({
+    required this.axis,
+    required this.fadeStartPx,
+    required this.fadeEndPx,
+    required this.startAlpha,
+    required this.endAlpha,
+    super.child,
+  });
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderConditionalEdgeFade(
+        axis: axis,
+        fadeStartPx: fadeStartPx,
+        fadeEndPx: fadeEndPx,
+        startAlpha: startAlpha,
+        endAlpha: endAlpha,
+      );
+
+  @override
+  void updateRenderObject(
+      BuildContext context, covariant _RenderConditionalEdgeFade renderObject) {
+    renderObject
+      ..axis = axis
+      ..fadeStartPx = fadeStartPx
+      ..fadeEndPx = fadeEndPx
+      ..startAlpha = startAlpha
+      ..endAlpha = endAlpha;
+  }
+}
+
+class _RenderConditionalEdgeFade extends RenderProxyBox {
+  _RenderConditionalEdgeFade({
+    required Axis axis,
+    required double fadeStartPx,
+    required double fadeEndPx,
+    required double startAlpha,
+    required double endAlpha,
+  })  : _axis = axis,
+        _fadeStartPx = fadeStartPx,
+        _fadeEndPx = fadeEndPx,
+        _startAlpha = startAlpha,
+        _endAlpha = endAlpha;
+
+  Axis _axis;
+  double _fadeStartPx;
+  double _fadeEndPx;
+  double _startAlpha;
+  double _endAlpha;
+
+  bool get _active =>
+      (_startAlpha > 0.005 && _fadeStartPx > 0.5) ||
+      (_endAlpha > 0.005 && _fadeEndPx > 0.5);
+
+  set axis(Axis v) {
+    if (_axis == v) return;
+    _axis = v;
+    markNeedsPaint();
+  }
+
+  set fadeStartPx(double v) {
+    if ((_fadeStartPx - v).abs() < 0.25) return;
+    _fadeStartPx = v;
+    markNeedsPaint();
+  }
+
+  set fadeEndPx(double v) {
+    if ((_fadeEndPx - v).abs() < 0.25) return;
+    _fadeEndPx = v;
+    markNeedsPaint();
+  }
+
+  set startAlpha(double v) {
+    if ((_startAlpha - v).abs() < 0.01) return;
+    final was = _active;
+    _startAlpha = v;
+    if (was != _active) {
+      markNeedsCompositingBitsUpdate();
+    }
+    markNeedsPaint();
+  }
+
+  set endAlpha(double v) {
+    if ((_endAlpha - v).abs() < 0.01) return;
+    final was = _active;
+    _endAlpha = v;
+    if (was != _active) {
+      markNeedsCompositingBitsUpdate();
+    }
+    markNeedsPaint();
+  }
+
+  @override
+  bool get alwaysNeedsCompositing => _active;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final c = child;
+    if (c == null) return;
+    if (!_active || size.width <= 4.0 || size.height <= 4.0) {
+      layer = null;
+      context.paintChild(c, offset);
+      return;
+    }
+    final bounds = Offset.zero & size;
+    final extent = _axis == Axis.vertical ? bounds.height : bounds.width;
+    final safeExt = math.max(1.0, extent);
+    final sStop = (_fadeStartPx / safeExt).clamp(0.0, 0.35);
+    final eStop = 1.0 - (_fadeEndPx / safeExt).clamp(0.0, 0.35);
+    final startCol =
+        Colors.white.withValues(alpha: (1.0 - _startAlpha).clamp(0.0, 1.0));
+    final endCol =
+        Colors.white.withValues(alpha: (1.0 - _endAlpha).clamp(0.0, 1.0));
+    final shader = LinearGradient(
+      begin: _axis == Axis.vertical ? Alignment.topCenter : Alignment.centerLeft,
+      end: _axis == Axis.vertical
+          ? Alignment.bottomCenter
+          : Alignment.centerRight,
+      stops: [0.0, sStop, eStop, 1.0],
+      colors: [startCol, Colors.white, Colors.white, endCol],
+    ).createShader(bounds);
+
+    layer ??= ShaderMaskLayer();
+    final maskLayer = layer! as ShaderMaskLayer
+      ..shader = shader
+      ..maskRect = offset & size
+      ..blendMode = BlendMode.dstIn;
+    context.pushLayer(maskLayer, super.paint, offset);
   }
 }
 
@@ -1282,26 +1577,43 @@ ImageFilter buildSmoothAnisotropicBlur(
   return chain;
 }
 
-/// Builds a smooth, zero-mosaic 2-pass cascaded Gaussian `ImageFilter` (each pass stays below
-/// Skia's coarse 8x/16x mipmap downsample cutoff so high-contrast edges NEVER pixelate into blocks!).
-/// Scales continuously down to `sigma == 0` with zero threshold jump for silky blur toggles.
+/// Builds a fast, zero-mosaic Gaussian `ImageFilter`:
+/// - Quantizes `sigma` to `0.5px` steps so animated blurs never thrash Skia's kernel cache!
+/// - For `sigma <= 10.5` (strictly below Skia's coarse 8x/16x mipmap pixel-block threshold):
+///   uses a SINGLE fast blur pass (halving GPU/CPU blur passes!).
+/// - For `sigma > 10.5`: cascades 2 smooth low-sigma passes (`<= 9.5` each) -> creamy frost, ZERO blocks!
 ImageFilter buildSmoothBlurFilter(
   double sigma, {
   bool boostSaturation = false,
   double saturationMix = 1.0,
   TileMode tileMode = TileMode.clamp,
 }) {
-  final pass = (sigma.clamp(0.0, 48.0) * 0.68).clamp(0.0, 11.5);
-  if (pass <= 0.04) {
+  final qSigma = quantizeBlurSigma(sigma, step: 0.5, maxSigma: 48.0);
+  if (qSigma <= 0.0) {
     return ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0, tileMode: tileMode);
   }
+  final satT = boostSaturation ? saturationMix.clamp(0.0, 1.0) : 0.0;
+  if (qSigma <= 10.5) {
+    final single = ImageFilter.blur(
+      sigmaX: qSigma,
+      sigmaY: qSigma,
+      tileMode: tileMode,
+    );
+    return satT > 0.02
+        ? ImageFilter.compose(
+            outer: ColorFilter.matrix(_lerpFrostSatMatrix(satT)),
+            inner: single,
+          )
+        : single;
+  }
+  // Effective sigma of two cascaded Gaussians is `pass * sqrt(2)` -> `pass = qSigma * 0.55` stays <= 9.5!
+  final pass = quantizeBlurSigma(qSigma * 0.55, step: 0.5, maxSigma: 9.5);
   final first = ImageFilter.blur(
     sigmaX: pass,
     sigmaY: pass,
     tileMode: tileMode,
   );
-  final satT = boostSaturation ? saturationMix.clamp(0.0, 1.0) : 0.0;
-  final mid = satT > 0.01
+  final mid = satT > 0.02
       ? ImageFilter.compose(
           outer: ColorFilter.matrix(_lerpFrostSatMatrix(satT)),
           inner: first,
@@ -1405,22 +1717,25 @@ class _FrostedGlassState extends State<FrostedGlass>
         );
 
         // Keep BackdropFilter permanently in the tree via `enabled:` so toggling Material Blur
-        // NEVER remounts descendant state; `grouped: false` blurs live pixels directly behind floating overlays!
-        final filter = buildSmoothBlurFilter(
-          curSigma,
-          boostSaturation: true,
-          saturationMix: t,
-        );
+        // NEVER remounts descendant state; skip allocating blur filters when disabled (`curSigma <= 0.20`).
+        final qSigma = quantizeBlurSigma(curSigma, step: 0.5, maxSigma: 28.0);
+        final filter = qSigma > 0.0
+            ? buildSmoothBlurFilter(
+                qSigma,
+                boostSaturation: true,
+                saturationMix: t,
+              )
+            : ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0);
         final clipped = ClipRRect(
           borderRadius: widget.borderRadius,
           child: widget.grouped
               ? BackdropFilter.grouped(
-                  enabled: curSigma > 0.06,
+                  enabled: qSigma > 0.0,
                   filter: filter,
                   child: inner,
                 )
               : BackdropFilter(
-                  enabled: curSigma > 0.06,
+                  enabled: qSigma > 0.0,
                   filter: filter,
                   child: inner,
                 ),
@@ -2046,7 +2361,7 @@ class CollapsiblePose {
   });
 }
 
-CollapsiblePose computeCollapsiblePose(double pRaw) {
+CollapsiblePose computeCollapsiblePose(double pRaw, {bool blurEnabled = true}) {
   final p = pRaw.clamp(0.0, 1.0);
   double smooth(double e0, double e1, double x) {
     final t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
@@ -2055,10 +2370,11 @@ CollapsiblePose computeCollapsiblePose(double pRaw) {
 
   return CollapsiblePose(
     heightFactor: p,
-    opacity: smooth(0.12, 0.84, p),
+    // When motion blur is OFF, play fade-out smoothly ALL THE WAY down to `p == 0.0`!
+    opacity: blurEnabled ? smooth(0.12, 0.84, p) : smooth(0.0, 0.96, p),
     offsetY: -16.0 * (1.0 - p),
     scale: lerpDouble(0.972, 1.0, p)!,
-    blurSigma: 3.6 * (1.0 - smooth(0.0, 0.72, p)),
+    blurSigma: blurEnabled ? (3.6 * (1.0 - smooth(0.0, 0.72, p))) : 0.0,
   );
 }
 
@@ -2118,9 +2434,10 @@ class _CollapsibleSectionState extends State<CollapsibleSection>
 
   @override
   Widget build(BuildContext context) {
+    final blurEnabled = MotionBlurConfig.enabledOf(context);
     return AnimatedBuilder(
       animation: _ctrl,
-      child: widget.child,
+      child: RepaintBoundary(child: widget.child),
       builder: (_, child) {
         final p = _ctrl.value;
         if (!widget.expanded && p <= 0.003) {
@@ -2134,28 +2451,19 @@ class _CollapsibleSectionState extends State<CollapsibleSection>
                 scale: 1.0,
                 blurSigma: 0.0,
               )
-            : computeCollapsiblePose(p);
-        final bool blurOn = pose.blurSigma > 0.14;
-        // Keep wrapper depth 100% INVARIANT from p=0.004..1.0 so nested TextFields & accordions
-        // NEVER remount when blur turns off or when the spring settles!
+            : computeCollapsiblePose(p, blurEnabled: blurEnabled);
+        // Keep wrapper depth 100% INVARIANT from p=0.004..1.0 using single-saveLayer `MotionBlurOpacity`!
         final Widget content = IgnorePointer(
           ignoring: !widget.expanded,
-          child: Opacity(
-            opacity: pose.opacity,
-            child: Transform.translate(
-              offset: Offset(0, pose.offsetY),
-              child: Transform.scale(
-                scale: pose.scale,
-                alignment: Alignment.topCenter,
-                child: ImageFiltered(
-                  enabled: blurOn,
-                  imageFilter: ImageFilter.blur(
-                    sigmaX: blurOn ? pose.blurSigma : 0.0,
-                    sigmaY: blurOn ? pose.blurSigma : 0.0,
-                    tileMode: TileMode.decal,
-                  ),
-                  child: child!,
-                ),
+          child: Transform.translate(
+            offset: Offset(0, pose.offsetY),
+            child: Transform.scale(
+              scale: pose.scale,
+              alignment: Alignment.topCenter,
+              child: MotionBlurOpacity(
+                opacity: pose.opacity,
+                blurSigma: pose.blurSigma,
+                child: child!,
               ),
             ),
           ),
@@ -2471,8 +2779,12 @@ class _LiquidTabCell extends StatelessWidget {
   Widget build(BuildContext context) {
     final fg = selected ? activeFg : inactiveFg;
     final r = labelReveal.clamp(0.0, 1.0);
-    final textAlpha = Curves.easeOutCubic.transform(r).clamp(0.0, 1.0);
-    final blurSigma = 5.5 * (1.0 - r);
+    final blurOn = MotionBlurConfig.enabledOf(context);
+    final textAlpha = (blurOn
+            ? Curves.easeOutCubic.transform(r)
+            : Curves.easeInOutCubic.transform(r))
+        .clamp(0.0, 1.0);
+    final blurSigma = blurOn ? (5.5 * (1.0 - r)) : 0.0;
     final textScale = lerpDouble(0.86, 1.0, r)!;
     return SpringPress(
       scaleTo: 0.90,
@@ -2497,33 +2809,26 @@ class _LiquidTabCell extends StatelessWidget {
                   child: Align(
                     alignment: Alignment.centerLeft,
                     widthFactor: r,
-                    child: Opacity(
-                      opacity: textAlpha,
-                      child: Transform.scale(
-                        scale: textScale,
-                        alignment: Alignment.centerLeft,
-                        child: ImageFiltered(
-                          enabled: blurSigma > 0.08,
-                          imageFilter: ImageFilter.blur(
-                            sigmaX: blurSigma,
-                            sigmaY: blurSigma,
-                            tileMode: TileMode.decal,
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(6, 5, 4, 5),
-                            child: Text(
-                              label,
-                              softWrap: false,
-                              maxLines: 1,
-                              overflow: TextOverflow.fade,
-                              style: TextStyle(
-                                fontFamily: fontFamily,
-                                fontSize: 12.5,
-                                fontWeight: selected
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                                color: fg,
-                              ),
+                    child: Transform.scale(
+                      scale: textScale,
+                      alignment: Alignment.centerLeft,
+                      child: MotionBlurOpacity(
+                        opacity: textAlpha,
+                        blurSigma: blurSigma,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(6, 5, 4, 5),
+                          child: Text(
+                            label,
+                            softWrap: false,
+                            maxLines: 1,
+                            overflow: TextOverflow.fade,
+                            style: TextStyle(
+                              fontFamily: fontFamily,
+                              fontSize: 12.5,
+                              fontWeight: selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                              color: fg,
                             ),
                           ),
                         ),
@@ -5232,31 +5537,28 @@ class _AnimatedItemColumnState<T> extends State<AnimatedItemColumn<T>>
               );
               return AnimatedBuilder(
                 animation: entry.ctrl,
-                child: child,
+                child: RepaintBoundary(child: child),
                 builder: (_, w) {
-                  final t = const Cubic(0.20, 0.90, 0.25, 1.0)
-                      .transform(entry.ctrl.value.clamp(0.0, 1.0));
-                  final sigma = 4.5 * (1.0 - t);
+                  final raw = entry.ctrl.value.clamp(0.0, 1.0);
+                  final blurOn = MotionBlurConfig.enabledOf(context);
+                  final t = const Cubic(0.20, 0.90, 0.25, 1.0).transform(raw);
+                  final alpha = blurOn
+                      ? t.clamp(0.0, 1.0)
+                      : Curves.easeInOutCubic.transform(raw).clamp(0.0, 1.0);
+                  final sigma = blurOn ? (4.0 * (1.0 - t)) : 0.0;
                   return IgnorePointer(
                     ignoring: entry.removing || t < 0.25,
                     child: ClipRect(
                       child: Align(
                         alignment: Alignment.topCenter,
                         heightFactor: t.clamp(0.0, 1.0),
-                        child: Opacity(
-                          opacity: t.clamp(0.0, 1.0),
-                          child: Transform.scale(
-                            scale: lerpDouble(0.96, 1.0, t)!,
-                            alignment: Alignment.topCenter,
-                            child: ImageFiltered(
-                              enabled: sigma > 0.12,
-                              imageFilter: ImageFilter.blur(
-                                sigmaX: sigma,
-                                sigmaY: sigma,
-                                tileMode: TileMode.decal,
-                              ),
-                              child: w,
-                            ),
+                        child: Transform.scale(
+                          scale: lerpDouble(0.96, 1.0, t)!,
+                          alignment: Alignment.topCenter,
+                          child: MotionBlurOpacity(
+                            opacity: alpha,
+                            blurSigma: sigma,
+                            child: w,
                           ),
                         ),
                       ),

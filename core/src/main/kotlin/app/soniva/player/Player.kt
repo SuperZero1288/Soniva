@@ -90,6 +90,7 @@ object Player {
     private var crossfading = false
     private var crossfadeStartMs = 0L
     private var crossfadeDurMs = 0L
+    private var crossfadePausedElapsedMs = 0L
     private var crossfadeCurveActive = 0
     private var crossfadeEqActive = MixEq.OFF
     private var crossfadeFxActive = MixFx.OFF
@@ -166,7 +167,7 @@ object Player {
     fun playSetlist(sl: Setlist, start: Int = 0) {
         if (sl.songs.isEmpty()) return
         queue.clear(); queue.addAll(sl.songs); original = null; shuffle = false
-        radioContinuation = null; radioPlaylistId = null
+        radioContinuation = null; radioPlaylistId = null; radioMode = false
         queueTitle = sl.title
         activeSetlistId = sl.id
         setlistTransitions = HashMap(sl.transitions)
@@ -185,7 +186,7 @@ object Player {
     /** Previews a single Setlist transition live, starting 3.5s before Track A's Out point into Track B's In point. */
     fun previewSetlistTransition(songA: Song, songB: Song, tr: MixTransition) {
         queue.clear(); queue.add(songA); queue.add(songB); original = null; shuffle = false
-        radioContinuation = null; radioPlaylistId = null
+        radioContinuation = null; radioPlaylistId = null; radioMode = false
         queueTitle = "Mix プレビュー"
         activeSetlistId = "__preview__"
         val activeTr = tr.copy(enabled = true)
@@ -846,6 +847,7 @@ object Player {
         SonivaRuntime.removeCallbacks(crossfadeTicker)
         crossfading = false
         crossfadeProgress = 0f
+        crossfadePausedElapsedMs = 0L
         activeTempoPlan = null
         isTempoMatched = false
         outgoingSong = null
@@ -862,6 +864,7 @@ object Player {
             try { p.stop() } catch (_: Throwable) { }
             SonivaRuntime.playIo.execute { try { p.reset(); p.release() } catch (_: Throwable) { } }
         }
+        mp?.setSpectrumPrimary(true)
         if (host.supportsTempoMatch()) mp?.resetSpeedIfPlaying()
         fadeVolume = 1f
         applyVolume()
@@ -1055,6 +1058,8 @@ object Player {
 
         // 1) Move active deck -> outgoing fading deck
         val oldMp = mp
+        oldMp?.setSpectrumPrimary(false)
+        incomingMp.setSpectrumPrimary(true)
         outMp = oldMp
         outStream = stream
         outgoingSong = oldSong
@@ -1128,6 +1133,7 @@ object Player {
         fadeVolume = 0f
         crossfading = true
         crossfadeProgress = 0f
+        crossfadePausedElapsedMs = 0L
         crossfadeStartMs = now
         crossfadeDurMs = fadeMs
         crossfadeCurveActive = tr.curve
@@ -1208,9 +1214,10 @@ object Player {
             val tr = activeSetlistTransition()
             if (tr != null && !crossfading && dur >= 5_000L && effectiveEnd > 3_000L && sincePrepared > 600L) {
                 val nIdx = index + 1
-                val triggerMs = MixStyle.computeTriggerMs(tr, effectiveEnd)
+                val refEnd = if (tr.outStartMs >= 0L) dur else effectiveEnd
+                val triggerMs = MixStyle.computeTriggerMs(tr, refEnd)
                 val untilTrigger = triggerMs - pos
-                if (untilTrigger in -1_500L..35_000L) {
+                if (untilTrigger in -5_000L..35_000L) {
                     val nxt = queue.getOrNull(nIdx)
                     if (nxt != null) {
                         val pfKey = "$token:${nxt.videoId}"
@@ -1225,14 +1232,14 @@ object Player {
                         }
                     }
                 }
-                if (untilTrigger in -1_500L..10_000L && nextPrepToken != token) {
+                if (untilTrigger <= 25_000L && pos < refEnd - 600L && nextPrepToken != token) {
                     prepareNextDeck(nIdx, token, tr.inStartMs)
                 }
-                if (untilTrigger <= 120L && untilTrigger >= -2_500L && nextPrepared && nextMp != null && nextIndex == nIdx) {
+                if (untilTrigger <= 120L && pos < refEnd - 400L && nextPrepared && nextMp != null && nextIndex == nIdx) {
                     beginSetlistCrossfade(tr)
                     return
                 }
-                SonivaRuntime.postDelayed(this, if (untilTrigger <= 12_000L) 120L else 350L)
+                SonivaRuntime.postDelayed(this, if (untilTrigger <= 12_000L) 100L else 300L)
                 return
             }
 
@@ -1314,52 +1321,144 @@ object Player {
         SonivaRuntime.postDelayed(prefetchTask, 1200L)
     }
 
-    private var finalWatchReportedToken = -1
+    private var watchSession: app.soniva.net.WatchtimeSession? = null
 
-    private fun reportYouTubeHistoryIfNeeded() {
-        val song = current ?: return
-        if (!Prefs.loggedIn || SoundCloud.isTrack(song.videoId) || LocalTrackMeta.isLocal(song.videoId) || historyReportedToken == token) return
-        val tok = token
-        val vid = song.videoId
-        val st = stream
-        val cpn = playCpn
-        val durSec = (duration / 1000L).toInt().coerceAtLeast(song.durationSec)
-        historyReportedToken = tok
-        finalWatchReportedToken = -1
-        SonivaRuntime.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, 0, isInitial = true, durationSec = durSec) }
+    private fun cancelWatchtimeHeartbeat() {
         watchtimeTask?.let { SonivaRuntime.removeCallbacks(it) }
-        val wt = Runnable {
-            if (token == tok && state == PState.PLAYING && current?.videoId == vid) {
-                val sec = (position / 1000L).toInt().coerceAtLeast(10)
-                SonivaRuntime.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, sec, isInitial = false, durationSec = durSec) }
+        watchtimeTask = null
+    }
+
+    private fun dispatchWatchPing(sess: app.soniva.net.WatchtimeSession, ping: app.soniva.net.WatchtimeSession.Ping?) {
+        if (ping == null) return
+        SonivaRuntime.io.execute { YTM.reportPlaybackPing(sess, ping) }
+    }
+
+    private fun scheduleWatchtimeHeartbeat(tok: Int, delayMs: Long) {
+        cancelWatchtimeHeartbeat()
+        val wt = object : Runnable {
+            override fun run() {
+                val sess = watchSession ?: return
+                if (token != tok || state != PState.PLAYING || current?.videoId != sess.videoId || sess.finished) return
+                val ping = sess.flush(position, SonivaRuntime.uptimeMs(), nextState = "playing", isFinal = false)
+                dispatchWatchPing(sess, ping)
+                if (!sess.finished && token == tok && state == PState.PLAYING) {
+                    SonivaRuntime.postDelayed(this, app.soniva.net.WatchtimeSession.PERIODIC_HEARTBEAT_MS)
+                }
             }
         }
         watchtimeTask = wt
-        SonivaRuntime.postDelayed(wt, 10_000L)
+        SonivaRuntime.postDelayed(wt, delayMs)
+    }
+
+    private fun reportYouTubeHistoryIfNeeded() {
+        val song = current ?: return
+        if (LocalTrackMeta.isLocal(song.videoId) || historyReportedToken == token) return
+        if (SoundCloud.isTrack(song.videoId)) {
+            if (!Prefs.scLoggedIn) return
+            historyReportedToken = token
+            val tid = SoundCloud.trackId(song.videoId)
+            val ctxPid = radioPlaylistId?.takeIf { SoundCloud.isPlaylist(it) }
+            SonivaRuntime.io.execute { SoundCloud.reportPlayHistory(tid, ctxPid) }
+            return
+        }
+        if (!Prefs.loggedIn) return
+        val tok = token
+        val st = stream
+        val durSec = (duration / 1000L).toInt().coerceAtLeast(song.durationSec)
+        historyReportedToken = tok
+        val sess = app.soniva.net.WatchtimeSession(
+            videoId = song.videoId,
+            cpn = playCpn,
+            playbackUrl = st?.playbackUrl,
+            watchtimeUrl = st?.watchtimeUrl,
+            durationSec = durSec,
+            startUptimeMs = SonivaRuntime.uptimeMs(),
+            initialPosMs = position,
+        )
+        watchSession = sess
+        dispatchWatchPing(sess, sess.initialPing())
+        scheduleWatchtimeHeartbeat(tok, app.soniva.net.WatchtimeSession.FIRST_HEARTBEAT_MS)
+    }
+
+    private fun onWatchtimePause() {
+        cancelWatchtimeHeartbeat()
+        val sess = watchSession ?: return
+        if (historyReportedToken != token || sess.finished) return
+        dispatchWatchPing(sess, sess.flush(position, SonivaRuntime.uptimeMs(), nextState = "paused", isFinal = false))
+    }
+
+    private fun onWatchtimeResume() {
+        val sess = watchSession
+        if (sess == null || historyReportedToken != token || sess.finished) {
+            reportYouTubeHistoryIfNeeded()
+            return
+        }
+        sess.onResume(position, SonivaRuntime.uptimeMs())
+        scheduleWatchtimeHeartbeat(token, app.soniva.net.WatchtimeSession.PERIODIC_HEARTBEAT_MS)
+    }
+
+    private fun onWatchtimeSeek(fromMs: Long, toMs: Long) {
+        val sess = watchSession ?: return
+        if (historyReportedToken != token || sess.finished) return
+        dispatchWatchPing(sess, sess.onSeek(fromMs, toMs, SonivaRuntime.uptimeMs()))
+        if (state == PState.PLAYING) {
+            scheduleWatchtimeHeartbeat(token, app.soniva.net.WatchtimeSession.PERIODIC_HEARTBEAT_MS)
+        }
     }
 
     private fun reportFinalWatchtimeIfNeeded() {
-        val song = current ?: return
-        if (!Prefs.loggedIn || SoundCloud.isTrack(song.videoId) || LocalTrackMeta.isLocal(song.videoId)) return
-        if (historyReportedToken != token || finalWatchReportedToken == token) return
-        val sec = (position / 1000L).toInt()
-        if (sec < 5) return
-        finalWatchReportedToken = token
-        val vid = song.videoId
-        val st = stream
-        val cpn = playCpn
-        val durSec = (duration / 1000L).toInt().coerceAtLeast(song.durationSec)
-        SonivaRuntime.io.execute { YTM.reportPlayback(vid, st?.playbackUrl, st?.watchtimeUrl, cpn, sec, isInitial = false, durationSec = durSec, isFinal = true) }
+        cancelWatchtimeHeartbeat()
+        val sess = watchSession ?: return
+        if (historyReportedToken != token || sess.finished) return
+        watchSession = null
+        dispatchWatchPing(sess, sess.flush(position, SonivaRuntime.uptimeMs(), nextState = "paused", isFinal = true))
     }
 
-    /** Hydrates likedIds from YouTube Music so heart icons reflect account state across restarts/switches. */
+    private var likedSyncGen = 0
+
+    /** Pure per-service merger for [likedIds] so account switches clear stale service likes while transient offline errors preserve known state. */
+    internal fun mergeSyncedLikes(
+        existing: Set<String>,
+        ytLogged: Boolean,
+        ytFetched: Set<String>?,
+        scLogged: Boolean,
+        scFetched: Set<String>?,
+    ): HashSet<String> {
+        val next = HashSet<String>()
+        for (id in existing) {
+            val isSc = SoundCloud.isTrack(id)
+            if (isSc && scLogged && scFetched == null) next.add(id)
+            else if (!isSc && ytLogged && ytFetched == null) next.add(id)
+        }
+        if (ytLogged && ytFetched != null) next.addAll(ytFetched)
+        if (scLogged && scFetched != null) next.addAll(scFetched)
+        return next
+    }
+
+    /** Hydrates likedIds from YouTube Music and SoundCloud so heart icons reflect account state across restarts/switches. */
     fun syncLikedIds() {
-        if (!Prefs.loggedIn) return
-        SonivaRuntime.bg({ YTM.likedVideoIds() }) { r ->
-            r.onSuccess { ids ->
-                if (ids.isNotEmpty()) {
+        val gen = ++likedSyncGen
+        val ytOn = Prefs.loggedIn
+        val scOn = Prefs.scLoggedIn
+        var pruned = false
+        if (!ytOn && likedIds.removeAll { !SoundCloud.isTrack(it) }) pruned = true
+        if (!scOn && likedIds.removeAll { SoundCloud.isTrack(it) }) pruned = true
+        if (!ytOn && !scOn) {
+            if (pruned) notifyState()
+            return
+        }
+        if (pruned) notifyState()
+        SonivaRuntime.bg({
+            val yt = if (ytOn) try { YTM.likedVideoIds() } catch (_: Throwable) { null } else null
+            val sc = if (scOn) try { SoundCloud.likedTrackIds() } catch (_: Throwable) { null } else null
+            yt to sc
+        }) { r ->
+            if (gen != likedSyncGen) return@bg
+            r.onSuccess { (ytIds, scIds) ->
+                val merged = mergeSyncedLikes(likedIds, Prefs.loggedIn, ytIds, Prefs.scLoggedIn, scIds)
+                if (merged != likedIds) {
                     likedIds.clear()
-                    likedIds.addAll(ids)
+                    likedIds.addAll(merged)
                     notifyState()
                 }
             }
@@ -1446,20 +1545,54 @@ object Player {
             return
         }
         if (!host.requestAudioFocus()) return
-        fadeVolume = 1f; applyVolume()
+        val resumingCrossfade = crossfading && outMp != null
+        if (resumingCrossfade) {
+            crossfadeStartMs = SonivaRuntime.uptimeMs() - crossfadePausedElapsedMs
+            applyVolume()
+            try { outMp?.start() } catch (_: Throwable) {}
+        } else {
+            if (crossfading) releaseOutgoingDeck(notify = false)
+            fadeVolume = 1f; applyVolume()
+        }
         p.start(); state = PState.PLAYING
-        if (host.supportsTempoMatch() && !crossfading) p.resetSpeedIfPlaying()
+        if (host.supportsTempoMatch()) {
+            if (resumingCrossfade) {
+                val plan = activeTempoPlan
+                if (plan != null) {
+                    val (outSpd, inSpd) = BpmMath.speedsAtProgress(plan, crossfadeProgress)
+                    outMp?.setSpeedIfPlaying(outSpd)
+                    p.setSpeedIfPlaying(inSpd)
+                }
+            } else {
+                p.resetSpeedIfPlaying()
+            }
+        }
+        onWatchtimeResume()
         notifyState()
-        scheduleOutroWatcher()
+        if (resumingCrossfade) {
+            SonivaRuntime.removeCallbacks(crossfadeTicker)
+            SonivaRuntime.postDelayed(crossfadeTicker, 40L)
+        } else {
+            scheduleOutroWatcher()
+        }
         host.onPlaybackStarted()
     }
 
     fun pause() {
         autoSkipTask?.let { SonivaRuntime.removeCallbacks(it) }; autoSkipTask = null
-        reportFinalWatchtimeIfNeeded()
+        onWatchtimePause()
         playWhenReady = false
         SonivaRuntime.removeCallbacks(outroWatcher)
-        if (crossfading) releaseOutgoingDeck(notify = false)
+        if (crossfading) {
+            // Preserve dual-deck crossfade state & UI while paused so Mix screen & bar stay intact!
+            SonivaRuntime.removeCallbacks(crossfadeTicker)
+            crossfadePausedElapsedMs =
+                (SonivaRuntime.uptimeMs() - crossfadeStartMs).coerceIn(0L, crossfadeDurMs.coerceAtLeast(1L))
+            val op = outMp
+            if (op != null && op.isPlaying) {
+                try { op.pause() } catch (_: Throwable) {}
+            }
+        }
         val p = mp
         if (p != null && prepared && p.isPlaying) p.pause()
         if (state == PState.PLAYING || state == PState.LOADING) { state = PState.PAUSED; notifyState() }
@@ -1477,8 +1610,10 @@ object Player {
     }
 
     fun seekTo(ms: Long) {
+        val prevPos = position
         if (crossfading) releaseOutgoingDeck(notify = true)
         val target = ms.coerceAtLeast(0L)
+        onWatchtimeSeek(prevPos, target)
         if (outroTrimMs > 0L && target >= outroTrimMs - 1000L) userSoughtPastTrim = true
         outroConfirm = 0
         lastValidPos = target
@@ -1508,7 +1643,14 @@ object Player {
             if (current != null) { val wasPlaying = state == PState.PLAYING || playWhenReady; restartAt(target, wasPlaying) }
             return
         }
-        if (p != null && prepared) { seekMediaPlayer(p, target); notifyState() }
+        if (p != null && prepared) {
+            seekMediaPlayer(p, target)
+            if (activeSetlistTransition() != null) {
+                validateNextDeck()
+                scheduleOutroWatcher()
+            }
+            notifyState()
+        }
         else if (current != null) { pendingRestartAt = target }
     }
 
@@ -1613,6 +1755,7 @@ object Player {
     }
 
     fun stop() {
+        reportFinalWatchtimeIfNeeded()
         autoSkipTask?.let { SonivaRuntime.removeCallbacks(it) }; autoSkipTask = null
         consecutiveErrors = 0
         token++

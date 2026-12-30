@@ -117,6 +117,18 @@ class CoreModuleTest {
         assertEquals("Soniva-FORM-00.02.000-beta.1-setup.exe", GitHubUpdater.pickBestDesktopAsset(assets, "Windows 11")?.name)
         assertEquals("Soniva-FORM-00.02.000-beta.1.dmg", GitHubUpdater.pickBestDesktopAsset(assets, "Mac OS X")?.name)
         assertEquals("Soniva-FORM-00.02.000-beta.1.AppImage", GitHubUpdater.pickBestDesktopAsset(assets, "Linux")?.name)
+
+        // Prerelease badge splitting separates beta/alpha/dev/rc into chips cleanly
+        val betaFull = GitHubUpdater.splitDisplay("FORM 00.01.000-beta.1", compact = false)
+        assertEquals(GitHubUpdater.VersionBadge("FORM 00.01.000", "BETA 1", "beta"), betaFull)
+        val betaCompact = GitHubUpdater.splitDisplay("FORM 00.01.000-beta.1", compact = true)
+        assertEquals(GitHubUpdater.VersionBadge("00.01.000", "BETA 1", "beta"), betaCompact)
+        val alphaFull = GitHubUpdater.splitDisplay("FORM 00.02.003-alpha.4", compact = false)
+        assertEquals(GitHubUpdater.VersionBadge("FORM 00.02.003", "ALPHA 4", "alpha"), alphaFull)
+        val stableFull = GitHubUpdater.splitDisplay("FORM 01.00.000", compact = false)
+        assertEquals(GitHubUpdater.VersionBadge("FORM 01.00.000", null, ""), stableFull)
+        val looseAlpha = GitHubUpdater.splitDisplay("1.2.0-alpha", compact = false, addVPrefix = false)
+        assertEquals(GitHubUpdater.VersionBadge("1.2.0", "ALPHA", "alpha"), looseAlpha)
     }
 
     @Test
@@ -146,5 +158,241 @@ class CoreModuleTest {
         val lines = LrcParser.parse("[00:01.50]Hello world\n[00:05.00]Second line")
         assertEquals(2, lines.size)
         assertEquals(1500L, lines[0].startMs)
+    }
+
+    @Test
+    fun watchtimeSessionTracksSegmentedIntervalsAcrossPauseResumeSeekAndFinish() {
+        val sess = app.soniva.net.WatchtimeSession(
+            videoId = "dQw4w9WgXcQ",
+            cpn = "1234567890abcdef",
+            playbackUrl = "https://s.youtube.com/api/stats/playback?ns=yt",
+            watchtimeUrl = "https://s.youtube.com/api/stats/watchtime?ns=yt",
+            durationSec = 180,
+            startUptimeMs = 1_000L,
+            initialPosMs = 0L,
+        )
+        val init = sess.initialPing()
+        assertTrue(init.isInitial && !init.isFinal)
+
+        // 10s initial heartbeat: [0.0 -> 10.0], state=playing
+        val p1 = sess.flush(posMs = 10_000L, nowMs = 11_000L, nextState = "playing", isFinal = false)!!
+        assertEquals(0.0, p1.startSec, 0.01)
+        assertEquals(10.0, p1.endSec, 0.01)
+        assertEquals(10.0, p1.rtSec, 0.01)
+        assertEquals("playing", p1.state)
+        assertTrue(!p1.isFinal)
+
+        // Pause at 15s: flushes [10.0 -> 15.0], state=paused, NOT final (so resuming continues reporting!)
+        val pPause = sess.flush(posMs = 15_000L, nowMs = 16_000L, nextState = "paused", isFinal = false)!!
+        assertEquals(10.0, pPause.startSec, 0.01)
+        assertEquals(15.0, pPause.endSec, 0.01)
+        assertEquals("paused", pPause.state)
+        assertTrue(!pPause.isFinal && !sess.finished)
+
+        // Wait 60s paused, resume at 15s, then 30s heartbeat at 45s -> [15.0 -> 45.0], rt=105.0
+        sess.onResume(posMs = 15_000L, nowMs = 76_000L)
+        val pResumeHb = sess.flush(posMs = 45_000L, nowMs = 106_000L, nextState = "playing", isFinal = false)!!
+        assertEquals(15.0, pResumeHb.startSec, 0.01)
+        assertEquals(45.0, pResumeHb.endSec, 0.01)
+        assertEquals(105.0, pResumeHb.rtSec, 0.01)
+
+        // Seek at 50s -> 120s: flushes [45.0 -> 50.0] before jumping
+        val pSeek = sess.onSeek(fromPosMs = 50_000L, toPosMs = 120_000L, nowMs = 111_000L)!!
+        assertEquals(45.0, pSeek.startSec, 0.01)
+        assertEquals(50.0, pSeek.endSec, 0.01)
+
+        // Finish at 150s -> [120.0 -> 150.0], final=true; subsequent flushes return null
+        val pFinal = sess.flush(posMs = 150_000L, nowMs = 141_000L, nextState = "paused", isFinal = true)!!
+        assertEquals(120.0, pFinal.startSec, 0.01)
+        assertEquals(150.0, pFinal.endSec, 0.01)
+        assertTrue(pFinal.isFinal && sess.finished)
+        assertEquals(null, sess.flush(posMs = 160_000L, nowMs = 151_000L, nextState = "paused", isFinal = true))
+
+        // Verify segmented URL formatting on music.youtube.com
+        val url = app.soniva.net.YTM.buildTrackingUrl(
+            baseUrl = "https://s.youtube.com/api/stats/watchtime?ns=yt",
+            videoId = "dQw4w9WgXcQ",
+            cpn = "1234567890abcdef",
+            clientName = "WEB_REMIX",
+            clientVersion = app.soniva.net.YTM.WEB_REMIX_VERSION,
+            useMusicHost = true,
+            durationSec = 180,
+            isFinal = pFinal.isFinal,
+            startSec = pFinal.startSec,
+            endSec = pFinal.endSec,
+            cmtSec = pFinal.cmtSec,
+            rtSec = pFinal.rtSec,
+            stateOverride = pFinal.state,
+        )
+        assertTrue(url.startsWith("https://music.youtube.com/api/stats/watchtime?"))
+        assertTrue(url.contains("st=120.000"))
+        assertTrue(url.contains("et=150.000"))
+        assertTrue(url.contains("cmt=150.000"))
+        assertTrue(url.contains("rt=140.000"))
+        assertTrue(url.contains("final=1"))
+    }
+
+    @Test
+    fun autoUpdateCheckPolicyCooldownSkipAndTimestampRules() {
+        // 1) Pref defaults: auto-check ON, zero last check timestamp, no skipped tag
+        assertTrue(Prefs.autoUpdateCheck)
+        assertEquals(0L, Prefs.lastAutoUpdateCheckMs)
+        assertEquals("", Prefs.skippedUpdateTag)
+
+        // 2) Cooldown & enablement logic
+        val interval = GitHubUpdater.AUTO_CHECK_INTERVAL_MS
+        val t0 = 1_700_000_000_000L
+        assertEquals(false, GitHubUpdater.shouldAutoCheck(enabled = false, lastCheckedMs = 0L, nowMs = t0))
+        assertEquals(true, GitHubUpdater.shouldAutoCheck(enabled = true, lastCheckedMs = 0L, nowMs = t0))
+        assertEquals(false, GitHubUpdater.shouldAutoCheck(enabled = true, lastCheckedMs = t0, nowMs = t0 + interval - 1L))
+        assertEquals(true, GitHubUpdater.shouldAutoCheck(enabled = true, lastCheckedMs = t0, nowMs = t0 + interval))
+        // Clock rollback still permits check instead of locking out forever
+        assertEquals(true, GitHubUpdater.shouldAutoCheck(enabled = true, lastCheckedMs = t0 + 60_000L, nowMs = t0))
+
+        // 3) Notification filtering respects user-skipped tag while allowing newer tags
+        val beta2 = GitHubUpdater.UpdateResult.Available(
+            version = "FORM 00.01.000-beta.2",
+            tag = "FORM-00.01.000-beta.2",
+            title = "Beta 2",
+            notes = "Fixes",
+            htmlUrl = "https://github.com/SuperZero1288/Soniva/releases/tag/FORM-00.01.000-beta.2",
+            apkUrl = "https://github.com/SuperZero1288/Soniva/releases/download/FORM-00.01.000-beta.2/Soniva.apk",
+            apkName = "Soniva.apk",
+            apkSizeBytes = 8_500_000L,
+        )
+        val beta3 = beta2.copy(version = "FORM 00.01.000-beta.3", tag = "FORM-00.01.000-beta.3")
+        assertEquals(beta2, GitHubUpdater.shouldNotifyAutoUpdate(beta2, skippedTag = ""))
+        assertEquals(null, GitHubUpdater.shouldNotifyAutoUpdate(beta2, skippedTag = "FORM-00.01.000-beta.2"))
+        assertEquals(beta3, GitHubUpdater.shouldNotifyAutoUpdate(beta3, skippedTag = "FORM-00.01.000-beta.2"))
+        assertEquals(null, GitHubUpdater.shouldNotifyAutoUpdate(GitHubUpdater.UpdateResult.UpToDate("FORM 00.01.000-beta.1", "FORM 00.01.000-beta.1"), ""))
+        assertEquals(null, GitHubUpdater.shouldNotifyAutoUpdate(GitHubUpdater.UpdateResult.Failed("offline"), ""))
+
+        // 4) Timestamp recording skips transient offline failures so next launch retries, stamps everything else
+        assertEquals(true, GitHubUpdater.shouldRecordCheckTimestamp(beta2))
+        assertEquals(true, GitHubUpdater.shouldRecordCheckTimestamp(GitHubUpdater.UpdateResult.UpToDate("1.0.0", "1.0.0")))
+        assertEquals(true, GitHubUpdater.shouldRecordCheckTimestamp(GitHubUpdater.UpdateResult.NoReleases))
+        assertEquals(true, GitHubUpdater.shouldRecordCheckTimestamp(GitHubUpdater.UpdateResult.RateLimited))
+        assertEquals(false, GitHubUpdater.shouldRecordCheckTimestamp(GitHubUpdater.UpdateResult.Failed("timeout")))
+    }
+
+    @Test
+    fun releaseNotesMarkdownParsesHeadingsBulletsNestedStylesLinksAndStripsDetails() {
+        val sample = """
+            Soniva の次期ベータ版（`FORM 00.02.000-beta.1`）です。
+
+            ## 主な新機能・変更点
+
+            - **レコードウィジェット**　回転する *Material 3* 盤面
+              - 針の表示 ON/OFF に対応
+            1. [APK を開く](https://github.com/SuperZero1288/Soniva/releases) して更新
+            - 安全確認: [unsafe](javascript:alert(1))
+
+            **`FORM 00.01.000-beta.1` をお使いの方**
+
+            ---
+
+            <details>
+            <summary>APK の SHA-256</summary>
+
+            `abcdef123456`
+
+            </details>
+        """.trimIndent()
+
+        val parsed = app.soniva.net.ReleaseNotesMarkdown.parse(sample)
+        assertEquals(false, parsed.truncated)
+        // <details> block must be completely stripped
+        assertTrue(parsed.blocks.none { b -> b.toString().contains("SHA-256") || b.toString().contains("abcdef123456") })
+
+        // Intro paragraph with inline code
+        val p0 = parsed.blocks[0] as app.soniva.net.ReleaseNotesMarkdown.Block.Paragraph
+        assertTrue(p0.spans.any { it.code && it.text == "FORM 00.02.000-beta.1" })
+
+        // H2 heading
+        val h = parsed.blocks[1] as app.soniva.net.ReleaseNotesMarkdown.Block.Heading
+        assertEquals(2, h.level)
+        assertEquals("主な新機能・変更点", h.spans.joinToString("") { it.text })
+
+        // Top-level bullet with bold + italic
+        val b0 = parsed.blocks[2] as app.soniva.net.ReleaseNotesMarkdown.Block.Bullet
+        assertEquals(0, b0.indent)
+        assertTrue(b0.spans.any { it.bold && it.text == "レコードウィジェット" })
+        assertTrue(b0.spans.any { it.italic && it.text == "Material 3" })
+
+        // Nested sub-bullet
+        val b1 = parsed.blocks[3] as app.soniva.net.ReleaseNotesMarkdown.Block.Bullet
+        assertEquals(1, b1.indent)
+
+        // Numbered item with trusted https link
+        val n0 = parsed.blocks[4] as app.soniva.net.ReleaseNotesMarkdown.Block.Numbered
+        assertEquals("1", n0.number)
+        assertTrue(n0.spans.any { it.text == "APK を開く" && it.linkUrl == "https://github.com/SuperZero1288/Soniva/releases" })
+
+        // Unsafe javascript: scheme is NOT parsed as a clickable link
+        val bUnsafe = parsed.blocks[5] as app.soniva.net.ReleaseNotesMarkdown.Block.Bullet
+        assertTrue(bUnsafe.spans.all { it.linkUrl == null })
+
+        // Code nested inside bold preserves both bold & code flags without stray backticks
+        val boldCode = parsed.blocks[6] as app.soniva.net.ReleaseNotesMarkdown.Block.Paragraph
+        assertTrue(boldCode.spans.any { it.bold && it.code && it.text == "FORM 00.01.000-beta.1" })
+        assertTrue(boldCode.spans.any { it.bold && !it.code && it.text.contains("をお使いの方") })
+
+        // Divider
+        assertTrue(parsed.blocks[7] is app.soniva.net.ReleaseNotesMarkdown.Block.Divider)
+
+        // Truncation respects maxBlocks cleanly
+        val capped = app.soniva.net.ReleaseNotesMarkdown.parse(sample, maxBlocks = 3)
+        assertEquals(3, capped.blocks.size)
+        assertEquals(true, capped.truncated)
+    }
+
+    @Test
+    fun soundCloudLikedIdsPlayHistoryPayloadAndSyncedLikesMerge() {
+        val ids = app.soniva.net.SoundCloud.parseLikedIdsJson("""{"collection":[101, 202, 0, -9], "next_href": null}""")
+        assertEquals(setOf("sc:101", "sc:202"), ids)
+
+        val pPlain = org.json.JSONObject(app.soniva.net.SoundCloud.buildPlayHistoryPayload("555123", "sc_radio"))
+        assertEquals("soundcloud:tracks:555123", pPlain.getString("track_urn"))
+        assertTrue(!pPlain.has("context_urn"))
+
+        val pCtx = org.json.JSONObject(app.soniva.net.SoundCloud.buildPlayHistoryPayload("555123", "sc_pl:998877"))
+        assertEquals("soundcloud:tracks:555123", pCtx.getString("track_urn"))
+        assertEquals("soundcloud:playlists:998877", pCtx.getString("context_urn"))
+
+        // Account switch to empty SC likes clears old SC hearts while preserving offline YTM hearts (ytFetched = null)
+        val merged = app.soniva.player.Player.mergeSyncedLikes(
+            existing = setOf("yt_old_1", "sc:101"),
+            ytLogged = true,
+            ytFetched = null,
+            scLogged = true,
+            scFetched = emptySet(),
+        )
+        assertEquals(setOf("yt_old_1"), merged)
+
+        // Logging out of YTM prunes YTM hearts while hydrating fresh SC hearts
+        val scOnly = app.soniva.player.Player.mergeSyncedLikes(
+            existing = setOf("yt_old_1", "sc:101"),
+            ytLogged = false,
+            ytFetched = null,
+            scLogged = true,
+            scFetched = setOf("sc:303"),
+        )
+        assertEquals(setOf("sc:303"), scOnly)
+    }
+
+    @Test
+    fun sonivaRuntimeScheduledCallbacksCancelCleanly() {
+        val fired = java.util.concurrent.atomic.AtomicInteger(0)
+        val task = Runnable { fired.incrementAndGet() }
+        SonivaRuntime.postDelayed(task, 60L)
+        SonivaRuntime.removeCallbacks(task)
+        Thread.sleep(110L)
+        assertEquals(0, fired.get())
+
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val task2 = Runnable { fired.incrementAndGet(); latch.countDown() }
+        SonivaRuntime.postDelayed(task2, 20L)
+        assertTrue(latch.await(1500L, java.util.concurrent.TimeUnit.MILLISECONDS))
+        assertEquals(1, fired.get())
     }
 }

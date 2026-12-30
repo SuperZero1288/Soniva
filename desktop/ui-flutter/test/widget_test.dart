@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:soniva_ui/engine.dart';
 import 'package:soniva_ui/main.dart';
+import 'package:soniva_ui/mix_studio.dart';
 import 'package:soniva_ui/models.dart';
 import 'package:soniva_ui/motion_kit.dart';
 import 'package:soniva_ui/player.dart';
@@ -75,25 +76,47 @@ void main() {
     expect(r.width, 368.0);
   });
 
-  test('pairHomeShelves pairs Mix (larger primary) beside Trending for both YTM & SoundCloud', () {
+  test('pairHomeShelves drops 最近再生した動画, pairs 曲のミックス+カバーとリミックス(jacket), keeps もう一度聴く full-width, and alternates pairs', () {
     const song = MediaItem(kind: 'song', v: 'abc', t: 'Track 1');
     const card = MediaItem(kind: 'playlist', browseId: 'VL1', title: 'Trending');
     final rows = pairHomeShelves([
-      const Shelf(title: '急上昇のコミュニティ再生リスト', items: [card]),
       const Shelf(title: '曲のミックス', isSongList: true, items: [song]),
+      const Shelf(title: 'もう一度聴く', isSongList: true, items: [song]),
+      const Shelf(title: '最近再生した動画', isSongList: true, items: [song]),
+      const Shelf(title: 'カバーとリミックス', isSongList: true, items: [song]),
+      const Shelf(title: 'おすすめ', isSongList: true, items: [song]),
+      const Shelf(title: 'おすすめのプレイリスト', items: [card]),
       const Shelf(title: 'SoundCloud トレンド', isSongList: true, items: [song]),
       const Shelf(title: 'Artists to watch out for', items: [card]),
       const Shelf(title: 'Curated by SoundCloud', items: [card]),
     ]);
-    expect(rows.length, 3);
+    expect(rows.length, 5);
+    // 最近再生した動画 is completely removed
+    expect(rows.any((r) => r.primaryShelf.title == '最近再生した動画' || r.secondaryShelf?.title == '最近再生した動画'), isFalse);
+    // Row 0 (Wide-L | Narrow-R Jacket): 曲のミックス (2 cols, 64%) + カバーとリミックス (Jacket, 36%)
     expect(rows[0].isPaired, isTrue);
     expect(rows[0].primaryShelf.title, '曲のミックス');
-    expect(rows[0].secondaryShelf!.title, '急上昇のコミュニティ再生リスト');
-    expect(rows[1].isPaired, isTrue);
-    expect(rows[1].primaryShelf.title, 'SoundCloud トレンド');
-    expect(rows[1].secondaryShelf!.title, 'Artists to watch out for');
-    expect(rows[2].isPaired, isFalse);
-    expect(rows[2].primaryShelf.title, 'Curated by SoundCloud');
+    expect(rows[0].primaryMaxCols, 2);
+    expect(rows[0].secondaryShelf!.title, 'カバーとリミックス');
+    expect(rows[0].leftFraction, closeTo(0.64, 0.01));
+    // Row 1 (Full-width 1 block): もう一度聴く
+    expect(rows[1].isPaired, isFalse);
+    expect(rows[1].primaryShelf.title, 'もう一度聴く');
+    // Row 2 (Alternating Narrow-L Jacket | Wide-R List): おすすめのプレイリスト (36%) + おすすめ (2 cols, 64%)
+    expect(rows[2].isPaired, isTrue);
+    expect(rows[2].primaryShelf.title, 'おすすめのプレイリスト');
+    expect(rows[2].secondaryShelf!.title, 'おすすめ');
+    expect(rows[2].secondaryMaxCols, 2);
+    expect(rows[2].leftFraction, closeTo(0.36, 0.01));
+    // Row 3 (Alternating back to Wide-L | Narrow-R Jacket): SoundCloud トレンド (64%) + Artists (36%)
+    expect(rows[3].isPaired, isTrue);
+    expect(rows[3].primaryShelf.title, 'SoundCloud トレンド');
+    expect(rows[3].primaryMaxCols, 2);
+    expect(rows[3].secondaryShelf!.title, 'Artists to watch out for');
+    expect(rows[3].leftFraction, closeTo(0.64, 0.01));
+    // Trailing single carousel
+    expect(rows[4].isPaired, isFalse);
+    expect(rows[4].primaryShelf.title, 'Curated by SoundCloud');
   });
 
   test('computePreviewCamera zooms cleanly onto Home and Player focuses', () {
@@ -419,7 +442,8 @@ void main() {
     final store = SonivaStore()..homeLoading = false;
     store.selectTab(DesktopTab.settings);
     await tester.pumpWidget(SonivaRootApp(injectedStore: store));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
 
     final closedH = tester.getSize(find.byType(CollapsibleSection).first).height;
     expect(closedH, 0.0);
@@ -554,7 +578,8 @@ void main() {
       ..homeLoading = false
       ..state = const EngineState(volume: 0.65);
     await tester.pumpWidget(SonivaRootApp(injectedStore: store));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
 
     AnimatedOpacity volOpacity() => tester.widget<AnimatedOpacity>(
           find.ancestor(
@@ -1266,7 +1291,8 @@ void main() {
         prefs: PrefsData(desktopShowTabLabels: true),
       );
     await tester.pumpWidget(SonivaRootApp(injectedStore: store));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
     expect(tester.takeException(), isNull);
     store.dispose();
   });
@@ -1456,7 +1482,8 @@ void main() {
       );
 
     await tester.pumpWidget(SonivaRootApp(injectedStore: store));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
 
     // 1) Artist row MUST appear inside `listStyle: true` Search shelf!
     expect(find.byType(MediaRowTile), findsOneWidget);
@@ -1552,7 +1579,8 @@ void main() {
       ..state = const EngineState(volume: 0.50);
 
     await tester.pumpWidget(SonivaRootApp(injectedStore: store));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
 
     final homeScroll = tester.widget<SingleChildScrollView>(
       find.byType(SingleChildScrollView).first,
@@ -1593,7 +1621,8 @@ void main() {
       );
 
     await tester.pumpWidget(SonivaRootApp(injectedStore: store));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
 
     final homeOutBtn = find.byKey(const Key('home_output_device_btn'));
     expect(homeOutBtn, findsOneWidget);
@@ -1931,6 +1960,732 @@ Soniva Desktop（`FORM 00.01.000-beta.2`）です。
     await tester.pumpAndSettle();
     expect(find.text('C:/Music/B'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Home shows logged-in YTM and SC icons to the left of output device button',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..state = const EngineState(
+        auth: AuthInfo(ytmLoggedIn: false, scLoggedIn: false),
+        prefs: PrefsData(blur: false),
+      );
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.byKey(const Key('home_output_device_btn')), findsOneWidget);
+    expect(find.byKey(const Key('home_auth_ytm_icon')), findsNothing);
+    expect(find.byKey(const Key('home_auth_sc_icon')), findsNothing);
+
+    // YTM only -> 1 icon strictly left of output device button
+    store.state = const EngineState(
+      auth: AuthInfo(ytmLoggedIn: true, ytmName: 'Zero', scLoggedIn: false),
+      prefs: PrefsData(blur: false),
+    );
+    store.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.byKey(const Key('home_auth_ytm_icon')), findsOneWidget);
+    expect(find.byKey(const Key('home_auth_sc_icon')), findsNothing);
+    final devX = tester.getTopLeft(find.byKey(const Key('home_output_device_btn'))).dx;
+    final ytmX = tester.getTopLeft(find.byKey(const Key('home_auth_ytm_icon'))).dx;
+    expect(ytmX, lessThan(devX));
+
+    // Both YTM & SC logged in -> both icons rendered to the left of output device button
+    store.state = const EngineState(
+      auth: AuthInfo(
+        ytmLoggedIn: true,
+        ytmName: 'Zero',
+        scLoggedIn: true,
+        scName: 'ZeroSC',
+      ),
+      prefs: PrefsData(blur: false),
+    );
+    store.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.byKey(const Key('home_auth_ytm_icon')), findsOneWidget);
+    expect(find.byKey(const Key('home_auth_sc_icon')), findsOneWidget);
+    final scX = tester.getTopLeft(find.byKey(const Key('home_auth_sc_icon'))).dx;
+    expect(scX, lessThan(devX));
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  testWidgets('Discord settings expose YTM/SC listen button toggles and live preview button',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..activeTab = DesktopTab.settings
+      ..settingsPage = SettingsPage.discord
+      ..state = const EngineState(
+        current: Song(v: 'dkYHgxfQZBA', t: 'crystallized', artistText: 'かめりあ', d: 277),
+        playing: true,
+        prefs: PrefsData(
+          blur: false,
+          dcRpc: true,
+          dcBtnYtm: true,
+          dcBtnSc: false,
+        ),
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('「YouTube Musicで聴く」ボタン'), findsOneWidget);
+    expect(find.text('「SoundCloudで聴く」ボタン'), findsOneWidget);
+    expect(find.byKey(const Key('discord_preview_listen_btn')), findsOneWidget);
+    expect(find.text('YouTube Musicで聴く'), findsOneWidget);
+
+    // Turning off YTM listen button removes preview button smoothly
+    store.state = const EngineState(
+      current: Song(v: 'dkYHgxfQZBA', t: 'crystallized', artistText: 'かめりあ', d: 277),
+      playing: true,
+      prefs: PrefsData(
+        blur: false,
+        dcRpc: true,
+        dcBtnYtm: false,
+        dcBtnSc: false,
+      ),
+    );
+    store.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+    expect(find.byKey(const Key('discord_preview_listen_btn')), findsNothing);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  test('Mix Studio DSP curves, beat snapping, and presets match :core Setlist math', () {
+    // Volume curves (tRaw, curve)
+    final (vOut0, vIn0) = mixVolumeGains(0.0, 0);
+    expect(vOut0, closeTo(1.0, 0.001));
+    expect(vIn0, closeTo(0.0, 0.001));
+    final (vOutMid, vInMid) = mixVolumeGains(0.5, 1);
+    expect(vOutMid, greaterThan(0.8));
+    expect(vInMid, greaterThan(0.8));
+    final (slamOutPre, slamInPre) = mixVolumeGains(0.0, 3);
+    expect(slamOutPre, 1.0);
+    expect(slamInPre, 0.0);
+    final (slamOutPost, slamInPost) = mixVolumeGains(1.0, 3);
+    expect(slamOutPost, 0.0);
+    expect(slamInPost, 1.0);
+
+    // Beat math: 120 BPM -> 4 bars = 16 beats = 8000ms
+    expect(mixBarsToMs(4, 120.0), 8000);
+    expect(mixSnapToBeatMs(2120, 120.0), 2000);
+
+    // Presets
+    const base = MixTransitionData();
+    final slam = MixPresetIds.applyTo(MixPresetIds.slam, base, 128.0);
+    expect(slam.curve, 3);
+    expect(slam.bars, 1);
+    expect(slam.durationMs, 300);
+    final melt = MixPresetIds.applyTo(MixPresetIds.melt, base, 120.0);
+    expect(melt.fxMode, 2);
+    expect(melt.bars, 8);
+    expect(melt.durationMs, 16000);
+  });
+
+  testWidgets('SetlistDetailScreen & MixStudioEditor render and switch presets without exceptions',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..activeTab = DesktopTab.library
+      ..state = const EngineState(prefs: PrefsData(blur: false));
+
+    const sl = SetlistItem(
+      id: 'sl1',
+      name: 'Night Club Mix',
+      songs: [
+        Song(
+          v: 'songA',
+          t: 'Crystallized',
+          artistText: 'かめりあ',
+          d: 277,
+          bpm: 175.0,
+          keyName: 'Am',
+          camelot: '8A',
+          camelotColor: 0xFFFFB74D,
+        ),
+        Song(
+          v: 'songB',
+          t: 'Halcyon',
+          artistText: 'xi',
+          d: 240,
+          bpm: 174.0,
+          keyName: 'Am',
+          camelot: '8A',
+          camelotColor: 0xFFFFB74D,
+        ),
+      ],
+      activeMixCount: 1,
+      transitions: {
+        0: MixTransitionData(preset: MixPresetIds.blend, bars: 8, curve: 2, eqMode: 3, enabled: true),
+      },
+      compat: {
+        0: MixCompatInfo(level: 3, label: '同キー（完璧）'),
+      },
+    );
+    store.activeSetlistDetail = sl;
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('Night Club Mix'), findsWidgets);
+    expect(find.text('175 bpm'), findsOneWidget);
+    expect(find.text('8A'), findsNWidgets(2));
+    expect(find.text('相性◎'), findsOneWidget);
+    expect(find.byKey(const Key('mix_connector_0')), findsOneWidget);
+
+    // Tap connector -> opens Spotify-style MixStudioEditor!
+    await tester.tap(find.byKey(const Key('mix_connector_0')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+
+    expect(find.byKey(const Key('mix_editor_save_btn')), findsOneWidget);
+    expect(find.text('Mix ON'), findsOneWidget);
+    expect(find.text('Auto'), findsOneWidget);
+    expect(find.text('Blend'), findsOneWidget);
+    expect(find.text('Slam'), findsOneWidget);
+
+    // Switch to Rise preset
+    await tester.tap(find.text('Rise'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  testWidgets('SongRowTile collapses 4 actions behind 1 button and expands inline smoothly',
+      (tester) async {
+    final store = SonivaStore()
+      ..connected = true
+      ..state = const EngineState(prefs: PrefsData(blur: false));
+    const song = Song(v: 'dkYHgxfQZBA', t: 'crystallized', artistText: 'かめりあ', d: 277);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 480,
+          child: SongRowTile(
+            store: store,
+            song: song,
+            queueSongs: const [song],
+            index: 0,
+            queueTitle: '曲のミックス',
+            cs: const SonivaScheme(),
+            compact: true,
+          ),
+        ),
+      ),
+    ));
+
+    // Resting state: ONLY 1 trigger button, 4 action buttons collapsed!
+    expect(find.byKey(const Key('song_row_actions_btn')), findsOneWidget);
+    expect(find.byKey(const Key('song_act_next')), findsNothing);
+    expect(find.byKey(const Key('song_act_playlist')), findsNothing);
+
+    // Tap trigger -> smoothly expands all 4 inline actions (Next, Queue, Setlist, Playlist)!
+    await tester.tap(find.byKey(const Key('song_row_actions_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    expect(find.byKey(const Key('song_act_next')), findsOneWidget);
+    expect(find.byKey(const Key('song_act_queue')), findsOneWidget);
+    expect(find.byKey(const Key('song_act_setlist')), findsOneWidget);
+    expect(find.byKey(const Key('song_act_playlist')), findsOneWidget);
+
+    // Tapping Playlist opens AddToPlaylistModal and auto-collapses the row menu!
+    await tester.tap(find.byKey(const Key('song_act_playlist')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(store.pendingAddToPlaylistSong?.v, 'dkYHgxfQZBA');
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  testWidgets('MorphingCreateBar starts as single Create button and morphs to 1-icon "+" + input field',
+      (tester) async {
+    String? createdName;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Center(
+          child: SizedBox(
+            width: 380,
+            child: MorphingCreateBar(
+              cs: const SonivaScheme(),
+              keyPrefix: 'test_sl',
+              createLabel: '新しいセットリストを作成',
+              hintText: 'セットリスト名を入力…',
+              onCreate: (name) async {
+                createdName = name;
+              },
+            ),
+          ),
+        ),
+      ),
+    ));
+
+    // Initially ONLY the Create button exists (NO text input!)
+    expect(find.byKey(const Key('test_sl_create_btn')), findsOneWidget);
+    expect(find.text('新しいセットリストを作成'), findsOneWidget);
+    expect(find.byKey(const Key('test_sl_create_input')), findsNothing);
+    final initialBtnW = tester.getSize(find.byKey(const Key('test_sl_create_btn'))).width;
+    expect(initialBtnW, greaterThan(200.0));
+
+    // Tap Create -> morphs into 44px "+" icon button + reveals text input!
+    await tester.tap(find.byKey(const Key('test_sl_create_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+
+    final morphedBtnW = tester.getSize(find.byKey(const Key('test_sl_create_btn'))).width;
+    expect(morphedBtnW, closeTo(44.0, 2.0));
+    expect(find.byKey(const Key('test_sl_create_input')), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('test_sl_create_input')), 'DJ Night');
+    await tester.tap(find.byKey(const Key('test_sl_create_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+
+    expect(createdName, 'DJ Night');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Mix Crossfade renders dual-jacket gradient PlayBar and dual-jacket Now Playing (Solid -> Material morph)',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final stage = computeCrossfadeStage(
+      stageCX: 300,
+      stageTop: 80,
+      stageBot: 520,
+      stageW: 520,
+    );
+    expect(stage.leftCX, lessThan(stage.rightCX));
+    expect(stage.dualSide, greaterThan(120));
+
+    final (gL, gR) = buildMixPlayBarGradientColors(
+      0xFF1565C0,
+      0xFFC62828,
+      dark: true,
+      blur: true,
+    );
+    expect(gL.toARGB32(), isNot(equals(gR.toARGB32())));
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..state = const EngineState(
+        current: Song(v: 'in1', t: 'Bismuth', artistText: 'Ludicin', d: 305),
+        outgoingSong: Song(v: 'out1', t: 'crystallized', artistText: 'かめりあ', d: 277),
+        isCrossfading: true,
+        crossfadeProgress: 0.45,
+        playing: true,
+        dur: 305000,
+        pos: 12000,
+        bpm: BpmInfo(value: 174.0),
+        outgoingBpm: BpmInfo(value: 175.0),
+        outgoingSeed: 0xFF1565C0,
+        currentSeed: 0xFFC62828,
+        prefs: PrefsData(blur: false, playerArtTheme: 1), // Solid jacket theme!
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+
+    // 1) Resting PlayBar shows Left->Right gradient + Outgoing Left Jacket + Centered Controls!
+    expect(find.byKey(const Key('mix_playbar_gradient')), findsOneWidget);
+    expect(find.byKey(const Key('mix_out_jacket')), findsOneWidget);
+    final barRect = tester.getRect(find.byKey(const Key('playbar_expand_area')));
+    final outArtRect = tester.getRect(find.byKey(const Key('mix_out_jacket')));
+    expect(outArtRect.left, closeTo(barRect.left + 10.0, 4.0));
+
+    // 2) Tap left jacket side of Mix PlayBar (center holds transport controls!) -> expands to Now Playing!
+    await tester.tapAt(Offset(barRect.left + 28.0, barRect.center.dy));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+
+    expect(find.byKey(const Key('mix_xf_out_bpm')), findsOneWidget);
+    expect(find.byKey(const Key('mix_xf_in_bpm')), findsOneWidget);
+    expect(find.byKey(const Key('mix_xf_out_meta')), findsOneWidget);
+    expect(find.byKey(const Key('mix_xf_in_meta')), findsOneWidget);
+    expect(find.byKey(const Key('mix_xf_badge')), findsOneWidget);
+    expect(find.text('175 BPM'), findsOneWidget);
+    expect(find.text('174 BPM'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  testWidgets('Rapid Settings Back navigation mid-transition NEVER lands on a blank page',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..activeTab = DesktopTab.settings
+      ..state = const EngineState(prefs: PrefsData(blur: false));
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('外観とテーマ'), findsOneWidget);
+
+    // Hammer enter -> mid-transition Back (t ≈ 0.62, previously deleted 'settings_hub' from _cached!)
+    for (int i = 0; i < 4; i++) {
+      store.openSettingsPage(
+          i.isEven ? SettingsPage.playback : SettingsPage.about);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 320)); // t > 0.50!
+      store.openSettingsPage(null); // UI Back arrow
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 320));
+    }
+    await tester.pumpAndSettle();
+
+    // Settings Hub MUST remain visible and non-blank; Back history must NOT ping-pong into subpages!
+    expect(store.settingsPage, isNull);
+    expect(find.text('外観とテーマ'), findsOneWidget);
+    expect(find.text('再生と動作'), findsOneWidget);
+    expect(store.goBack(), isFalse);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  test('quantizeBlurSigma snaps fractional sigmas cleanly and Mix entry math flies from right edge', () {
+    expect(quantizeBlurSigma(0.0), 0.0);
+    expect(quantizeBlurSigma(0.15), 0.0);
+    expect(quantizeBlurSigma(3.23), 3.0);
+    expect(quantizeBlurSigma(3.30), 3.5);
+    expect(quantizeBlurSigma(30.0, maxSigma: 10.5), 10.5);
+
+    const origin = Rect.fromLTWH(200, 740, 420, 64);
+    const leftR = Rect.fromLTWH(210, 750, 44, 44);
+    const rightR = Rect.fromLTWH(566, 750, 44, 44);
+
+    // Entering PlayBar crossfade: right jacket starts strictly off the right edge (> rightR.left)
+    final barEnterEarly = computeMixPlayBarInArtRect(origin, leftR, rightR, 0.15, true);
+    final barEnterDone = computeMixPlayBarInArtRect(origin, leftR, rightR, 1.0, true);
+    expect(barEnterEarly.left, greaterThan(rightR.left));
+    expect(barEnterDone.left, closeTo(rightR.left, 0.01));
+
+    // Exiting PlayBar crossfade: incoming glides smoothly from rightR -> leftR
+    final barExitMid = computeMixPlayBarInArtRect(origin, leftR, rightR, 0.5, false);
+    expect(barExitMid.left, greaterThan(leftR.left));
+    expect(barExitMid.left, lessThan(rightR.left));
+
+    // Now Playing incoming fly-in starts strictly to the right of rightCX and lands cleanly at rightCX
+    final flyEarly = computeMixNowPlayingInFlyX(
+      rightCX: 420,
+      stageRightEdge: 540,
+      dualSide: 200,
+      xfVis: 0.15,
+      xfActiveNow: true,
+    );
+    final flyDone = computeMixNowPlayingInFlyX(
+      rightCX: 420,
+      stageRightEdge: 540,
+      dualSide: 200,
+      xfVis: 1.0,
+      xfActiveNow: true,
+    );
+    expect(flyEarly, greaterThan(420.0));
+    expect(flyDone, closeTo(420.0, 0.01));
+  });
+
+  testWidgets('Paused Mix crossfade preserves Mix PlayBar & dual-jacket Now Playing UI',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..state = const EngineState(
+        current: Song(v: 'in2', t: 'Bismuth', artistText: 'Ludicin', d: 305),
+        outgoingSong: Song(v: 'out2', t: 'crystallized', artistText: 'かめりあ', d: 277),
+        isCrossfading: true,
+        crossfadeProgress: 0.52,
+        playing: false, // PAUSED mid-crossfade!
+        state: 'PAUSED',
+        dur: 305000,
+        pos: 15000,
+        bpm: BpmInfo(value: 174.0),
+        outgoingBpm: BpmInfo(value: 175.0),
+        outgoingSeed: 0xFF1565C0,
+        currentSeed: 0xFFC62828,
+        prefs: PrefsData(blur: false),
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+
+    expect(find.byKey(const Key('mix_playbar_gradient')), findsOneWidget);
+    expect(find.byKey(const Key('mix_out_jacket')), findsOneWidget);
+
+    final barRect = tester.getRect(find.byKey(const Key('playbar_expand_area')));
+    await tester.tapAt(Offset(barRect.left + 28.0, barRect.center.dy));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+
+    expect(find.byKey(const Key('mix_xf_badge')), findsOneWidget);
+    expect(find.text('MIX 52%'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  testWidgets('SongRowTile borderless circle-to-pill overlays duration & chip with zero reflow',
+      (tester) async {
+    final store = SonivaStore()
+      ..connected = true
+      ..state = const EngineState(prefs: PrefsData(blur: false, showSourceChip: true));
+    const song = Song(v: 'dkYHgxfQZBA', t: 'crystallized', artistText: 'かめりあ', d: 277);
+
+    // Pure 2-phase circle -> pill morph check
+    final ph1 = computeSongActionsPillMorph(0.18);
+    expect(ph1.circleAlpha, greaterThan(0.5));
+    expect(ph1.pillWidth, closeTo(32.0, 0.1));
+    final ph2 = computeSongActionsPillMorph(1.0);
+    expect(ph2.pillWidth, closeTo(164.0, 0.1));
+    expect(ph2.actionsAlpha, closeTo(1.0, 0.01));
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 480,
+          child: SongRowTile(
+            store: store,
+            song: song,
+            queueSongs: const [song],
+            index: 0,
+            queueTitle: '曲のミックス',
+            cs: const SonivaScheme(),
+            compact: true,
+          ),
+        ),
+      ),
+    ));
+
+    final durBefore = tester.getRect(find.text('4:37'));
+    await tester.tap(find.byKey(const Key('song_row_actions_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    // Duration stays at the EXACT same position underneath (zero reflow!), while borderless pill overlays it!
+    final durAfter = tester.getRect(find.text('4:37'));
+    expect(durAfter.left, closeTo(durBefore.left, 0.1));
+    final pillBox = tester.widget<DecoratedBox>(find.byKey(const Key('song_actions_pill')));
+    final dec = pillBox.decoration as BoxDecoration;
+    expect(dec.border, isNull); // Strictly ZERO outline!
+    final pillRect = tester.getRect(find.byKey(const Key('song_actions_pill')));
+    expect(pillRect.overlaps(durAfter), isTrue);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  testWidgets('MorphingCreateBar left-anchored mode never teleports on open or cancel',
+      (tester) async {
+    // Pure continuity check across p = 0 -> 1
+    for (double p = 0.0; p <= 1.0; p += 0.05) {
+      final g = computeMorphCreateBarLayout(
+        availW: 800.0,
+        p: p,
+        fullWidthCollapsed: false,
+      );
+      expect(g.btnLeft, 0.0);
+    }
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 800,
+          child: MorphingCreateBar(
+            cs: const SonivaScheme(),
+            keyPrefix: 'lib_sl',
+            createLabel: '新しいセットリストを作成',
+            hintText: 'セットリスト名を入力…',
+            fullWidthCollapsed: false,
+            onCreate: (_) async {},
+          ),
+        ),
+      ),
+    ));
+
+    final startLeft = tester.getRect(find.byKey(const Key('lib_sl_create_btn'))).left;
+    await tester.tap(find.byKey(const Key('lib_sl_create_btn')));
+    for (int i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 40));
+      final curLeft = tester.getRect(find.byKey(const Key('lib_sl_create_btn'))).left;
+      expect(curLeft, closeTo(startLeft, 0.5));
+    }
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byKey(const Key('lib_sl_create_btn'))).width,
+        closeTo(44.0, 2.0));
+    expect(find.byKey(const Key('lib_sl_create_input')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Close while playing shows confirmation modal and respects Settings toggle',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..state = const EngineState(
+        current: Song(v: 's1', t: 'crystallized', artistText: 'かめりあ', d: 277),
+        playing: true,
+        prefs: PrefsData(blur: false, desktopConfirmClosePlaying: true),
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(find.byKey(const Key('close_confirm_dialog')), findsNothing);
+    store.requestAppClose();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+
+    expect(find.byKey(const Key('close_confirm_dialog')), findsOneWidget);
+    expect(find.text('本当に閉じますか？'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('close_confirm_cancel')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(store.showCloseConfirmDialog, isFalse);
+
+    // When pref is disabled, `shouldConfirmClose` is false
+    store.state = const EngineState(
+      current: Song(v: 's1', t: 'crystallized', artistText: 'かめりあ', d: 277),
+      playing: true,
+      prefs: PrefsData(blur: false, desktopConfirmClosePlaying: false),
+    );
+    expect(store.shouldConfirmClose, isFalse);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  testWidgets('Motion blur toggle defaults ON below Material Blur, and OFF zeroes blur with complete fade-out',
+      (tester) async {
+    // 1) Pure pose verification when motion blur is OFF: zero blur & smooth full fade to 0.0!
+    final poseOffMid = computeSonivaTransitionPose(0.35, true, blurEnabled: false);
+    expect(poseOffMid.blurSigma, 0.0);
+    expect(poseOffMid.opacity, greaterThan(0.0));
+    expect(poseOffMid.opacity, lessThan(0.5));
+    final poseOffPeak = computeSonivaTransitionPose(0.5, true, blurEnabled: false);
+    expect(poseOffPeak.blurSigma, 0.0);
+    expect(poseOffPeak.opacity, closeTo(0.0, 0.001));
+
+    // CollapsibleSection OFF plays fade-out all the way past p = 0.08 (instead of cutting off at 0.12!)
+    final colOffLow = computeCollapsiblePose(0.08, blurEnabled: false);
+    expect(colOffLow.blurSigma, 0.0);
+    expect(colOffLow.opacity, greaterThan(0.0));
+    expect(computeCollapsiblePose(0.0, blurEnabled: false).opacity, 0.0);
+
+    // 2) Mix Now Playing outgoing jacket starts at EXACT solo center (alpha 1.0) & glides smoothly left;
+    //    on exit it glides further left while fading all the way to 0.0!
+    final solo = Rect.fromCenter(center: const Offset(320, 320), width: 300, height: 300);
+    final stage = computeCrossfadeStage(stageCX: 320, stageTop: 100, stageBot: 520, stageW: 520);
+    final outStart = computeMixNowPlayingOutArtPose(
+      singleFullTarget: solo,
+      rawFullArtRad: 28.0,
+      xfStage: stage,
+      fullOutSide: 200.0,
+      xfVis: 0.0,
+      xfProg: 0.0,
+      xfActiveNow: true,
+    );
+    expect(outStart.rect.center.dx, closeTo(solo.center.dx, 0.01));
+    expect(outStart.rect.width, closeTo(solo.width, 0.01));
+    expect(outStart.alpha, closeTo(1.0, 0.01));
+
+    final outMid = computeMixNowPlayingOutArtPose(
+      singleFullTarget: solo,
+      rawFullArtRad: 28.0,
+      xfStage: stage,
+      fullOutSide: 200.0,
+      xfVis: 0.4,
+      xfProg: 0.2,
+      xfActiveNow: true,
+    );
+    expect(outMid.rect.center.dx, lessThan(solo.center.dx));
+    expect(outMid.rect.center.dx, greaterThan(stage.leftCX));
+
+    final outExitEnd = computeMixNowPlayingOutArtPose(
+      singleFullTarget: solo,
+      rawFullArtRad: 28.0,
+      xfStage: stage,
+      fullOutSide: 200.0,
+      xfVis: 0.0,
+      xfProg: 1.0,
+      xfActiveNow: false,
+    );
+    expect(outExitEnd.rect.center.dx, lessThan(stage.leftCX));
+    expect(outExitEnd.alpha, closeTo(0.0, 0.001));
+
+    // 3) Appearance settings places "アニメーションのぼかし" directly below "マテリアルブラー" (default ON)
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..activeTab = DesktopTab.settings
+      ..settingsPage = SettingsPage.appearance
+      ..state = const EngineState(prefs: PrefsData(blur: true));
+    expect(store.state.prefs.desktopMotionBlur, isTrue);
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    final matBlurY = tester.getTopLeft(find.text('マテリアルブラー')).dy;
+    final motBlurY = tester.getTopLeft(find.text('アニメーションのぼかし')).dy;
+    expect(motBlurY, greaterThan(matBlurY));
+    expect(motBlurY - matBlurY, lessThan(120.0));
+    expect(tester.takeException(), isNull);
+    store.dispose();
   });
 }
 

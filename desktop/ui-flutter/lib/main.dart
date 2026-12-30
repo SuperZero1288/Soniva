@@ -9,6 +9,7 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 
 import 'engine.dart';
+import 'mix_studio.dart';
 import 'models.dart';
 import 'motion_kit.dart';
 import 'player.dart';
@@ -177,6 +178,7 @@ class _SonivaShellState extends State<SonivaShell>
     WindowBridge.setNavigationHandler(
       onBack: _handleNavBack,
       onForward: _handleNavForward,
+      onCloseRequested: widget.store.requestAppClose,
     );
   }
 
@@ -268,6 +270,22 @@ class _SonivaShellState extends State<SonivaShell>
         HardwareKeyboard.instance.isMetaPressed;
     final alt = HardwareKeyboard.instance.isAltPressed;
     if (ev.logicalKey == LogicalKeyboardKey.escape) {
+      if (widget.store.showCloseConfirmDialog) {
+        widget.store.dismissCloseConfirm();
+        return KeyEventResult.handled;
+      }
+      if (widget.store.pendingAddToSetlistSong != null) {
+        widget.store.closeAddToSetlistModal();
+        return KeyEventResult.handled;
+      }
+      if (widget.store.mixEditorPairIdx != null) {
+        widget.store.closeMixEditor();
+        return KeyEventResult.handled;
+      }
+      if (widget.store.activeSetlistDetail != null) {
+        widget.store.closeSetlist();
+        return KeyEventResult.handled;
+      }
       if (widget.store.showUpdateDialog) {
         widget.store.dismissUpdateDialog();
         return KeyEventResult.handled;
@@ -327,7 +345,11 @@ class _SonivaShellState extends State<SonivaShell>
 
   @override
   void dispose() {
-    WindowBridge.setNavigationHandler(onBack: null, onForward: null);
+    WindowBridge.setNavigationHandler(
+      onBack: null,
+      onForward: null,
+      onCloseRequested: null,
+    );
     widget.store.removeListener(_onStoreChanged);
     _expandCtrl.dispose();
     _schemeCtrl.dispose();
@@ -359,10 +381,29 @@ class _SonivaShellState extends State<SonivaShell>
             final cs = _activeCoreScheme;
             final ps = _activePlayerScheme;
 
-            final bool inBrowse = store.browse != null;
+            final bool inMixEditor = store.activeSetlistDetail != null &&
+                store.mixEditorPairIdx != null &&
+                store.mixEditorPairIdx! <
+                    store.activeSetlistDetail!.songs.length - 1;
+            final bool inSetlist =
+                !inMixEditor && store.activeSetlistDetail != null;
+            final bool inBrowse =
+                !inMixEditor && !inSetlist && store.browse != null;
             final Widget activeScreen;
             final Object screenKey;
-            if (inBrowse) {
+            if (inMixEditor) {
+              activeScreen = MixStudioEditor(
+                store: store,
+                cs: cs,
+                setlist: store.activeSetlistDetail!,
+                pairIdx: store.mixEditorPairIdx!,
+              );
+              screenKey =
+                  'mix_${store.activeSetlistDetail!.id}_${store.mixEditorPairIdx}';
+            } else if (inSetlist) {
+              activeScreen = SetlistDetailScreen(store: store, cs: cs);
+              screenKey = 'setlist_${store.activeSetlistDetail!.id}';
+            } else if (inBrowse) {
               activeScreen = BrowseScreen(store: store, cs: cs);
               screenKey = 'browse_${store.browse!.title}';
             } else {
@@ -387,10 +428,10 @@ class _SonivaShellState extends State<SonivaShell>
               padding: const EdgeInsets.only(top: 44),
               child: SonivaTransitionSwitcher(
                 pageKey: screenKey,
-                forward: inBrowse
+                forward: (inBrowse || inSetlist || inMixEditor)
                     ? store.browseDirection >= 0
                     : store.tabDirection >= 0,
-                duration: const Duration(milliseconds: 520),
+                duration: const Duration(milliseconds: 580),
                 // Keep ONLY Home alive offstage; Search/Library/Settings release render trees & preview textures on exit!
                 keepAliveKeys: const {
                   DesktopTab.home,
@@ -402,7 +443,9 @@ class _SonivaShellState extends State<SonivaShell>
             final bool fgInvertDots =
                 store.state.prefs.desktopEvForegroundInvertDots;
 
-            return Scaffold(
+            return MotionBlurConfig(
+              enabled: store.state.prefs.desktopMotionBlur,
+              child: Scaffold(
               backgroundColor: cs.surface,
               body: Stack(
                 fit: StackFit.expand,
@@ -473,6 +516,24 @@ class _SonivaShellState extends State<SonivaShell>
                       store.state.update?.status == 'available')
                     SonivaUpdateDialog(store: store, cs: cs),
 
+                  // 5b) Quick Add-to-Setlist (Mix) & Add-to-Playlist Spring-Animated Blurred Modals
+                  AddToSetlistModalHost(
+                    store: store,
+                    cs: cs,
+                    song: store.pendingAddToSetlistSong,
+                  ),
+                  AddToPlaylistModalHost(
+                    store: store,
+                    cs: cs,
+                    song: store.pendingAddToPlaylistSong,
+                  ),
+
+                  // 5c) Close-While-Playing Confirmation Modal (Spring-Blurred, Toggleable in Settings)
+                  _CloseConfirmModalHost(
+                    store: store,
+                    cs: _expandCtrl.value > 0.5 ? ps : cs,
+                  ),
+
                   // 6) Pure Vertical-Slide Frosted Notification Chip (isolated AnimatedBuilder!)
                   AnimatedBuilder(
                     animation: Listenable.merge([_snackCtrl, _expandCtrl]),
@@ -523,6 +584,7 @@ class _SonivaShellState extends State<SonivaShell>
                   ),
                 ],
               ),
+            ),
             );
           },
         ),
@@ -642,15 +704,21 @@ class _SonivaShellState extends State<SonivaShell>
             _winBtn(Icons.crop_square_rounded, fgMuted,
                 WindowBridge.toggleMaximize),
             const SizedBox(width: 4),
-            _winBtn(Icons.close_rounded, fgMuted, store.shutdownAndClose),
+            _winBtn(
+              Icons.close_rounded,
+              fgMuted,
+              store.requestAppClose,
+              key: const Key('titlebar_close_btn'),
+            ),
           ],
         ],
       ),
     );
   }
 
-  Widget _winBtn(IconData ic, Color fgMuted, VoidCallback onTap) {
+  Widget _winBtn(IconData ic, Color fgMuted, VoidCallback onTap, {Key? key}) {
     return M3IconBtn(
+      key: key,
       icon: ic,
       size: 34,
       iconSize: 17,
@@ -836,25 +904,22 @@ class _SonivaShellState extends State<SonivaShell>
       ),
     );
 
-    // Pure stationary blur + fade-out for Right-Zone neighbors during narrow hover (NO shift, NO scale!).
+    // Pure stationary blur + fade-out for Right-Zone neighbors during narrow hover (GPU-composited!).
+    final motionBlurOn = store.state.prefs.desktopMotionBlur;
     Widget blurFadePush(Widget child, double vis) {
       final v = vis.clamp(0.0, 1.0);
       if (v >= 0.995) return child;
-      final alpha = Curves.easeOutCubic.transform(v).clamp(0.0, 1.0);
-      final sigma = 5.5 * (1.0 - v);
+      final alpha = (motionBlurOn
+              ? Curves.easeOutCubic.transform(v)
+              : Curves.easeInOutCubic.transform(v))
+          .clamp(0.0, 1.0);
+      final sigma = motionBlurOn ? (5.0 * (1.0 - v)) : 0.0;
       return IgnorePointer(
         ignoring: v < 0.35,
-        child: Opacity(
+        child: MotionBlurOpacity(
           opacity: alpha,
-          child: ImageFiltered(
-            enabled: sigma > 0.08,
-            imageFilter: ImageFilter.blur(
-              sigmaX: sigma,
-              sigmaY: sigma,
-              tileMode: TileMode.decal,
-            ),
-            child: child,
-          ),
+          blurSigma: sigma,
+          child: RepaintBoundary(child: child),
         ),
       );
     }
@@ -1074,6 +1139,194 @@ class _SonivaShellState extends State<SonivaShell>
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CloseConfirmModalHost extends StatelessWidget {
+  final SonivaStore store;
+  final SonivaScheme cs;
+
+  const _CloseConfirmModalHost({
+    required this.store,
+    required this.cs,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cur = store.state.current;
+    final ev = cs.style.ev > 0.5;
+    final closeBg = ev ? kNothingRed : cs.error;
+    final closeFg = ev ? Colors.white : cs.onError;
+
+    return SpringBlurredModal(
+      open: store.showCloseConfirmDialog,
+      onDismiss: store.dismissCloseConfirm,
+      cs: cs,
+      builder: (_) => Container(
+        key: const Key('close_confirm_dialog'),
+        width: 420,
+        padding: const EdgeInsets.all(24),
+        decoration: BoxDecoration(
+          color: cs.surface,
+          borderRadius: BorderRadius.circular(cs.cardRadius),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.44),
+              blurRadius: 34,
+              offset: const Offset(0, 14),
+            ),
+          ],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(
+                    Icons.music_note_rounded,
+                    size: 22,
+                    color: cs.onPrimaryContainer,
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '本当に閉じますか？',
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 18.5,
+                          fontWeight: FontWeight.w700,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '現在音楽を再生中です',
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 12.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            if (cur != null) ...[
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainer,
+                  borderRadius: BorderRadius.circular(
+                    (cs.cardRadius * 0.62).clamp(10.0, 16.0),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    SonivaArt(
+                      url: store.artUrl(cur.th, size: 160),
+                      headers: store.authHeaders,
+                      size: 44,
+                      radius: ev ? 8 : 10,
+                      cs: cs,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            cur.t,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontFamily: kFontSans,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            cur.displayArtist,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontFamily: kFontSans,
+                              fontSize: 12,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            Text(
+              'この確認は「設定 ＞ 再生と動作」からオフにできます。',
+              style: TextStyle(
+                fontFamily: kFontSans,
+                fontSize: 11.5,
+                color: cs.onSurfaceVariant.withValues(alpha: 0.82),
+              ),
+            ),
+            const SizedBox(height: 20),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                M3PillButton(
+                  key: const Key('close_confirm_cancel'),
+                  label: 'キャンセル',
+                  cs: cs,
+                  onTap: store.dismissCloseConfirm,
+                ),
+                const SizedBox(width: 10),
+                SpringPress(
+                  scaleTo: 0.94,
+                  onTap: () => unawaited(store.confirmAndClose()),
+                  child: Container(
+                    key: const Key('close_confirm_accept'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: closeBg,
+                      borderRadius: BorderRadius.circular(cs.buttonRadius),
+                    ),
+                    child: Text(
+                      '閉じる',
+                      style: TextStyle(
+                        fontFamily: ev ? kFontMono : kFontSans,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: closeFg,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );

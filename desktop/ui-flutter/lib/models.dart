@@ -189,6 +189,10 @@ class Song {
   final String sourceChip;
   final String playerChip;
   final String extra;
+  final double? bpm;
+  final String keyName;
+  final String camelot;
+  final int camelotColor;
 
   const Song({
     this.v = '',
@@ -203,6 +207,10 @@ class Song {
     this.sourceChip = '',
     this.playerChip = '',
     this.extra = '',
+    this.bpm,
+    this.keyName = '',
+    this.camelot = '',
+    this.camelotColor = 0,
   });
 
   factory Song.fromJson(Map<String, dynamic> j) => Song(
@@ -224,6 +232,10 @@ class Song {
         sourceChip: (j['sourceChip'] ?? '').toString(),
         playerChip: (j['playerChip'] ?? '').toString(),
         extra: (j['extra'] ?? '').toString(),
+        bpm: (j['bpm'] as num?)?.toDouble(),
+        keyName: (j['key'] ?? '').toString(),
+        camelot: (j['camelot'] ?? '').toString(),
+        camelotColor: (j['camelotColor'] as num?)?.toInt() ?? 0,
       );
 
   Map<String, dynamic> toJson() => {
@@ -504,27 +516,170 @@ class BrowseData {
       );
 }
 
+class MixTransitionData {
+  final int outStartMs;
+  final int inStartMs;
+  final int durationMs;
+  final int curve; // 0=Fade, 1=Rise(Overlap), 2=Blend(Smooth), 3=Cut(Slam)
+  final bool enabled;
+  final int preset; // 0=Auto, 1=Fade, 2=Rise, 3=Blend, 4=Slam, 5=Wave, 6=Melt
+  final int eqMode; // 0=Off, 1=End bass, 2=Center bass, 3=Smooth, 4=Start bass
+  final int fxMode; // 0=Off, 1=Low pass, 2=High pass, 3=Echo fade
+  final int bars;
+  final bool beatSnap;
+  final int tempoMode; // 0=Off, 1=AUTO_NEAR, 2=AUTO_WIDE, 3=DIRECT_BPM, 4=CUSTOM
+  final double outSpeed;
+  final double inSpeed;
+
+  const MixTransitionData({
+    this.outStartMs = -1,
+    this.inStartMs = 0,
+    this.durationMs = 6000,
+    this.curve = 1,
+    this.enabled = true,
+    this.preset = 0,
+    this.eqMode = 1,
+    this.fxMode = 0,
+    this.bars = 4,
+    this.beatSnap = true,
+    this.tempoMode = 2,
+    this.outSpeed = 1.0,
+    this.inSpeed = 1.0,
+  });
+
+  MixTransitionData copyWith({
+    int? outStartMs,
+    int? inStartMs,
+    int? durationMs,
+    int? curve,
+    bool? enabled,
+    int? preset,
+    int? eqMode,
+    int? fxMode,
+    int? bars,
+    bool? beatSnap,
+    int? tempoMode,
+    double? outSpeed,
+    double? inSpeed,
+  }) =>
+      MixTransitionData(
+        outStartMs: outStartMs ?? this.outStartMs,
+        inStartMs: inStartMs ?? this.inStartMs,
+        durationMs: durationMs ?? this.durationMs,
+        curve: curve ?? this.curve,
+        enabled: enabled ?? this.enabled,
+        preset: preset ?? this.preset,
+        eqMode: eqMode ?? this.eqMode,
+        fxMode: fxMode ?? this.fxMode,
+        bars: bars ?? this.bars,
+        beatSnap: beatSnap ?? this.beatSnap,
+        tempoMode: tempoMode ?? this.tempoMode,
+        outSpeed: outSpeed ?? this.outSpeed,
+        inSpeed: inSpeed ?? this.inSpeed,
+      );
+
+  factory MixTransitionData.fromJson(Map<String, dynamic> j) =>
+      MixTransitionData(
+        outStartMs: (j['out'] as num?)?.toInt() ?? -1,
+        inStartMs: ((j['in'] as num?)?.toInt() ?? 0).clamp(0, 1 << 30),
+        durationMs: ((j['dur'] as num?)?.toInt() ?? 6000).clamp(300, 24000),
+        curve: ((j['curve'] as num?)?.toInt() ?? 1).clamp(0, 3),
+        enabled: j['on'] != false,
+        preset: ((j['pre'] as num?)?.toInt() ?? 0).clamp(0, 6),
+        eqMode: ((j['eq'] as num?)?.toInt() ?? 0).clamp(0, 4),
+        fxMode: ((j['fx'] as num?)?.toInt() ?? 0).clamp(0, 3),
+        bars: ((j['bars'] as num?)?.toInt() ?? 4).clamp(1, 12),
+        beatSnap: j['snap'] != false,
+        tempoMode: ((j['tmode'] as num?)?.toInt() ?? (j['bpm'] == false ? 0 : 2))
+            .clamp(0, 4),
+        outSpeed: ((j['ospd'] as num?)?.toDouble() ?? 1.0).clamp(0.5, 2.0),
+        inSpeed: ((j['ispd'] as num?)?.toDouble() ?? 1.0).clamp(0.5, 2.0),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'out': outStartMs,
+        'in': inStartMs,
+        'dur': durationMs,
+        'curve': curve,
+        'bpm': tempoMode != 0,
+        'on': enabled,
+        'pre': preset,
+        'eq': eqMode,
+        'fx': fxMode,
+        'bars': bars,
+        'snap': beatSnap,
+        'tmode': tempoMode,
+        'ospd': outSpeed,
+        'ispd': inSpeed,
+      };
+}
+
+class MixCompatInfo {
+  final int level;
+  final String label;
+  const MixCompatInfo({this.level = 0, this.label = ''});
+  factory MixCompatInfo.fromJson(Map<String, dynamic> j) => MixCompatInfo(
+        level: (j['level'] as num?)?.toInt() ?? 0,
+        label: (j['label'] ?? '').toString(),
+      );
+}
+
 class SetlistItem {
   final String id;
   final String name;
   final int count;
+  final int activeMixCount;
   final List<Song> songs;
+  final Map<int, MixTransitionData> transitions;
+  final Map<int, MixCompatInfo> compat;
+
   const SetlistItem({
     this.id = '',
     this.name = '',
     this.count = 0,
+    this.activeMixCount = 0,
     this.songs = const [],
+    this.transitions = const {},
+    this.compat = const {},
   });
-  factory SetlistItem.fromJson(Map<String, dynamic> j) => SetlistItem(
-        id: (j['id'] ?? '').toString(),
-        name: (j['name'] ?? '').toString(),
-        count: (j['count'] as num?)?.toInt() ?? 0,
-        songs: (j['songs'] as List?)
-                ?.whereType<Map<String, dynamic>>()
-                .map(Song.fromJson)
-                .toList() ??
-            const [],
-      );
+
+  factory SetlistItem.fromJson(Map<String, dynamic> j) {
+    final trMap = <int, MixTransitionData>{};
+    final rawTr = j['transitions'];
+    if (rawTr is Map) {
+      rawTr.forEach((k, v) {
+        final idx = int.tryParse(k.toString());
+        if (idx != null && v is Map<String, dynamic>) {
+          trMap[idx] = MixTransitionData.fromJson(v);
+        }
+      });
+    }
+    final cmpMap = <int, MixCompatInfo>{};
+    final rawCmp = j['compat'];
+    if (rawCmp is Map) {
+      rawCmp.forEach((k, v) {
+        final idx = int.tryParse(k.toString());
+        if (idx != null && v is Map<String, dynamic>) {
+          cmpMap[idx] = MixCompatInfo.fromJson(v);
+        }
+      });
+    }
+    final sList = (j['songs'] as List?)
+            ?.whereType<Map<String, dynamic>>()
+            .map(Song.fromJson)
+            .toList() ??
+        const [];
+    return SetlistItem(
+      id: (j['id'] ?? '').toString(),
+      name: (j['name'] ?? '').toString(),
+      count: (j['count'] as num?)?.toInt() ?? sList.length,
+      activeMixCount: (j['activeMixCount'] as num?)?.toInt() ??
+          trMap.values.where((t) => t.enabled).length,
+      songs: sList,
+      transitions: trMap,
+      compat: cmpMap,
+    );
+  }
 }
 
 class LibraryData {
@@ -874,6 +1029,8 @@ class PrefsData {
   final bool dcShowArtist;
   final bool dcShowAlbum;
   final bool dcShowTs;
+  final bool dcBtnYtm;
+  final bool dcBtnSc;
   final bool autoUpdateCheck;
   final bool stopOnTaskKill;
   final bool setupDone;
@@ -884,6 +1041,8 @@ class PrefsData {
   final int desktopUiScaleIdx;
   final double desktopUiScale;
   final bool desktopEvForegroundInvertDots;
+  final bool desktopConfirmClosePlaying;
+  final bool desktopMotionBlur;
 
   const PrefsData({
     this.appTheme = 0,
@@ -930,6 +1089,8 @@ class PrefsData {
     this.dcShowArtist = true,
     this.dcShowAlbum = true,
     this.dcShowTs = true,
+    this.dcBtnYtm = true,
+    this.dcBtnSc = true,
     this.autoUpdateCheck = true,
     this.stopOnTaskKill = true,
     this.setupDone = false,
@@ -940,6 +1101,8 @@ class PrefsData {
     this.desktopUiScaleIdx = 1,
     this.desktopUiScale = 1.15,
     this.desktopEvForegroundInvertDots = false,
+    this.desktopConfirmClosePlaying = true,
+    this.desktopMotionBlur = true,
   });
 
   static double _resolveUiScale(Map<String, dynamic> j) {
@@ -999,6 +1162,8 @@ class PrefsData {
         dcShowArtist: j['dc_show_artist'] != false,
         dcShowAlbum: j['dc_show_album'] != false,
         dcShowTs: j['dc_show_ts'] != false,
+        dcBtnYtm: j['dc_btn_ytm'] != false,
+        dcBtnSc: j['dc_btn_sc'] != false,
         autoUpdateCheck: j['auto_update_check'] != false,
         stopOnTaskKill: j['stop_on_task_kill'] != false,
         setupDone: j['setup_done'] == true,
@@ -1010,6 +1175,9 @@ class PrefsData {
         desktopUiScale: _resolveUiScale(j),
         desktopEvForegroundInvertDots:
             j['desktop_ev_foreground_invert_dots'] == true,
+        desktopConfirmClosePlaying:
+            j['desktop_confirm_close_playing'] != false,
+        desktopMotionBlur: j['desktop_motion_blur'] != false,
       );
 }
 
@@ -1258,6 +1426,14 @@ class EngineState {
   final String version;
   final String os;
   final Song? current;
+  final String activeSetlistId;
+  final bool isCrossfading;
+  final double crossfadeProgress;
+  final bool isTempoMatched;
+  final Song? outgoingSong;
+  final BpmInfo? outgoingBpm;
+  final int outgoingSeed;
+  final int currentSeed;
   final String state;
   final bool playing;
   final int pos;
@@ -1291,9 +1467,17 @@ class EngineState {
   final UpdateInfo? update;
 
   const EngineState({
-    this.version = '00.01.000-beta.3',
+    this.version = '00.02.000-beta.1',
     this.os = 'Desktop',
     this.current,
+    this.activeSetlistId = '',
+    this.isCrossfading = false,
+    this.crossfadeProgress = 0.0,
+    this.isTempoMatched = false,
+    this.outgoingSong,
+    this.outgoingBpm,
+    this.outgoingSeed = 0xFF6750A4,
+    this.currentSeed = 0xFF6750A4,
     this.state = 'IDLE',
     this.playing = false,
     this.pos = 0,
@@ -1328,11 +1512,24 @@ class EngineState {
   });
 
   factory EngineState.fromJson(Map<String, dynamic> j) => EngineState(
-        version: (j['version'] ?? '00.01.000-beta.3').toString(),
+        version: (j['version'] ?? '00.02.000-beta.1').toString(),
         os: (j['os'] ?? 'Desktop').toString(),
         current: j['current'] is Map<String, dynamic>
             ? Song.fromJson(j['current'] as Map<String, dynamic>)
             : null,
+        activeSetlistId: (j['activeSetlistId'] ?? '').toString(),
+        isCrossfading: j['isCrossfading'] == true,
+        crossfadeProgress:
+            (j['crossfadeProgress'] as num?)?.toDouble() ?? 0.0,
+        isTempoMatched: j['isTempoMatched'] == true,
+        outgoingSong: j['outgoingSong'] is Map<String, dynamic>
+            ? Song.fromJson(j['outgoingSong'] as Map<String, dynamic>)
+            : null,
+        outgoingBpm: j['outgoingBpm'] is Map<String, dynamic>
+            ? BpmInfo.fromJson(j['outgoingBpm'] as Map<String, dynamic>)
+            : null,
+        outgoingSeed: (j['outgoingSeed'] as num?)?.toInt() ?? 0xFF6750A4,
+        currentSeed: (j['currentSeed'] as num?)?.toInt() ?? 0xFF6750A4,
         state: (j['state'] ?? 'IDLE').toString(),
         playing: j['playing'] == true,
         pos: (j['pos'] as num?)?.toInt() ?? 0,
@@ -1406,6 +1603,8 @@ class TickFrame {
   final int dur;
   final double buf;
   final bool playing;
+  final bool crossfading;
+  final double crossfadeProgress;
   final double? liveBpm;
   final bool liveBpmEst;
   final List<double> spec;
@@ -1415,6 +1614,8 @@ class TickFrame {
     this.dur = 0,
     this.buf = 0,
     this.playing = false,
+    this.crossfading = false,
+    this.crossfadeProgress = 0.0,
     this.liveBpm,
     this.liveBpmEst = false,
     this.spec = const [],
@@ -1425,6 +1626,9 @@ class TickFrame {
         dur: (j['dur'] as num?)?.toInt() ?? 0,
         buf: (j['buf'] as num?)?.toDouble() ?? 0,
         playing: j['playing'] == true,
+        crossfading: j['crossfading'] == true,
+        crossfadeProgress:
+            (j['crossfadeProgress'] as num?)?.toDouble() ?? 0.0,
         liveBpm: (j['liveBpm'] as num?)?.toDouble(),
         liveBpmEst: j['liveBpmEst'] == true,
         spec: (j['spec'] as List?)?.map((e) => (e as num).toDouble()).toList() ??

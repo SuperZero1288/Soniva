@@ -13,6 +13,8 @@ struct _MyApplication {
   guint32 last_press_time;
   gint last_press_root_x;
   gint last_press_root_y;
+  gboolean confirm_close;
+  gboolean force_closing;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -95,6 +97,18 @@ static gboolean on_view_button_press(GtkWidget* widget,
   return FALSE;
 }
 
+static gboolean on_main_window_delete_event(GtkWidget* /*widget*/,
+                                            GdkEvent* /*event*/,
+                                            gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->confirm_close && !self->force_closing && self->window_channel) {
+    fl_method_channel_invoke_method(self->window_channel, "closeRequested",
+                                    nullptr, nullptr, nullptr, nullptr);
+    return TRUE;
+  }
+  return FALSE;
+}
+
 static void on_main_window_destroy(GtkWidget* /*widget*/, gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
   self->main_window = nullptr;
@@ -129,7 +143,14 @@ static void window_method_call_cb(FlMethodChannel* /*channel*/,
     }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else if (g_strcmp0(method, "close") == 0) {
+    self->force_closing = TRUE;
     if (win) gtk_window_close(win);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+  } else if (g_strcmp0(method, "setConfirmClose") == 0) {
+    FlValue* args = fl_method_call_get_args(call);
+    if (args && fl_value_get_type(args) == FL_VALUE_TYPE_BOOL) {
+      self->confirm_close = fl_value_get_bool(args) ? TRUE : FALSE;
+    }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else if (g_strcmp0(method, "setTitle") == 0) {
     FlValue* args = fl_method_call_get_args(call);
@@ -190,6 +211,8 @@ static void my_application_activate(GApplication* application) {
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
   self->main_window = window;
+  g_signal_connect(window, "delete-event",
+                   G_CALLBACK(on_main_window_delete_event), self);
   g_signal_connect(window, "destroy", G_CALLBACK(on_main_window_destroy), self);
   gtk_window_set_default_size(window, 1360, 840);
   gtk_window_set_decorated(window, FALSE);
