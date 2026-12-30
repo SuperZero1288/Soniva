@@ -706,6 +706,7 @@ class AuthInfo {
   final String ytmName;
   final String ytmHandle;
   final String ytmPhoto;
+  final bool ytmStarting;
   final String ytmPendingCode;
   final String ytmPendingUrl;
   final String ytmError;
@@ -713,12 +714,16 @@ class AuthInfo {
   final bool scLoggedIn;
   final String scName;
   final String scAvatar;
+  final bool scPending;
+  final String scStatus;
+  final String scError;
 
   const AuthInfo({
     this.ytmLoggedIn = false,
     this.ytmName = '',
     this.ytmHandle = '',
     this.ytmPhoto = '',
+    this.ytmStarting = false,
     this.ytmPendingCode = '',
     this.ytmPendingUrl = '',
     this.ytmError = '',
@@ -726,6 +731,9 @@ class AuthInfo {
     this.scLoggedIn = false,
     this.scName = '',
     this.scAvatar = '',
+    this.scPending = false,
+    this.scStatus = '',
+    this.scError = '',
   });
 
   factory AuthInfo.fromJson(Map<String, dynamic> j) => AuthInfo(
@@ -733,6 +741,7 @@ class AuthInfo {
         ytmName: (j['ytmName'] ?? '').toString(),
         ytmHandle: (j['ytmHandle'] ?? '').toString(),
         ytmPhoto: (j['ytmPhoto'] ?? '').toString(),
+        ytmStarting: j['ytmStarting'] == true,
         ytmPendingCode: (j['ytmPendingCode'] ?? '').toString(),
         ytmPendingUrl: (j['ytmPendingUrl'] ?? '').toString(),
         ytmError: (j['ytmError'] ?? '').toString(),
@@ -744,6 +753,9 @@ class AuthInfo {
         scLoggedIn: j['scLoggedIn'] == true,
         scName: (j['scName'] ?? '').toString(),
         scAvatar: (j['scAvatar'] ?? '').toString(),
+        scPending: j['scPending'] == true,
+        scStatus: (j['scStatus'] ?? '').toString(),
+        scError: (j['scError'] ?? '').toString(),
       );
 }
 
@@ -764,6 +776,8 @@ class UpdateInfo {
   final String notes;
   final String htmlUrl;
   final String assetUrl;
+  final String assetName;
+  final int assetSizeBytes;
   final String latest;
   final String error;
 
@@ -774,6 +788,8 @@ class UpdateInfo {
     this.notes = '',
     this.htmlUrl = '',
     this.assetUrl = '',
+    this.assetName = '',
+    this.assetSizeBytes = 0,
     this.latest = '',
     this.error = '',
   });
@@ -785,6 +801,8 @@ class UpdateInfo {
         notes: (j['notes'] ?? '').toString(),
         htmlUrl: (j['htmlUrl'] ?? '').toString(),
         assetUrl: (j['assetUrl'] ?? '').toString(),
+        assetName: (j['assetName'] ?? '').toString(),
+        assetSizeBytes: (j['assetSizeBytes'] as num?)?.toInt() ?? 0,
         latest: (j['latest'] ?? '').toString(),
         error: (j['error'] ?? '').toString(),
       );

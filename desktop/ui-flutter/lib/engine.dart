@@ -151,6 +151,7 @@ class SonivaStore extends ChangeNotifier {
   bool setupSkippable = false;
   String setupPrevVersion = '';
   bool showUpdateDialog = false;
+  String _dismissedUpdateTag = '';
   bool _setupChecked = false;
   bool? _lastWmManaged;
   bool? _lastDark;
@@ -236,6 +237,22 @@ class SonivaStore extends ChangeNotifier {
     setupPrevVersion = state.prefs.lastAppVersion;
     launchOverlay = LaunchOverlay.initialSetup;
     notifyListeners();
+  }
+
+  void dismissUpdateDialog() {
+    final tag = state.update?.tag ?? '';
+    if (tag.isNotEmpty) _dismissedUpdateTag = tag;
+    showUpdateDialog = false;
+    notifyListeners();
+  }
+
+  Future<void> checkUpdateNow() async {
+    _dismissedUpdateTag = '';
+    await postAction({'cmd': 'check_update'}, snackOk: 'アップデートを確認しました');
+    if (state.update?.status == 'available' && !showUpdateDialog) {
+      showUpdateDialog = true;
+      notifyListeners();
+    }
   }
 
   void dismissLaunchOverlay({bool markSetupDone = true}) {
@@ -508,6 +525,11 @@ class SonivaStore extends ChangeNotifier {
     final prevEqRaw = state.prefs.eqCustomBands;
     final prevEqId = state.prefs.eqPreset;
     final prevSongId = state.current?.v;
+    final prevYtmIn = state.auth.ytmLoggedIn;
+    final prevYtmName = state.auth.ytmName;
+    final prevScIn = state.auth.scLoggedIn;
+    final prevScName = state.auth.scName;
+    final wasChecked = _setupChecked;
     state = EngineState.fromJson(j);
     if (_pendingVol == null) _optimisticVol = null;
 
@@ -539,9 +561,27 @@ class SonivaStore extends ChangeNotifier {
       _optimisticUiScale = null;
     }
 
+    if (wasChecked) {
+      final ytmChanged = (!prevYtmIn && state.auth.ytmLoggedIn) ||
+          (state.auth.ytmLoggedIn && prevYtmName != state.auth.ytmName);
+      final scChanged = (!prevScIn && state.auth.scLoggedIn) ||
+          (state.auth.scLoggedIn && prevScName != state.auth.scName);
+      if (ytmChanged) {
+        showSnack('YouTube Music にログインしました');
+        unawaited(refreshHome());
+        unawaited(refreshLibrary());
+      } else if (scChanged) {
+        showSnack('SoundCloud にログインしました');
+        unawaited(refreshHome());
+        unawaited(refreshLibrary());
+      }
+    }
+
+    final updTag = state.update?.tag ?? '';
     if (state.update?.status == 'available' &&
         !showUpdateDialog &&
-        launchOverlay == null) {
+        launchOverlay == null &&
+        (updTag.isEmpty || updTag != _dismissedUpdateTag)) {
       showUpdateDialog = true;
     }
 

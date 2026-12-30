@@ -1672,6 +1672,138 @@ void main() {
     expect(tester.takeException(), isNull);
     store.dispose();
   });
+
+  test('parseReleaseNotesMarkdown strips details HTML, blocks javascript links, and parses headings/bullets/code', () {
+    const raw = '''
+Soniva Desktop（`FORM 00.01.000-beta.2`）です。
+
+## 主な変更点
+
+- **Linux 出力対応**: *PipeWire* と `pacat` に対応
+1. [詳細を見る](https://github.com/SuperZero1288/Soniva-Desktop/releases)
+- [unsafe](javascript:alert(1))
+
+---
+
+<details>
+<summary>SHA-256</summary>
+`deadbeef`
+</details>
+''';
+    final res = parseReleaseNotesMarkdown(raw);
+    expect(res.truncated, isFalse);
+    expect(res.blocks.any((b) => b.code.contains('deadbeef')), isFalse);
+    expect(
+      res.blocks.any((b) => b.spans.any((s) => s.text.contains('SHA-256'))),
+      isFalse,
+    );
+    expect(res.blocks[1].kind, MdBlockKind.heading);
+    expect(res.blocks[2].kind, MdBlockKind.bullet);
+    expect(res.blocks[2].spans.any((s) => s.bold && s.text == 'Linux 出力対応'), isTrue);
+    expect(res.blocks[2].spans.any((s) => s.code && s.text == 'pacat'), isTrue);
+    expect(res.blocks[3].kind, MdBlockKind.numbered);
+    expect(
+      res.blocks[3].spans.any((s) => s.linkUrl == 'https://github.com/SuperZero1288/Soniva-Desktop/releases'),
+      isTrue,
+    );
+    // Unsafe javascript: scheme MUST NOT become a link
+    expect(res.blocks[4].spans.every((s) => s.linkUrl == null), isTrue);
+    expect(res.blocks[5].kind, MdBlockKind.divider);
+  });
+
+  testWidgets('Update dialog keeps buttons clickable inside short window, strips details HTML, and stays dismissed',
+      (tester) async {
+    tester.view.physicalSize = const Size(640, 560);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final longNotes = StringBuffer('## 主な変更点\n\n');
+    for (int i = 0; i < 25; i++) {
+      longNotes.writeln('- **変更項目 $i**: 長めのリリースノート行 `code_$i`');
+    }
+    longNotes.writeln('\n<details><summary>SHA-256</summary>\n`abc123`\n</details>');
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..showUpdateDialog = true
+      ..state = EngineState(
+        version: '00.01.000-beta.1',
+        update: UpdateInfo(
+          status: 'available',
+          tag: 'FORM-00.01.000-beta.2',
+          notes: longNotes.toString(),
+          htmlUrl: 'https://github.com/SuperZero1288/Soniva-Desktop/releases/tag/FORM-00.01.000-beta.2',
+          assetUrl: 'https://github.com/SuperZero1288/Soniva-Desktop/releases/download/FORM-00.01.000-beta.2/Soniva.exe',
+          assetSizeBytes: 46 * 1024 * 1024,
+        ),
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    for (int i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+
+    expect(find.text('アップデートがあります'), findsOneWidget);
+    expect(find.textContaining('<details>'), findsNothing);
+
+    // All 3 bottom action buttons MUST lie strictly inside the 560px viewport height!
+    final dlRect = tester.getRect(find.byKey(const Key('update_btn_download')));
+    final laterRect = tester.getRect(find.byKey(const Key('update_btn_later')));
+    final ghRect = tester.getRect(find.byKey(const Key('update_btn_github')));
+    expect(dlRect.bottom, lessThanOrEqualTo(560.0));
+    expect(laterRect.bottom, lessThanOrEqualTo(560.0));
+    expect(ghRect.bottom, lessThanOrEqualTo(560.0));
+
+    // Tap "あとで" -> dialog smoothly closes and stays closed!
+    await tester.tap(find.byKey(const Key('update_btn_later')));
+    for (int i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(store.showUpdateDialog, isFalse);
+    expect(find.byKey(const Key('soniva_update_dialog_card')), findsNothing);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  testWidgets('AccountLoginCards provides token-free browser login for both YouTube Music & SoundCloud',
+      (tester) async {
+    tester.view.physicalSize = const Size(1100, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final store = SonivaStore()
+      ..connected = true
+      ..homeLoading = false
+      ..activeTab = DesktopTab.settings
+      ..state = const EngineState(
+        auth: AuthInfo(
+          ytmPendingCode: 'ABCD-EFGH',
+          ytmPendingUrl: 'https://www.google.com/device?user_code=ABCD-EFGH',
+          scPending: true,
+          scStatus: '開いたログインウィンドウで SoundCloud にサインインしてください…',
+        ),
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.tap(find.text('アカウント連携'));
+    for (int i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+
+    // Zero raw cookie or oauth_token paste fields!
+    expect(find.textContaining('SAPISID'), findsNothing);
+    expect(find.textContaining('oauth_token'), findsNothing);
+    expect(find.byKey(const Key('ytm_device_code_card')), findsOneWidget);
+    expect(find.text('ABCD-EFGH'), findsOneWidget);
+    expect(find.byKey(const Key('ytm_copy_code_btn')), findsOneWidget);
+    expect(find.byKey(const Key('sc_login_waiting_card')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {

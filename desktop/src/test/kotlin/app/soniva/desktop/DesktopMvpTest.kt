@@ -812,4 +812,38 @@ class DesktopMvpTest {
         assertTrue(pwCmd.contains("61"))
         assertEquals("-", pwCmd.last())
     }
+
+    @Test
+    fun `DesktopLogin builds safe Win32 browser URL command and parses SoundCloud CDP cookies`() {
+        // Windows MUST use url.dll,FileProtocolHandler (NEVER explorer.exe which opens File Explorer on query URLs!)
+        val winCmd = DesktopLogin.buildOpenBrowserCommand(
+            "https://www.google.com/device?user_code=ABCD-EFGH",
+            osName = "Windows 11",
+        )
+        assertNotNull(winCmd)
+        assertFalse("Must never invoke explorer.exe for URLs", winCmd!![0].contains("explorer", ignoreCase = true))
+        assertEquals("url.dll,FileProtocolHandler", winCmd[1])
+        assertEquals("https://www.google.com/device?user_code=ABCD-EFGH", winCmd[2])
+
+        // Reject blank or non-http(s) URLs so OS shell never opens arbitrary local paths
+        assertEquals(null, DesktopLogin.buildOpenBrowserCommand("", osName = "Windows 11"))
+        assertEquals(null, DesktopLogin.buildOpenBrowserCommand("C:\\Users", osName = "Windows 11"))
+        assertEquals(listOf("open", "https://example.com"), DesktopLogin.buildOpenBrowserCommand("https://example.com", "Mac OS X"))
+        assertEquals(listOf("xdg-open", "https://example.com"), DesktopLogin.buildOpenBrowserCommand("https://example.com", "Linux"))
+
+        // SoundCloud CDP cookie extraction
+        val cdpJson = """
+            {"id":1,"result":{"cookies":[
+              {"name":"sc_anonymous_id","domain":".soundcloud.com","value":"123456"},
+              {"name":"oauth_token","domain":".soundcloud.com","value":"2-298412-12345678-AbCdEfGhIjKlMnOp"}
+            ]}}
+        """.trimIndent()
+        assertEquals(
+            "2-298412-12345678-AbCdEfGhIjKlMnOp",
+            DesktopLogin.extractSoundCloudOAuthTokenFromCdpJson(cdpJson),
+        )
+        // Ignore oauth_token from unrelated domains
+        val evilCdp = """{"id":1,"result":{"cookies":[{"name":"oauth_token","domain":"evil.example","value":"12345678901234567890"}]}}"""
+        assertEquals(null, DesktopLogin.extractSoundCloudOAuthTokenFromCdpJson(evilCdp))
+    }
 }

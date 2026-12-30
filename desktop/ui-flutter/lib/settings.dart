@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 
 import 'engine.dart';
 import 'models.dart';
@@ -168,21 +169,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   // Settings Hub inline collapsible account section (never pushes to another page!)
   bool _accountsExpanded = false;
-  bool _savedOpen = true;
-  bool _googleOpen = true;
-  bool _cookieOpen = false;
-  bool _scOpen = false;
 
-  final _cookieCtrl = TextEditingController();
-  final _scTokCtrl = TextEditingController();
   final _eqNameCtrl = TextEditingController();
   late final _dcNameCtrl =
       TextEditingController(text: widget.store.state.prefs.dcActName);
 
   @override
   void dispose() {
-    _cookieCtrl.dispose();
-    _scTokCtrl.dispose();
     _eqNameCtrl.dispose();
     _dcNameCtrl.dispose();
     super.dispose();
@@ -493,302 +486,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// Inline YouTube Music + SoundCloud account management expanded directly inside the Settings Hub card!
   Widget _buildInlineAccountsBody(SonivaStore store, SonivaScheme cs) {
-    final auth = store.state.auth;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.4)),
-        const SizedBox(height: 14),
-
-        // YouTube Music section
-        Row(
-          children: [
-            Icon(Icons.play_circle_rounded, size: 20, color: cs.primary),
-            const SizedBox(width: 8),
-            _sectionTitle('YouTube Music', cs),
-            const Spacer(),
-            if (auth.ytmLoggedIn)
-              M3PillButton(
-                label: 'サインアウト',
-                cs: cs,
-                padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
-                onTap: () => store.postAction(
-                    {'cmd': 'auth_ytm_logout'},
-                    snackOk: 'サインアウトしました'),
-              ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        Text(
-          auth.ytmLoggedIn
-              ? 'ログイン中: ${auth.ytmName} ${auth.ytmHandle}'
-              : '未ログイン（ログインすると高音質ストリームとライブラリ同期が使えます）',
-          style: TextStyle(
-            fontFamily: kFontSans,
-            fontSize: 13,
-            color: cs.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 8),
-        if (auth.ytmAccounts.isNotEmpty) ...[
-          _accordionBtn(
-            '保存済みアカウント (${auth.ytmAccounts.length})',
-            _savedOpen,
-            cs,
-            () => setState(() => _savedOpen = !_savedOpen),
-          ),
-          CollapsibleSection(
-            expanded: _savedOpen,
-            child: Padding(
-              padding: const EdgeInsets.only(top: 8, bottom: 6),
-              child: Column(
-                children: [
-                  for (final acc in auth.ytmAccounts)
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 6),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: cs.surfaceHigh,
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(acc.name,
-                                    style: TextStyle(
-                                        fontFamily: kFontSans,
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w600,
-                                        color: cs.onSurface)),
-                                Text(acc.handle,
-                                    style: TextStyle(
-                                        fontFamily: kFontSans,
-                                        fontSize: 12,
-                                        color: cs.onSurfaceVariant)),
-                              ],
-                            ),
-                          ),
-                          M3PillButton(
-                            label: '切替',
-                            tonal: true,
-                            cs: cs,
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 13, vertical: 7),
-                            onTap: () => store.postAction(
-                                {'cmd': 'auth_ytm_switch', 'id': acc.id},
-                                snackOk: 'アカウントを切り替えました'),
-                          ),
-                          const SizedBox(width: 6),
-                          M3IconBtn(
-                            icon: Icons.delete_outline_rounded,
-                            size: 32,
-                            fg: cs.error,
-                            onTap: () => store.postAction(
-                                {'cmd': 'auth_ytm_remove', 'id': acc.id},
-                                snackOk: 'アカウントを削除しました'),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ],
-        _accordionBtn(
-          'ブラウザで Google ログイン',
-          _googleOpen,
-          cs,
-          () => setState(() => _googleOpen = !_googleOpen),
-        ),
-        CollapsibleSection(
-          expanded: _googleOpen,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 10, bottom: 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (auth.ytmPendingCode.isNotEmpty)
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: cs.surfaceHigh,
-                      borderRadius: BorderRadius.circular(18),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'ブラウザに下のコードを入力して認証を完了してください:',
-                          style: TextStyle(
-                            fontFamily: kFontSans,
-                            fontSize: 13,
-                            color: cs.onSurfaceVariant,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        SelectableText(
-                          auth.ytmPendingCode,
-                          style: TextStyle(
-                            fontFamily: kFontMono,
-                            fontSize: 28,
-                            fontWeight: FontWeight.w600,
-                            color: cs.primary,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: [
-                            M3PillButton(
-                              label: '認証ページを開く',
-                              icon: Icons.open_in_new_rounded,
-                              primary: true,
-                              cs: cs,
-                              onTap: () => store.postAction({
-                                'cmd': 'open_url',
-                                'url': auth.ytmPendingUrl,
-                              }),
-                            ),
-                            const SizedBox(width: 8),
-                            M3PillButton(
-                              label: 'キャンセル',
-                              cs: cs,
-                              onTap: () =>
-                                  store.postAction({'cmd': 'auth_ytm_cancel'}),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  )
-                else
-                  M3PillButton(
-                    label: 'Google ログインを開始',
-                    icon: Icons.login_rounded,
-                    primary: true,
-                    cs: cs,
-                    onTap: () => store.postAction({'cmd': 'auth_ytm_start'}),
-                  ),
-                if (auth.ytmError.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Text(auth.ytmError,
-                      style: TextStyle(
-                          fontFamily: kFontSans,
-                          fontSize: 12.5,
-                          color: cs.error)),
-                ],
-              ],
-            ),
-          ),
-        ),
-        _accordionBtn(
-          'Cookie で直接ログイン',
-          _cookieOpen,
-          cs,
-          () => setState(() => _cookieOpen = !_cookieOpen),
-        ),
-        CollapsibleSection(
-          expanded: _cookieOpen,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 10, bottom: 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: _textBox(_cookieCtrl, 'SAPISID=... を貼り付け', cs),
-                ),
-                const SizedBox(width: 8),
-                M3PillButton(
-                  label: '適用',
-                  icon: Icons.check_rounded,
-                  primary: true,
-                  cs: cs,
-                  onTap: () async {
-                    final ck = _cookieCtrl.text.trim();
-                    if (ck.isEmpty) return;
-                    _cookieCtrl.clear();
-                    await store.postAction(
-                      {'cmd': 'auth_ytm_cookie', 'cookie': ck},
-                      snackOk: 'YouTube Music にログインしました',
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
-        ),
-
         const SizedBox(height: 16),
-        Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.4)),
-        const SizedBox(height: 14),
-
-        // SoundCloud section
-        Row(
-          children: [
-            Icon(Icons.cloud_rounded, size: 20, color: cs.tertiary),
-            const SizedBox(width: 8),
-            _sectionTitle('SoundCloud', cs),
-            const Spacer(),
-            if (auth.scLoggedIn)
-              M3PillButton(
-                label: '連携解除',
-                cs: cs,
-                padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
-                onTap: () => store.postAction({'cmd': 'auth_sc_logout'},
-                    snackOk: 'SoundCloud 連携を解除しました'),
-              ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        Text(
-          auth.scLoggedIn
-              ? '連携中: ${auth.scName}'
-              : 'OAuth トークンを貼り付けると SoundCloud のいいねを同期できます',
-          style: TextStyle(
-            fontFamily: kFontSans,
-            fontSize: 13,
-            color: cs.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 8),
-        _accordionBtn(
-          'OAuth トークンで連携',
-          _scOpen,
-          cs,
-          () => setState(() => _scOpen = !_scOpen),
-        ),
-        CollapsibleSection(
-          expanded: _scOpen,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: _textBox(_scTokCtrl, 'oauth_token を貼り付け…', cs),
-                ),
-                const SizedBox(width: 8),
-                M3PillButton(
-                  label: '連携する',
-                  icon: Icons.cloud_done_rounded,
-                  primary: true,
-                  cs: cs,
-                  onTap: () async {
-                    final tok = _scTokCtrl.text.trim();
-                    if (tok.isEmpty) return;
-                    _scTokCtrl.clear();
-                    await store.postAction(
-                      {'cmd': 'auth_sc_token', 'token': tok},
-                      snackOk: 'SoundCloud と連携しました',
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
-        ),
+        AccountLoginCards(store: store, cs: cs),
       ],
     );
   }
@@ -2374,9 +2077,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           icon: Icons.refresh_rounded,
                           primary: true,
                           cs: cs,
-                          onTap: () => store.postAction(
-                              {'cmd': 'check_update'},
-                              snackOk: 'アップデートを確認しました'),
+                          onTap: () => store.checkUpdateNow(),
                         ),
                       ],
                     ),
@@ -2583,45 +2284,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _accordionBtn(
-      String title, bool open, SonivaScheme cs, VoidCallback onTap) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 6),
-      child: SpringPress(
-        scaleTo: 0.99,
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-          decoration: BoxDecoration(
-            color: cs.surfaceHigh,
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  title,
-                  style: TextStyle(
-                    fontFamily: kFontSans,
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w600,
-                    color: cs.onSurface,
-                  ),
-                ),
-              ),
-              CollapsibleChevron(
-                expanded: open,
-                icon: Icons.chevron_right_rounded,
-                size: 20,
-                color: cs.onSurfaceVariant,
-                expandedTurns: 0.25,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 
   Widget _textBox(TextEditingController c, String hint, SonivaScheme cs) =>
       Container(
@@ -5681,4 +5343,804 @@ Widget buildSpectrumSettingsSection({
       ),
     ],
   );
+}
+
+/// Shared, zero-token-paste interactive YouTube Music (Google OAuth Device Flow) +
+/// SoundCloud (dedicated browser login window) account cards used in both Settings Hub & Setup Wizard.
+class AccountLoginCards extends StatefulWidget {
+  final SonivaStore store;
+  final SonivaScheme cs;
+  final bool compact;
+
+  const AccountLoginCards({
+    super.key,
+    required this.store,
+    required this.cs,
+    this.compact = false,
+  });
+
+  @override
+  State<AccountLoginCards> createState() => _AccountLoginCardsState();
+}
+
+class _AccountLoginCardsState extends State<AccountLoginCards> {
+  bool _codeCopied = false;
+  bool _savedExpanded = false;
+
+  void _copyCode(String code) {
+    Clipboard.setData(ClipboardData(text: code));
+    widget.store.showSnack('認証コードをコピーしました');
+    setState(() => _codeCopied = true);
+    Future<void>.delayed(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _codeCopied = false);
+    });
+  }
+
+  Widget _statusPill(String label, Color bg, Color fg) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(99),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontFamily: kFontSans,
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: fg,
+        ),
+      ),
+    );
+  }
+
+  Widget _animatedBody(String stateKey, Widget child) {
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 300),
+      curve: const Cubic(0.20, 0.90, 0.25, 1.0),
+      alignment: Alignment.topCenter,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 260),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        layoutBuilder: (cur, prev) => Stack(
+          alignment: Alignment.topLeft,
+          children: [
+            ...prev,
+            if (cur != null) cur,
+          ],
+        ),
+        transitionBuilder: (w, anim) => FadeTransition(
+          opacity: anim,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.97, end: 1.0).animate(anim),
+            alignment: Alignment.topCenter,
+            child: w,
+          ),
+        ),
+        child: KeyedSubtree(key: ValueKey(stateKey), child: child),
+      ),
+    );
+  }
+
+  Widget _errorBanner(String err, SonivaScheme cs) {
+    return CollapsibleSection(
+      expanded: err.isNotEmpty,
+      child: Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          decoration: BoxDecoration(
+            color: cs.error.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.error_outline_rounded, size: 16, color: cs.error),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  err,
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 12,
+                    height: 1.35,
+                    color: cs.error,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _avatarCircle(
+      SonivaStore store, String rawUrl, IconData fallback, Color bg, Color fg) {
+    if (rawUrl.isNotEmpty) {
+      final url = store.artUrl(rawUrl, size: 120);
+      if (url.isNotEmpty) {
+        return ClipOval(
+          child: SonivaArt(
+            url: url,
+            headers: store.authHeaders,
+            size: 38,
+            radius: 19,
+            cs: widget.cs,
+            animateLoad: false,
+            fixedCachePx: 120,
+          ),
+        );
+      }
+    }
+    return Container(
+      width: 38,
+      height: 38,
+      decoration: BoxDecoration(color: bg, shape: BoxShape.circle),
+      child: Icon(fallback, size: 20, color: fg),
+    );
+  }
+
+  Widget _buildYtmCard(SonivaStore store, SonivaScheme cs) {
+    final auth = store.state.auth;
+    final bool pendingCode = auth.ytmPendingCode.isNotEmpty;
+    final bool starting = auth.ytmStarting && !pendingCode;
+
+    final (pillText, pillBg, pillFg) = pendingCode || starting
+        ? ('認証中', cs.secondaryContainer, cs.onSecondaryContainer)
+        : auth.ytmLoggedIn
+            ? ('接続済み', cs.primaryContainer, cs.onPrimaryContainer)
+            : ('未接続', cs.surfaceContainer, cs.onSurfaceVariant);
+
+    final String phaseKey = pendingCode
+        ? 'ytm_code_${auth.ytmPendingCode}'
+        : starting
+            ? 'ytm_starting'
+            : auth.ytmLoggedIn
+                ? 'ytm_in_${auth.ytmName}_${auth.ytmAccounts.length}'
+                : 'ytm_out';
+
+    Widget phaseBody;
+    if (starting) {
+      phaseBody = Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainer,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Column(
+          children: [
+            M3LoadingIndicator(cs: cs, size: 30),
+            const SizedBox(height: 10),
+            Text(
+              'Google 認証コードを準備しています…',
+              style: TextStyle(
+                fontFamily: kFontSans,
+                fontSize: 13,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            M3PillButton(
+              label: 'キャンセル',
+              cs: cs,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              onTap: () => store.postAction({'cmd': 'auth_ytm_cancel'}),
+            ),
+          ],
+        ),
+      );
+    } else if (pendingCode) {
+      phaseBody = Container(
+        key: const Key('ytm_device_code_card'),
+        width: double.infinity,
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainer,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'ブラウザで開いた Google 認証画面に下のコードを入力し、アクセスを許可してください。',
+              style: TextStyle(
+                fontFamily: kFontSans,
+                fontSize: 12.5,
+                height: 1.4,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: cs.surfaceHigh,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: SelectableText(
+                      auth.ytmPendingCode,
+                      style: TextStyle(
+                        fontFamily: kFontMono,
+                        fontSize: 22,
+                        letterSpacing: 1.8,
+                        fontWeight: FontWeight.w700,
+                        color: cs.primary,
+                      ),
+                    ),
+                  ),
+                  M3IconBtn(
+                    key: const Key('ytm_copy_code_btn'),
+                    icon: _codeCopied
+                        ? Icons.check_rounded
+                        : Icons.copy_rounded,
+                    size: 36,
+                    iconSize: 18,
+                    bg: _codeCopied
+                        ? cs.primaryContainer
+                        : cs.surfaceContainer,
+                    fg: _codeCopied ? cs.onPrimaryContainer : cs.onSurface,
+                    tooltip: 'コードをコピー',
+                    onTap: () => _copyCode(auth.ytmPendingCode),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                M3LoadingIndicator(cs: cs, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'ブラウザでの認証完了を待機中…',
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 12,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                M3PillButton(
+                  label: '認証ページを開く',
+                  icon: Icons.open_in_new_rounded,
+                  primary: true,
+                  cs: cs,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                  onTap: () => store.postAction({
+                    'cmd': 'open_url',
+                    'url': auth.ytmPendingUrl,
+                  }),
+                ),
+                M3PillButton(
+                  label: 'キャンセル',
+                  cs: cs,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                  onTap: () => store.postAction({'cmd': 'auth_ytm_cancel'}),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    } else if (auth.ytmLoggedIn) {
+      phaseBody = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainer,
+              borderRadius: BorderRadius.circular(15),
+            ),
+            child: Row(
+              children: [
+                _avatarCircle(
+                  store,
+                  auth.ytmPhoto,
+                  Icons.person_rounded,
+                  cs.primaryContainer,
+                  cs.onPrimaryContainer,
+                ),
+                const SizedBox(width: 11),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        auth.ytmName.isNotEmpty
+                            ? auth.ytmName
+                            : 'YouTube Music',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      if (auth.ytmHandle.isNotEmpty)
+                        Text(
+                          auth.ytmHandle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: kFontSans,
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              M3PillButton(
+                label: 'アカウントを追加',
+                icon: Icons.person_add_alt_1_rounded,
+                tonal: true,
+                cs: cs,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                onTap: () => store.postAction({'cmd': 'auth_ytm_start'}),
+              ),
+              M3PillButton(
+                label: 'サインアウト',
+                icon: Icons.logout_rounded,
+                cs: cs,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                onTap: () => store.postAction(
+                  {'cmd': 'auth_ytm_logout'},
+                  snackOk: 'サインアウトしました',
+                ),
+              ),
+            ],
+          ),
+          if (auth.ytmAccounts.length > 1) ...[
+            const SizedBox(height: 10),
+            SpringPress(
+              scaleTo: 0.99,
+              onTap: () => setState(() => _savedExpanded = !_savedExpanded),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainer,
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                child: Row(
+                  children: [
+                    Text(
+                      '保存済みアカウント (${auth.ytmAccounts.length})',
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                    const Spacer(),
+                    CollapsibleChevron(
+                      expanded: _savedExpanded,
+                      icon: Icons.expand_more_rounded,
+                      size: 18,
+                      color: cs.onSurfaceVariant,
+                      expandedTurns: 0.5,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            CollapsibleSection(
+              expanded: _savedExpanded,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Column(
+                  children: [
+                    for (final acc in auth.ytmAccounts)
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 6),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 11, vertical: 9),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainer,
+                          borderRadius: BorderRadius.circular(13),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    acc.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontFamily: kFontSans,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: cs.onSurface,
+                                    ),
+                                  ),
+                                  if (acc.handle.isNotEmpty)
+                                    Text(
+                                      acc.handle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: kFontSans,
+                                        fontSize: 11.5,
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            M3PillButton(
+                              label: '切替',
+                              tonal: true,
+                              cs: cs,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 11, vertical: 6),
+                              onTap: () => store.postAction(
+                                {'cmd': 'auth_ytm_switch', 'id': acc.id},
+                                snackOk: 'アカウントを切り替えました',
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            M3IconBtn(
+                              icon: Icons.delete_outline_rounded,
+                              size: 30,
+                              iconSize: 17,
+                              fg: cs.error,
+                              onTap: () => store.postAction(
+                                {'cmd': 'auth_ytm_remove', 'id': acc.id},
+                                snackOk: 'アカウントを削除しました',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      );
+    } else {
+      phaseBody = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'ブラウザで Google アカウントにサインインすると、高音質ストリーム・プレイリスト・高評価を同期できます。',
+            style: TextStyle(
+              fontFamily: kFontSans,
+              fontSize: 12.5,
+              height: 1.45,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 14),
+          M3PillButton(
+            key: const Key('ytm_google_login_btn'),
+            label: 'Google ログインを開始',
+            icon: Icons.login_rounded,
+            primary: true,
+            cs: cs,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            onTap: () => store.postAction({'cmd': 'auth_ytm_start'}),
+          ),
+        ],
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: cs.surfaceHigh,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(Icons.play_arrow_rounded,
+                    size: 22, color: cs.onPrimaryContainer),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'YouTube Music',
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              _statusPill(pillText, pillBg, pillFg),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _animatedBody(phaseKey, phaseBody),
+          _errorBanner(auth.ytmError, cs),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildScCard(SonivaStore store, SonivaScheme cs) {
+    final auth = store.state.auth;
+    final (pillText, pillBg, pillFg) = auth.scPending
+        ? ('ログイン中', cs.secondaryContainer, cs.onSecondaryContainer)
+        : auth.scLoggedIn
+            ? ('接続済み', cs.tertiaryContainer, cs.onTertiaryContainer)
+            : ('未接続', cs.surfaceContainer, cs.onSurfaceVariant);
+
+    final String phaseKey = auth.scPending
+        ? 'sc_pending'
+        : auth.scLoggedIn
+            ? 'sc_in_${auth.scName}'
+            : 'sc_out';
+
+    Widget phaseBody;
+    if (auth.scPending) {
+      phaseBody = Container(
+        key: const Key('sc_login_waiting_card'),
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainer,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Column(
+          children: [
+            M3LoadingIndicator(cs: cs, size: 30),
+            const SizedBox(height: 10),
+            Text(
+              auth.scStatus.isNotEmpty
+                  ? auth.scStatus
+                  : '開いたログインウィンドウで SoundCloud にサインインしてください…',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontFamily: kFontSans,
+                fontSize: 12.5,
+                height: 1.4,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            M3PillButton(
+              label: 'キャンセル',
+              cs: cs,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              onTap: () => store.postAction({'cmd': 'auth_sc_cancel'}),
+            ),
+          ],
+        ),
+      );
+    } else if (auth.scLoggedIn) {
+      phaseBody = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainer,
+              borderRadius: BorderRadius.circular(15),
+            ),
+            child: Row(
+              children: [
+                _avatarCircle(
+                  store,
+                  auth.scAvatar,
+                  Icons.cloud_done_rounded,
+                  cs.tertiaryContainer,
+                  cs.onTertiaryContainer,
+                ),
+                const SizedBox(width: 11),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        auth.scName.isNotEmpty ? auth.scName : 'SoundCloud',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      Text(
+                        'いいね・ライブラリを同期中',
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              M3PillButton(
+                label: 'アカウントを切替',
+                icon: Icons.switch_account_rounded,
+                tonal: true,
+                cs: cs,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                onTap: () => store.postAction({'cmd': 'auth_sc_start'}),
+              ),
+              M3PillButton(
+                label: '連携解除',
+                icon: Icons.logout_rounded,
+                cs: cs,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                onTap: () => store.postAction(
+                  {'cmd': 'auth_sc_logout'},
+                  snackOk: 'SoundCloud 連携を解除しました',
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+    } else {
+      phaseBody = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '専用のログインウィンドウから SoundCloud にサインインすると、トークン入力なしでいいね・ライブラリを同期できます。',
+            style: TextStyle(
+              fontFamily: kFontSans,
+              fontSize: 12.5,
+              height: 1.45,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 14),
+          M3PillButton(
+            key: const Key('sc_browser_login_btn'),
+            label: 'SoundCloud でログイン',
+            icon: Icons.login_rounded,
+            primary: true,
+            cs: cs,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            onTap: () => store.postAction({'cmd': 'auth_sc_start'}),
+          ),
+        ],
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: cs.surfaceHigh,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: cs.tertiaryContainer,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(Icons.cloud_rounded,
+                    size: 20, color: cs.onTertiaryContainer),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'SoundCloud',
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              _statusPill(pillText, pillBg, pillFg),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _animatedBody(phaseKey, phaseBody),
+          _errorBanner(auth.scError, cs),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final cs = widget.cs;
+    if (widget.compact) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildYtmCard(store, cs),
+          const SizedBox(height: 12),
+          _buildScCard(store, cs),
+        ],
+      );
+    }
+    return LayoutBuilder(
+      builder: (_, box) {
+        if (box.maxWidth >= 620) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: _buildYtmCard(store, cs)),
+              const SizedBox(width: 12),
+              Expanded(child: _buildScCard(store, cs)),
+            ],
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildYtmCard(store, cs),
+            const SizedBox(height: 12),
+            _buildScCard(store, cs),
+          ],
+        );
+      },
+    );
+  }
 }

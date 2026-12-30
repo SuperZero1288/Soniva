@@ -268,6 +268,10 @@ class _SonivaShellState extends State<SonivaShell>
         HardwareKeyboard.instance.isMetaPressed;
     final alt = HardwareKeyboard.instance.isAltPressed;
     if (ev.logicalKey == LogicalKeyboardKey.escape) {
+      if (widget.store.showUpdateDialog) {
+        widget.store.dismissUpdateDialog();
+        return KeyEventResult.handled;
+      }
       if (_playerOverlayKey.currentState?.hasOpenPopup == true) {
         _playerOverlayKey.currentState?.dismissOpenPopup();
         return KeyEventResult.handled;
@@ -464,10 +468,10 @@ class _SonivaShellState extends State<SonivaShell>
                       skippable: store.setupSkippable,
                     ),
 
-                  // 5) Update Available Modal
+                  // 5) Update Available Modal (Spring-animated, Markdown-formatted, pinned actions!)
                   if (store.showUpdateDialog &&
                       store.state.update?.status == 'available')
-                    _buildUpdateDialog(store, cs),
+                    SonivaUpdateDialog(store: store, cs: cs),
 
                   // 6) Pure Vertical-Slide Frosted Notification Chip (isolated AnimatedBuilder!)
                   AnimatedBuilder(
@@ -1043,134 +1047,6 @@ class _SonivaShellState extends State<SonivaShell>
           ),
         ),
       ),
-    );
-  }
-
-  Widget _buildUpdateDialog(SonivaStore store, SonivaScheme cs) {
-    final upd = store.state.update!;
-    final nextVer = upd.tag.isNotEmpty ? upd.tag : upd.latest;
-    return Stack(
-      children: [
-        GestureDetector(
-          onTap: () {
-            store.showUpdateDialog = false;
-            setState(() {});
-          },
-          child: ColoredBox(color: Colors.black.withValues(alpha: 0.56)),
-        ),
-        Center(
-          child: FrostedGlass(
-            borderRadius: BorderRadius.circular(28),
-            tint: cs.surfaceHigh,
-            blur: store.state.prefs.blur,
-            width: 510,
-            padding: const EdgeInsets.all(24),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.45),
-                blurRadius: 28,
-                offset: const Offset(0, 12),
-              ),
-            ],
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Container(
-                      width: 42,
-                      height: 42,
-                      decoration: BoxDecoration(
-                        color: cs.primaryContainer,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(Icons.auto_awesome_rounded,
-                          color: cs.onPrimaryContainer),
-                    ),
-                    const SizedBox(width: 12),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '新しいアップデートが利用可能です',
-                          style: TextStyle(
-                            fontFamily: kFontSans,
-                            fontSize: 17.5,
-                            fontWeight: FontWeight.w600,
-                            color: cs.onSurface,
-                          ),
-                        ),
-                        Text(
-                          'FORM ${store.state.version} → $nextVer',
-                          style: TextStyle(
-                            fontFamily: kFontMono,
-                            fontSize: 12.5,
-                            color: cs.primary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: cs.surfaceContainer,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: Text(
-                    upd.notes.isEmpty
-                        ? '最新の改善と不具合修正が含まれます。'
-                        : upd.notes,
-                    style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 13.5,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    M3PillButton(
-                      label: 'GitHub を開く',
-                      icon: Icons.open_in_new_rounded,
-                      cs: cs,
-                      onTap: () => store
-                          .postAction({'cmd': 'open_url', 'url': upd.htmlUrl}),
-                    ),
-                    const Spacer(),
-                    M3PillButton(
-                      label: 'あとで',
-                      tonal: true,
-                      cs: cs,
-                      onTap: () {
-                        store.showUpdateDialog = false;
-                        setState(() {});
-                      },
-                    ),
-                    const SizedBox(width: 8),
-                    M3PillButton(
-                      label: '更新する',
-                      icon: Icons.download_rounded,
-                      primary: true,
-                      cs: cs,
-                      onTap: () => store.postAction({
-                        'cmd': 'open_url',
-                        'url':
-                            upd.assetUrl.isNotEmpty ? upd.assetUrl : upd.htmlUrl,
-                      }),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      ],
     );
   }
 }

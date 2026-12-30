@@ -206,10 +206,15 @@ class DesktopEngineServer(
     @Volatile private var systemDarkCached: Boolean = true
     @Volatile private var systemDarkProbed: Boolean = false
 
+    @Volatile private var authYtmStarting: Boolean = false
     @Volatile private var authYtmCode: String? = null
     @Volatile private var authYtmUrl: String? = null
     @Volatile private var authYtmError: String? = null
     @Volatile private var authYtmHandle: DesktopLogin.CancelHandle? = null
+    @Volatile private var authScPending: Boolean = false
+    @Volatile private var authScStatus: String? = null
+    @Volatile private var authScError: String? = null
+    @Volatile private var authScHandle: DesktopLogin.CancelHandle? = null
     @Volatile private var lastUpdateJson: JSONObject? = null
     @Volatile private var shutdownHookCallback: (() -> Unit)? = null
 
@@ -334,6 +339,8 @@ class DesktopEngineServer(
     }
 
     fun stop() {
+        try { authYtmHandle?.cancel(); authYtmHandle = null } catch (_: Throwable) { }
+        try { authScHandle?.cancel(); authScHandle = null } catch (_: Throwable) { }
         try { Player.removeListener(playerListener) } catch (_: Throwable) { }
         syncSpectrumTap(false)
         tickFuture?.cancel(true)
@@ -840,16 +847,19 @@ class DesktopEngineServer(
             }
             "auth_ytm_start" -> {
                 authYtmHandle?.cancel()
+                authYtmStarting = true
                 authYtmError = null
                 authYtmCode = null
                 authYtmUrl = null
                 authYtmHandle = DesktopLogin.startGoogleBrowserLogin(
                     onCodeReady = { code, url ->
+                        authYtmStarting = false
                         authYtmCode = code
                         authYtmUrl = url
                         broadcastStateAsync()
                     },
                     onComplete = { r ->
+                        authYtmStarting = false
                         authYtmCode = null
                         authYtmUrl = null
                         authYtmHandle = null
@@ -866,6 +876,7 @@ class DesktopEngineServer(
             "auth_ytm_cancel" -> {
                 authYtmHandle?.cancel()
                 authYtmHandle = null
+                authYtmStarting = false
                 authYtmCode = null
                 authYtmUrl = null
             }
@@ -922,6 +933,35 @@ class DesktopEngineServer(
                     SetlistStore.addSong(id, songFromJson(songObj))
                     DesktopBootstrap.flushPrefs()
                 }
+            }
+            "auth_sc_start" -> {
+                authScHandle?.cancel()
+                authScPending = true
+                authScStatus = "ログインウィンドウを起動しています…"
+                authScError = null
+                authScHandle = DesktopLogin.startSoundCloudBrowserLogin(
+                    onStatus = { st ->
+                        authScStatus = st
+                        broadcastStateAsync()
+                    },
+                    onComplete = { r ->
+                        authScPending = false
+                        authScStatus = null
+                        authScHandle = null
+                        r.onFailure { authScError = it.message ?: "SoundCloud ログインに失敗しました" }
+                        r.onSuccess {
+                            authScError = null
+                            DesktopBootstrap.flushPrefs()
+                        }
+                        broadcastStateAsync()
+                    },
+                )
+            }
+            "auth_sc_cancel" -> {
+                authScHandle?.cancel()
+                authScHandle = null
+                authScPending = false
+                authScStatus = null
             }
             "auth_sc_token" -> {
                 val tok = req.optString("token").trim()
@@ -1245,6 +1285,7 @@ class DesktopEngineServer(
                 put("ytmName", Prefs.ytName)
                 put("ytmHandle", Prefs.ytHandle)
                 put("ytmPhoto", Prefs.ytPhoto)
+                put("ytmStarting", authYtmStarting)
                 put("ytmPendingCode", authYtmCode ?: "")
                 put("ytmPendingUrl", authYtmUrl ?: "")
                 put("ytmError", authYtmError ?: "")
@@ -1256,6 +1297,9 @@ class DesktopEngineServer(
                 put("scLoggedIn", Prefs.scLoggedIn)
                 put("scName", Prefs.scName)
                 put("scAvatar", Prefs.scAvatar)
+                put("scPending", authScPending)
+                put("scStatus", authScStatus ?: "")
+                put("scError", authScError ?: "")
             })
 
             put("discord", JSONObject().put("status", DesktopDiscordIpc.status).put("active", DesktopDiscordIpc.isActive))
@@ -1283,6 +1327,7 @@ class DesktopEngineServer(
             .put("htmlUrl", r.htmlUrl)
             .put("assetUrl", r.apkUrl ?: "")
             .put("assetName", r.apkName ?: "")
+            .put("assetSizeBytes", r.apkSizeBytes)
         is GitHubUpdater.UpdateResult.UpToDate -> JSONObject().put("status", "up_to_date").put("latest", r.latestVersion)
         is GitHubUpdater.UpdateResult.NoReleases -> JSONObject().put("status", "up_to_date").put("latest", version)
         is GitHubUpdater.UpdateResult.RateLimited -> JSONObject().put("status", "failed").put("error", "GitHub API レート制限中")

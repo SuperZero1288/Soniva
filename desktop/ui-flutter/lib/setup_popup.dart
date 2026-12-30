@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 
 import 'engine.dart';
 import 'models.dart';
@@ -57,14 +59,12 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
 
   late int _step = widget.kind == LaunchOverlay.updateComplete ? _kLastStep : 0;
   bool _forward = true;
-  final _scTokCtrl = TextEditingController();
   late final _dcNameCtrl =
       TextEditingController(text: widget.store.state.prefs.dcActName);
 
   @override
   void dispose() {
     _enterCtrl.dispose();
-    _scTokCtrl.dispose();
     _dcNameCtrl.dispose();
     super.dispose();
   }
@@ -1005,184 +1005,12 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
 
   Widget _buildAccountStep(SonivaScheme cs) {
     final store = widget.store;
-    final auth = store.state.auth;
     return _buildStepSplit(
       icon: Icons.account_circle_rounded,
       title: 'アカウント連携',
-      subtitle: 'ログインすると高音質ストリームやプレイリスト・高評価が同期されます。後から設定でも連携できます。',
+      subtitle: 'ブラウザからログインすると高音質ストリームやプレイリスト・高評価が同期されます。後から設定でも連携できます。',
       cs: cs,
-      rightCard: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.play_circle_rounded, size: 20, color: cs.primary),
-              const SizedBox(width: 8),
-              Text(
-                'YouTube Music',
-                style: TextStyle(
-                  fontFamily: kFontSans,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurface,
-                ),
-              ),
-              const Spacer(),
-              if (auth.ytmLoggedIn)
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: cs.primaryContainer,
-                    borderRadius: BorderRadius.circular(99),
-                  ),
-                  child: Text(
-                    '接続済み',
-                    style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onPrimaryContainer,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          if (auth.ytmLoggedIn)
-            Text(
-              '${auth.ytmName} ${auth.ytmHandle}',
-              style: TextStyle(
-                  fontFamily: kFontSans,
-                  fontSize: 13,
-                  color: cs.onSurfaceVariant),
-            )
-          else if (auth.ytmPendingCode.isNotEmpty)
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: cs.surfaceHigh,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('ブラウザにコードを入力してください:',
-                      style: TextStyle(
-                          fontFamily: kFontSans,
-                          fontSize: 12.5,
-                          color: cs.onSurfaceVariant)),
-                  const SizedBox(height: 4),
-                  SelectableText(
-                    auth.ytmPendingCode,
-                    style: TextStyle(
-                      fontFamily: kFontMono,
-                      fontSize: 24,
-                      fontWeight: FontWeight.w700,
-                      color: cs.primary,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      M3PillButton(
-                        label: '認証ページを開く',
-                        icon: Icons.open_in_new_rounded,
-                        primary: true,
-                        cs: cs,
-                        onTap: () => store.postAction(
-                            {'cmd': 'open_url', 'url': auth.ytmPendingUrl}),
-                      ),
-                      const SizedBox(width: 8),
-                      M3PillButton(
-                        label: 'キャンセル',
-                        cs: cs,
-                        onTap: () => store.postAction({'cmd': 'auth_ytm_cancel'}),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            )
-          else
-            M3PillButton(
-              label: 'Google でログイン',
-              icon: Icons.login_rounded,
-              primary: true,
-              cs: cs,
-              onTap: () => store.postAction({'cmd': 'auth_ytm_start'}),
-            ),
-          const SizedBox(height: 16),
-          Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.35)),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Icon(Icons.cloud_rounded, size: 20, color: cs.tertiary),
-              const SizedBox(width: 8),
-              Text(
-                'SoundCloud',
-                style: TextStyle(
-                  fontFamily: kFontSans,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurface,
-                ),
-              ),
-              const Spacer(),
-              if (auth.scLoggedIn)
-                Text(
-                  auth.scName,
-                  style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 12.5,
-                      color: cs.primary),
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  decoration: BoxDecoration(
-                    color: cs.surfaceHigh,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: TextField(
-                    controller: _scTokCtrl,
-                    style: TextStyle(
-                        fontFamily: kFontSans,
-                        fontSize: 13.5,
-                        color: cs.onSurface),
-                    decoration: InputDecoration(
-                      border: InputBorder.none,
-                      hintText: 'oauth_token を貼り付け（任意）',
-                      hintStyle: TextStyle(
-                          fontFamily: kFontSans, color: cs.onSurfaceVariant),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              M3PillButton(
-                label: '連携',
-                tonal: true,
-                cs: cs,
-                onTap: () async {
-                  final tok = _scTokCtrl.text.trim();
-                  if (tok.isEmpty) return;
-                  _scTokCtrl.clear();
-                  await store.postAction(
-                    {'cmd': 'auth_sc_token', 'token': tok},
-                    snackOk: 'SoundCloud と連携しました',
-                  );
-                },
-              ),
-            ],
-          ),
-        ],
-      ),
+      rightCard: AccountLoginCards(store: store, cs: cs, compact: true),
     );
   }
 
@@ -1582,4 +1410,783 @@ class _ScallopPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _ScallopPainter old) => old.bg != bg;
+}
+
+// ============================================================================
+// Lightweight Release Notes Markdown Parser (Mobile `ReleaseNotesMarkdown` parity)
+// ============================================================================
+
+class MdSpan {
+  final String text;
+  final bool bold;
+  final bool italic;
+  final bool code;
+  final String? linkUrl;
+
+  const MdSpan(
+    this.text, {
+    this.bold = false,
+    this.italic = false,
+    this.code = false,
+    this.linkUrl,
+  });
+}
+
+enum MdBlockKind { heading, paragraph, bullet, numbered, codeBlock, divider }
+
+class MdBlock {
+  final MdBlockKind kind;
+  final int level;
+  final int indent;
+  final String number;
+  final String code;
+  final List<MdSpan> spans;
+
+  const MdBlock(
+    this.kind, {
+    this.level = 0,
+    this.indent = 0,
+    this.number = '',
+    this.code = '',
+    this.spans = const [],
+  });
+}
+
+({List<MdBlock> blocks, bool truncated}) parseReleaseNotesMarkdown(
+  String raw, {
+  int maxBlocks = 48,
+}) {
+  if (raw.trim().isEmpty) return (blocks: const [], truncated: false);
+  final cleaned = raw
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .replaceAll(
+          RegExp(r'<details\b[^>]*>[\s\S]*?</details>', caseSensitive: false),
+          '')
+      .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
+      .replaceAll(RegExp(r'</?[a-zA-Z][^>]*>'), '')
+      .trim();
+  if (cleaned.isEmpty) return (blocks: const [], truncated: false);
+
+  final headingRe = RegExp(r'^(#{1,3})\s+(.+?)\s*#*$');
+  final dividerRe = RegExp(r'^\s*(?:-{3,}|\*{3,}|_{3,})\s*$');
+  final bulletRe = RegExp(r'^(\s*)[-*•]\s+(.+)$');
+  final numRe = RegExp(r'^(\s*)([0-9]{1,3})\.\s+(.+)$');
+
+  final blocks = <MdBlock>[];
+  bool truncated = false;
+  final para = <String>[];
+  bool inFence = false;
+  final codeLines = <String>[];
+
+  bool push(MdBlock b) {
+    if (blocks.length >= maxBlocks) {
+      truncated = true;
+      return false;
+    }
+    blocks.add(b);
+    return true;
+  }
+
+  bool flushPara() {
+    if (para.isEmpty) return true;
+    final t = para.join('\n').trim();
+    para.clear();
+    if (t.isEmpty) return true;
+    return push(MdBlock(MdBlockKind.paragraph, spans: _parseMdInline(t)));
+  }
+
+  for (final line in cleaned.split('\n')) {
+    final tr = line.trim();
+    if (tr.startsWith('```')) {
+      if (!flushPara()) break;
+      if (inFence) {
+        inFence = false;
+        final c = codeLines.join('\n').trim();
+        codeLines.clear();
+        if (c.isNotEmpty && !push(MdBlock(MdBlockKind.codeBlock, code: c))) {
+          break;
+        }
+      } else {
+        inFence = true;
+        codeLines.clear();
+      }
+      continue;
+    }
+    if (inFence) {
+      codeLines.add(line);
+      continue;
+    }
+    if (tr.isEmpty) {
+      if (!flushPara()) break;
+      continue;
+    }
+    if (dividerRe.hasMatch(tr)) {
+      if (!flushPara()) break;
+      if (!push(const MdBlock(MdBlockKind.divider))) break;
+      continue;
+    }
+    final hm = headingRe.firstMatch(tr);
+    if (hm != null) {
+      if (!flushPara()) break;
+      if (!push(MdBlock(
+        MdBlockKind.heading,
+        level: hm.group(1)!.length,
+        spans: _parseMdInline(hm.group(2)!.trim()),
+      ))) {
+        break;
+      }
+      continue;
+    }
+    final bm = bulletRe.firstMatch(line);
+    if (bm != null) {
+      if (!flushPara()) break;
+      final ind = bm.group(1)!.length >= 2 ? 1 : 0;
+      if (!push(MdBlock(
+        MdBlockKind.bullet,
+        indent: ind,
+        spans: _parseMdInline(bm.group(2)!.trim()),
+      ))) {
+        break;
+      }
+      continue;
+    }
+    final nm = numRe.firstMatch(line);
+    if (nm != null) {
+      if (!flushPara()) break;
+      final ind = nm.group(1)!.length >= 2 ? 1 : 0;
+      if (!push(MdBlock(
+        MdBlockKind.numbered,
+        indent: ind,
+        number: nm.group(2)!,
+        spans: _parseMdInline(nm.group(3)!.trim()),
+      ))) {
+        break;
+      }
+      continue;
+    }
+    para.add(tr);
+  }
+  if (!truncated) {
+    if (inFence && codeLines.isNotEmpty) {
+      final c = codeLines.join('\n').trim();
+      if (c.isNotEmpty) push(MdBlock(MdBlockKind.codeBlock, code: c));
+    } else {
+      flushPara();
+    }
+  }
+  return (blocks: blocks, truncated: truncated);
+}
+
+List<MdSpan> _parseMdInline(String text,
+    {bool bold = false, bool italic = false}) {
+  final out = <MdSpan>[];
+  final plain = StringBuffer();
+  void flush() {
+    if (plain.isNotEmpty) {
+      out.add(MdSpan(plain.toString(), bold: bold, italic: italic));
+      plain.clear();
+    }
+  }
+
+  int i = 0;
+  final n = text.length;
+  while (i < n) {
+    final ch = text[i];
+    if (ch == '`') {
+      final end = text.indexOf('`', i + 1);
+      if (end > i + 1) {
+        flush();
+        out.add(MdSpan(text.substring(i + 1, end),
+            bold: bold, italic: italic, code: true));
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch == '[') {
+      final closeB = text.indexOf(']', i + 1);
+      if (closeB > i + 1 && closeB + 1 < n && text[closeB + 1] == '(') {
+        final closeP = text.indexOf(')', closeB + 2);
+        if (closeP > closeB + 2) {
+          final lbl = text.substring(i + 1, closeB);
+          final url = text.substring(closeB + 2, closeP).trim();
+          if (url.startsWith('https://') || url.startsWith('http://')) {
+            flush();
+            out.add(
+                MdSpan(lbl, bold: bold, italic: italic, linkUrl: url));
+            i = closeP + 1;
+            continue;
+          }
+        }
+      }
+    }
+    if (!bold &&
+        i + 1 < n &&
+        ((ch == '*' && text[i + 1] == '*') ||
+            (ch == '_' && text[i + 1] == '_'))) {
+      final mark = text.substring(i, i + 2);
+      final end = text.indexOf(mark, i + 2);
+      if (end > i + 2) {
+        flush();
+        out.addAll(_parseMdInline(text.substring(i + 2, end),
+            bold: true, italic: italic));
+        i = end + 2;
+        continue;
+      }
+    }
+    if (!italic &&
+        ch == '*' &&
+        i + 1 < n &&
+        text[i + 1] != '*' &&
+        text[i + 1] != ' ') {
+      final end = text.indexOf('*', i + 1);
+      if (end > i + 1 && text[end - 1] != ' ') {
+        flush();
+        out.addAll(_parseMdInline(text.substring(i + 1, end),
+            bold: bold, italic: true));
+        i = end + 1;
+        continue;
+      }
+    }
+    plain.write(ch);
+    i++;
+  }
+  flush();
+  return out;
+}
+
+/// Spring-animated, Markdown-formatted, strictly viewport-bounded Update Available Modal:
+/// - Centered bold header with FORM channel version pill (matching mobile `FORM 00.03.000-beta.1`!)
+/// - Smooth inertial scrollable Markdown release notes (`<details>` stripped, bold/code/links rendered!)
+/// - Pinned bottom action bar (`GitHub` / `あとで` / `更新する`) guaranteed visible & clickable at any window size!
+class SonivaUpdateDialog extends StatefulWidget {
+  final SonivaStore store;
+  final SonivaScheme cs;
+
+  const SonivaUpdateDialog({
+    super.key,
+    required this.store,
+    required this.cs,
+  });
+
+  @override
+  State<SonivaUpdateDialog> createState() => _SonivaUpdateDialogState();
+}
+
+class _SonivaUpdateDialogState extends State<SonivaUpdateDialog>
+    with SingleTickerProviderStateMixin {
+  static final SpringDescription _closeSpring =
+      SpringDescription.withDampingRatio(mass: 1.0, stiffness: 420, ratio: 1.0);
+  late final AnimationController _ctrl =
+      AnimationController.unbounded(vsync: this, value: 0.0);
+  bool _closing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.animateWith(SpringSimulation(SonivaMotion.liquid, 0.0, 1.0, 0.0));
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _dismiss() {
+    if (_closing) return;
+    _closing = true;
+    _ctrl
+        .animateWith(
+            SpringSimulation(_closeSpring, _ctrl.value, 0.0, _ctrl.velocity))
+        .whenComplete(() {
+      if (mounted) widget.store.dismissUpdateDialog();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final cs = widget.cs;
+    final upd = store.state.update!;
+    final curBadge = splitFormVersionBadge(store.state.version);
+    final rawNext = upd.tag.isNotEmpty ? upd.tag : upd.latest;
+    final nextBadge = splitFormVersionBadge(
+        rawNext.replaceFirst(RegExp(r'^FORM-', caseSensitive: false), 'FORM '));
+    final parsed = parseReleaseNotesMarkdown(upd.notes);
+    final sizeMb = upd.assetSizeBytes > 0
+        ? '${(upd.assetSizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+        : '';
+
+    final win = MediaQuery.sizeOf(context);
+    final double cardW = math.min(520.0, win.width - 48.0);
+    final double maxCardH = math.min(590.0, win.height - 72.0);
+    final double maxNotesH = math.max(110.0, maxCardH - 258.0);
+    final double estNotesH = parsed.blocks.isEmpty
+        ? 72.0
+        : (parsed.blocks.length * 36.0 + 44.0).clamp(110.0, maxNotesH);
+
+    Widget verChip(String txt, {required bool primary}) {
+      return Container(
+        margin: const EdgeInsets.only(left: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+        decoration: BoxDecoration(
+          color: primary
+              ? cs.onPrimaryContainer.withValues(alpha: 0.16)
+              : cs.onSurfaceVariant.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(99),
+        ),
+        child: Text(
+          txt,
+          style: TextStyle(
+            fontFamily: kFontMono,
+            fontSize: 9.5,
+            fontWeight: FontWeight.w700,
+            color: primary ? cs.onPrimaryContainer : cs.onSurfaceVariant,
+          ),
+        ),
+      );
+    }
+
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (_, child) {
+        final t = _ctrl.value.clamp(0.0, 1.05);
+        final tc = t.clamp(0.0, 1.0);
+        final blurSigma =
+            store.state.prefs.blur ? (12.0 * tc) : 0.0;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _dismiss,
+              child: blurSigma > 0.2
+                  ? BackdropFilter(
+                      filter: buildSmoothBlurFilter(blurSigma),
+                      child: ColoredBox(
+                        color: Colors.black.withValues(alpha: 0.52 * tc),
+                      ),
+                    )
+                  : ColoredBox(
+                      color: Colors.black.withValues(alpha: 0.54 * tc),
+                    ),
+            ),
+            Center(
+              child: Opacity(
+                opacity: tc,
+                child: Transform.translate(
+                  offset: Offset(0, (1.0 - t) * 18.0),
+                  child: Transform.scale(
+                    scale: 0.93 + 0.07 * t,
+                    child: child,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: cardW, maxHeight: maxCardH),
+        child: FrostedGlass(
+          key: const Key('soniva_update_dialog_card'),
+          borderRadius: BorderRadius.circular(28),
+          tint: cs.surfaceHigh,
+          blur: store.state.prefs.blur,
+          width: cardW,
+          padding: const EdgeInsets.fromLTRB(24, 22, 24, 20),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.44),
+              blurRadius: 32,
+              offset: const Offset(0, 14),
+            ),
+          ],
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // 1) Pinned Centered Header
+              Center(
+                child: _ScallopIconBadge(
+                  icon: Icons.system_update_alt_rounded,
+                  bg: cs.primaryContainer,
+                  fg: cs.onPrimaryContainer,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'アップデートがあります',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Center(
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer,
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        nextBadge.base,
+                        style: TextStyle(
+                          fontFamily: kFontMono,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: cs.onPrimaryContainer,
+                        ),
+                      ),
+                      if (nextBadge.chip.isNotEmpty)
+                        verChip(nextBadge.chip, primary: true),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 4,
+                runSpacing: 4,
+                children: [
+                  Text(
+                    '現在: ${curBadge.base}',
+                    style: TextStyle(
+                      fontFamily: kFontMono,
+                      fontSize: 11.5,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  if (curBadge.chip.isNotEmpty)
+                    verChip(curBadge.chip, primary: false),
+                  if (sizeMb.isNotEmpty)
+                    Text(
+                      '• $sizeMb',
+                      style: TextStyle(
+                        fontFamily: kFontMono,
+                        fontSize: 11.5,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+
+              // 2) Scrollable Markdown Release Notes (Flexible guarantees ZERO overflow & clickable buttons at any uiScale!)
+              Flexible(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: estNotesH),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainer.withValues(alpha: 0.88),
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: SmoothDesktopScroll(
+                      fadeSurface: Colors.white,
+                      fadeStart: 14,
+                      fadeEnd: 20,
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+                      child: parsed.blocks.isEmpty
+                          ? Text(
+                              '最新の改善と不具合修正が含まれます。',
+                              style: TextStyle(
+                                fontFamily: kFontSans,
+                                fontSize: 13.5,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            )
+                          : _MarkdownNotesView(
+                              blocks: parsed.blocks,
+                              truncated: parsed.truncated,
+                              htmlUrl: upd.htmlUrl,
+                              cs: cs,
+                              onOpenUrl: (u) => store
+                                  .postAction({'cmd': 'open_url', 'url': u}),
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // 3) Pinned Bottom Action Bar (always visible & clickable!)
+              Row(
+                children: [
+                  M3PillButton(
+                    key: const Key('update_btn_github'),
+                    label: 'GitHub',
+                    icon: Icons.open_in_new_rounded,
+                    cs: cs,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 10),
+                    onTap: () => store
+                        .postAction({'cmd': 'open_url', 'url': upd.htmlUrl}),
+                  ),
+                  const Spacer(),
+                  M3PillButton(
+                    key: const Key('update_btn_later'),
+                    label: 'あとで',
+                    tonal: true,
+                    cs: cs,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 10),
+                    onTap: _dismiss,
+                  ),
+                  const SizedBox(width: 8),
+                  M3PillButton(
+                    key: const Key('update_btn_download'),
+                    label: '更新する',
+                    icon: Icons.download_rounded,
+                    primary: true,
+                    cs: cs,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 10),
+                    onTap: () {
+                      final url = upd.assetUrl.isNotEmpty
+                          ? upd.assetUrl
+                          : upd.htmlUrl;
+                      store.postAction({'cmd': 'open_url', 'url': url});
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MarkdownNotesView extends StatefulWidget {
+  final List<MdBlock> blocks;
+  final bool truncated;
+  final String htmlUrl;
+  final SonivaScheme cs;
+  final ValueChanged<String> onOpenUrl;
+
+  const _MarkdownNotesView({
+    required this.blocks,
+    required this.truncated,
+    required this.htmlUrl,
+    required this.cs,
+    required this.onOpenUrl,
+  });
+
+  @override
+  State<_MarkdownNotesView> createState() => _MarkdownNotesViewState();
+}
+
+class _MarkdownNotesViewState extends State<_MarkdownNotesView> {
+  final List<TapGestureRecognizer> _recognizers = [];
+
+  @override
+  void dispose() {
+    for (final r in _recognizers) {
+      r.dispose();
+    }
+    super.dispose();
+  }
+
+  TapGestureRecognizer _linkTap(String url) {
+    final rec = TapGestureRecognizer()..onTap = () => widget.onOpenUrl(url);
+    _recognizers.add(rec);
+    return rec;
+  }
+
+  TextSpan _buildSpan(
+      List<MdSpan> spans, TextStyle baseStyle, Color linkCol, Color codeBg) {
+    return TextSpan(
+      style: baseStyle,
+      children: [
+        for (final sp in spans)
+          if (sp.code)
+            TextSpan(
+              text: ' ${sp.text} ',
+              style: baseStyle.copyWith(
+                fontFamily: kFontMono,
+                fontSize: (baseStyle.fontSize ?? 13) * 0.90,
+                color: widget.cs.onSurface,
+                backgroundColor: codeBg,
+                fontWeight: sp.bold ? FontWeight.w700 : FontWeight.w500,
+              ),
+            )
+          else if (sp.linkUrl != null)
+            TextSpan(
+              text: sp.text,
+              style: baseStyle.copyWith(
+                color: linkCol,
+                decoration: TextDecoration.underline,
+                decorationColor: linkCol,
+                fontWeight: sp.bold ? FontWeight.w600 : baseStyle.fontWeight,
+              ),
+              recognizer: _linkTap(sp.linkUrl!),
+            )
+          else
+            TextSpan(
+              text: sp.text,
+              style: baseStyle.copyWith(
+                fontWeight: sp.bold ? FontWeight.w600 : baseStyle.fontWeight,
+                fontStyle: sp.italic ? FontStyle.italic : baseStyle.fontStyle,
+                color: sp.bold ? widget.cs.onSurface : baseStyle.color,
+              ),
+            ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    for (final r in _recognizers) {
+      r.dispose();
+    }
+    _recognizers.clear();
+
+    final cs = widget.cs;
+    final headingCol = cs.style.ev > 0.5 ? cs.onSurface : cs.primary;
+    final codeBg = cs.onSurfaceVariant.withValues(alpha: cs.dark ? 0.22 : 0.12);
+    final bodyStyle = TextStyle(
+      fontFamily: kFontSans,
+      fontSize: 13,
+      height: 1.5,
+      color: cs.onSurfaceVariant,
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (int idx = 0; idx < widget.blocks.length; idx++) ...[
+          if (idx > 0)
+            SizedBox(
+              height: switch (widget.blocks[idx].kind) {
+                MdBlockKind.heading => 14,
+                MdBlockKind.divider => 10,
+                MdBlockKind.paragraph || MdBlockKind.codeBlock => 8,
+                MdBlockKind.bullet || MdBlockKind.numbered => 6,
+              },
+            ),
+          switch (widget.blocks[idx].kind) {
+            MdBlockKind.heading => RichText(
+                text: _buildSpan(
+                  widget.blocks[idx].spans,
+                  TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: widget.blocks[idx].level <= 2 ? 14.5 : 13.5,
+                    fontWeight: FontWeight.w700,
+                    height: 1.35,
+                    color: headingCol,
+                  ),
+                  headingCol,
+                  codeBg,
+                ),
+              ),
+            MdBlockKind.paragraph => RichText(
+                text: _buildSpan(
+                    widget.blocks[idx].spans, bodyStyle, headingCol, codeBg),
+              ),
+            MdBlockKind.bullet => Padding(
+                padding: EdgeInsets.only(left: widget.blocks[idx].indent * 14.0),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8, top: 1),
+                      child: Text(
+                        widget.blocks[idx].indent > 0 ? '◦' : '•',
+                        style: TextStyle(
+                          fontFamily: kFontSans,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: headingCol,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: RichText(
+                        text: _buildSpan(widget.blocks[idx].spans, bodyStyle,
+                            headingCol, codeBg),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            MdBlockKind.numbered => Padding(
+                padding: EdgeInsets.only(left: widget.blocks[idx].indent * 14.0),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Text(
+                        '${widget.blocks[idx].number}.',
+                        style: TextStyle(
+                          fontFamily: kFontMono,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: headingCol,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: RichText(
+                        text: _buildSpan(widget.blocks[idx].spans, bodyStyle,
+                            headingCol, codeBg),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            MdBlockKind.codeBlock => Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                decoration: BoxDecoration(
+                  color: codeBg,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  widget.blocks[idx].code,
+                  style: TextStyle(
+                    fontFamily: kFontMono,
+                    fontSize: 12,
+                    height: 1.4,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+            MdBlockKind.divider => Divider(
+                height: 1,
+                color: cs.outlineVariant.withValues(alpha: 0.35),
+              ),
+          },
+        ],
+        if (widget.truncated && widget.htmlUrl.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          GestureDetector(
+            onTap: () => widget.onOpenUrl(widget.htmlUrl),
+            child: Text(
+              '続きは GitHub で見る',
+              style: TextStyle(
+                fontFamily: kFontSans,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: headingCol,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
 }
