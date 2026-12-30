@@ -1250,6 +1250,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 },
               ),
               _switchRow(
+                '常に小さいタブを使用する',
+                'オンにするとウィンドウ幅に関わらず常に縦画面用のコンパクトなタブバーになります',
+                prefs.desktopAlwaysCompactDock,
+                cs,
+                (v) {
+                  _setFocus(PreviewFocus.tabBar);
+                  store.setPref('desktop_always_compact_dock', v);
+                },
+              ),
+              _switchRow(
                 'ウィンドウマネージャーの影響を受ける',
                 'オフ（推奨）時は Windows タイリング WM の強制フルサイズ化を防ぎます',
                 prefs.desktopWmManaged,
@@ -2822,7 +2832,13 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       value: widget.store.state.prefs.spectrumEnabled ? 1.0 : 0.0);
   late final AnimationController _tabLblCtrl = AnimationController.unbounded(
       vsync: this,
-      value: widget.store.state.prefs.desktopShowTabLabels ? 1.0 : 0.0);
+      value: (widget.store.state.prefs.desktopShowTabLabels &&
+              !widget.store.state.prefs.desktopAlwaysCompactDock)
+          ? 1.0
+          : 0.0);
+  late final AnimationController _compactDockCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.desktopAlwaysCompactDock ? 1.0 : 0.0);
   late final AnimationController _blurCtrl = AnimationController.unbounded(
       vsync: this, value: widget.store.state.prefs.blur ? 1.0 : 0.0);
   late final AnimationController _uiScaleCtrl = AnimationController.unbounded(
@@ -3160,9 +3176,14 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       _spring(_specOnCtrl, p.spectrumEnabled ? 1.0 : 0.0,
           SonivaMotion.spatialDefault);
     }
-    if (p.desktopShowTabLabels != op.desktopShowTabLabels) {
-      _spring(_tabLblCtrl, p.desktopShowTabLabels ? 1.0 : 0.0,
-          SonivaMotion.spatialDefault);
+    if (p.desktopShowTabLabels != op.desktopShowTabLabels ||
+        p.desktopAlwaysCompactDock != op.desktopAlwaysCompactDock) {
+      final showLbl = p.desktopShowTabLabels && !p.desktopAlwaysCompactDock;
+      _spring(_tabLblCtrl, showLbl ? 1.0 : 0.0, SonivaMotion.spatialDefault);
+    }
+    if (p.desktopAlwaysCompactDock != op.desktopAlwaysCompactDock) {
+      _spring(
+          _compactDockCtrl, p.desktopAlwaysCompactDock ? 1.0 : 0.0, SonivaMotion.liquid);
     }
     if (p.blur != op.blur) {
       _spring(_blurCtrl, p.blur ? 1.0 : 0.0, SonivaMotion.spatialDefault);
@@ -3293,6 +3314,7 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     _wavePosCtrl.dispose();
     _specOnCtrl.dispose();
     _tabLblCtrl.dispose();
+    _compactDockCtrl.dispose();
     _blurCtrl.dispose();
     _uiScaleCtrl.dispose();
     _dynArtCtrl.dispose();
@@ -3515,6 +3537,7 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                           _wavePosCtrl,
                           _specOnCtrl,
                           _tabLblCtrl,
+                          _compactDockCtrl,
                           _blurCtrl,
                           _uiScaleCtrl,
                           _dynArtCtrl,
@@ -3569,6 +3592,7 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                                 wavePosP: _wavePosCtrl.value.clamp(0.0, 2.0),
                                 specOnP: _specOnCtrl.value.clamp(0.0, 1.0),
                                 tabLblP: _tabLblCtrl.value.clamp(0.0, 1.0),
+                                compactDockP: _compactDockCtrl.value.clamp(0.0, 1.0),
                                 blurP: _blurCtrl.value.clamp(0.0, 1.0),
                                 uiScaleP: _uiScaleCtrl.value.clamp(0.85, 1.40),
                                 catAccentP: _catBgAccentCtrl.value.clamp(0.0, 1.0),
@@ -3631,6 +3655,7 @@ class _DualPreviewPainter extends CustomPainter {
   final double wavePosP;
   final double specOnP;
   final double tabLblP;
+  final double compactDockP;
   final double blurP;
   final double uiScaleP;
   final double catAccentP;
@@ -3675,6 +3700,7 @@ class _DualPreviewPainter extends CustomPainter {
     required this.wavePosP,
     required this.specOnP,
     required this.tabLblP,
+    required this.compactDockP,
     required this.blurP,
     required this.uiScaleP,
     required this.catAccentP,
@@ -3858,9 +3884,12 @@ class _DualPreviewPainter extends CustomPainter {
     final dockY = frame.bottom - dockH - 6.0 * u;
     final gap = 3.2 * u;
     // Synchronize tab bar width & labels identically across BOTH Home and Now Playing previews!
-    final tabW = lerpDouble(34.0, 66.0, tabLblP)! * u;
-    final playW = playerMode ? dockH : math.min(frame.width * 0.30, 74.0 * u);
-    final volW = 30.0 * u;
+    final cd = compactDockP.clamp(0.0, 1.0);
+    final effLblP = (tabLblP * (1.0 - cd)).clamp(0.0, 1.0);
+    final tabW = lerpDouble(34.0, 66.0, effLblP)! * u;
+    final widePlayW = math.min(frame.width * 0.30, 74.0 * u);
+    final playW = playerMode ? dockH : lerpDouble(widePlayW, dockH, cd)!;
+    final volW = lerpDouble(30.0 * u, dockH, cd)!;
     final setW = dockH;
     final totalW = tabW + gap + playW + gap + volW + gap + setW;
     final fit = totalW > frame.width - 14 * u
@@ -3971,64 +4000,78 @@ class _DualPreviewPainter extends CustomPainter {
       );
     } else {
       final artD = dockH - 4.4 * u;
+      final cx = lerpDouble(playR.left + 2.2 * u + artD * 0.5, playR.center.dx, cd)!;
       canvas.drawCircle(
-        Offset(playR.left + 2.2 * u + artD * 0.5, playR.center.dy),
+        Offset(cx, playR.center.dy),
         artD * 0.5,
         Paint()..color = s.primary,
       );
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          Rect.fromLTWH(playR.left + artD + 5 * u, playR.top + 4 * u,
-              math.max(6.0, pw - artD - 20 * u), 3.2 * u),
-          Radius.circular(1.6 * u),
-        ),
-        Paint()..color = s.onSurface.withValues(alpha: 0.78),
-      );
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          Rect.fromLTWH(playR.left + artD + 5 * u, playR.top + 9 * u,
-              math.max(4.0, (pw - artD - 20 * u) * 0.6), 2.2 * u),
-          Radius.circular(1.1 * u),
-        ),
-        Paint()..color = s.onSurfaceVariant.withValues(alpha: 0.52),
-      );
-      canvas.drawCircle(
-        Offset(playR.right - 7 * u, playR.center.dy),
-        4.2 * u,
-        Paint()..color = s.primary,
-      );
+      final wideVis = (1.0 - cd * 1.4).clamp(0.0, 1.0);
+      if (wideVis > 0.02 && pw > dockH + 8 * u) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(playR.left + artD + 5 * u, playR.top + 4 * u,
+                math.max(6.0, pw - artD - 20 * u), 3.2 * u),
+            Radius.circular(1.6 * u),
+          ),
+          Paint()..color = s.onSurface.withValues(alpha: 0.78 * wideVis),
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(playR.left + artD + 5 * u, playR.top + 9 * u,
+                math.max(4.0, (pw - artD - 20 * u) * 0.6), 2.2 * u),
+            Radius.circular(1.1 * u),
+          ),
+          Paint()..color = s.onSurfaceVariant.withValues(alpha: 0.52 * wideVis),
+        );
+        canvas.drawCircle(
+          Offset(playR.right - 7 * u, playR.center.dy),
+          4.2 * u,
+          Paint()..color = s.primary.withValues(alpha: wideVis),
+        );
+      }
     }
 
-    // 3) Volume Pill
+    // 3) Volume Pill (morphs smoothly to 1-icon circle when compactDockP -> 1!)
     final volR = Rect.fromLTWH(playR.right + gp, dockY, vw, dockH);
     drawGlassPill(volR, fillCol);
-    final vl = volR.left + 5 * u;
-    final vr = volR.right - 5 * u;
-    final vx = lerpDouble(vl, vr, 0.72)!;
-    canvas.drawLine(
-      Offset(vl, volR.center.dy),
-      Offset(vr, volR.center.dy),
-      Paint()
-        ..strokeWidth = 2.0 * u
-        ..strokeCap = StrokeCap.round
-        ..color = s.onSurface.withValues(alpha: 0.18),
-    );
-    canvas.drawLine(
-      Offset(vl, volR.center.dy),
-      Offset(vx, volR.center.dy),
-      Paint()
-        ..strokeWidth = 2.0 * u
-        ..strokeCap = StrokeCap.round
-        ..color = s.signalAccent,
-    );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromCenter(
-            center: Offset(vx, volR.center.dy), width: 1.8 * u, height: 7 * u),
-        Radius.circular(1.0 * u),
-      ),
-      Paint()..color = s.signalAccent,
-    );
+    if (cd > 0.55) {
+      canvas.drawCircle(
+        volR.center,
+        2.5 * u,
+        Paint()
+          ..color = s.onSurface
+              .withValues(alpha: ((cd - 0.55) / 0.45).clamp(0.0, 1.0)),
+      );
+    } else {
+      final vl = volR.left + 5 * u;
+      final vr = volR.right - 5 * u;
+      final vx = lerpDouble(vl, vr, 0.72)!;
+      canvas.drawLine(
+        Offset(vl, volR.center.dy),
+        Offset(vr, volR.center.dy),
+        Paint()
+          ..strokeWidth = 2.0 * u
+          ..strokeCap = StrokeCap.round
+          ..color = s.onSurface.withValues(alpha: 0.18),
+      );
+      canvas.drawLine(
+        Offset(vl, volR.center.dy),
+        Offset(vx, volR.center.dy),
+        Paint()
+          ..strokeWidth = 2.0 * u
+          ..strokeCap = StrokeCap.round
+          ..color = s.signalAccent,
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(
+              center: Offset(vx, volR.center.dy), width: 1.8 * u, height: 7 * u),
+          Radius.circular(1.0 * u),
+        ),
+        Paint()..color = s.signalAccent,
+      );
+    }
 
     // 4) Settings Circle
     final setR = Rect.fromLTWH(volR.right + gp, dockY, sw, dockH);

@@ -1360,27 +1360,53 @@ void main() {
     store.dispose();
   });
 
-  test('computeSpectrumTrailBands draws shutter trails strictly above live bar (zero opacity jump)', () {
-    // Motion blur OFF -> zero trail segments
-    expect(
-      computeSpectrumTrailBands(liveH: 60, t1H: 80, t2H: 95, t3H: 110, motionBlur: false),
-      isEmpty,
+  test('solveMotionBlurPassAlphas matches exact base opacity across stacked 4-pass Porter-Duff blend', () {
+    for (final target in const [0.15, 0.35, 0.64, 0.85, 0.95]) {
+      final p = solveMotionBlurPassAlphas(target);
+      expect(p.a3, lessThan(p.a2));
+      expect(p.a2, lessThan(p.a1));
+      expect(p.a1, lessThan(p.a0));
+      final combined = 1.0 -
+          (1.0 - p.a3) * (1.0 - p.a2) * (1.0 - p.a1) * (1.0 - p.a0);
+      expect(combined, closeTo(target, 1e-4));
+    }
+  });
+
+  test('Short portrait (460x560) & cramped landscape (640x560) never overflow stage or collide transport', () {
+    // Image 1: minimum short portrait window
+    final pSt = computePlayerStageLayout(
+      size: const Size(460, 560),
+      drawerP: 0.0,
+      showWaveform: true,
     );
-    // Steady or rising bar with motion blur ON -> zero overlap onto live bar!
-    expect(
-      computeSpectrumTrailBands(liveH: 80, t1H: 80, t2H: 70, t3H: 60, motionBlur: true),
-      isEmpty,
+    expect(pSt.portrait, isTrue);
+    expect(pSt.artRect.bottom, lessThanOrEqualTo(pSt.titleRect.top + 0.1));
+    expect(pSt.transportRect.bottom, lessThanOrEqualTo(pSt.stageTop + pSt.stageH + 0.5));
+    expect(pSt.shuffleRect.right, lessThanOrEqualTo(pSt.transportRect.left + 0.5));
+    expect(pSt.transportRect.right, lessThanOrEqualTo(pSt.repeatRect.left + 0.5));
+
+    // Image 2: narrow square-ish landscape window
+    final lSt = computePlayerStageLayout(
+      size: const Size(640, 560),
+      drawerP: 0.0,
+      showWaveform: true,
     );
-    // Falling bar -> strictly non-overlapping bands strictly >= liveH!
-    final segs = computeSpectrumTrailBands(
-        liveH: 40, t1H: 70, t2H: 90, t3H: 110, motionBlur: true);
-    expect(segs.length, 3);
-    expect(segs[0].baseH, 40);
-    expect(segs[0].topH, 70);
-    expect(segs[1].baseH, 70);
-    expect(segs[1].topH, 90);
-    expect(segs[2].baseH, 90);
-    expect(segs[2].topH, 110);
+    expect(lSt.portrait, isFalse);
+    expect(lSt.transportRect.bottom, lessThanOrEqualTo(lSt.stageTop + lSt.stageH + 0.5));
+    expect(lSt.shuffleRect.right, lessThan(lSt.transportRect.left));
+    expect(lSt.transportRect.right, lessThan(lSt.repeatRect.left));
+
+    // Always-small-tabs pref forces vertical compact dock even on wide 1360x840 windows!
+    final compactWide = computeDockMetrics(
+      const Size(1360, 840),
+      true,
+      alwaysCompact: true,
+    );
+    expect(compactWide.narrow, isTrue);
+    expect(compactWide.showLabels, isFalse);
+    expect(compactWide.barW, kDockHeight);
+    expect(compactWide.volW, kDockHeight);
+    expect(compactWide.setW, kDockHeight);
   });
 
   testWidgets('Volume chip blurs ungrouped above 3-tab strip, Search bar blocks shortcuts, Artists render & Now Playing artist jumps to Artist page',
@@ -1468,6 +1494,15 @@ void main() {
     await tester.tap(find.byKey(const Key('now_playing_artist_link')));
     await tester.pump();
     expect(store.browse, isNotNull);
+
+    // 5) Appearance settings exposes "常に小さいタブを使用する" toggle!
+    store.closeBrowse();
+    store.selectTab(DesktopTab.settings);
+    store.openSettingsPage(SettingsPage.appearance);
+    for (int i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(find.text('常に小さいタブを使用する', skipOffstage: false), findsOneWidget);
     expect(tester.takeException(), isNull);
     store.dispose();
   });

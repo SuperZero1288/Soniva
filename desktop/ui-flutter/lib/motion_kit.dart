@@ -3725,32 +3725,34 @@ class _AudioSpectrumViewState extends State<AudioSpectrumView>
   }
 }
 
-/// Pure non-overlapping shutter-echo trail segments strictly ABOVE the live bar (unit-tested):
-/// Guarantees toggling `motionBlur` ON/OFF NEVER alters the opacity of the live bar body!
-typedef SpectrumTrailSeg = ({double baseH, double topH, double alphaScale, double widthScale});
+/// Solves exact Porter-Duff `SrcOver` per-pass alphas `(a3, a2, a1, a0)` for 4 stacked full-bar
+/// motion-blur layers so their combined opacity equals `targetAlpha` (base = motionBlur OFF!) within `< 1e-4`!
+typedef SpectrumPassAlphas = ({double a3, double a2, double a1, double a0});
 
-List<SpectrumTrailSeg> computeSpectrumTrailBands({
-  required double liveH,
-  required double t1H,
-  required double t2H,
-  required double t3H,
-  required bool motionBlur,
-}) {
-  if (!motionBlur) return const [];
-  final out = <SpectrumTrailSeg>[];
-  double floorH = liveH;
-  if (t1H > floorH + 0.4) {
-    out.add((baseH: floorH, topH: t1H, alphaScale: 0.44, widthScale: 1.05));
-    floorH = t1H;
+SpectrumPassAlphas solveMotionBlurPassAlphas(double targetAlpha) {
+  final target = targetAlpha.clamp(0.0, 0.985);
+  if (target <= 0.001) return (a3: 0.0, a2: 0.0, a1: 0.0, a0: 0.0);
+  const w3 = 0.18;
+  const w2 = 0.30;
+  const w1 = 0.46;
+  const w0 = 1.00;
+  double lo = 0.0;
+  double hi = 1.0;
+  for (int iter = 0; iter < 16; iter++) {
+    final mid = (lo + hi) * 0.5;
+    final combined = 1.0 -
+        (1.0 - mid * w3) *
+            (1.0 - mid * w2) *
+            (1.0 - mid * w1) *
+            (1.0 - mid * w0);
+    if (combined < target) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
   }
-  if (t2H > floorH + 0.4) {
-    out.add((baseH: floorH, topH: t2H, alphaScale: 0.28, widthScale: 1.11));
-    floorH = t2H;
-  }
-  if (t3H > floorH + 0.4) {
-    out.add((baseH: floorH, topH: t3H, alphaScale: 0.15, widthScale: 1.17));
-  }
-  return out;
+  final k = (lo + hi) * 0.5;
+  return (a3: k * w3, a2: k * w2, a1: k * w1, a0: k * w0);
 }
 
 class _SpectrumPainter extends CustomPainter {
@@ -3777,85 +3779,57 @@ class _SpectrumPainter extends CustomPainter {
     final n = live.length;
     final step = size.width / n;
     final bw = math.max(1.8, step * barWidthRatio);
-    final r = Radius.circular(bw * 0.5);
     final maxH = size.height * 0.94;
     final paint = Paint();
-    // Exact constant primary-bar opacity regardless of `motionBlur` ON/OFF!
-    final liveAlpha = (0.72 * opacity).clamp(0.0, 1.0);
+    // Base target opacity (motionBlur OFF) — motionBlur ON solves exact Porter-Duff stacked ratios to match!
+    final baseAlpha = (0.64 * opacity).clamp(0.0, 0.96);
     final tipCol = Color.lerp(color, Colors.white, 0.22)!;
 
-    // 1) Optional falling shutter-echo trails drawn STRICTLY ABOVE `bhLive` (zero alpha stacking on bar body!)
-    if (motionBlur) {
-      for (int i = 0; i < n; i++) {
-        final bhLive = live[i] <= 0.001
-            ? 0.0
-            : math.max(2.0, live[i].clamp(0.0, 1.0) * maxH);
-        final bh1 = t1[i] <= 0.001
-            ? 0.0
-            : math.max(2.0, t1[i].clamp(0.0, 1.0) * maxH);
-        final bh2 = t2[i] <= 0.001
-            ? 0.0
-            : math.max(2.0, t2[i].clamp(0.0, 1.0) * maxH);
-        final bh3 = t3[i] <= 0.001
-            ? 0.0
-            : math.max(2.0, t3[i].clamp(0.0, 1.0) * maxH);
-        final segs = computeSpectrumTrailBands(
-          liveH: bhLive,
-          t1H: bh1,
-          t2H: bh2,
-          t3H: bh3,
-          motionBlur: true,
-        );
-        if (segs.isEmpty) continue;
-        final cx = i * step + step * 0.5;
-        for (final seg in segs) {
-          final ew = bw * seg.widthScale;
-          final er = Radius.circular(ew * 0.5);
-          paint.color = tipCol.withValues(
-              alpha: (liveAlpha * seg.alphaScale).clamp(0.0, 1.0));
-          canvas.drawRRect(
-            RRect.fromRectAndCorners(
-              Rect.fromLTRB(
-                cx - ew * 0.5,
-                size.height - seg.topH,
-                cx + ew * 0.5,
-                size.height - seg.baseH,
-              ),
-              topLeft: er,
-              topRight: er,
-            ),
-            paint,
-          );
-        }
+    void drawFullPass(Float64List vals, double a, {double widthScale = 1.0, bool useGrad = false}) {
+      if (a <= 0.002) return;
+      final ew = bw * widthScale;
+      final r = Radius.circular(ew * 0.5);
+      if (useGrad) {
+        paint.shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          stops: const [0.0, 0.52, 1.0],
+          colors: [
+            tipCol.withValues(alpha: (a * 1.06).clamp(0.0, 1.0)),
+            color.withValues(alpha: a.clamp(0.0, 1.0)),
+            color.withValues(alpha: (a * 1.02).clamp(0.0, 1.0)),
+          ],
+        ).createShader(Rect.fromLTWH(0, size.height - maxH, size.width, maxH));
+      } else {
+        paint.shader = null;
+        paint.color = tipCol.withValues(alpha: a.clamp(0.0, 1.0));
       }
+      for (int i = 0; i < vals.length; i++) {
+        final v = vals[i];
+        if (v <= 0.001) continue;
+        final bh = math.max(2.0, v.clamp(0.0, 1.0) * maxH);
+        final cx = i * step + step * 0.5;
+        canvas.drawRRect(
+          RRect.fromRectAndCorners(
+            Rect.fromLTWH(cx - ew * 0.5, size.height - bh, ew, bh),
+            topLeft: r,
+            topRight: r,
+          ),
+          paint,
+        );
+      }
+      paint.shader = null;
     }
 
-    // 2) Crisp bottom-anchored primary bars with identical opacity whether motionBlur is ON or OFF!
-    paint.shader = LinearGradient(
-      begin: Alignment.topCenter,
-      end: Alignment.bottomCenter,
-      stops: const [0.0, 0.52, 1.0],
-      colors: [
-        tipCol.withValues(alpha: (liveAlpha * 1.08).clamp(0.0, 1.0)),
-        color.withValues(alpha: liveAlpha),
-        color.withValues(alpha: (liveAlpha * 1.04).clamp(0.0, 1.0)),
-      ],
-    ).createShader(Rect.fromLTWH(0, size.height - maxH, size.width, maxH));
-    for (int i = 0; i < n; i++) {
-      final v = live[i];
-      if (v <= 0.001) continue;
-      final bh = math.max(2.0, v.clamp(0.0, 1.0) * maxH);
-      final x = i * step + (step - bw) * 0.5;
-      canvas.drawRRect(
-        RRect.fromRectAndCorners(
-          Rect.fromLTWH(x, size.height - bh, bw, bh),
-          topLeft: r,
-          topRight: r,
-        ),
-        paint,
-      );
+    if (motionBlur) {
+      final p = solveMotionBlurPassAlphas(baseAlpha);
+      drawFullPass(t3, p.a3, widthScale: 1.14);
+      drawFullPass(t2, p.a2, widthScale: 1.08);
+      drawFullPass(t1, p.a1, widthScale: 1.03);
+      drawFullPass(live, p.a0, useGrad: true);
+    } else {
+      drawFullPass(live, baseAlpha, useGrad: true);
     }
-    paint.shader = null;
   }
 
   @override

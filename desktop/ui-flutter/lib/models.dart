@@ -840,6 +840,7 @@ class PrefsData {
   final bool setupDone;
   final String lastAppVersion;
   final bool desktopShowTabLabels;
+  final bool desktopAlwaysCompactDock;
   final bool desktopWmManaged;
   final int desktopUiScaleIdx;
   final double desktopUiScale;
@@ -895,6 +896,7 @@ class PrefsData {
     this.setupDone = false,
     this.lastAppVersion = '',
     this.desktopShowTabLabels = true,
+    this.desktopAlwaysCompactDock = false,
     this.desktopWmManaged = false,
     this.desktopUiScaleIdx = 1,
     this.desktopUiScale = 1.15,
@@ -963,6 +965,7 @@ class PrefsData {
         setupDone: j['setup_done'] == true,
         lastAppVersion: (j['last_app_version'] ?? '').toString(),
         desktopShowTabLabels: j['desktop_show_tab_labels'] != false,
+        desktopAlwaysCompactDock: j['desktop_always_compact_dock'] == true,
         desktopWmManaged: j['desktop_wm_managed'] == true,
         desktopUiScaleIdx: (j['desktop_ui_scale_idx'] as num?)?.toInt() ?? 1,
         desktopUiScale: _resolveUiScale(j),

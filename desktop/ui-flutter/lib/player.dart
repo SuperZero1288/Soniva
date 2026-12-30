@@ -455,12 +455,13 @@ class DockMetrics {
 DockMetrics computeDockMetrics(
   Size win,
   bool showLabelsPref, {
+  bool alwaysCompact = false,
   double barHoverP = 0.0,
   double volHoverP = 0.0,
   double expandP = 0.0,
 }) {
-  final compact = win.width < 920;
-  final narrow = win.width < 770;
+  final compact = alwaysCompact || win.width < 920;
+  final narrow = alwaysCompact || win.width < 770;
   final showLabels = showLabelsPref && !compact && !narrow;
   return _buildDockMetrics(
     win: win,
@@ -707,22 +708,51 @@ PlayerStageLayout computePlayerStageLayout({
 }) {
   final d = drawerP.clamp(0.0, 1.0);
   final portrait = forcePortrait ?? (size.height > size.width);
-  const padH = 32.0;
+  final padH = size.width < 680 ? 22.0 : 32.0;
   const padTop = 46.0;
   const padBot = 92.0;
-  const headerH = 54.0;
-  const stripH = 56.0;
+  final headerH = size.height < 640 ? 48.0 : 54.0;
+  final stripH = size.height < 640 ? 50.0 : 56.0;
   final stageTop = padTop + headerH;
-  final stageW = math.max(240.0, size.width - padH * 2);
+  final stageW = math.max(220.0, size.width - padH * 2);
   final stageH =
-      math.max(260.0, size.height - padTop - padBot - headerH - stripH);
-  final seekH = showWaveform ? 54.0 : 38.0;
+      math.max(200.0, size.height - padTop - padBot - headerH - stripH);
 
   if (portrait) {
-    final closedArtSz =
-        math.min(stageW - 16.0, math.max(220.0, stageH - 290.0))
-            .clamp(220.0, 440.0);
-    final upperH = math.max(closedArtSz, stageH - 296.0);
+    // Dynamically fit BOTH art AND controls strictly inside `[stageTop .. stageTop + stageH]`
+    // so short vertical windows (e.g. 460x560) NEVER collide with the 3-tab strip or bottom dock!
+    final vScale = ((stageH - 220.0) / 340.0).clamp(0.0, 1.0);
+    final ctrlW = math.min(500.0, stageW);
+    final ctrlL = (size.width - ctrlW) * 0.5;
+
+    final titleH = lerpDouble(44.0, 60.0, vScale)!;
+    final chipH = lerpDouble(28.0, 34.0, vScale)!;
+    final effSeekH = showWaveform
+        ? lerpDouble(34.0, 54.0, vScale)!
+        : lerpDouble(28.0, 38.0, vScale)!;
+    final gap1 = lerpDouble(4.0, 8.0, vScale)!;
+    final gap2 = lerpDouble(4.0, 10.0, vScale)!;
+    final transGap = lerpDouble(5.0, 12.0, vScale)!;
+    final actBtnSz = lerpDouble(34.0, 40.0, vScale)!;
+
+    double closedSkip = lerpDouble(40.0, 54.0, vScale)!;
+    double closedPlay = lerpDouble(52.0, 78.0, vScale)!;
+    double closedGap = lerpDouble(10.0, 16.0, vScale)!;
+    double shufSz = lerpDouble(34.0, 44.0, vScale)!;
+    final needRowW = closedSkip * 2 + closedPlay + closedGap * 2 + shufSz * 2 + 12.0;
+    if (needRowW > ctrlW) {
+      final hFit = (ctrlW / needRowW).clamp(0.66, 1.0);
+      closedSkip *= hFit;
+      closedPlay *= hFit;
+      closedGap *= hFit;
+      shufSz *= hFit;
+    }
+
+    final totalCtrlH =
+        titleH + gap1 + chipH + gap2 + effSeekH + 2.0 + 18.0 + transGap + closedPlay;
+    final availArtH = math.max(76.0, stageH - totalCtrlH - 10.0);
+    final closedArtSz = math.min(stageW - 16.0, availArtH).clamp(76.0, 440.0);
+    final upperH = math.max(closedArtSz, stageH - totalCtrlH - 10.0);
     final closedArt = Rect.fromCenter(
       center: Offset(size.width * 0.5, stageTop + upperH * 0.5),
       width: closedArtSz,
@@ -731,34 +761,34 @@ PlayerStageLayout computePlayerStageLayout({
     final openArt = Rect.fromLTWH(padH, stageTop + 3.0, 54.0, 54.0);
     final artRect = Rect.lerp(closedArt, openArt, d)!;
 
-    final ctrlW = math.min(500.0, stageW);
-    final ctrlL = (size.width - ctrlW) * 0.5;
-    final ctrlTop = stageTop + upperH + 8.0;
+    final ctrlTop = math.min(
+      stageTop + upperH + 8.0,
+      stageTop + math.max(0.0, stageH - totalCtrlH),
+    );
 
-    const actBtnSz = 40.0;
-    const actGroupW = actBtnSz * 3.0 + 8.0;
-    final closedTitle = Rect.fromLTWH(ctrlL, ctrlTop, ctrlW - actGroupW, 60.0);
+    final actGroupW = actBtnSz * 3.0 + 8.0;
+    final closedTitle =
+        Rect.fromLTWH(ctrlL, ctrlTop, math.max(80.0, ctrlW - actGroupW), titleH);
     final openTitle = Rect.fromLTWH(
         padH + 68.0, stageTop + 3.0, math.max(80.0, stageW - 126.0), 54.0);
     final titleRect = Rect.lerp(closedTitle, openTitle, d)!;
 
     final actionsRect = Rect.fromLTWH(
-      ctrlL + ctrlW - actGroupW + 8.0,
+      ctrlL + ctrlW - actBtnSz * 3.0,
       closedTitle.center.dy - actBtnSz * 0.5,
       actBtnSz * 3.0,
       actBtnSz,
     );
-    final chipsRect = Rect.fromLTWH(ctrlL, closedTitle.bottom + 8.0, ctrlW, 34.0);
-    final seekRect = Rect.fromLTWH(ctrlL, chipsRect.bottom + 10.0, ctrlW, seekH);
+    final chipsRect =
+        Rect.fromLTWH(ctrlL, closedTitle.bottom + gap1, ctrlW, chipH);
+    final seekRect =
+        Rect.fromLTWH(ctrlL, chipsRect.bottom + gap2, ctrlW, effSeekH);
     final timeRect = Rect.fromLTWH(ctrlL, seekRect.bottom + 2.0, ctrlW, 18.0);
 
-    const closedSkip = 54.0;
-    const closedPlay = 78.0;
-    const closedGap = 16.0;
-    const closedTransW = closedSkip * 2 + closedPlay + closedGap * 2;
+    final closedTransW = closedSkip * 2 + closedPlay + closedGap * 2;
     final closedTrans = Rect.fromLTWH(
       ctrlL + (ctrlW - closedTransW) * 0.5,
-      timeRect.bottom + 12.0,
+      timeRect.bottom + transGap,
       closedTransW,
       closedPlay,
     );
@@ -766,7 +796,6 @@ PlayerStageLayout computePlayerStageLayout({
         Rect.fromLTWH(size.width - padH - 44.0, stageTop + 8.0, 44.0, 44.0);
     final transportRect = Rect.lerp(closedTrans, openPlayRect, d)!;
 
-    const shufSz = 44.0;
     final shuffleRect = Rect.fromLTWH(
         ctrlL, closedTrans.center.dy - shufSz * 0.5, shufSz, shufSz);
     final repeatRect = Rect.fromLTWH(ctrlL + ctrlW - shufSz,
@@ -807,43 +836,64 @@ PlayerStageLayout computePlayerStageLayout({
     );
   }
 
-  // Landscape: continuous 2-stage mobile parity!
-  // d=0: Left 50% big Jacket, Right 50% Controls
-  // d=1: Left 43% compact Jacket on TOP + Controls (including Output/Source/BPM chips!) directly UNDERNEATH;
-  //      Right 57% frameless Queue/Lyrics/Related!
-  const gutter = 40.0;
+  // Landscape: continuous 2-stage mobile parity with full vertical & horizontal responsive fit
+  // so narrow square/short landscape windows (e.g. 640x560) NEVER collide Shuffle/Prev or overflow!
+  final gutter = size.width < 760 ? 22.0 : 40.0;
   final closedColW = (stageW - gutter) * 0.5;
   final openLeftW = (stageW - gutter) * 0.43;
   final rightPanelLeft = padH + openLeftW + gutter;
-  final rightPanelW = math.max(200.0, size.width - padH - rightPanelLeft);
+  final rightPanelW = math.max(180.0, size.width - padH - rightPanelLeft);
 
+  final vScale = ((stageH - 210.0) / 170.0).clamp(0.0, 1.0);
+  final seekH = showWaveform
+      ? lerpDouble(38.0, 54.0, vScale)!
+      : lerpDouble(30.0, 38.0, vScale)!;
   final closedArtSz =
-      math.min(closedColW * 0.88, stageH * 0.90).clamp(240.0, 540.0);
+      math.min(closedColW * 0.88, stageH * 0.90).clamp(160.0, 540.0);
   final openArtSz =
-      math.min(openLeftW * 0.60, math.max(124.0, stageH - 296.0))
-          .clamp(124.0, 240.0);
+      math.min(openLeftW * 0.60, math.max(100.0, stageH - 270.0))
+          .clamp(100.0, 240.0);
 
-  // Keep Output / Source / BPM chips visible in Landscape even when Lyrics/Queue/Related are open (mobile loChipRect parity!).
+  // Keep Output / Source / BPM chips visible in Landscape even when Lyrics/Queue/Related are open.
   const chipsVis = 1.0;
-  final chipH = lerpDouble(34.0, 30.0, d)!;
-  final chipGap = lerpDouble(10.0, 6.0, d)!;
-  final titleH = lerpDouble(62.0, 48.0, d)!;
-  final actBtnSz = lerpDouble(40.0, 34.0, d)!;
-  final skipBtnSz = lerpDouble(54.0, 44.0, d)!;
-  final playBtnSz = lerpDouble(78.0, 60.0, d)!;
-  final skipGap = lerpDouble(16.0, 12.0, d)!;
-  final shufBtnSz = lerpDouble(44.0, 36.0, d)!;
-  final transGap = lerpDouble(12.0, 6.0, d)!;
+  final closedCtrlW = math.min(540.0, closedColW);
+  final openCtrlW = math.min(436.0, openLeftW);
+  final ctrlW = lerpDouble(closedCtrlW, openCtrlW, d)!;
 
-  final closedCtrlH = 62.0 + 8.0 + 34.0 + 10.0 + seekH + 20.0 + 12.0 + 78.0;
-  final openCtrlH = 48.0 + 6.0 + 30.0 + 6.0 + seekH + 20.0 + 6.0 + 60.0;
+  final chipH = lerpDouble(lerpDouble(28.0, 34.0, vScale)!, 28.0, d)!;
+  final chipGap = lerpDouble(lerpDouble(6.0, 10.0, vScale)!, 6.0, d)!;
+  final titleH = lerpDouble(lerpDouble(46.0, 62.0, vScale)!, 46.0, d)!;
+  final titleToChipGap = lerpDouble(lerpDouble(5.0, 8.0, vScale)!, 5.0, d)!;
+  final transGap = lerpDouble(lerpDouble(6.0, 12.0, vScale)!, 6.0, d)!;
+
+  double actBtnSz = lerpDouble(lerpDouble(34.0, 40.0, vScale)!, 32.0, d)!;
+  double skipBtnSz = lerpDouble(lerpDouble(44.0, 54.0, vScale)!, 42.0, d)!;
+  double playBtnSz = lerpDouble(lerpDouble(58.0, 78.0, vScale)!, 56.0, d)!;
+  double skipGap = lerpDouble(lerpDouble(10.0, 16.0, vScale)!, 10.0, d)!;
+  double shufBtnSz = lerpDouble(lerpDouble(36.0, 44.0, vScale)!, 34.0, d)!;
+
+  // Guarantee Shuffle/Prev/Play/Next/Repeat NEVER collide horizontally on narrow Landscape windows!
+  final needRowW = skipBtnSz * 2.0 + playBtnSz + skipGap * 2.0 + shufBtnSz * 2.0 + 16.0;
+  if (needRowW > ctrlW) {
+    final rowFit = (ctrlW / needRowW).clamp(0.58, 1.0);
+    skipBtnSz *= rowFit;
+    playBtnSz *= rowFit;
+    skipGap *= rowFit;
+    shufBtnSz *= rowFit;
+  }
+  if (actBtnSz * 3.0 + 88.0 > ctrlW) {
+    actBtnSz = ((ctrlW - 88.0) / 3.0).clamp(26.0, actBtnSz);
+  }
+
+  final curCtrlH =
+      titleH + titleToChipGap + chipH + chipGap + seekH + 2.0 + 18.0 + transGap + playBtnSz;
 
   final lArtRect = Rect.fromCenter(
     center: Offset(padH + closedColW * 0.5, stageTop + stageH * 0.5),
     width: closedArtSz,
     height: closedArtSz,
   );
-  final openStackH = openArtSz + 12.0 + openCtrlH;
+  final openStackH = openArtSz + 10.0 + curCtrlH;
   final openTopY = stageTop + math.max(0.0, (stageH - openStackH) * 0.5);
   final loArtRect = Rect.fromCenter(
     center: Offset(padH + openLeftW * 0.5, openTopY + openArtSz * 0.5),
@@ -852,23 +902,25 @@ PlayerStageLayout computePlayerStageLayout({
   );
   final artRect = Rect.lerp(lArtRect, loArtRect, d)!;
 
-  final closedCtrlW = math.min(540.0, closedColW);
   final closedCtrlL =
       padH + closedColW + gutter + (closedColW - closedCtrlW) * 0.5;
-  final closedCtrlTop = stageTop + (stageH - closedCtrlH) * 0.5;
+  final closedCtrlTop = stageTop + math.max(0.0, (stageH - curCtrlH) * 0.5);
 
   // Extend the Landscape swipe fade-mask runway well to the RIGHT of the resting jacket
   // so the resting artwork is 100% opaque while right-swipes dissolve smoothly across a wide feather!
-  final closedZoneW = math.min(size.width, math.max(lArtRect.right + 136.0, closedCtrlL + 56.0));
-  final openZoneW = math.min(size.width, math.max(loArtRect.right + 120.0, rightPanelLeft + 32.0));
+  final closedZoneW =
+      math.min(size.width, math.max(lArtRect.right + 136.0, closedCtrlL + 56.0));
+  final openZoneW =
+      math.min(size.width, math.max(loArtRect.right + 120.0, rightPanelLeft + 32.0));
   final curLeftZoneW = lerpDouble(closedZoneW, openZoneW, d)!;
 
-  final openCtrlW = math.min(436.0, openLeftW);
   final openCtrlL = padH + (openLeftW - openCtrlW) * 0.5;
-  final openCtrlTop = loArtRect.bottom + 12.0;
+  final openCtrlTop = math.min(
+    loArtRect.bottom + 10.0,
+    stageTop + math.max(0.0, stageH - curCtrlH),
+  );
 
   final ctrlL = lerpDouble(closedCtrlL, openCtrlL, d)!;
-  final ctrlW = lerpDouble(closedCtrlW, openCtrlW, d)!;
   final ctrlTop = lerpDouble(closedCtrlTop, openCtrlTop, d)!;
 
   final actGroupW = actBtnSz * 3.0 + 8.0;
@@ -880,7 +932,6 @@ PlayerStageLayout computePlayerStageLayout({
     actBtnSz * 3.0,
     actBtnSz,
   );
-  final titleToChipGap = lerpDouble(8.0, 6.0, d)!;
   final chipsRect =
       Rect.fromLTWH(ctrlL, titleRect.bottom + titleToChipGap, ctrlW, chipH);
   final seekTop = chipsRect.bottom + chipGap;
@@ -1883,7 +1934,7 @@ class MorphNowPlayingOverlay extends StatefulWidget {
 }
 
 class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   PlayerSubTab? _subTab;
   int _subDir = 1;
   _PlayerPopup? _popup;
@@ -2004,9 +2055,79 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     }
   }
 
+  bool _metricsResyncQueued = false;
+
+  void _syncResponsiveTargets(Size size, PrefsData prefs, double expandP) {
+    if (size.width <= 0 || size.height <= 0) return;
+    final wantPortrait = size.height > size.width;
+    final wantCompact = prefs.desktopAlwaysCompactDock || size.width < 920;
+    final wantNarrow = prefs.desktopAlwaysCompactDock || size.width < 770;
+    final wantLbl = prefs.desktopShowTabLabels && !wantCompact && !wantNarrow;
+
+    void driveSpring(
+      AnimationController ctrl,
+      bool? prev,
+      bool next,
+      void Function(bool) setPrev, {
+      SpringDescription? spec,
+    }) {
+      final target = next ? 1.0 : 0.0;
+      if (prev == null) {
+        setPrev(next);
+        ctrl.value = target;
+      } else if (prev != next || (!ctrl.isAnimating && (ctrl.value - target).abs() > 0.01)) {
+        setPrev(next);
+        ctrl.animateWith(SpringSimulation(
+          spec ?? SonivaMotion.liquid,
+          ctrl.value,
+          target,
+          ctrl.velocity,
+        ));
+      }
+    }
+
+    driveSpring(_portraitCtrl, _lastPortraitTarget, wantPortrait,
+        (v) => _lastPortraitTarget = v);
+    driveSpring(_dockLblCtrl, _lastDockLbl, wantLbl, (v) => _lastDockLbl = v,
+        spec: SonivaMotion.liquidSoft);
+    driveSpring(_dockCompactCtrl, _lastDockCompact, wantCompact,
+        (v) => _lastDockCompact = v);
+    driveSpring(_dockNarrowCtrl, _lastDockNarrow, wantNarrow,
+        (v) => _lastDockNarrow = v);
+
+    if ((!wantNarrow || expandP >= 0.20) && (_dockBarHovered || _dockVolHovered)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _setDockHover(bar: false, vol: false);
+      });
+    }
+  }
+
+  void _scheduleMetricsResync() {
+    if (_metricsResyncQueued || !mounted) return;
+    _metricsResyncQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _metricsResyncQueued = false;
+      if (!mounted) return;
+      final sz = MediaQuery.maybeSizeOf(context);
+      if (sz != null && sz.width > 0 && sz.height > 0) {
+        _setDockHover(bar: false, vol: false);
+        _syncResponsiveTargets(sz, widget.store.state.prefs, widget.expandAnim.value);
+        setState(() {});
+      }
+    });
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    // Event-driven zero-polling trigger on EVERY OS resize, maximize, restore, snap, or DPI change!
+    _scheduleMetricsResync();
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _SolidBleedCache.addListener(_onSolidCacheUpdated);
     final cur = widget.store.state.current;
     _displaySong = cur;
@@ -2026,6 +2147,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   void didUpdateWidget(covariant MorphNowPlayingOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
     _syncPauseDim();
+    final sz = MediaQuery.maybeSizeOf(context);
+    if (sz != null) {
+      _syncResponsiveTargets(sz, widget.store.state.prefs, widget.expandAnim.value);
+    }
     final cur = widget.store.state.current;
     final nextId = cur?.v ?? '';
     if (nextId != _lastSongId) {
@@ -2229,6 +2354,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _SolidBleedCache.removeListener(_onSolidCacheUpdated);
     _drawerCtrl.dispose();
     _pauseDimCtrl.dispose();
@@ -2279,104 +2405,65 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       child: Listener(
         behavior: HitTestBehavior.translucent,
         onPointerHover: (ev) => _onDockPointerHover(ev.localPosition),
-        child: AnimatedBuilder(
-          animation: Listenable.merge([
-            widget.expandAnim,
-            _drawerCtrl,
-            _pauseDimCtrl,
-            _trackCtrl,
-            _portraitCtrl,
-            _dockLblCtrl,
-            _dockCompactCtrl,
-            _dockNarrowCtrl,
-            _dockBarHoverCtrl,
-            _dockVolHoverCtrl,
-            _solidDragCtrl,
-            _popupCtrl,
-          ]),
-          builder: (context, _) {
-            final p = widget.expandAnim.value.clamp(0.0, 1.0);
-            final d = _drawerCtrl.value.clamp(0.0, 1.0);
-            final pauseDim = _pauseDimCtrl.value.clamp(0.0, 1.0);
-            final solidDragMix = _solidDragCtrl.value.clamp(0.0, 1.0);
-            final dockScheme = SonivaScheme.lerp(cs, ps, p);
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final layoutSize = constraints.hasBoundedWidth &&
+                    constraints.hasBoundedHeight &&
+                    constraints.maxWidth > 0 &&
+                    constraints.maxHeight > 0
+                ? constraints.biggest
+                : MediaQuery.sizeOf(context);
+            return AnimatedBuilder(
+              animation: Listenable.merge([
+                widget.expandAnim,
+                _drawerCtrl,
+                _pauseDimCtrl,
+                _trackCtrl,
+                _portraitCtrl,
+                _dockLblCtrl,
+                _dockCompactCtrl,
+                _dockNarrowCtrl,
+                _dockBarHoverCtrl,
+                _dockVolHoverCtrl,
+                _solidDragCtrl,
+                _popupCtrl,
+              ]),
+              builder: (context, _) {
+                final p = widget.expandAnim.value.clamp(0.0, 1.0);
+                final d = _drawerCtrl.value.clamp(0.0, 1.0);
+                final pauseDim = _pauseDimCtrl.value.clamp(0.0, 1.0);
+                final solidDragMix = _solidDragCtrl.value.clamp(0.0, 1.0);
+                final dockScheme = SonivaScheme.lerp(cs, ps, p);
 
-            final size = MediaQuery.sizeOf(context);
-            final wantPortrait = size.height > size.width;
-            if (_lastPortraitTarget == null) {
-              _lastPortraitTarget = wantPortrait;
-              _portraitCtrl.value = wantPortrait ? 1.0 : 0.0;
-            } else if (_lastPortraitTarget != wantPortrait) {
-              _lastPortraitTarget = wantPortrait;
-              _portraitCtrl.animateWith(SpringSimulation(
-                SonivaMotion.liquid,
-                _portraitCtrl.value,
-                wantPortrait ? 1.0 : 0.0,
-                _portraitCtrl.velocity,
-              ));
-            }
-            final portP = _portraitCtrl.value.clamp(0.0, 1.0);
-            final cachedBackdrop = _CachedBlurredBackdrop(
-              artUrl: backdropArtUrl,
-              artFullUrl: backdropFullUrl,
-              headers: widget.store.authHeaders,
-              baseBg: baseBg,
-              dark: ps.dark,
-              artStyle: ps.artStyle,
-              portrait: wantPortrait,
-              portP: portP,
-              stageSize: size,
-              expandP: p,
-              drawerP: d,
-              solidDragMix: solidDragMix,
-              fgInvertDots: prefs.desktopEvForegroundInvertDots,
-            );
+                final size = layoutSize;
+                final wantPortrait = size.height > size.width;
+                _syncResponsiveTargets(size, prefs, p);
+                final portP = _portraitCtrl.value.clamp(0.0, 1.0);
+                final cachedBackdrop = _CachedBlurredBackdrop(
+                  artUrl: backdropArtUrl,
+                  artFullUrl: backdropFullUrl,
+                  headers: widget.store.authHeaders,
+                  baseBg: baseBg,
+                  dark: ps.dark,
+                  artStyle: ps.artStyle,
+                  portrait: wantPortrait,
+                  portP: portP,
+                  stageSize: size,
+                  expandP: p,
+                  drawerP: d,
+                  solidDragMix: solidDragMix,
+                  fgInvertDots: prefs.desktopEvForegroundInvertDots,
+                );
 
-            final wantCompact = size.width < 920;
-            final wantNarrow = size.width < 770;
-            final wantLbl = prefs.desktopShowTabLabels && !wantCompact && !wantNarrow;
-            if ((!wantNarrow || p >= 0.20) && (_dockBarHovered || _dockVolHovered)) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) _setDockHover(bar: false, vol: false);
-              });
-            }
-            void syncDockSpring(
-                AnimationController ctrl,
-                bool? prev,
-                bool next,
-                void Function(bool) setPrev, {
-                SpringDescription? spec,
-              }) {
-              if (prev == null) {
-                setPrev(next);
-                ctrl.value = next ? 1.0 : 0.0;
-              } else if (prev != next) {
-                setPrev(next);
-                ctrl.animateWith(SpringSimulation(
-                  spec ?? SonivaMotion.liquid,
-                  ctrl.value,
-                  next ? 1.0 : 0.0,
-                  ctrl.velocity,
-                ));
-              }
-            }
-
-            syncDockSpring(_dockLblCtrl, _lastDockLbl, wantLbl, (v) => _lastDockLbl = v,
-                spec: SonivaMotion.liquidSoft);
-            syncDockSpring(
-                _dockCompactCtrl, _lastDockCompact, wantCompact, (v) => _lastDockCompact = v);
-            syncDockSpring(
-                _dockNarrowCtrl, _lastDockNarrow, wantNarrow, (v) => _lastDockNarrow = v);
-
-            final dm = _buildDockMetrics(
-              win: size,
-              showLabelsP: _dockLblCtrl.value,
-              compactP: _dockCompactCtrl.value,
-              narrowP: _dockNarrowCtrl.value,
-              barHoverP: _dockBarHoverCtrl.value,
-              volHoverP: _dockVolHoverCtrl.value,
-              expandP: p,
-            );
+                final dm = _buildDockMetrics(
+                  win: size,
+                  showLabelsP: _dockLblCtrl.value,
+                  compactP: _dockCompactCtrl.value,
+                  narrowP: _dockNarrowCtrl.value,
+                  barHoverP: _dockBarHoverCtrl.value,
+                  volHoverP: _dockVolHoverCtrl.value,
+                  expandP: p,
+                );
             _lastDm = dm;
             final origin = dm.playbarRect;
             final full = Offset.zero & size;
@@ -2820,6 +2907,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               ],
             );
           },
+        );
+          },
         ),
       ),
     );
@@ -3217,11 +3306,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       ),
     );
 
-    // 2) SINGLE TITLE + ARTIST (smoothly interpolates fontSize & position; DraggableMarquee when expanded!)
+    // 2) SINGLE TITLE + ARTIST (smoothly scales with compact height; DraggableMarquee when expanded!)
+    final baseTitleCap = (st.titleRect.height * 0.44).clamp(16.0, 26.0);
     final fullTitleSz = st.portrait
-        ? lerpDouble(26.0, 16.0, d)!
-        : lerpDouble(26.0, 20.0, d)!;
-    final fullArtistSz = lerpDouble(15.5, 13.0, d)!;
+        ? lerpDouble(baseTitleCap, 16.0, d)!
+        : lerpDouble(baseTitleCap, 20.0, d)!;
+    final fullArtistSz =
+        lerpDouble((st.titleRect.height * 0.25).clamp(12.5, 15.5), 13.0, d)!;
     final titleSz = lerpDouble(14.0, fullTitleSz, p)!;
     final artistSz = lerpDouble(12.0, fullArtistSz, p)!;
     final showErr = p < 0.25 &&

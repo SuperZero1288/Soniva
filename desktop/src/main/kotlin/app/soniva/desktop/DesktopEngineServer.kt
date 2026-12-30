@@ -78,6 +78,7 @@ class DesktopEngineServer(
         const val KEY_MASTER_VOLUME = "desktop_master_volume"
         const val KEY_UI_SCALE = "desktop_ui_scale"
         private const val KEY_TAB_LABELS = "desktop_show_tab_labels"
+        private const val KEY_ALWAYS_COMPACT_DOCK = "desktop_always_compact_dock"
         private const val KEY_WM_MANAGED = "desktop_wm_managed"
         private const val KEY_UI_SCALE_IDX = "desktop_ui_scale_idx"
         private const val KEY_EV_FG_INVERT_DOTS = "desktop_ev_foreground_invert_dots"
@@ -703,6 +704,7 @@ class DesktopEngineServer(
                             if (Prefs.setupDone) Prefs.lastAppVersion = version
                         }
                         KEY_TAB_LABELS -> Prefs.prefStore.putBoolean(KEY_TAB_LABELS, p.optBoolean(k))
+                        KEY_ALWAYS_COMPACT_DOCK -> Prefs.prefStore.putBoolean(KEY_ALWAYS_COMPACT_DOCK, p.optBoolean(k))
                         KEY_WM_MANAGED -> Prefs.prefStore.putBoolean(KEY_WM_MANAGED, p.optBoolean(k))
                         KEY_UI_SCALE_IDX -> Prefs.prefStore.putInt(KEY_UI_SCALE_IDX, p.optInt(k).coerceIn(0, 2))
                         KEY_UI_SCALE -> Prefs.prefStore.putFloat(KEY_UI_SCALE, p.optDouble(k, 1.15).toFloat().coerceIn(0.85f, 1.40f))
@@ -1129,6 +1131,7 @@ class DesktopEngineServer(
                 put("setup_done", Prefs.setupDone)
                 put("last_app_version", Prefs.lastAppVersion)
                 put(KEY_TAB_LABELS, Prefs.prefStore.getBoolean(KEY_TAB_LABELS, true))
+                put(KEY_ALWAYS_COMPACT_DOCK, Prefs.prefStore.getBoolean(KEY_ALWAYS_COMPACT_DOCK, false))
                 put(KEY_WM_MANAGED, Prefs.prefStore.getBoolean(KEY_WM_MANAGED, false))
                 put(KEY_UI_SCALE_IDX, Prefs.prefStore.getInt(KEY_UI_SCALE_IDX, 1))
                 put(KEY_UI_SCALE, resolveDesktopUiScale().toDouble())

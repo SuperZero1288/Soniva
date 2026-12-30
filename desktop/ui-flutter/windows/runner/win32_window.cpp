@@ -259,6 +259,28 @@ bool Win32Window::Show() {
 void Win32Window::StartWindowDrag() {
   if (!window_handle_) return;
   if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) return;
+  if (!wm_managed_ && custom_maximized_) {
+    // Un-maximize smoothly around cursor X before dragging so `custom_maximized_` never sticks!
+    POINT pt{};
+    RECT cur{};
+    if (GetCursorPos(&pt) && GetWindowRect(window_handle_, &cur) && has_saved_rect_) {
+      double scale = DpiScale(window_handle_);
+      LONG min_w = static_cast<LONG>(std::lround(460.0 * scale));
+      LONG min_h = static_cast<LONG>(std::lround(560.0 * scale));
+      LONG rw = std::max(min_w, saved_restore_rect_.right - saved_restore_rect_.left);
+      LONG rh = std::max(min_h, saved_restore_rect_.bottom - saved_restore_rect_.top);
+      double frac = cur.right > cur.left
+          ? static_cast<double>(pt.x - cur.left) / static_cast<double>(cur.right - cur.left)
+          : 0.5;
+      frac = std::max(0.1, std::min(0.9, frac));
+      LONG nl = pt.x - static_cast<LONG>(std::lround(rw * frac));
+      LONG nt = std::max(cur.top, pt.y - static_cast<LONG>(std::lround(22.0 * scale)));
+      custom_maximized_ = false;
+      ApplyDwm(window_handle_, dark_mode_, true);
+      SetWindowPos(window_handle_, nullptr, nl, nt, rw, rh,
+                   SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+  }
   ReleaseCapture();
   // Post asynchronously so the Flutter MethodChannel handler returns BEFORE Windows enters its modal drag loop!
   PostMessageW(window_handle_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
@@ -349,13 +371,22 @@ void Win32Window::ToggleMaximize() {
   } else {
     ApplyDwm(window_handle_, dark_mode_, true);
     if (has_saved_rect_) {
+      double scale = DpiScale(window_handle_);
+      LONG min_w = static_cast<LONG>(std::lround(460.0 * scale));
+      LONG min_h = static_cast<LONG>(std::lround(560.0 * scale));
       SetWindowPos(
           window_handle_, nullptr, saved_restore_rect_.left,
           saved_restore_rect_.top,
-          std::max(640L, saved_restore_rect_.right - saved_restore_rect_.left),
-          std::max(520L, saved_restore_rect_.bottom - saved_restore_rect_.top),
+          std::max(min_w, saved_restore_rect_.right - saved_restore_rect_.left),
+          std::max(min_h, saved_restore_rect_.bottom - saved_restore_rect_.top),
           SWP_NOZORDER | SWP_FRAMECHANGED);
     }
+  }
+  RECT rect = GetClientArea();
+  if (child_content_ != nullptr) {
+    MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
+               rect.bottom - rect.top, TRUE);
+    UpdateWindow(child_content_);
   }
 }
 
@@ -622,9 +653,25 @@ Win32Window::MessageHandler(HWND hwnd,
         if (GetCapture() == hwnd) {
           ReleaseCapture();
         }
+        RECT rect = GetClientArea();
+        if (child_content_ != nullptr) {
+          MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
+                     rect.bottom - rect.top, TRUE);
+          UpdateWindow(child_content_);
+        }
         return 0;
       }
       break;
+    }
+
+    case WM_EXITSIZEMOVE: {
+      RECT rect = GetClientArea();
+      if (child_content_ != nullptr) {
+        MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
+                   rect.bottom - rect.top, TRUE);
+        UpdateWindow(child_content_);
+      }
+      return 0;
     }
 
     case WM_SYSCOMMAND: {
@@ -668,7 +715,7 @@ Win32Window::MessageHandler(HWND hwnd,
       RECT rect = GetClientArea();
       if (child_content_ != nullptr) {
         MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
-                   rect.bottom - rect.top, FALSE);
+                   rect.bottom - rect.top, TRUE);
       }
       return 0;
     }
