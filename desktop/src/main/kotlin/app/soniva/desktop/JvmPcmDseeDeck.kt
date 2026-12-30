@@ -1651,16 +1651,25 @@ class JvmPcmDseeDeck(
         errThread.start()
 
         val bis = BufferedInputStream(proc.inputStream, 65536)
-        val hdr = ByteArray(12)
+        val hdr = ByteArray(20)
         var read = 0
         while (read < 12) {
             val n = bis.read(hdr, read, 12 - read)
             if (n < 0) break
             read += n
         }
-        val isSpc = read == 12 && hdr[0] == 'S'.code.toByte() && hdr[1] == 'P'.code.toByte() && hdr[2] == 'C'.code.toByte()
-        val isFloat = isSpc && hdr[3] == 'F'.code.toByte()
-        val isPcm16 = isSpc && hdr[3] == 'M'.code.toByte()
+        val isV2 = read == 12 && hdr[0] == 'S'.code.toByte() && hdr[1] == 'P'.code.toByte() && hdr[3] == '2'.code.toByte() &&
+            (hdr[2] == 'F'.code.toByte() || hdr[2] == 'M'.code.toByte())
+        if (isV2) {
+            while (read < 20) {
+                val n = bis.read(hdr, read, 20 - read)
+                if (n < 0) break
+                read += n
+            }
+        }
+        val isSpcV1 = !isV2 && read == 12 && hdr[0] == 'S'.code.toByte() && hdr[1] == 'P'.code.toByte() && hdr[2] == 'C'.code.toByte()
+        val isFloat = (isV2 && read == 20 && hdr[2] == 'F'.code.toByte()) || (isSpcV1 && hdr[3] == 'F'.code.toByte())
+        val isPcm16 = (isV2 && read == 20 && hdr[2] == 'M'.code.toByte()) || (isSpcV1 && hdr[3] == 'M'.code.toByte())
         if (!isFloat && !isPcm16) {
             try { bis.close() } catch (_: Throwable) { }
             try { proc.destroyForcibly() } catch (_: Throwable) { }
@@ -1671,10 +1680,12 @@ class JvmPcmDseeDeck(
         val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
         val sr = bb.getInt(4).coerceIn(8000, 192000)
         val ch = bb.getShort(8).toInt().coerceIn(1, 2)
+        val probedDurMs = if (isV2 && read == 20) bb.getLong(12).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt() else 0
+        val resolvedDurMs = if (probedDurMs > 0) probedDurMs else hintDurMs
         return object : PcmStream {
             override val sampleRate: Int = sr
             override val channels: Int = ch
-            override val durationMs: Int = hintDurMs
+            override val durationMs: Int = resolvedDurMs
             override val floatSamples: Boolean = isFloat
             override val input: InputStream = bis
             override fun close() {

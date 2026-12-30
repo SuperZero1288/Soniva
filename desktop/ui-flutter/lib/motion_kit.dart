@@ -5072,3 +5072,201 @@ class SonivaArt extends StatelessWidget {
     );
   }
 }
+
+/// Smooth Apple-style insert/remove animated list column for dynamic lists (e.g. Local folders & songs):
+/// newly added items glide open (size + opacity + scale + soft blur-clear) and removed items collapse
+/// smoothly in place without jarring snaps.
+class AnimatedItemColumn<T> extends StatefulWidget {
+  final List<T> items;
+  final String Function(T item) keyOf;
+  final Widget Function(BuildContext context, T item, int index) itemBuilder;
+  final Duration duration;
+
+  const AnimatedItemColumn({
+    super.key,
+    required this.items,
+    required this.keyOf,
+    required this.itemBuilder,
+    this.duration = const Duration(milliseconds: 300),
+  });
+
+  @override
+  State<AnimatedItemColumn<T>> createState() => _AnimatedItemColumnState<T>();
+}
+
+class _AnimatedEntry<T> {
+  final String id;
+  T item;
+  final AnimationController ctrl;
+  bool removing;
+
+  _AnimatedEntry({
+    required this.id,
+    required this.item,
+    required this.ctrl,
+    this.removing = false,
+  });
+}
+
+class _AnimatedItemColumnState<T> extends State<AnimatedItemColumn<T>>
+    with TickerProviderStateMixin {
+  final List<_AnimatedEntry<T>> _entries = [];
+
+  @override
+  void initState() {
+    super.initState();
+    for (final it in widget.items) {
+      _entries.add(_AnimatedEntry<T>(
+        id: widget.keyOf(it),
+        item: it,
+        ctrl: AnimationController(
+          vsync: this,
+          duration: widget.duration,
+          value: 1.0,
+        ),
+      ));
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant AnimatedItemColumn<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextIds = <String>{for (final it in widget.items) widget.keyOf(it)};
+    final byId = <String, _AnimatedEntry<T>>{
+      for (final e in _entries) e.id: e,
+    };
+
+    // Animate out removed entries in place
+    for (final e in _entries) {
+      if (!nextIds.contains(e.id) && !e.removing) {
+        e.removing = true;
+        e.ctrl.reverse().whenComplete(() {
+          if (!mounted) return;
+          final idx = _entries.indexOf(e);
+          if (idx >= 0 && e.removing) {
+            setState(() {
+              _entries.removeAt(idx);
+              e.ctrl.dispose();
+            });
+          }
+        });
+      }
+    }
+
+    // Reorder/update active items and animate newly inserted entries in smoothly
+    final activeOrdered = <_AnimatedEntry<T>>[];
+    for (final it in widget.items) {
+      final id = widget.keyOf(it);
+      final existing = byId[id];
+      if (existing != null) {
+        existing.item = it;
+        if (existing.removing) {
+          existing.removing = false;
+          existing.ctrl.forward();
+        }
+        activeOrdered.add(existing);
+      } else {
+        final ctrl = AnimationController(
+          vsync: this,
+          duration: widget.duration,
+          value: 0.0,
+        );
+        ctrl.forward();
+        activeOrdered.add(_AnimatedEntry<T>(id: id, item: it, ctrl: ctrl));
+      }
+    }
+
+    // Keep exiting items interleaved near their previous slots while animating out
+    final merged = <_AnimatedEntry<T>>[];
+    final placed = <String>{};
+    int aIdx = 0;
+    for (final old in _entries) {
+      if (old.removing) {
+        merged.add(old);
+      } else {
+        while (aIdx < activeOrdered.length &&
+            placed.contains(activeOrdered[aIdx].id)) {
+          aIdx++;
+        }
+        if (aIdx < activeOrdered.length) {
+          final next = activeOrdered[aIdx++];
+          placed.add(next.id);
+          merged.add(next);
+        }
+      }
+    }
+    while (aIdx < activeOrdered.length) {
+      final next = activeOrdered[aIdx++];
+      if (placed.add(next.id)) merged.add(next);
+    }
+
+    _entries
+      ..clear()
+      ..addAll(merged);
+  }
+
+  @override
+  void dispose() {
+    for (final e in _entries) {
+      e.ctrl.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    int liveIdx = 0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final entry in _entries)
+          Builder(
+            key: ValueKey('anim_row_${entry.id}'),
+            builder: (ctx) {
+              final curIdx = entry.removing ? -1 : liveIdx++;
+              final child = widget.itemBuilder(
+                ctx,
+                entry.item,
+                curIdx < 0 ? 0 : curIdx,
+              );
+              return AnimatedBuilder(
+                animation: entry.ctrl,
+                child: child,
+                builder: (_, w) {
+                  final t = const Cubic(0.20, 0.90, 0.25, 1.0)
+                      .transform(entry.ctrl.value.clamp(0.0, 1.0));
+                  final sigma = 4.5 * (1.0 - t);
+                  return IgnorePointer(
+                    ignoring: entry.removing || t < 0.25,
+                    child: ClipRect(
+                      child: Align(
+                        alignment: Alignment.topCenter,
+                        heightFactor: t.clamp(0.0, 1.0),
+                        child: Opacity(
+                          opacity: t.clamp(0.0, 1.0),
+                          child: Transform.scale(
+                            scale: lerpDouble(0.96, 1.0, t)!,
+                            alignment: Alignment.topCenter,
+                            child: ImageFiltered(
+                              enabled: sigma > 0.12,
+                              imageFilter: ImageFilter.blur(
+                                sigmaX: sigma,
+                                sigmaY: sigma,
+                                tileMode: TileMode.decal,
+                              ),
+                              child: w,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+      ],
+    );
+  }
+}

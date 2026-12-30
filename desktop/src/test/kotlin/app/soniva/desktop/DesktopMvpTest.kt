@@ -845,6 +845,18 @@ class DesktopMvpTest {
         // Ignore oauth_token from unrelated domains
         val evilCdp = """{"id":1,"result":{"cookies":[{"name":"oauth_token","domain":"evil.example","value":"12345678901234567890"}]}}"""
         assertEquals(null, DesktopLogin.extractSoundCloudOAuthTokenFromCdpJson(evilCdp))
+
+        // Cross-OS Chromium login flags: loopback bind on all OSes, mock keychain on macOS, basic keyring + Wayland on Linux
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "soniva-test-prof")
+        val macCmd = DesktopLogin.buildChromiumLoginCommand("/Applications/Chrome", "https://soundcloud.com/signin", tmpDir, 9222, osName = "Mac OS X")
+        assertTrue(macCmd.contains("--remote-debugging-address=127.0.0.1"))
+        assertTrue(macCmd.contains("--use-mock-keychain"))
+        val linuxWaylandCmd = DesktopLogin.buildChromiumLoginCommand("/usr/bin/chromium", "https://soundcloud.com/signin", tmpDir, 9222, osName = "Linux", waylandDisplay = "wayland-1")
+        assertTrue(linuxWaylandCmd.contains("--password-store=basic"))
+        assertTrue(linuxWaylandCmd.contains("--ozone-platform-hint=auto"))
+        val linuxX11Cmd = DesktopLogin.buildChromiumLoginCommand("/usr/bin/chromium", "https://soundcloud.com/signin", tmpDir, 9222, osName = "Linux", waylandDisplay = "")
+        assertTrue(linuxX11Cmd.contains("--password-store=basic"))
+        assertFalse(linuxX11Cmd.contains("--ozone-platform-hint=auto"))
     }
 
     @Test

@@ -1314,14 +1314,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   if (f != null && f.isNotEmpty) {
                                     await store.postAction(
                                         {'cmd': 'local_open_file', 'path': f});
+                                    await store.refreshLibrary();
                                   }
                                 },
                               ),
                             ],
                           ),
                           const SizedBox(height: 10),
-                          for (final d in store.state.watchedDirs)
-                            Container(
+                          AnimatedItemColumn<String>(
+                            key: const Key('settings_local_dirs_list'),
+                            items: store.state.watchedDirs,
+                            keyOf: (d) => d,
+                            itemBuilder: (_, d, _) => Container(
                               margin: const EdgeInsets.only(bottom: 6),
                               padding: const EdgeInsets.symmetric(
                                   horizontal: 12, vertical: 8),
@@ -1359,6 +1363,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ],
                               ),
                             ),
+                          ),
                         ],
                       ),
                     ),
@@ -5422,20 +5427,20 @@ class _AccountLoginCardsState extends State<AccountLoginCards> {
     );
   }
 
-  Widget _errorBanner(String err, SonivaScheme cs) {
+  Widget _errorBanner(String err, SonivaScheme cs, {VoidCallback? onDismiss}) {
     return CollapsibleSection(
       expanded: err.isNotEmpty,
       child: Padding(
         padding: const EdgeInsets.only(top: 10),
         child: Container(
           width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
           decoration: BoxDecoration(
             color: cs.error.withValues(alpha: 0.12),
             borderRadius: BorderRadius.circular(12),
           ),
           child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Icon(Icons.error_outline_rounded, size: 16, color: cs.error),
               const SizedBox(width: 8),
@@ -5450,6 +5455,16 @@ class _AccountLoginCardsState extends State<AccountLoginCards> {
                   ),
                 ),
               ),
+              if (onDismiss != null)
+                M3IconBtn(
+                  key: const Key('auth_error_dismiss_btn'),
+                  icon: Icons.close_rounded,
+                  size: 26,
+                  iconSize: 15,
+                  fg: cs.error,
+                  tooltip: '閉じる',
+                  onTap: onDismiss,
+                ),
             ],
           ),
         ),
@@ -5897,7 +5912,13 @@ class _AccountLoginCardsState extends State<AccountLoginCards> {
           ),
           const SizedBox(height: 12),
           _animatedBody(phaseKey, phaseBody),
-          _errorBanner(auth.ytmError, cs),
+          _errorBanner(
+            auth.ytmError,
+            cs,
+            onDismiss: () => store.postAction(
+              {'cmd': 'auth_clear_error', 'service': 'ytm'},
+            ),
+          ),
         ],
       ),
     );
@@ -6096,7 +6117,13 @@ class _AccountLoginCardsState extends State<AccountLoginCards> {
           ),
           const SizedBox(height: 12),
           _animatedBody(phaseKey, phaseBody),
-          _errorBanner(auth.scError, cs),
+          _errorBanner(
+            auth.scError,
+            cs,
+            onDismiss: () => store.postAction(
+              {'cmd': 'auth_clear_error', 'service': 'sc'},
+            ),
+          ),
         ],
       ),
     );

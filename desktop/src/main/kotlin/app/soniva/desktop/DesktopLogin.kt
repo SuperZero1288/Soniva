@@ -27,6 +27,9 @@ import java.util.concurrent.atomic.AtomicReference
 object DesktopLogin {
     private const val SOUNDCLOUD_SIGNIN_URL = "https://soundcloud.com/signin"
 
+    /** Distinguishes normal user-initiated window close / cancel from genuine login errors. */
+    class LoginCancelledException : RuntimeException("ログインをキャンセルしました")
+
     private val poller = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "soniva-auth-poll").apply { isDaemon = true }
     }
@@ -62,16 +65,23 @@ object DesktopLogin {
                 .start()
             true
         } catch (_: Throwable) {
-            // Linux fallback when xdg-open is absent
+            // Linux fallbacks when xdg-open is absent (e.g. minimal Arch / Hyprland setups)
             val os = System.getProperty("os.name", "").lowercase()
             if ("linux" in os) {
-                try {
-                    ProcessBuilder("gio", "open", url.trim())
-                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                        .redirectError(ProcessBuilder.Redirect.DISCARD)
-                        .start()
-                    return true
-                } catch (_: Throwable) { }
+                val envBrowser = System.getenv("BROWSER")?.trim()?.takeIf { it.isNotEmpty() }
+                val fallbacks = buildList {
+                    add(listOf("gio", "open", url.trim()))
+                    if (envBrowser != null) add(listOf(envBrowser, url.trim()))
+                }
+                for (fb in fallbacks) {
+                    try {
+                        ProcessBuilder(fb)
+                            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                            .redirectError(ProcessBuilder.Redirect.DISCARD)
+                            .start()
+                        return true
+                    } catch (_: Throwable) { }
+                }
             }
             false
         }
@@ -95,8 +105,11 @@ object DesktopLogin {
                     .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start()
                 p.outputStream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-                if (p.waitFor(2, TimeUnit.SECONDS) && p.exitValue() == 0) return
-                p.destroyForcibly()
+                val done = p.waitFor(2, TimeUnit.SECONDS)
+                if (done && p.exitValue() == 0) return
+                // On Wayland/Hyprland, wl-copy may stay alive as the clipboard selection owner; never kill it!
+                if (!done && cmd.firstOrNull() == "wl-copy") return
+                if (!done) p.destroyForcibly()
             } catch (_: Throwable) { }
         }
     }
@@ -126,15 +139,25 @@ object DesktopLogin {
             return null
         }
         if ("mac" in os) {
-            val candidates = listOf(
-                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-                "/Applications/Chromium.app/Contents/MacOS/Chromium",
-                "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
+            val home = System.getProperty("user.home", "")
+            val appRel = listOf(
+                "Google Chrome.app/Contents/MacOS/Google Chrome",
+                "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "Brave Browser.app/Contents/MacOS/Brave Browser",
+                "Chromium.app/Contents/MacOS/Chromium",
+                "Vivaldi.app/Contents/MacOS/Vivaldi",
+                "Arc.app/Contents/MacOS/Arc",
+                "Opera.app/Contents/MacOS/Opera",
             )
-            return candidates.firstOrNull { File(it).isFile }
+            for (base in listOf("/Applications", "$home/Applications")) {
+                for (rel in appRel) {
+                    val f = File("$base/$rel")
+                    if (f.isFile && f.canExecute()) return f.absolutePath
+                }
+            }
+            return null
         }
+        val home = System.getProperty("user.home", "")
         for (bin in listOf(
             "chromium",
             "chromium-browser",
@@ -146,10 +169,26 @@ object DesktopLogin {
             "microsoft-edge-stable",
             "vivaldi",
             "vivaldi-stable",
+            "ungoogled-chromium",
+            "thorium-browser",
         )) {
             findOnPath(bin)?.let { return it }
-            val usr = File("/usr/bin/$bin")
-            if (usr.isFile && usr.canExecute()) return usr.absolutePath
+            for (dir in listOf("/usr/bin", "/usr/local/bin", "/snap/bin")) {
+                val f = File("$dir/$bin")
+                if (f.isFile && f.canExecute()) return f.absolutePath
+            }
+        }
+        for (flatpakId in listOf(
+            "org.chromium.Chromium",
+            "com.google.Chrome",
+            "com.brave.Browser",
+            "com.microsoft.Edge",
+            "com.vivaldi.Vivaldi",
+        )) {
+            for (dir in listOf("/var/lib/flatpak/exports/bin", "$home/.local/share/flatpak/exports/bin")) {
+                val f = File("$dir/$flatpakId")
+                if (f.isFile && f.canExecute()) return f.absolutePath
+            }
         }
         return null
     }
@@ -169,18 +208,29 @@ object DesktopLogin {
         url: String,
         userDataDir: File,
         debugPort: Int,
-    ): List<String> = listOf(
-        browserPath,
-        "--app=$url",
-        "--window-size=480,720",
-        "--user-data-dir=${userDataDir.absolutePath}",
-        "--remote-debugging-port=$debugPort",
-        "--remote-allow-origins=*",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-extensions",
-        "--disable-sync",
-    )
+        osName: String = System.getProperty("os.name", ""),
+        waylandDisplay: String? = System.getenv("WAYLAND_DISPLAY"),
+    ): List<String> = buildList {
+        val os = osName.lowercase()
+        add(browserPath)
+        add("--app=$url")
+        add("--window-size=480,720")
+        add("--user-data-dir=${userDataDir.absolutePath}")
+        add("--remote-debugging-address=127.0.0.1")
+        add("--remote-debugging-port=$debugPort")
+        add("--remote-allow-origins=*")
+        add("--no-first-run")
+        add("--no-default-browser-check")
+        add("--disable-extensions")
+        add("--disable-sync")
+        when {
+            "mac" in os -> add("--use-mock-keychain")
+            "linux" in os -> {
+                add("--password-store=basic")
+                if (!waylandDisplay.isNullOrBlank()) add("--ozone-platform-hint=auto")
+            }
+        }
+    }
 
     internal fun extractSoundCloudOAuthTokenFromCdpJson(rawJson: String): String? {
         val root = try { JSONObject(rawJson) } catch (_: Throwable) { return null }
@@ -401,8 +451,10 @@ object DesktopLogin {
                 procRef.set(proc)
                 SonivaRuntime.ui { onStatus("開いたログインウィンドウで SoundCloud にサインインしてください…") }
 
-                val deadlineMs = SonivaRuntime.uptimeMs() + 10L * 60L * 1000L
+                val startedMs = SonivaRuntime.uptimeMs()
+                val deadlineMs = startedMs + 10L * 60L * 1000L
                 val triedTokens = HashSet<String>()
+                var sawCdp = false
 
                 fun schedulePoll() {
                     if (cancelled.get()) return
@@ -416,10 +468,15 @@ object DesktopLogin {
                     task.set(poller.schedule({
                         if (cancelled.get()) return@schedule
                         val p = procRef.get()
-                        if (p == null || !p.isAlive) {
+                        val cdpAlive = fetchCdpWebSocketUrl(port) != null
+                        if (cdpAlive) sawCdp = true
+                        val elapsed = SonivaRuntime.uptimeMs() - startedMs
+                        // Handle Linux wrapper scripts that fork Chromium and exit early: only treat as closed
+                        // when BOTH the launcher exited AND CDP is unreachable (after 2.5s startup grace or prior CDP).
+                        if ((p == null || !p.isAlive) && !cdpAlive && (sawCdp || elapsed >= 2500L)) {
                             if (cancelled.compareAndSet(false, true)) {
                                 cleanup()
-                                SonivaRuntime.ui { onComplete(Result.failure(RuntimeException("ログインウィンドウが閉じられました"))) }
+                                SonivaRuntime.ui { onComplete(Result.failure(LoginCancelledException())) }
                             }
                             return@schedule
                         }
@@ -427,7 +484,7 @@ object DesktopLogin {
                             schedulePoll()
                             return@schedule
                         }
-                        val tok = try { probeCdpSoundCloudToken(port) } catch (_: Throwable) { null }
+                        val tok = if (cdpAlive) try { probeCdpSoundCloudToken(port) } catch (_: Throwable) { null } else null
                         if (tok != null && triedTokens.add(tok)) {
                             verifying.set(true)
                             SonivaRuntime.ui { onStatus("SoundCloud アカウントを確認しています…") }

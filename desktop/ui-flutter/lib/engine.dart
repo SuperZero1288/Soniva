@@ -533,6 +533,7 @@ class SonivaStore extends ChangeNotifier {
     final prevYtmHandle = state.auth.ytmHandle;
     final prevScIn = state.auth.scLoggedIn;
     final prevScName = state.auth.scName;
+    final prevScPending = state.auth.scPending;
     final wasChecked = _setupChecked;
     state = EngineState.fromJson(j);
     if (_pendingVol == null) _optimisticVol = null;
@@ -578,6 +579,11 @@ class SonivaStore extends ChangeNotifier {
         showSnack('YouTube Music にログインしました');
       } else if (scSignedIn) {
         showSnack('SoundCloud にログインしました');
+      } else if (prevScPending &&
+          !state.auth.scPending &&
+          !scSignedIn &&
+          state.auth.scError.isEmpty) {
+        showSnack('ログインをキャンセルしました');
       }
       if (ytmSignedIn || ytmSignedOut || scSignedIn || scSignedOut) {
         unawaited(refreshHome());

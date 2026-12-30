@@ -274,12 +274,52 @@ class DesktopEngineServer(
     @Volatile private var authYtmUrl: String? = null
     @Volatile private var authYtmError: String? = null
     @Volatile private var authYtmHandle: DesktopLogin.CancelHandle? = null
+    @Volatile private var authYtmErrClear: ScheduledFuture<*>? = null
     @Volatile private var authScPending: Boolean = false
     @Volatile private var authScStatus: String? = null
     @Volatile private var authScError: String? = null
     @Volatile private var authScHandle: DesktopLogin.CancelHandle? = null
+    @Volatile private var authScErrClear: ScheduledFuture<*>? = null
     @Volatile private var lastUpdateJson: JSONObject? = null
     @Volatile private var shutdownHookCallback: (() -> Unit)? = null
+
+    /** Dedicated OkHttp Dispatcher for /api/art so 60+ thumbnail bursts never starve LyricsProvider / Subekashi! */
+    private val artHttpClient by lazy {
+        Http.client.newBuilder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 24
+                maxRequestsPerHost = 6
+            })
+            .build()
+    }
+
+    private fun setYtmAuthError(msg: String?) {
+        authYtmErrClear?.cancel(false)
+        authYtmErrClear = null
+        authYtmError = msg
+        if (!msg.isNullOrBlank()) {
+            authYtmErrClear = tickExec.schedule({
+                if (authYtmError == msg) {
+                    authYtmError = null
+                    broadcastStateAsync()
+                }
+            }, 10L, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun setScAuthError(msg: String?) {
+        authScErrClear?.cancel(false)
+        authScErrClear = null
+        authScError = msg
+        if (!msg.isNullOrBlank()) {
+            authScErrClear = tickExec.schedule({
+                if (authScError == msg) {
+                    authScError = null
+                    broadcastStateAsync()
+                }
+            }, 10L, TimeUnit.SECONDS)
+        }
+    }
 
     private val pcmBuf = FloatArray(SpectrumMath.FFT_SIZE)
     private val reBuf = FloatArray(SpectrumMath.FFT_SIZE)
@@ -969,7 +1009,7 @@ class DesktopEngineServer(
             "auth_ytm_start" -> {
                 authYtmHandle?.cancel()
                 authYtmStarting = true
-                authYtmError = null
+                setYtmAuthError(null)
                 authYtmCode = null
                 authYtmUrl = null
                 authYtmHandle = DesktopLogin.startGoogleBrowserLogin(
@@ -984,9 +1024,12 @@ class DesktopEngineServer(
                         authYtmCode = null
                         authYtmUrl = null
                         authYtmHandle = null
-                        r.onFailure { authYtmError = it.message ?: "ログインに失敗しました" }
+                        r.onFailure { err ->
+                            if (err is DesktopLogin.LoginCancelledException) setYtmAuthError(null)
+                            else setYtmAuthError(err.message ?: "ログインに失敗しました")
+                        }
                         r.onSuccess {
-                            authYtmError = null
+                            setYtmAuthError(null)
                             Player.syncLikedIds()
                             DesktopBootstrap.flushPrefs()
                         }
@@ -1000,9 +1043,11 @@ class DesktopEngineServer(
                 authYtmStarting = false
                 authYtmCode = null
                 authYtmUrl = null
+                setYtmAuthError(null)
             }
             "auth_ytm_switch" -> {
                 val id = req.optString("id")
+                setYtmAuthError(null)
                 Accounts.savedAccounts().firstOrNull { it.id == id }?.let {
                     Accounts.switchTo(it)
                     Player.syncLikedIds()
@@ -1030,6 +1075,7 @@ class DesktopEngineServer(
                 if (err != null) res.put("ok", false).put("error", err)
             }
             "auth_ytm_logout" -> {
+                setYtmAuthError(null)
                 Accounts.signOutGoogle()
                 DesktopBootstrap.flushPrefs()
             }
@@ -1059,7 +1105,7 @@ class DesktopEngineServer(
                 authScHandle?.cancel()
                 authScPending = true
                 authScStatus = "ログインウィンドウを起動しています…"
-                authScError = null
+                setScAuthError(null)
                 authScHandle = DesktopLogin.startSoundCloudBrowserLogin(
                     onStatus = { st ->
                         authScStatus = st
@@ -1069,9 +1115,13 @@ class DesktopEngineServer(
                         authScPending = false
                         authScStatus = null
                         authScHandle = null
-                        r.onFailure { authScError = it.message ?: "SoundCloud ログインに失敗しました" }
+                        r.onFailure { err ->
+                            // User closing the login window manually is a normal cancel, not a persistent error!
+                            if (err is DesktopLogin.LoginCancelledException) setScAuthError(null)
+                            else setScAuthError(err.message ?: "SoundCloud ログインに失敗しました")
+                        }
                         r.onSuccess {
-                            authScError = null
+                            setScAuthError(null)
                             DesktopBootstrap.flushPrefs()
                         }
                         broadcastStateAsync()
@@ -1083,6 +1133,12 @@ class DesktopEngineServer(
                 authScHandle = null
                 authScPending = false
                 authScStatus = null
+                setScAuthError(null)
+            }
+            "auth_clear_error" -> {
+                val svc = req.optString("service", "")
+                if (svc.isEmpty() || svc == "ytm") setYtmAuthError(null)
+                if (svc.isEmpty() || svc == "sc") setScAuthError(null)
             }
             "auth_sc_token" -> {
                 val tok = req.optString("token").trim()
@@ -1097,6 +1153,7 @@ class DesktopEngineServer(
                 if (err != null) res.put("ok", false).put("error", err)
             }
             "auth_sc_logout" -> {
+                setScAuthError(null)
                 Accounts.signOutSoundCloud()
                 DesktopBootstrap.flushPrefs()
             }
@@ -1495,7 +1552,7 @@ class DesktopEngineServer(
         }
         return try {
             val req = Request.Builder().url(resolved).header("User-Agent", Http.desktopUA).build()
-            Http.client.newCall(req).execute().use { r ->
+            artHttpClient.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) null
                 else r.body()?.bytes()?.takeIf { it.isNotEmpty() }?.also { data ->
                     // Atomic temp+move write prevents truncated/corrupted cache files under concurrent loads!

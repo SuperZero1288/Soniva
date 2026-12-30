@@ -1877,8 +1877,60 @@ Soniva Desktop（`FORM 00.01.000-beta.2`）です。
     expect(find.text('My Mix'), findsOneWidget);
     expect(find.text('Camellia'), findsWidgets);
     expect(find.byKey(const Key('dock_hit_shield')), findsOneWidget);
+
+    // Library horizontal edge fade mask applies ONLY when homeCategoryBg == 0 (なし)!
+    final switcherBgOn = tester.widget<SonivaTransitionSwitcher>(
+      find.byKey(const Key('library_tab_switcher')),
+    );
+    expect(switcherBgOn.edgeFadePx, 0.0);
+
+    store.state = const EngineState(
+      auth: AuthInfo(ytmLoggedIn: true, ytmName: 'Tester'),
+      prefs: PrefsData(homeCategoryBg: 0, localMediaEnabled: true),
+    );
+    store.notifyListeners();
+    await tester.pump();
+    final switcherBgOff = tester.widget<SonivaTransitionSwitcher>(
+      find.byKey(const Key('library_tab_switcher')),
+    );
+    expect(switcherBgOff.edgeFadePx, greaterThan(0.0));
     expect(tester.takeException(), isNull);
     store.dispose();
+  });
+
+  testWidgets('AnimatedItemColumn smoothly animates local item additions and removals without snap',
+      (tester) async {
+    List<String> dirs = ['C:/Music/A'];
+    late StateSetter setLocal;
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: StatefulBuilder(builder: (_, setState) {
+          setLocal = setState;
+          return AnimatedItemColumn<String>(
+            items: dirs,
+            keyOf: (d) => d,
+            itemBuilder: (_, d, _) => SizedBox(height: 40, child: Text(d)),
+          );
+        }),
+      ),
+    ));
+    expect(find.text('C:/Music/A'), findsOneWidget);
+
+    setLocal(() => dirs = ['C:/Music/A', 'C:/Music/B']);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('C:/Music/B'), findsOneWidget);
+    await tester.pumpAndSettle();
+
+    setLocal(() => dirs = ['C:/Music/A']);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    // Still animating out mid-flight before disposal!
+    expect(find.text('C:/Music/B'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(find.text('C:/Music/B'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }
 

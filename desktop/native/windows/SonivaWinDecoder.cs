@@ -9,6 +9,7 @@ internal static class SonivaWinDecoder {
     private const int MF_VERSION = 0x00020070;
     private const uint MF_SOURCE_READER_ALL_STREAMS = 0xFFFFFFFE;
     private const uint MF_SOURCE_READER_FIRST_AUDIO_STREAM = 0xFFFFFFFD;
+    private const uint MF_SOURCE_READER_MEDIASOURCE = 0xFFFFFFFF;
     private const int MF_SOURCE_READERF_ERROR = 0x00000001;
     private const int MF_SOURCE_READERF_ENDOFSTREAM = 0x00000002;
     private const int MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED = 0x00000010;
@@ -18,6 +19,7 @@ internal static class SonivaWinDecoder {
     private static readonly Guid MF_MT_AUDIO_NUM_CHANNELS = new Guid("37e48bf5-645e-4c5b-89de-ada9e29b696a");
     private static readonly Guid MF_MT_AUDIO_SAMPLES_PER_SECOND = new Guid("5faeeae7-0290-4c31-9e8a-c534f68d9dba");
     private static readonly Guid MF_MT_AUDIO_BITS_PER_SAMPLE = new Guid("f2deb57f-40fa-4764-aa33-ed4f2d1ff669");
+    private static readonly Guid MF_PD_DURATION = new Guid("6c990d33-bb8e-477a-8598-0d5d96fcd88a");
     private static readonly Guid MFMediaType_Audio = new Guid("73647561-0000-0010-8000-00AA00389B71");
     private static readonly Guid MFAudioFormat_PCM = new Guid("00000001-0000-0010-8000-00AA00389B71");
     private static readonly Guid MFAudioFormat_Float = new Guid("00000003-0000-0010-8000-00AA00389B71");
@@ -156,32 +158,65 @@ internal static class SonivaWinDecoder {
         }
     }
 
+    private static long TryReadDurationMs(IMFSourceReader reader) {
+        IntPtr pvPtr = Marshal.AllocHGlobal(24);
+        try {
+            Marshal.WriteInt64(pvPtr, 0, 0L);
+            Marshal.WriteInt64(pvPtr, 8, 0L);
+            Marshal.WriteInt64(pvPtr, 16, 0L);
+            Guid kDur = MF_PD_DURATION;
+            if (reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, ref kDur, pvPtr) >= 0) {
+                ushort vt = (ushort)Marshal.ReadInt16(pvPtr, 0);
+                // VT_UI8 (21) or VT_I8 (20) — 100-nanosecond units
+                if (vt == 21 || vt == 20) {
+                    long hns = Marshal.ReadInt64(pvPtr, 8);
+                    if (hns > 0) return hns / 10000L;
+                }
+            }
+        } catch {
+        } finally {
+            Marshal.FreeHGlobal(pvPtr);
+        }
+        return 0L;
+    }
+
     [MTAThread]
     public static int Main(string[] args) {
         if (args.Length < 1) return 2;
-        // Watch parent stdin EOF so decoder exits immediately instead of leaking as an orphan if java.exe crashes!
-        var watch = new System.Threading.Thread(() => {
-            try {
-                using (var stdin = Console.OpenStandardInput()) {
-                    var b = new byte[16];
-                    while (stdin.Read(b, 0, b.Length) > 0) { }
-                }
-            } catch { }
-            Environment.Exit(0);
-        }) { IsBackground = true };
-        watch.Start();
-        string target = args[0];
+        bool probeOnly = args.Length >= 2 && args[0] == "--probe";
+        string target = probeOnly ? args[1] : args[0];
         long startMs = 0;
-        if (args.Length >= 2) long.TryParse(args[1], out startMs);
+        if (!probeOnly && args.Length >= 2) long.TryParse(args[1], out startMs);
+
+        if (!probeOnly) {
+            // Watch parent stdin EOF so decoder exits immediately instead of leaking as an orphan if java.exe crashes!
+            var watch = new System.Threading.Thread(() => {
+                try {
+                    using (var stdin = Console.OpenStandardInput()) {
+                        var b = new byte[16];
+                        while (stdin.Read(b, 0, b.Length) > 0) { }
+                    }
+                } catch { }
+                Environment.Exit(0);
+            }) { IsBackground = true };
+            watch.Start();
+        }
 
         Check(MFStartup(MF_VERSION, 0), "MFStartup");
         IMFSourceReader reader = null;
         try {
             Check(MFCreateSourceReaderFromURL(target, IntPtr.Zero, out reader), "MFCreateSourceReaderFromURL");
+            long durationMs = TryReadDurationMs(reader);
+            if (probeOnly) {
+                Console.Out.WriteLine(durationMs);
+                Console.Out.Flush();
+                Environment.Exit(0);
+                return 0;
+            }
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, false);
             Check(reader.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, true), "SetStreamSelection");
 
-            // Prefer 32-bit IEEE Float ("SPCF") for full dynamic range & zero quantization before DSP; fallback to 16-bit PCM ("SPCM").
+            // Prefer 32-bit IEEE Float ("SPF2") for full dynamic range & zero quantization before DSP; fallback to 16-bit PCM ("SPM2").
             bool isFloat = TrySetAudioOutput(reader, MFAudioFormat_Float, 32);
             if (!isFloat) {
                 if (!TrySetAudioOutput(reader, MFAudioFormat_PCM, 16)) {
@@ -214,12 +249,14 @@ internal static class SonivaWinDecoder {
                     if (headerWritten) return;
                     headerWritten = true;
                     outCh = (short)Math.Min(2u, Math.Max(1u, ch));
-                    byte[] hdr = new byte[12];
-                    hdr[0] = (byte)'S'; hdr[1] = (byte)'P'; hdr[2] = (byte)'C'; hdr[3] = isFloat ? (byte)'F' : (byte)'M';
+                    // 20-byte v2 header: magic[4] ("SPF2"/"SPM2") + sr[4] + ch[2] + bits[2] + durationMs[8]
+                    byte[] hdr = new byte[20];
+                    hdr[0] = (byte)'S'; hdr[1] = (byte)'P'; hdr[2] = isFloat ? (byte)'F' : (byte)'M'; hdr[3] = (byte)'2';
                     BitConverter.GetBytes((int)sr).CopyTo(hdr, 4);
                     BitConverter.GetBytes(outCh).CopyTo(hdr, 8);
                     BitConverter.GetBytes((short)(bytesPerSample * 8)).CopyTo(hdr, 10);
-                    stdout.Write(hdr, 0, 12);
+                    BitConverter.GetBytes(durationMs).CopyTo(hdr, 12);
+                    stdout.Write(hdr, 0, 20);
                     stdout.Flush();
                 };
 

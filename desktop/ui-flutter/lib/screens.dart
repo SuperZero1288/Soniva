@@ -2140,12 +2140,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           const SizedBox(height: 20),
           SonivaTransitionSwitcher(
+            key: const Key('library_tab_switcher'),
             pageKey: active,
             forward: store.libraryDirection >= 0,
             duration: const Duration(milliseconds: 420),
             slidePx: 140.0,
             maxBlur: 8.5,
-            edgeFadePx: 18.0,
+            edgeFadePx: store.state.prefs.homeCategoryBg == 0 ? 18.0 : 0.0,
             child: _buildTabBody(active, store, cs),
           ),
         ],
@@ -2770,6 +2771,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     );
                     if (f != null && f.isNotEmpty) {
                       await store.postAction({'cmd': 'local_open_file', 'path': f});
+                      await store.refreshLibrary();
                     }
                   },
                 ),
@@ -2784,58 +2786,58 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
               ],
             ),
-            if (dirs.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final d in dirs)
-                    Container(
-                      padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-                      decoration: BoxDecoration(
-                        color: cs.surfaceHigh,
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.folder_rounded,
-                              size: 15, color: cs.primary),
-                          const SizedBox(width: 6),
-                          ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 260),
-                            child: Text(
-                              d,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontFamily: kFontSans,
-                                fontSize: 12,
-                                color: cs.onSurface,
-                              ),
+            CollapsibleSection(
+              expanded: dirs.isNotEmpty,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: AnimatedItemColumn<String>(
+                  key: const Key('library_local_dirs_list'),
+                  items: dirs,
+                  keyOf: (d) => d,
+                  itemBuilder: (_, d, _) => Container(
+                    margin: const EdgeInsets.only(bottom: 6),
+                    padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceHigh,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.folder_rounded, size: 17, color: cs.primary),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Text(
+                            d,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontFamily: kFontMono,
+                              fontSize: 12,
+                              color: cs.onSurface,
                             ),
                           ),
-                          const SizedBox(width: 4),
-                          M3IconBtn(
-                            icon: Icons.close_rounded,
-                            size: 24,
-                            iconSize: 14,
-                            fg: cs.onSurfaceVariant,
-                            onTap: () async {
-                              await store.postAction(
-                                {'cmd': 'local_remove_dir', 'path': d},
-                                snackOk: '監視フォルダを削除しました',
-                              );
-                              await store.refreshLibrary();
-                            },
-                          ),
-                        ],
-                      ),
+                        ),
+                        const SizedBox(width: 6),
+                        M3IconBtn(
+                          icon: Icons.close_rounded,
+                          size: 28,
+                          iconSize: 15,
+                          fg: cs.error,
+                          tooltip: '監視フォルダを削除',
+                          onTap: () async {
+                            await store.postAction(
+                              {'cmd': 'local_remove_dir', 'path': d},
+                              snackOk: '監視フォルダを削除しました',
+                            );
+                            await store.refreshLibrary();
+                          },
+                        ),
+                      ],
                     ),
-                ],
+                  ),
+                ),
               ),
-            ],
+            ),
             const SizedBox(height: 16),
             if (store.libraryLoading && lib.localSongs.isEmpty)
               _loadingState(cs)
@@ -2852,21 +2854,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 cs: cs,
                 title: 'ローカル楽曲',
                 subtitle: '${lib.localSongs.length} 曲',
-                child: Column(
-                  children: [
-                    for (int i = 0; i < lib.localSongs.length; i++)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: SongRowTile(
-                          store: store,
-                          song: lib.localSongs[i],
-                          queueSongs: lib.localSongs,
-                          index: i,
-                          queueTitle: 'ローカル音楽',
-                          cs: cs,
-                        ),
-                      ),
-                  ],
+                child: AnimatedItemColumn<Song>(
+                  key: const Key('library_local_songs_list'),
+                  items: lib.localSongs,
+                  keyOf: (s) => s.v,
+                  itemBuilder: (_, song, idx) => Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: SongRowTile(
+                      store: store,
+                      song: song,
+                      queueSongs: lib.localSongs,
+                      index: idx,
+                      queueTitle: 'ローカル音楽',
+                      cs: cs,
+                    ),
+                  ),
                 ),
               ),
           ],

@@ -149,6 +149,29 @@ object DesktopMediaProbe {
             }
         }
 
+        // 3) Zero-dependency OS duration probes when ffprobe is absent (Windows MF / macOS afinfo)
+        if (durSec <= 0) {
+            val winDec = WinMediaFoundationLocator.find()
+            if (winDec != null) {
+                val out = runBoundedProcess(
+                    listOf(winDec, "--probe", file.absolutePath),
+                    timeoutMs = 3_000L,
+                    maxBytes = 256,
+                )?.toString(Charsets.UTF_8)?.trim()
+                val ms = out?.toLongOrNull() ?: 0L
+                if (ms > 0L) durSec = ((ms + 500L) / 1000L).toInt().coerceAtLeast(1)
+            } else if (System.getProperty("os.name", "").lowercase(Locale.US).contains("mac")) {
+                val out = runBoundedProcess(
+                    listOf("afinfo", file.absolutePath),
+                    timeoutMs = 3_000L,
+                    maxBytes = 8192,
+                )?.toString(Charsets.UTF_8).orEmpty()
+                val sec = Regex("""estimated duration:\s*([0-9]+(?:\.[0-9]+)?)""").find(out)
+                    ?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+                if (sec != null && sec > 0.0) durSec = (sec + 0.5).toInt().coerceAtLeast(1)
+            }
+        }
+
         val clean = LocalTrackMeta.parseMetadata(rawTitle, rawArtist, rawAlbum, file.name)
         return ProbedMeta(clean.title, clean.artist, clean.album, durSec)
     }

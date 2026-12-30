@@ -135,18 +135,18 @@ object DesktopLocalLibrary {
             scheduleBackgroundProbe(id, abs)
             return song
         }
-        return songCache.computeIfAbsent(id) {
-            probedIds.add(id)
-            val meta = DesktopMediaProbe.probeMetadata(abs)
-            Song(
-                videoId = id,
-                title = meta.title,
-                artists = if (meta.artist.isNotEmpty()) listOf(Ref(meta.artist, null)) else emptyList(),
-                album = if (meta.album.isNotEmpty()) Ref(meta.album, null) else null,
-                durationSec = meta.durationSec,
-                thumb = LocalTrackMeta.buildArtThumbUrl(id, meta.title, meta.artist),
-            )
-        }
+        val cached = songCache[id]
+        if (cached != null && cached.durationSec > 0) return cached
+        probedIds.add(id)
+        val meta = DesktopMediaProbe.probeMetadata(abs)
+        return Song(
+            videoId = id,
+            title = meta.title,
+            artists = if (meta.artist.isNotEmpty()) listOf(Ref(meta.artist, null)) else emptyList(),
+            album = if (meta.album.isNotEmpty()) Ref(meta.album, null) else null,
+            durationSec = meta.durationSec,
+            thumb = LocalTrackMeta.buildArtThumbUrl(id, meta.title, meta.artist),
+        ).also { songCache[id] = it }
     }
 
     private fun walkAudioSafe(root: File): List<File> {
