@@ -21,6 +21,7 @@ flutter build macos --release --tree-shake-icons --split-debug-info=build/debug-
 
 echo "==> [3/5] Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
+mkdir -p "$(dirname "$APP_BUNDLE")"
 SRC_APP="$UI_DIR/build/macos/Build/Products/Release/Soniva.app"
 [[ -d "$SRC_APP" ]] || SRC_APP="$UI_DIR/build/macos/Build/Products/Release/soniva_ui.app"
 cp -a "$SRC_APP" "$APP_BUNDLE"
