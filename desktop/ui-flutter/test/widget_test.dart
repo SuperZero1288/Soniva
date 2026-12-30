@@ -1269,6 +1269,30 @@ void main() {
     expect(tester.takeException(), isNull);
     store.dispose();
   });
+
+  test('TrackSourceKind distinguishes YTM, YT, SoundCloud, and Local with mobile icons', () {
+    const ytm = Song(v: 'abc123', t: 'Music Track', vid: false);
+    const yt = Song(v: 'abc123', t: 'Video Track', vid: true);
+    const sc = Song(v: 'sc:999', t: 'SC Track');
+    const loc = Song(v: 'local:1', t: 'Local Track');
+
+    expect(ytm.sourceKind, TrackSourceKind.ytm);
+    expect(ytm.resolvedPlayerChip, 'YTM');
+    expect(trackSourceIcon(ytm.sourceKind), Icons.play_circle_outline_rounded);
+
+    expect(yt.sourceKind, TrackSourceKind.yt);
+    expect(yt.resolvedPlayerChip, 'YT');
+    expect(trackSourceIcon(yt.sourceKind), Icons.play_arrow_rounded);
+
+    expect(sc.sourceKind, TrackSourceKind.soundCloud);
+    expect(sc.resolvedPlayerChip, 'SoundCloud');
+    expect(sc.resolvedListChip, 'SC');
+    expect(trackSourceIcon(sc.sourceKind), Icons.cloud_outlined);
+
+    expect(loc.sourceKind, TrackSourceKind.local);
+    expect(loc.resolvedPlayerChip, 'ローカル');
+    expect(trackSourceIcon(loc.sourceKind), Icons.folder_outlined);
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {

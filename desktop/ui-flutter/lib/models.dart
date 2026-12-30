@@ -249,7 +249,33 @@ class Song {
 
   bool get isLocal => v.startsWith('local:');
   bool get isSoundCloud => v.startsWith('sc:');
+
+  TrackSourceKind get sourceKind {
+    if (isLocal) return TrackSourceKind.local;
+    if (isSoundCloud) return TrackSourceKind.soundCloud;
+    if (vid || playerChip == 'YT' || sourceChip == 'YT') {
+      return TrackSourceKind.yt;
+    }
+    return TrackSourceKind.ytm;
+  }
+
+  String get resolvedPlayerChip => switch (sourceKind) {
+        TrackSourceKind.local => 'ローカル',
+        TrackSourceKind.soundCloud => 'SoundCloud',
+        TrackSourceKind.yt => 'YT',
+        TrackSourceKind.ytm => 'YTM',
+      };
+
+  String get resolvedListChip => switch (sourceKind) {
+        TrackSourceKind.local => 'ローカル',
+        TrackSourceKind.soundCloud => 'SC',
+        TrackSourceKind.yt => 'YT',
+        TrackSourceKind.ytm => 'YTM',
+      };
 }
+
+/// Source classification matching `:core` `TrackSource.Kind` (`Models.kt:58`, unit-tested).
+enum TrackSourceKind { ytm, yt, soundCloud, local }
 
 class MediaItem {
   final String kind;

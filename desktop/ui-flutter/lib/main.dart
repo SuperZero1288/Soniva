@@ -494,7 +494,7 @@ class _SonivaShellState extends State<SonivaShell>
     final badgeA = (1.0 - 1.4 * p).clamp(0.0, 1.0);
     final auth = store.state.auth;
 
-    Widget syncChip(String lbl, Color bg, Color fg) {
+    Widget syncChip(String lbl, Color bg, Color fg, {IconData? icon}) {
       final dotCol = Color.lerp(fg, kNothingRed, cs.style.ev)!;
       return Container(
           padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
@@ -505,15 +505,18 @@ class _SonivaShellState extends State<SonivaShell>
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 6,
-                height: 6,
-                decoration: BoxDecoration(
-                  color: dotCol.withValues(alpha: badgeA),
-                  shape: BoxShape.circle,
+              if (icon != null)
+                Icon(icon, size: 12, color: dotCol.withValues(alpha: badgeA))
+              else
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: dotCol.withValues(alpha: badgeA),
+                    shape: BoxShape.circle,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 5),
+              const SizedBox(width: 4.5),
               Text(
                 lbl,
                 style: TextStyle(
@@ -554,11 +557,21 @@ class _SonivaShellState extends State<SonivaShell>
                   if (badgeA > 0.04) ...[
                     const SizedBox(width: 10),
                     if (auth.ytmLoggedIn) ...[
-                      syncChip('YTM', cs.primaryContainer, cs.onPrimaryContainer),
+                      syncChip(
+                        'YTM',
+                        cs.primaryContainer,
+                        cs.onPrimaryContainer,
+                        icon: trackSourceIcon(TrackSourceKind.ytm),
+                      ),
                       const SizedBox(width: 6),
                     ],
                     if (auth.scLoggedIn) ...[
-                      syncChip('SC', cs.tertiaryContainer, cs.onTertiaryContainer),
+                      syncChip(
+                        'SC',
+                        cs.tertiaryContainer,
+                        cs.onTertiaryContainer,
+                        icon: trackSourceIcon(TrackSourceKind.soundCloud),
+                      ),
                       const SizedBox(width: 6),
                     ],
                     if (store.state.discord.active) ...[

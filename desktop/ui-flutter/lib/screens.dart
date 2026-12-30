@@ -88,32 +88,35 @@ class _FilterPillState extends State<FilterPill> {
 }
 
 Widget sourceBadge(Song song, SonivaScheme cs) {
-  final lbl = song.sourceChip.isNotEmpty
-      ? song.sourceChip
-      : song.isLocal
-          ? 'LOCAL'
-          : song.isSoundCloud
-              ? 'SC'
-              : 'YTM';
-  final (bg, fg) = song.isSoundCloud
-      ? (cs.tertiaryContainer, cs.onTertiaryContainer)
-      : song.isLocal
-          ? (cs.secondaryContainer, cs.onSecondaryContainer)
-          : (cs.primaryContainer, cs.onPrimaryContainer);
+  final kind = song.sourceKind;
+  final lbl = song.resolvedListChip;
+  final (bg, fg) = switch (kind) {
+    TrackSourceKind.soundCloud => (cs.tertiaryContainer, cs.onTertiaryContainer),
+    TrackSourceKind.local => (cs.secondaryContainer, cs.onSecondaryContainer),
+    TrackSourceKind.yt || TrackSourceKind.ytm =>
+      (cs.primaryContainer, cs.onPrimaryContainer),
+  };
   return Container(
-    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+    padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
     decoration: BoxDecoration(
       color: bg.withValues(alpha: 0.85),
       borderRadius: BorderRadius.circular(99),
     ),
-    child: Text(
-      lbl,
-      style: TextStyle(
-        fontFamily: kFontSans,
-        fontSize: 10,
-        fontWeight: FontWeight.w600,
-        color: fg,
-      ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(trackSourceIcon(kind), size: 11, color: fg),
+        const SizedBox(width: 3),
+        Text(
+          lbl,
+          style: TextStyle(
+            fontFamily: cs.style.ev > 0.5 ? kFontMono : kFontSans,
+            fontSize: 10,
+            fontWeight: FontWeight.w600,
+            color: fg,
+          ),
+        ),
+      ],
     ),
   );
 }

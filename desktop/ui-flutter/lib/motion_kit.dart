@@ -2400,10 +2400,21 @@ List<OdometerCol> sampleOdometerColumns(double val) {
   });
 }
 
+/// Exact mobile `PlayerView.refreshSourceChip` (`PlayerView.kt:3634`) icons distinguishing YTM vs YT vs SC vs Local!
+IconData trackSourceIcon(TrackSourceKind kind) => switch (kind) {
+      TrackSourceKind.soundCloud => Icons.cloud_outlined,
+      TrackSourceKind.local => Icons.folder_outlined,
+      TrackSourceKind.yt => Icons.play_arrow_rounded,
+      TrackSourceKind.ytm => Icons.play_circle_outline_rounded,
+    };
+
 class OdometerText extends StatefulWidget {
   final double value;
   final String suffix;
   final double fontSize;
+  final FontWeight fontWeight;
+  final double? suffixFontSize;
+  final FontWeight suffixFontWeight;
   final Color color;
   final Color? suffixColor;
 
@@ -2412,6 +2423,9 @@ class OdometerText extends StatefulWidget {
     required this.value,
     this.suffix = '',
     this.fontSize = 12,
+    this.fontWeight = FontWeight.w500,
+    this.suffixFontSize,
+    this.suffixFontWeight = FontWeight.w600,
     required this.color,
     this.suffixColor,
   });
@@ -2482,18 +2496,22 @@ class _OdometerTextState extends State<OdometerText>
             curVal.clamp(0.0, 9999.0).round().toString().length,
           ),
         );
+        final effSuffixSz = widget.suffixFontSize ?? (widget.fontSize * 0.85);
         final w = cols * widget.fontSize * 0.64 +
-            widget.suffix.length * widget.fontSize * 0.56 +
+            widget.suffix.length * effSuffixSz * 0.62 +
             6;
         return RepaintBoundary(
           child: SizedBox(
             width: w,
-            height: widget.fontSize * 1.45,
+            height: widget.fontSize * 1.38,
             child: CustomPaint(
               painter: _OdometerPainter(
                 value: curVal,
                 suffix: widget.suffix,
                 fontSize: widget.fontSize,
+                fontWeight: widget.fontWeight,
+                suffixFontSize: effSuffixSz,
+                suffixFontWeight: widget.suffixFontWeight,
                 color: widget.color,
                 suffixColor:
                     widget.suffixColor ?? widget.color.withValues(alpha: 0.8),
@@ -2510,6 +2528,9 @@ class _OdometerPainter extends CustomPainter {
   final double value;
   final String suffix;
   final double fontSize;
+  final FontWeight fontWeight;
+  final double suffixFontSize;
+  final FontWeight suffixFontWeight;
   final Color color;
   final Color suffixColor;
 
@@ -2517,6 +2538,9 @@ class _OdometerPainter extends CustomPainter {
     required this.value,
     required this.suffix,
     required this.fontSize,
+    required this.fontWeight,
+    required this.suffixFontSize,
+    required this.suffixFontWeight,
     required this.color,
     required this.suffixColor,
   });
@@ -2529,6 +2553,8 @@ class _OdometerPainter extends CustomPainter {
     final cy = size.height * 0.5;
     final drumR = fontSize * 0.72;
     double x = 2;
+    double mainBaselineOffset = 0.0;
+    bool hasBaseline = false;
 
     void drawChar(String ch, double cx, double y, double alpha) {
       if (ch == ' ' || alpha <= 0.02) return;
@@ -2538,11 +2564,18 @@ class _OdometerPainter extends CustomPainter {
           style: TextStyle(
             fontFamily: kFontMono,
             fontSize: fontSize,
+            fontWeight: fontWeight,
             color: color.withValues(alpha: (color.a * alpha).clamp(0.0, 1.0)),
           ),
         ),
         textDirection: TextDirection.ltr,
       )..layout();
+      if (!hasBaseline) {
+        mainBaselineOffset =
+            tp.computeDistanceToActualBaseline(TextBaseline.alphabetic) -
+                tp.height * 0.5;
+        hasBaseline = true;
+      }
       tp.paint(canvas, Offset(cx - tp.width * 0.5, y - tp.height * 0.5));
       tp.dispose();
     }
@@ -2566,21 +2599,32 @@ class _OdometerPainter extends CustomPainter {
         text: TextSpan(
           text: suffix,
           style: TextStyle(
-            fontFamily: kFontMono,
-            fontSize: fontSize * 0.85,
+            fontFamily: kFontSans,
+            fontSize: suffixFontSize,
+            fontWeight: suffixFontWeight,
             color: suffixColor,
           ),
         ),
         textDirection: TextDirection.ltr,
       )..layout();
-      tp.paint(canvas, Offset(x + 2, cy - tp.height * 0.5));
+      final sufTop = hasBaseline && suffixFontSize < fontSize * 0.72
+          ? (cy +
+              mainBaselineOffset -
+              tp.computeDistanceToActualBaseline(TextBaseline.alphabetic))
+          : (cy - tp.height * 0.5);
+      tp.paint(canvas, Offset(x + 2, sufTop));
       tp.dispose();
     }
   }
 
   @override
   bool shouldRepaint(covariant _OdometerPainter old) =>
-      old.value != value || old.color != color || old.suffix != suffix;
+      old.value != value ||
+      old.color != color ||
+      old.suffix != suffix ||
+      (old.fontSize - fontSize).abs() > 0.05 ||
+      (old.suffixFontSize - suffixFontSize).abs() > 0.05 ||
+      old.fontWeight != fontWeight;
 }
 
 /// Mobile Soniva's `WavySeek` (`Widgets.kt`): animated sine wave + 6px thumb gap + separated loudness waveform!

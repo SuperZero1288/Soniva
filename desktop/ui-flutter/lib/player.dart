@@ -156,6 +156,7 @@ void _paintMappedRect(
 }
 
 /// Single-pass 9-patch separable stretch (center + 4 edges + ALL 4 corners) with ZERO cut seams!
+/// Crops 3% inward from source borders so built-in white/grey JPEG pillar borders never stretch into stripes!
 void paintSolidEdgeStretched(
   Canvas canvas,
   ui.Image img,
@@ -167,7 +168,9 @@ void paintSolidEdgeStretched(
   if (img.width <= 0 || img.height <= 0 || wf <= 1 || hf <= 1) return;
   final bw = img.width.toDouble();
   final bh = img.height.toDouble();
-  final sq = math.min(bw, bh);
+  final rawSq = math.min(bw, bh);
+  final crop = rawSq * 0.035;
+  final sq = math.max(1.0, rawSq - crop * 2.0);
   final sL = (bw - sq) * 0.5;
   final sT = (bh - sq) * 0.5;
   final sR = sL + sq;
@@ -1059,16 +1062,16 @@ class _SolidBleedCache {
     String url,
     Map<String, String> headers,
     bool portrait,
-    Size size,
-  ) {
+    Size size, {
+    bool immediate = false,
+  }) {
     if (url.isEmpty || size.width < 60 || size.height < 60) return;
     final key = keyFor(url, portrait, size);
     if (_cache.containsKey(key) || _inFlight.contains(key)) return;
 
-    // Debounce rapid resize drags only when we already have a cached pair for the SAME orientation;
-    // when flipping Portrait <-> Landscape for the first time, bake immediately (0ms delay)!
+    // Debounce rapid resize drags only for same URL & orientation; new songs & orientation flips bake at 0ms!
     final samePrefix = '$url|${portrait ? 'P' : 'L'}|';
-    final hasSameOrient = _cache.keys.any((k) => k.startsWith(samePrefix));
+    final hasSameOrient = !immediate && _cache.keys.any((k) => k.startsWith(samePrefix));
     final slotKey = '$url|${portrait ? 'P' : 'L'}';
     _debounce[slotKey]?.cancel();
     void start() {
@@ -1246,10 +1249,11 @@ class _SolidBleedCache {
         landscape ? 12.0 : 17.5,
         boostSat: true,
       );
-      softBlur = await _blurFullCanvas(stretched, cw, ch, 8.0, 8.0);
+      // Sigma 11.5 (cascaded zero-mosaic) dissolves any mirror-fold cusp at `art.left`/`art.right` cleanly!
+      softBlur = await _blurFullCanvas(stretched, cw, ch, 11.5, 11.5);
 
       // STEP 3: Compose `sharpOut` from pure 2D-masked progressive focus tiers:
-      //   blurOut (velvet aura) -> midBlur (directional pigment glow) -> softBlur (2D soft halo) -> crisp 1:1 src!
+      //   blurOut (velvet aura) -> midBlur (directional pigment glow) -> softBlur (2D soft halo) -> live crisp 1:1 src!
       final sRec = ui.PictureRecorder();
       final sc = Canvas(sRec);
       sc.drawImage(blurOut, Offset.zero, Paint());
@@ -1257,15 +1261,15 @@ class _SolidBleedCache {
       // Tier 1: Mid directional pigment wash hugging the jacket & flowing organically across controls
       final midBox = landscape
           ? Rect.fromLTRB(
-              math.max(0.0, art.left - art.width * 0.35),
+              0.0,
               math.max(0.0, art.top - art.height * 0.45),
               math.min(wf, art.right + (wf - art.right) * 0.85),
               math.min(hf, art.bottom + art.height * 0.45),
             )
           : Rect.fromLTRB(
-              math.max(0.0, art.left - art.width * 0.35),
-              math.max(0.0, art.top - art.height * 0.45),
-              math.min(wf, art.right + art.width * 0.35),
+              0.0,
+              0.0,
+              wf,
               math.min(hf, art.bottom + (hf - art.bottom) * 0.85),
             );
       _draw2DMaskedLayer(
@@ -1291,7 +1295,7 @@ class _SolidBleedCache {
                 Color(0xCCFFFFFF),
               ],
         yStops: landscape
-            ? const [0.0, 0.16, 0.84, 1.0]
+            ? const [0.0, 0.18, 0.82, 1.0]
             : const [0.0, 0.14, 0.54, 0.80, 1.0],
         yColors: landscape
             ? const [
@@ -1310,12 +1314,12 @@ class _SolidBleedCache {
         drawContent: (c) => c.drawImage(midBlur!, Offset.zero, Paint()),
       );
 
-      // Tier 2: Soft halo tightly around all 4 sides of `art` (2D mask -> ZERO sharp edge leaks!)
+      // Tier 2: Soft halo tightly around all 4 sides of `art` (2D smoothstep mask -> ZERO sharp edge leaks!)
       final softBox = Rect.fromLTRB(
         math.max(0.0, art.left - art.width * 0.16),
         math.max(0.0, art.top - art.height * 0.16),
-        math.min(wf, art.right + art.width * (landscape ? 0.34 : 0.16)),
-        math.min(hf, art.bottom + art.height * (landscape ? 0.16 : 0.34)),
+        math.min(wf, art.right + art.width * (landscape ? 0.30 : 0.16)),
+        math.min(hf, art.bottom + art.height * (landscape ? 0.16 : 0.30)),
       );
       _draw2DMaskedLayer(
         sc,
@@ -1323,14 +1327,14 @@ class _SolidBleedCache {
         hf,
         softBox,
         xStops: landscape
-            ? const [0.0, 0.14, 0.62, 0.82, 1.0]
-            : const [0.0, 0.12, 0.88, 1.0],
+            ? const [0.0, 0.20, 0.56, 0.80, 1.0]
+            : const [0.0, 0.16, 0.84, 1.0],
         xColors: landscape
             ? const [
                 Colors.transparent,
                 Colors.white,
                 Colors.white,
-                Color(0x70FFFFFF),
+                Color(0x6BFFFFFF),
                 Colors.transparent,
               ]
             : const [
@@ -1340,8 +1344,8 @@ class _SolidBleedCache {
                 Colors.transparent,
               ],
         yStops: landscape
-            ? const [0.0, 0.16, 0.84, 1.0]
-            : const [0.0, 0.14, 0.62, 0.82, 1.0],
+            ? const [0.0, 0.18, 0.82, 1.0]
+            : const [0.0, 0.20, 0.56, 0.80, 1.0],
         yColors: landscape
             ? const [
                 Colors.transparent,
@@ -1353,7 +1357,7 @@ class _SolidBleedCache {
                 Colors.transparent,
                 Colors.white,
                 Colors.white,
-                Color(0x70FFFFFF),
+                Color(0x6BFFFFFF),
                 Colors.transparent,
               ],
         drawContent: (c) => c.drawImage(softBlur!, Offset.zero, Paint()),
@@ -1529,14 +1533,20 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
   bool _awaitingFrame = false;
   _SolidBleedPair? _shownSolidPair;
   _SolidBleedPair? _prevSolidPair;
+  String _shownSolidUrl = '';
+  bool _solidPairIsSongChange = false;
 
   void _syncSolidPair() {
     final fullUrl = _curFullUrl.isNotEmpty ? _curFullUrl : _curUrl;
     if (fullUrl.isEmpty || widget.artStyle.sol <= 0.01) return;
     final next = _SolidBleedCache.getBest(fullUrl, widget.portrait, widget.stageSize);
     if (next != null && !identical(next, _shownSolidPair)) {
+      final isSongChange = _shownSolidUrl.isNotEmpty && _shownSolidUrl != fullUrl;
       _prevSolidPair = _shownSolidPair;
       _shownSolidPair = next;
+      _shownSolidUrl = fullUrl;
+      _solidPairIsSongChange = isSongChange;
+      _solidPairFadeCtrl.duration = Duration(milliseconds: isSongChange ? 620 : 260);
       if (_prevSolidPair != null) {
         _solidPairFadeCtrl.forward(from: 0.0);
       } else {
@@ -1569,17 +1579,25 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
     _syncSolidPair();
   }
 
-  void _maybeEnsureSolid() {
+  void _maybeEnsureSolid({bool immediate = false}) {
     if (widget.artStyle.sol > 0.01) {
       final url = _curFullUrl.isNotEmpty ? _curFullUrl : _curUrl;
-      _SolidBleedCache.ensure(url, widget.headers, widget.portrait, widget.stageSize);
+      _SolidBleedCache.ensure(
+        url,
+        widget.headers,
+        widget.portrait,
+        widget.stageSize,
+        immediate: immediate,
+      );
     }
   }
 
   @override
   void didUpdateWidget(covariant _CachedBlurredBackdrop oldWidget) {
     super.didUpdateWidget(oldWidget);
+    bool songChanged = false;
     if (widget.artUrl != _curUrl) {
+      songChanged = true;
       if (_curUrl.isNotEmpty) {
         _prevUrl = _curUrl;
       }
@@ -1589,6 +1607,7 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
         _awaitingFrame = false;
         _shownSolidPair = null;
         _prevSolidPair = null;
+        _shownSolidUrl = '';
         _fadeCtrl.forward(from: 0.0);
       } else {
         _awaitingFrame = true;
@@ -1596,9 +1615,10 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
         _fadeCtrl.value = 0.0;
       }
     } else if (widget.artFullUrl != _curFullUrl) {
+      songChanged = true;
       _curFullUrl = widget.artFullUrl;
     }
-    _maybeEnsureSolid();
+    _maybeEnsureSolid(immediate: songChanged);
     _syncSolidPair();
   }
 
@@ -1682,8 +1702,10 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
                 painter: _SolidBleedCanvas(
                   prevPair: _prevSolidPair,
                   curPair: cached,
-                  crossfadeP:
-                      Curves.easeOutCubic.transform(_solidPairFadeCtrl.value),
+                  crossfadeP: (_solidPairIsSongChange
+                          ? Curves.easeInOutCubic
+                          : Curves.easeOutCubic)
+                      .transform(_solidPairFadeCtrl.value),
                   altOrientPair: identical(altOrient, cached) ? null : altOrient,
                   altOrientMix: altMix,
                   bleedAlpha: bleedA,
@@ -2021,10 +2043,48 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     widget.store.postAction({'cmd': dir >= 0 ? 'next' : 'prev'});
   }
 
+  String _lastPrewarmKey = '';
+
+  void _prewarmAdjacentQueueArt(Size size, bool portrait) {
+    final st = widget.store.state;
+    final q = st.queue;
+    if (q.isEmpty || st.queueIndex < 0) return;
+    final key = '${st.queueIndex}|${q.length}|${widget.ps.artStyle.sol > 0.5}|$portrait';
+    if (key == _lastPrewarmKey) return;
+    _lastPrewarmKey = key;
+    for (final delta in const [1, -1]) {
+      final idx = st.queueIndex + delta;
+      if (idx < 0 || idx >= q.length) continue;
+      final s = q[idx];
+      if (s.th.isEmpty) continue;
+      final u120 = widget.store.artUrl(s.th, size: 120);
+      final u512 = widget.store.artUrl(s.th, size: 512);
+      final u640 = widget.store.artUrl(s.th, size: 640);
+      if (mounted && u120.isNotEmpty) {
+        precacheImage(
+          ResizeImage(NetworkImage(u120, headers: widget.store.authHeaders), width: 160),
+          context,
+        ).catchError((_) {});
+      }
+      if (mounted && u512.isNotEmpty) {
+        precacheImage(
+          ResizeImage(NetworkImage(u512, headers: widget.store.authHeaders), width: 512),
+          context,
+        ).catchError((_) {});
+      }
+      if (widget.ps.artStyle.sol > 0.01 && u640.isNotEmpty) {
+        _SolidBleedCache.ensure(u640, widget.store.authHeaders, portrait, size, immediate: true);
+      }
+    }
+  }
+
   void _syncPauseDim({bool immediate = false}) {
-    final want =
-        (!widget.store.state.playing && widget.store.state.current != null) ||
-            _scrubFrac != null;
+    // Do NOT shrink the jacket during transient `LOADING` buffering between skipped tracks!
+    final isLoading = widget.store.state.state == 'LOADING';
+    final want = (!widget.store.state.playing &&
+            !isLoading &&
+            widget.store.state.current != null) ||
+        _scrubFrac != null;
     if (immediate) {
       _pauseDimTarget = want;
       _pauseDimCtrl.value = want ? 1.0 : 0.0;
@@ -2197,7 +2257,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         widget.store.authHeaders,
         mediaSize.height > mediaSize.width,
         mediaSize,
+        immediate: true,
       );
+    }
+    _prewarmAdjacentQueueArt(mediaSize, mediaSize.height > mediaSize.width);
+    final wantTrackDurMs = (ps.artStyle.sol > 0.5 && widget.expandAnim.value > 0.5) ? 620 : 420;
+    if (_trackCtrl.duration?.inMilliseconds != wantTrackDurMs) {
+      _trackCtrl.duration = Duration(milliseconds: wantTrackDurMs);
     }
 
     return MouseRegion(
@@ -2799,6 +2865,66 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         ? (artSt.sol * sm.artEdgeFeatherPrimary * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0)
         : 0.0;
 
+    final bool solidCrossDissolve =
+        hasSong && artSt.sol > 0.5 && p > 0.5 && _outgoingSong != null && _trackCtrl.value < 0.999 && !_skipJacketTrackAnim;
+    final String outArt512 =
+        _outgoingSong != null ? widget.store.artUrl(_outgoingSong!.th, size: 512) : '';
+    final String outArt120 =
+        _outgoingSong != null ? widget.store.artUrl(_outgoingSong!.th, size: 120) : '';
+    final String curArt512 = cur != null ? widget.store.artUrl(cur.th, size: 512) : '';
+    final String curArt120 = cur != null ? widget.store.artUrl(cur.th, size: 120) : '';
+
+    Widget buildArtImage(String u512, String u120) {
+      Widget img = SonivaArt(
+        url: u512,
+        lowResUrl: u120,
+        headers: widget.store.authHeaders,
+        size: morphArtRect.width,
+        radius: morphArtRad,
+        cs: cs,
+        animateLoad: false,
+        fixedCachePx: 512,
+      );
+      // Match `paintSolidEdgeStretched` 3.5% inward crop (`1 / 0.93 = 1.0753x`) pixel-for-pixel so Layer 3
+      // aligns seamlessly with the stretched watercolor halo & eliminates built-in CD-single JPEG side borders!
+      if (solidFeatherStr > 0.02) {
+        img = ClipRect(
+          child: Transform.scale(
+            scale: lerpDouble(1.0, 1.0753, solidFeatherStr)!,
+            child: img,
+          ),
+        );
+      }
+      return img;
+    }
+
+    Widget artInner;
+    if (solidCrossDissolve) {
+      // Synchronized 620ms Solid watercolor dissolve: outgoing & incoming melt seamlessly in-place
+      // in lockstep with the Solid background cross-fade (ZERO sideways slide or abrupt pop!)
+      final ct = Curves.easeInOutCubic.transform(_trackCtrl.value.clamp(0.0, 1.0));
+      final bloomSigma = 6.5 * math.sin(math.pi * ct);
+      artInner = ImageFiltered(
+        enabled: bloomSigma > 0.10,
+        imageFilter: buildSmoothBlurFilter(bloomSigma),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Opacity(
+              opacity: (1.0 - ct).clamp(0.0, 1.0),
+              child: buildArtImage(outArt512, outArt120),
+            ),
+            Opacity(
+              opacity: ct.clamp(0.0, 1.0),
+              child: buildArtImage(curArt512, curArt120),
+            ),
+          ],
+        ),
+      );
+    } else {
+      artInner = buildArtImage(shownArt512, shownArt120);
+    }
+
     Widget artCard = DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(morphArtRad),
@@ -2813,39 +2939,91 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               ]
             : const [],
       ),
-      child: SonivaArt(
-        url: shownArt512,
-        lowResUrl: shownArt120,
-        headers: widget.store.authHeaders,
-        size: morphArtRect.width,
-        radius: morphArtRad,
-        cs: cs,
-        animateLoad: false,
-        fixedCachePx: 512,
-      ),
+      child: artInner,
     );
 
-    // Progressive 4-side deep C1 watercolor feather in Solid mode during expand/collapse (matches Tier-3!)
+    // True C1 zero-derivative S-curve 4-side feather with 3-4% outer transparent buffer
+    // so NO vertical/horizontal edge line or Mach band can EVER appear on any artwork!
     if (solidFeatherStr > 0.02 && solidRestFade > 0.01) {
-      final edgeCol = Color.lerp(Colors.white, Colors.transparent, solidFeatherStr)!;
-      final midFade1 = Color.lerp(Colors.white, const Color(0xD2FFFFFF), solidFeatherStr)!;
-      final midFade2 = Color.lerp(Colors.white, const Color(0x6CFFFFFF), solidFeatherStr)!;
-      final secSpan = sm.artSecondarySpan.clamp(0.06, 0.24);
+      Color maskCol(double targetAlpha) => Color.lerp(
+            Colors.white,
+            Colors.white.withValues(alpha: targetAlpha),
+            solidFeatherStr,
+          )!;
+      final a00 = maskCol(0.0);
+      final a04 = maskCol(0.04);
+      final a09 = maskCol(0.09);
+      final a16 = maskCol(0.16);
+      final a40 = maskCol(0.40);
+      final a50 = maskCol(0.50);
+      final a80 = maskCol(0.80);
+      final a84 = maskCol(0.84);
+      final secSpan = sm.artSecondarySpan.clamp(0.12, 0.26);
       artCard = ShaderMask(
         blendMode: BlendMode.dstIn,
         shaderCallback: (b) => LinearGradient(
           begin: st.portrait ? Alignment.topCenter : Alignment.centerLeft,
           end: st.portrait ? Alignment.bottomCenter : Alignment.centerRight,
-          stops: const [0.0, 0.18, 0.60, 0.74, 0.88, 1.0],
-          colors: [edgeCol, Colors.white, Colors.white, midFade1, midFade2, edgeCol],
+          stops: const [
+            0.0,
+            0.03,
+            0.07,
+            0.13,
+            0.20,
+            0.26,
+            0.54,
+            0.65,
+            0.76,
+            0.86,
+            0.92,
+            0.96,
+            1.0,
+          ],
+          colors: [
+            a00,
+            a00,
+            a09,
+            a40,
+            a80,
+            Colors.white,
+            Colors.white,
+            a84,
+            a50,
+            a16,
+            a04,
+            a00,
+            a00,
+          ],
         ).createShader(b),
         child: ShaderMask(
           blendMode: BlendMode.dstIn,
           shaderCallback: (b) => LinearGradient(
             begin: st.portrait ? Alignment.centerLeft : Alignment.topCenter,
             end: st.portrait ? Alignment.centerRight : Alignment.bottomCenter,
-            stops: [0.0, secSpan * 0.5, secSpan, 1.0 - secSpan, 1.0 - secSpan * 0.5, 1.0],
-            colors: [edgeCol, midFade2, Colors.white, Colors.white, midFade2, edgeCol],
+            stops: [
+              0.0,
+              0.03,
+              0.07,
+              secSpan * 0.62,
+              secSpan,
+              1.0 - secSpan,
+              1.0 - secSpan * 0.62,
+              0.93,
+              0.97,
+              1.0,
+            ],
+            colors: [
+              a00,
+              a00,
+              a09,
+              a50,
+              Colors.white,
+              Colors.white,
+              a50,
+              a09,
+              a00,
+              a00,
+            ],
           ).createShader(b),
           child: artCard,
         ),
@@ -2928,7 +3106,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     // When Volume hovers in narrow mode, PlayBar stays stationary and simply blurs+fades in place!
     final double jacketPushVis =
         lerpDouble(dm.barPushVis, 1.0, _smoothstep(0.0, 0.20, p))!.clamp(0.0, 1.0);
-    Widget singleJacketChild = wrapTrackPose(jacketVisual, apply: !_skipJacketTrackAnim);
+    // In Solid mode, track skip uses smooth in-place cross-dissolve inside `artCard` (NEVER sideways slide!)
+    Widget singleJacketChild = wrapTrackPose(
+      jacketVisual,
+      apply: !_skipJacketTrackAnim && !(artSt.sol > 0.5 && p > 0.5),
+    );
     if (jacketPushVis < 0.995) {
       final pushAlpha = Curves.easeOutCubic.transform(jacketPushVis).clamp(0.0, 1.0);
       final pushSigma = 5.5 * (1.0 - jacketPushVis);
@@ -2948,11 +3130,15 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
     final bool solidSwipeMode = hasSong && artSt.sol > 0.5 && d < 0.15;
     final bool materialSwipeMode = artSt.mat > 0.5;
+    // CRITICAL: Never clip the Solid feathered jacket at `st.swipeZoneW` (that caused the hard vertical edge line!)
+    final double effJacketZoneW = solidSwipeMode
+        ? size.width
+        : math.max(jacketSwipeZoneW, morphArtRect.right + 48.0).clamp(1.0, size.width);
 
     final Widget singleJacket = Positioned(
       left: 0,
       top: 0,
-      width: jacketSwipeZoneW,
+      width: effJacketZoneW,
       height: size.height,
       child: _JacketSwipeDeck(
         artRect: morphArtRect,
@@ -3430,35 +3616,55 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                             ),
                           ),
                         ),
-                        if (cur != null && st.chipsRect.width >= 310) ...[
+                        if (cur != null &&
+                            widget.store.state.prefs.showSourceChip &&
+                            st.chipsRect.width >= 310) ...[
                           const SizedBox(width: 7),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 10, vertical: 5),
-                            decoration: BoxDecoration(
-                              color: Color.lerp(
-                                ps.onSurface.withValues(alpha: 0.10),
-                                ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
-                                evCtrl,
+                          Builder(builder: (_) {
+                            final kind = cur.sourceKind;
+                            final srcIconCol = evCtrl > 0.5
+                                ? ps.onSurface
+                                : switch (kind) {
+                                    TrackSourceKind.soundCloud => ps.tertiary,
+                                    TrackSourceKind.local => ps.secondary,
+                                    TrackSourceKind.yt || TrackSourceKind.ytm =>
+                                      ps.primary,
+                                  };
+                            return Container(
+                              key: const Key('player_source_chip'),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: Color.lerp(
+                                  ps.onSurface.withValues(alpha: 0.11),
+                                  ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
+                                  evCtrl,
+                                ),
+                                borderRadius: BorderRadius.circular(99),
                               ),
-                              borderRadius: BorderRadius.circular(99),
-                            ),
-                            child: Text(
-                              cur.playerChip.isNotEmpty
-                                  ? cur.playerChip
-                                  : cur.isLocal
-                                      ? 'LOCAL'
-                                      : cur.isSoundCloud
-                                          ? 'SoundCloud'
-                                          : 'YouTube Music',
-                              style: TextStyle(
-                                fontFamily: evCtrl > 0.5 ? kFontMono : kFontSans,
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: evCtrl > 0.5 ? ps.onSurface : ps.onSurfaceVariant,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    trackSourceIcon(kind),
+                                    size: 14,
+                                    color: srcIconCol,
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    cur.resolvedPlayerChip,
+                                    style: TextStyle(
+                                      fontFamily:
+                                          evCtrl > 0.5 ? kFontMono : kFontSans,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: ps.onSurface,
+                                    ),
+                                  ),
+                                ],
                               ),
-                            ),
-                          ),
+                            );
+                          }),
                         ],
                         const Spacer(),
                         // Instant 0-frame handoff `Opacity` while morphed into ChipMorphPopup
@@ -4224,9 +4430,22 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         : 'システム出力';
     final b = widget.store.state.bpm;
 
-    final double cardW = math.min(win.width - 48.0, centeredHero ? 360.0 : 430.0);
+    final double cardW = math.min(win.width - 48.0, centeredHero ? 344.0 : 430.0);
+    double bpmCardH() {
+      double h = 148.0;
+      if (b != null) {
+        if (b.rangeSummary.isNotEmpty) h += 36.0;
+        if (b.key.isNotEmpty) h += 34.0;
+        if (b.sourceLabel.isNotEmpty) h += 26.0;
+        if (b.caution.isNotEmpty) h += 46.0;
+      } else {
+        h += 28.0;
+      }
+      return h.clamp(168.0, math.min(340.0, win.height - 140.0));
+    }
+
     final double estCardH = switch (pop) {
-      _PlayerPopup.bpm => 248.0,
+      _PlayerPopup.bpm => bpmCardH(),
       _PlayerPopup.output =>
         (114.0 + (widget.store.state.outputs.length + 1) * 48.0)
             .clamp(190.0, math.min(460.0, win.height - 140.0)),
@@ -4331,53 +4550,125 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         );
 
       case _PlayerPopup.bpm:
-        bodyContent = Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (b != null) ...[
-              if (b.rangeSummary.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Text('推移レンジ: ${b.rangeSummary}',
-                      style: TextStyle(
+        bodyContent = SizedBox(
+          width: double.infinity,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              if (b != null) ...[
+                if (b.rangeSummary.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: ps.primaryContainer.withValues(alpha: 0.58),
+                        borderRadius: BorderRadius.circular(99),
+                      ),
+                      child: Text(
+                        'BPM変化: ${b.rangeSummary}',
+                        style: TextStyle(
                           fontFamily: kFontSans,
-                          fontSize: 13.5,
-                          color: ps.onSurface)),
-                ),
-              if (b.key.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Text(
-                    'キー: ${b.key}${b.camelot.isNotEmpty ? ' (${b.camelot})' : ''}',
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: ps.onPrimaryContainer,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (b.key.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (b.camelot.isNotEmpty) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: ps.primary,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              b.camelot,
+                              style: TextStyle(
+                                fontFamily: kFontMono,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: ps.onPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 7),
+                        ],
+                        Text(
+                          b.key,
+                          style: TextStyle(
+                            fontFamily: kFontSans,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: ps.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (b.sourceLabel.isNotEmpty)
+                  Text(
+                    '解析ソース: ${b.sourceLabel}',
+                    textAlign: TextAlign.center,
                     style: TextStyle(
-                        fontFamily: kFontSans,
-                        fontSize: 13.5,
-                        color: ps.onSurface),
+                      fontFamily: kFontSans,
+                      fontSize: 12.5,
+                      color: ps.onSurfaceVariant,
+                    ),
+                  ),
+                if (b.caution.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 11, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: kAmberWarn.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.warning_amber_rounded,
+                              size: 14, color: kAmberWarn),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              b.caution,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontFamily: kFontSans,
+                                fontSize: 11.5,
+                                color: kAmberWarn,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ] else
+                Text(
+                  'リアルタイム音声解析でテンポを計測中',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontFamily: kFontSans,
+                    fontSize: 12.5,
+                    color: ps.onSurfaceVariant,
                   ),
                 ),
-              if (b.sourceLabel.isNotEmpty)
-                Text('解析ソース: ${b.sourceLabel}',
-                    style: TextStyle(
-                        fontFamily: kFontSans,
-                        fontSize: 12.5,
-                        color: ps.onSurfaceVariant)),
-              if (b.caution.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(b.caution,
-                      style: const TextStyle(
-                          fontFamily: kFontSans,
-                          fontSize: 12.5,
-                          color: kAmberWarn)),
-                ),
-            ] else
-              Text('リアルタイム音声解析でテンポを計測中',
-                  style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 13,
-                      color: ps.onSurfaceVariant)),
-          ],
+            ],
+          ),
         );
 
       case _PlayerPopup.playlist:
@@ -4487,7 +4778,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final double startIconTop = (anchorRect.height - startIconSz) * 0.5;
     final double titleFade =
         isIconBtnAnchor ? _smoothstep(0.22, 0.74, tc) : 1.0;
-    final double bodyTop = centeredHero ? 114.0 : 66.0;
+    final double bodyTop = centeredHero ? 124.0 : 66.0;
     final evCtrl = ps.ctrlStyle.ev;
 
     final Widget cardInner = Stack(
@@ -4539,12 +4830,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       evCtrl,
                     )!
                   : Color.lerp(ps.primary, ps.onSurface, evCtrl)!;
-              final numSz = lerpDouble(12.5, 42.0, tc)!;
+              final numSz = lerpDouble(12.5, 54.0, tc)!;
+              final sufSz = lerpDouble(11.5, 17.5, tc)!;
               final iconLeft = lerpDouble(
                   11.0, (frame.cardRect.width - iconSz) * 0.5, tc)!;
               final iconTop = lerpDouble(startIconTop, 18.0, tc)!;
               final odoTop = lerpDouble(
-                  (anchorRect.height - 17.0) * 0.5, 44.0, tc)!;
+                  (anchorRect.height - 17.0) * 0.5, 42.0, tc)!;
               final odoPadL = lerpDouble(30.0, 0.0, tc)!;
               return Stack(
                 clipBehavior: Clip.none,
@@ -4565,6 +4857,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                         value: curBpm,
                         suffix: bpmEst ? ' BPM~' : ' BPM',
                         fontSize: numSz,
+                        fontWeight:
+                            tc > 0.35 ? FontWeight.w700 : FontWeight.w600,
+                        suffixFontSize: sufSz,
+                        suffixFontWeight: FontWeight.w600,
                         color: Color.lerp(ps.onSurface, ps.primary, tc)!,
                         suffixColor: ps.onSurfaceVariant,
                       ),
