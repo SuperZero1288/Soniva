@@ -1067,6 +1067,68 @@ List<double> _lerpFrostSatMatrix(double t) {
   ];
 }
 
+/// Computes cascaded Gaussian blur pass parameters where EVERY pass stays strictly `<= 9.5`
+/// (below Skia's coarse 8x/16x mipmap downsample threshold so Solid NEVER turns into pixel blocks!, unit-tested).
+({int passes, double passX, double passY}) computeSmoothBlurPasses(
+  double sigmaX,
+  double sigmaY, {
+  double maxPassSigma = 9.5,
+  int maxPasses = 5,
+}) {
+  final sx = sigmaX.clamp(0.0, 64.0);
+  final sy = sigmaY.clamp(0.0, 64.0);
+  final peak = math.max(sx, sy);
+  if (peak <= 0.05) return (passes: 0, passX: 0.0, passY: 0.0);
+  // N cascaded Gaussians of sigma p equal one Gaussian of sigma p * sqrt(N) -> N = ceil((peak / maxPass)^2)
+  final needed = ((peak / maxPassSigma) * (peak / maxPassSigma)).ceil();
+  final n = needed.clamp(1, maxPasses);
+  final invRoot = 1.0 / math.sqrt(n);
+  return (
+    passes: n,
+    passX: (sx * invRoot).clamp(0.0, maxPassSigma),
+    passY: (sy * invRoot).clamp(0.0, maxPassSigma),
+  );
+}
+
+/// Builds a smooth, zero-block anisotropic Gaussian `ImageFilter` cascading low-sigma passes (`<= 9.5` each).
+ImageFilter buildSmoothAnisotropicBlur(
+  double sigmaX,
+  double sigmaY, {
+  bool boostSaturation = false,
+}) {
+  final plan = computeSmoothBlurPasses(sigmaX, sigmaY);
+  if (plan.passes == 0) {
+    return ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0, tileMode: TileMode.clamp);
+  }
+  ImageFilter chain = ImageFilter.blur(
+    sigmaX: plan.passX,
+    sigmaY: plan.passY,
+    tileMode: TileMode.clamp,
+  );
+  if (boostSaturation) {
+    chain = ImageFilter.compose(
+      outer: const ColorFilter.matrix(<double>[
+        1.18, -0.09, -0.09, 0, 0,
+        -0.09, 1.18, -0.09, 0, 0,
+        -0.09, -0.09, 1.18, 0, 0,
+        0, 0, 0, 1, 0,
+      ]),
+      inner: chain,
+    );
+  }
+  for (int i = 1; i < plan.passes; i++) {
+    chain = ImageFilter.compose(
+      outer: ImageFilter.blur(
+        sigmaX: plan.passX,
+        sigmaY: plan.passY,
+        tileMode: TileMode.clamp,
+      ),
+      inner: chain,
+    );
+  }
+  return chain;
+}
+
 /// Builds a smooth, zero-mosaic 2-pass cascaded Gaussian `ImageFilter` (each pass stays below
 /// Skia's coarse 8x/16x mipmap downsample cutoff so high-contrast edges NEVER pixelate into blocks!).
 /// Scales continuously down to `sigma == 0` with zero threshold jump for silky blur toggles.
@@ -4576,6 +4638,9 @@ class SonivaArt extends StatelessWidget {
   final double radius;
   final SonivaScheme cs;
   final bool animateLoad;
+  /// Locks `Image.network(cacheWidth: ...)` across animated size changes (PlayBar <-> Now Playing morph)
+  /// so Flutter NEVER drops the decoded texture mid-morph and flashes the grey music-note placeholder!
+  final int? fixedCachePx;
 
   const SonivaArt({
     super.key,
@@ -4586,6 +4651,7 @@ class SonivaArt extends StatelessWidget {
     required this.radius,
     required this.cs,
     this.animateLoad = true,
+    this.fixedCachePx,
   });
 
   @override
@@ -4607,8 +4673,10 @@ class SonivaArt extends StatelessWidget {
 
     if (url.isEmpty && lowResUrl.isEmpty) return fallback;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final cachePx = (size * dpr).round().clamp(48, 768);
-    final lowCachePx = (cachePx ~/ 2).clamp(32, 256);
+    final cachePx = fixedCachePx ?? (size * dpr).round().clamp(48, 768);
+    final lowCachePx = fixedCachePx != null
+        ? (fixedCachePx! ~/ 4).clamp(64, 160)
+        : (cachePx ~/ 2).clamp(32, 256);
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
       child: SizedBox(

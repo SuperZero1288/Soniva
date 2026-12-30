@@ -1170,6 +1170,42 @@ void main() {
     expect(end.bleedAlpha, closeTo(1.0, 0.001));
     expect(end.bleedBlurMix, closeTo(0.0, 0.001));
     expect(end.artHide, closeTo(1.0, 0.001));
+
+    // Cascaded anisotropic blur MUST keep every single pass <= 9.5px so Skia never pixelates into mosaic blocks!
+    for (final (sx, sy) in const [(44.0, 30.0), (17.5, 12.0), (8.0, 8.0)]) {
+      final plan = computeSmoothBlurPasses(sx, sy);
+      expect(plan.passes, greaterThanOrEqualTo(1));
+      expect(plan.passX, lessThanOrEqualTo(9.5));
+      expect(plan.passY, lessThanOrEqualTo(9.5));
+    }
+  });
+
+  testWidgets('Solid empty state renders clean rounded placeholder without fog feather when nothing is playing',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = EngineState(
+        current: null,
+        prefs: const PrefsData(playerArtTheme: PlayerThemeStyle.solid),
+        playerScheme: SonivaScheme.fromJson({
+          'artTheme': PlayerThemeStyle.solid,
+          'dark': true,
+          'surface': 0xFF141218,
+          'primary': 0xFFD0BCFF,
+        }),
+      );
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('playbar_expand_area')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(find.text('再生中の曲はありません'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    store.dispose();
   });
 
   testWidgets('Narrow/vertical window compacts dock to icon-only + 64px pills with hover push-aside and zero overflow',

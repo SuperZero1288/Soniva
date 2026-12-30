@@ -937,15 +937,43 @@ class _SolidBleedCache {
   static final Map<String, _SolidBleedPair> _cache = {};
   static final List<String> _order = [];
   static final Set<String> _inFlight = {};
+  static final Map<String, Timer> _debounce = {};
   static final List<VoidCallback> _listeners = [];
 
-  static String keyFor(String url, bool portrait, Size size) {
-    final arBucket = ((size.width / math.max(1.0, size.height)) * 16).round();
-    return '$url|${portrait ? 'P' : 'L'}|$arBucket';
-  }
+  static int _arBucket(Size size) =>
+      ((size.width / math.max(1.0, size.height)).clamp(0.42, 2.4) * 6).round();
+
+  static String keyFor(String url, bool portrait, Size size) =>
+      '$url|${portrait ? 'P' : 'L'}|${_arBucket(size)}';
 
   static _SolidBleedPair? get(String url, bool portrait, Size size) =>
       url.isEmpty ? null : _cache[keyFor(url, portrait, size)];
+
+  /// Returns exact match if cached, otherwise nearest cached aspect ratio for `(url, portrait)`
+  /// (or opposite orientation if still loading) so window resize NEVER drops to a blocky fallback!
+  static _SolidBleedPair? getBest(String url, bool portrait, Size size) {
+    if (url.isEmpty) return null;
+    final exact = _cache[keyFor(url, portrait, size)];
+    if (exact != null) return exact;
+    final wantPrefix = '$url|${portrait ? 'P' : 'L'}|';
+    final targetBucket = _arBucket(size);
+    _SolidBleedPair? bestSame;
+    int bestDist = 1 << 30;
+    _SolidBleedPair? bestAny;
+    for (final entry in _cache.entries) {
+      if (!entry.key.startsWith('$url|')) continue;
+      bestAny ??= entry.value;
+      if (entry.key.startsWith(wantPrefix)) {
+        final b = int.tryParse(entry.key.substring(wantPrefix.length)) ?? targetBucket;
+        final d = (b - targetBucket).abs();
+        if (d < bestDist) {
+          bestDist = d;
+          bestSame = entry.value;
+        }
+      }
+    }
+    return bestSame ?? bestAny;
+  }
 
   static void addListener(VoidCallback cb) {
     if (!_listeners.contains(cb)) _listeners.add(cb);
@@ -959,7 +987,8 @@ class _SolidBleedCache {
     }
   }
 
-  /// Resolves `url` and composes `(blurOut, sharpOut)` off-screen via Skia `PictureRecorder` (`Blur.kt:638-738`).
+  /// Resolves `url` and composes `(blurOut, sharpOut)` off-screen via cascaded zero-block Gaussian passes.
+  /// Debounces rapid resize drags slightly when a prior cached pair is already displayed on-screen!
   static void ensure(
     String url,
     Map<String, String> headers,
@@ -969,24 +998,41 @@ class _SolidBleedCache {
     if (url.isEmpty || size.width < 60 || size.height < 60) return;
     final key = keyFor(url, portrait, size);
     if (_cache.containsKey(key) || _inFlight.contains(key)) return;
-    _inFlight.add(key);
 
-    final stream = NetworkImage(url, headers: headers)
-        .resolve(const ImageConfiguration());
-    late final ImageStreamListener listener;
-    listener = ImageStreamListener(
-      (ImageInfo info, bool _) {
-        stream.removeListener(listener);
-        unawaited(_composeFromSource(key, info.image, portrait, size));
-      },
-      onError: (_, _) {
-        stream.removeListener(listener);
-        _inFlight.remove(key);
-      },
-    );
-    stream.addListener(listener);
+    // Debounce rapid resize drags only when we already have a cached pair for the SAME orientation;
+    // when flipping Portrait <-> Landscape for the first time, bake immediately (0ms delay)!
+    final samePrefix = '$url|${portrait ? 'P' : 'L'}|';
+    final hasSameOrient = _cache.keys.any((k) => k.startsWith(samePrefix));
+    final slotKey = '$url|${portrait ? 'P' : 'L'}';
+    _debounce[slotKey]?.cancel();
+    void start() {
+      _debounce.remove(slotKey);
+      if (_cache.containsKey(key) || _inFlight.contains(key)) return;
+      _inFlight.add(key);
+      final stream = NetworkImage(url, headers: headers)
+          .resolve(const ImageConfiguration());
+      late final ImageStreamListener listener;
+      listener = ImageStreamListener(
+        (ImageInfo info, bool _) {
+          stream.removeListener(listener);
+          unawaited(_composeFromSource(key, info.image, portrait, size));
+        },
+        onError: (_, _) {
+          stream.removeListener(listener);
+          _inFlight.remove(key);
+        },
+      );
+      stream.addListener(listener);
+    }
+
+    if (hasSameOrient) {
+      _debounce[slotKey] = Timer(const Duration(milliseconds: 55), start);
+    } else {
+      start();
+    }
   }
 
+  /// Cascaded zero-mosaic anisotropic Gaussian blur (every individual pass <= 9.5px so Skia NEVER blockifies!).
   static Future<ui.Image> _blurFullCanvas(
     ui.Image src,
     int cw,
@@ -998,24 +1044,13 @@ class _SolidBleedCache {
     final rec = ui.PictureRecorder();
     final c = Canvas(rec);
     final bounds = Rect.fromLTWH(0, 0, cw.toDouble(), ch.toDouble());
-    final filter = ImageFilter.blur(
-      sigmaX: sigmaX,
-      sigmaY: sigmaY,
-      tileMode: TileMode.clamp,
-    );
     final paint = Paint()
       ..filterQuality = FilterQuality.medium
-      ..imageFilter = boostSat
-          ? ImageFilter.compose(
-              outer: const ColorFilter.matrix(<double>[
-                1.20, -0.10, -0.10, 0, 0,
-                -0.10, 1.20, -0.10, 0, 0,
-                -0.10, -0.10, 1.20, 0, 0,
-                0, 0, 0, 1, 0,
-              ]),
-              inner: filter,
-            )
-          : filter;
+      ..imageFilter = buildSmoothAnisotropicBlur(
+        sigmaX,
+        sigmaY,
+        boostSaturation: boostSat,
+      );
     c.drawImageRect(
       src,
       Rect.fromLTWH(0, 0, src.width.toDouble(), src.height.toDouble()),
@@ -1026,6 +1061,38 @@ class _SolidBleedCache {
     final out = await pic.toImage(cw, ch);
     pic.dispose();
     return out;
+  }
+
+  /// Smooth 2-step downsampled blur for ultra-creamy deep aura (zero Skia coarse-mipmap mosaic blocks!).
+  static Future<ui.Image> _blurDeepCream(
+    ui.Image src,
+    int cw,
+    int ch,
+    bool landscape,
+  ) async {
+    final dw = (cw * 0.5).round().clamp(96, 240);
+    final dh = (ch * 0.5).round().clamp(96, 240);
+    ui.Image? half;
+    try {
+      half = await _blurFullCanvas(
+        src,
+        dw,
+        dh,
+        landscape ? 16.0 : 12.0,
+        landscape ? 12.0 : 16.0,
+        boostSat: true,
+      );
+      return await _blurFullCanvas(
+        half,
+        cw,
+        ch,
+        landscape ? 14.0 : 10.5,
+        landscape ? 10.5 : 14.0,
+        boostSat: false,
+      );
+    } finally {
+      half?.dispose();
+    }
   }
 
   /// Applies a true 2D separable C1 smoothstep mask (BOTH X and Y simultaneously) so soft/sharp layers
@@ -1103,25 +1170,17 @@ class _SolidBleedCache {
       stretched = await stPic.toImage(cw, ch);
       stPic.dispose();
 
-      // STEP 2: Blur AFTER stretching with anisotropic directional Gaussian blurs -> completely erases every
-      //         mirror chevron & sharp stripe, producing pure velvety watercolor streaks!
-      final blurOut = await _blurFullCanvas(
-        stretched,
-        cw,
-        ch,
-        landscape ? 44.0 : 30.0,
-        landscape ? 30.0 : 44.0,
-        boostSat: true,
-      );
+      // STEP 2: Cascaded zero-mosaic anisotropic Gaussian blurs -> ZERO Skia mipmap blocks!
+      final blurOut = await _blurDeepCream(stretched, cw, ch, landscape);
       midBlur = await _blurFullCanvas(
         stretched,
         cw,
         ch,
-        landscape ? 22.0 : 14.0,
-        landscape ? 14.0 : 22.0,
+        landscape ? 17.5 : 12.0,
+        landscape ? 12.0 : 17.5,
         boostSat: true,
       );
-      softBlur = await _blurFullCanvas(stretched, cw, ch, 8.5, 8.5);
+      softBlur = await _blurFullCanvas(stretched, cw, ch, 8.0, 8.0);
 
       // STEP 3: Compose `sharpOut` from pure 2D-masked progressive focus tiers:
       //   blurOut (velvet aura) -> midBlur (directional pigment glow) -> softBlur (2D soft halo) -> crisp 1:1 src!
@@ -1310,7 +1369,7 @@ class _SolidBleedCache {
       if (prev != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) => prev.dispose());
       }
-      while (_order.length > 3) {
+      while (_order.length > 6) {
         final evict = _order.removeAt(0);
         final old = _cache.remove(evict);
         if (old != null) {
@@ -1330,20 +1389,27 @@ class _SolidBleedCache {
 }
 
 class _SolidBleedCanvas extends CustomPainter {
-  final _SolidBleedPair pair;
+  final _SolidBleedPair? prevPair;
+  final _SolidBleedPair curPair;
+  final double crossfadeP;
+  final _SolidBleedPair? altOrientPair;
+  final double altOrientMix;
   final double bleedAlpha;
   final double sharpMix;
 
   const _SolidBleedCanvas({
-    required this.pair,
+    this.prevPair,
+    required this.curPair,
+    this.crossfadeP = 1.0,
+    this.altOrientPair,
+    this.altOrientMix = 0.0,
     required this.bleedAlpha,
     required this.sharpMix,
   });
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    final a = bleedAlpha.clamp(0.0, 1.0);
-    if (a <= 0.005 || size.width <= 1 || size.height <= 1) return;
+  void _paintPair(Canvas canvas, Size size, _SolidBleedPair pair, double a) {
+    final effA = a.clamp(0.0, 1.0);
+    if (effA <= 0.005) return;
     final dst = Offset.zero & size;
     final bSrc = Rect.fromLTWH(
         0, 0, pair.blurOut.width.toDouble(), pair.blurOut.height.toDouble());
@@ -1352,10 +1418,10 @@ class _SolidBleedCanvas extends CustomPainter {
       bSrc,
       dst,
       Paint()
-        ..filterQuality = FilterQuality.medium
-        ..color = Colors.white.withValues(alpha: a),
+        ..filterQuality = FilterQuality.high
+        ..color = Colors.white.withValues(alpha: effA),
     );
-    final sm = (sharpMix * a).clamp(0.0, 1.0);
+    final sm = (sharpMix * effA).clamp(0.0, 1.0);
     if (sm > 0.005) {
       final sSrc = Rect.fromLTWH(
           0, 0, pair.sharpOut.width.toDouble(), pair.sharpOut.height.toDouble());
@@ -1371,15 +1437,39 @@ class _SolidBleedCanvas extends CustomPainter {
   }
 
   @override
+  void paint(Canvas canvas, Size size) {
+    final a = bleedAlpha.clamp(0.0, 1.0);
+    if (a <= 0.005 || size.width <= 1 || size.height <= 1) return;
+    final cf = crossfadeP.clamp(0.0, 1.0);
+    final altM = (altOrientPair != null ? altOrientMix : 0.0).clamp(0.0, 1.0);
+
+    // Base primary pair (smoothly cross-fading from previous resize pair -> ZERO snap on resize!)
+    final mainWeight = (1.0 - altM) * a;
+    if (prevPair != null && cf < 0.995) {
+      _paintPair(canvas, size, prevPair!, mainWeight * (1.0 - cf));
+    }
+    _paintPair(canvas, size, curPair, mainWeight * (prevPair != null ? cf : 1.0));
+
+    // Continuous Portrait <-> Landscape orientation cross-fade via `portP`!
+    if (altOrientPair != null && altM > 0.005) {
+      _paintPair(canvas, size, altOrientPair!, altM * a);
+    }
+  }
+
+  @override
   bool shouldRepaint(covariant _SolidBleedCanvas old) =>
-      !identical(old.pair, pair) ||
+      !identical(old.curPair, curPair) ||
+      !identical(old.prevPair, prevPair) ||
+      !identical(old.altOrientPair, altOrientPair) ||
+      (old.crossfadeP - crossfadeP).abs() > 0.005 ||
+      (old.altOrientMix - altOrientMix).abs() > 0.005 ||
       (old.bleedAlpha - bleedAlpha).abs() > 0.003 ||
       (old.sharpMix - sharpMix).abs() > 0.003;
 }
 
 /// GPU-cached blurred artwork backdrop with silky 650ms cross-fade + authentic 4-theme Jacket backdrops:
 /// - Material / Lean: creamy 2-pass blurred atmospheric gradient
-/// - Solid (`SolidBleed`): mobile mirrored edge-stretched progressive watercolor bleed + zero-flicker `expandMorph(p)`!
+/// - Solid (`SolidBleed`): zero-block cascaded watercolor bleed + continuous resize/orientation cross-fade!
 /// - Everything (`NothingAtmosphere` + `NothingDotField`): deep moody graded frosted wash + premultiplied micro-grain + sparse dot field!
 class _CachedBlurredBackdrop extends StatefulWidget {
   final String artUrl;
@@ -1389,6 +1479,7 @@ class _CachedBlurredBackdrop extends StatefulWidget {
   final bool dark;
   final PlayerThemeWeights artStyle;
   final bool portrait;
+  final double portP;
   final Size stageSize;
   final double expandP;
   final double drawerP;
@@ -1403,6 +1494,7 @@ class _CachedBlurredBackdrop extends StatefulWidget {
     required this.dark,
     required this.artStyle,
     required this.portrait,
+    required this.portP,
     required this.stageSize,
     required this.expandP,
     required this.drawerP,
@@ -1415,19 +1507,44 @@ class _CachedBlurredBackdrop extends StatefulWidget {
 }
 
 class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final AnimationController _fadeCtrl = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 650),
+    value: 1.0,
+  );
+  // Smooth 260ms cross-fade whenever SolidBleed finishes re-baking for a new resize aspect ratio!
+  late final AnimationController _solidPairFadeCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 260),
     value: 1.0,
   );
   late String _curUrl = widget.artUrl;
   late String _curFullUrl = widget.artFullUrl;
   String _prevUrl = '';
   bool _awaitingFrame = false;
+  _SolidBleedPair? _shownSolidPair;
+  _SolidBleedPair? _prevSolidPair;
+
+  void _syncSolidPair() {
+    final fullUrl = _curFullUrl.isNotEmpty ? _curFullUrl : _curUrl;
+    if (fullUrl.isEmpty || widget.artStyle.sol <= 0.01) return;
+    final next = _SolidBleedCache.getBest(fullUrl, widget.portrait, widget.stageSize);
+    if (next != null && !identical(next, _shownSolidPair)) {
+      _prevSolidPair = _shownSolidPair;
+      _shownSolidPair = next;
+      if (_prevSolidPair != null) {
+        _solidPairFadeCtrl.forward(from: 0.0);
+      } else {
+        _solidPairFadeCtrl.value = 1.0;
+      }
+    }
+  }
 
   void _onSolidCacheUpdate() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    _syncSolidPair();
+    setState(() {});
   }
 
   @override
@@ -1439,7 +1556,13 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
         setState(() => _prevUrl = '');
       }
     });
+    _solidPairFadeCtrl.addStatusListener((s) {
+      if (s == AnimationStatus.completed && _prevSolidPair != null) {
+        setState(() => _prevSolidPair = null);
+      }
+    });
     _maybeEnsureSolid();
+    _syncSolidPair();
   }
 
   void _maybeEnsureSolid() {
@@ -1460,9 +1583,10 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
       _curFullUrl = widget.artFullUrl;
       if (_curUrl.isEmpty) {
         _awaitingFrame = false;
+        _shownSolidPair = null;
+        _prevSolidPair = null;
         _fadeCtrl.forward(from: 0.0);
       } else {
-        // Wait until first decoded frame of new art arrives (instant if pre-cached!) before fading in.
         _awaitingFrame = true;
         _fadeCtrl.stop();
         _fadeCtrl.value = 0.0;
@@ -1471,6 +1595,7 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
       _curFullUrl = widget.artFullUrl;
     }
     _maybeEnsureSolid();
+    _syncSolidPair();
   }
 
   void _onNewArtFrameReady() {
@@ -1483,6 +1608,7 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
   void dispose() {
     _SolidBleedCache.removeListener(_onSolidCacheUpdate);
     _fadeCtrl.dispose();
+    _solidPairFadeCtrl.dispose();
     super.dispose();
   }
 
@@ -1520,7 +1646,8 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
     );
   }
 
-  /// Authentic mobile `SolidBleed` edge-stretched optical bleed coordinated with `expandMorph(p)` -> ZERO flicker!
+  /// Authentic zero-block `SolidBleed` optical watercolor bleed coordinated with `expandMorph(p)`
+  /// + continuous Portrait <-> Landscape (`portP`) & resize cross-fade -> ZERO blocks, ZERO snap, ZERO flicker!
   Widget _buildSolidFullBleedLayer(double solW) {
     final fullUrl = _curFullUrl.isNotEmpty ? _curFullUrl : _curUrl;
     if (fullUrl.isEmpty || solW <= 0.01) return const SizedBox.shrink();
@@ -1533,20 +1660,33 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
     final bleedA = (solW * sm.bleedAlpha).clamp(0.0, 1.0);
     if (bleedA <= 0.005) return const SizedBox.shrink();
 
-    final cached = _SolidBleedCache.get(fullUrl, widget.portrait, widget.stageSize);
+    final cached = _shownSolidPair ??
+        _SolidBleedCache.getBest(fullUrl, widget.portrait, widget.stageSize);
+    final altOrient = (widget.portP > 0.01 && widget.portP < 0.99)
+        ? _SolidBleedCache.getBest(fullUrl, !widget.portrait, widget.stageSize)
+        : null;
+    final altMix = widget.portrait ? (1.0 - widget.portP) : widget.portP;
 
     return Stack(
       fit: StackFit.expand,
       children: [
         if (cached != null)
           RepaintBoundary(
-            child: CustomPaint(
-              painter: _SolidBleedCanvas(
-                pair: cached,
-                bleedAlpha: bleedA,
-                sharpMix: sharpMix,
+            child: AnimatedBuilder(
+              animation: _solidPairFadeCtrl,
+              builder: (_, _) => CustomPaint(
+                painter: _SolidBleedCanvas(
+                  prevPair: _prevSolidPair,
+                  curPair: cached,
+                  crossfadeP:
+                      Curves.easeOutCubic.transform(_solidPairFadeCtrl.value),
+                  altOrientPair: identical(altOrient, cached) ? null : altOrient,
+                  altOrientMix: altMix,
+                  bleedAlpha: bleedA,
+                  sharpMix: sharpMix,
+                ),
+                size: Size.infinite,
               ),
-              size: Size.infinite,
             ),
           )
         else
@@ -1558,32 +1698,23 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
             ),
           ),
 
-        // Light adaptive readability veil so the stretched watercolor pigments shine vividly behind controls!
+        // Smooth adaptive readability veil blending continuously between Landscape & Portrait via `portP`
         Opacity(
           opacity: bleedA,
           child: DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
-                begin: widget.portrait ? Alignment.topCenter : Alignment.centerLeft,
-                end: widget.portrait ? Alignment.bottomCenter : Alignment.centerRight,
-                stops: widget.portrait
-                    ? const [0.0, 0.10, 0.46, 0.66, 0.85, 1.0]
-                    : const [0.0, 0.40, 0.62, 1.0],
-                colors: widget.portrait
-                    ? [
-                        Colors.black.withValues(alpha: 0.16),
-                        Colors.transparent,
-                        Colors.transparent,
-                        widget.baseBg.withValues(alpha: 0.18),
-                        widget.baseBg.withValues(alpha: 0.36),
-                        widget.baseBg.withValues(alpha: 0.52),
-                      ]
-                    : [
-                        Colors.transparent,
-                        Colors.transparent,
-                        widget.baseBg.withValues(alpha: 0.22),
-                        widget.baseBg.withValues(alpha: 0.46),
-                      ],
+                begin: Alignment.lerp(
+                    Alignment.centerLeft, Alignment.topCenter, widget.portP)!,
+                end: Alignment.lerp(
+                    Alignment.centerRight, Alignment.bottomCenter, widget.portP)!,
+                stops: const [0.0, 0.36, 0.62, 1.0],
+                colors: [
+                  Colors.transparent,
+                  Colors.transparent,
+                  widget.baseBg.withValues(alpha: 0.22),
+                  widget.baseBg.withValues(alpha: 0.48),
+                ],
               ),
             ),
           ),
@@ -2095,20 +2226,6 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
             final size = MediaQuery.sizeOf(context);
             final wantPortrait = size.height > size.width;
-            final cachedBackdrop = _CachedBlurredBackdrop(
-              artUrl: backdropArtUrl,
-              artFullUrl: backdropFullUrl,
-              headers: widget.store.authHeaders,
-              baseBg: baseBg,
-              dark: ps.dark,
-              artStyle: ps.artStyle,
-              portrait: wantPortrait,
-              stageSize: size,
-              expandP: p,
-              drawerP: d,
-              solidDragMix: solidDragMix,
-              fgInvertDots: prefs.desktopEvForegroundInvertDots,
-            );
             if (_lastPortraitTarget == null) {
               _lastPortraitTarget = wantPortrait;
               _portraitCtrl.value = wantPortrait ? 1.0 : 0.0;
@@ -2122,6 +2239,21 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               ));
             }
             final portP = _portraitCtrl.value.clamp(0.0, 1.0);
+            final cachedBackdrop = _CachedBlurredBackdrop(
+              artUrl: backdropArtUrl,
+              artFullUrl: backdropFullUrl,
+              headers: widget.store.authHeaders,
+              baseBg: baseBg,
+              dark: ps.dark,
+              artStyle: ps.artStyle,
+              portrait: wantPortrait,
+              portP: portP,
+              stageSize: size,
+              expandP: p,
+              drawerP: d,
+              solidDragMix: solidDragMix,
+              fgInvertDots: prefs.desktopEvForegroundInvertDots,
+            );
 
             final wantCompact = size.width < 920;
             final wantNarrow = size.width < 770;
@@ -2171,10 +2303,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             _lastDm = dm;
             final origin = dm.playbarRect;
             final full = Offset.zero & size;
-            final shellRect = Rect.lerp(origin, full, p)!;
-            final shellRadius = (kDockHeight * 0.5) * (1.0 - p);
-            final shellAlpha = _smoothstep(0.0, 0.12, p);
-            final chromeAlpha = _smoothstep(0.24, 0.86, p);
+            // Smooth full-window backdrop bloom (ZERO jarring rectangular box cutout cutting through rising jacket!)
+            final backdropAlpha = _smoothstep(0.04, 0.56, p);
+            final chromeAlpha = _smoothstep(0.28, 0.88, p);
+            final chromeRiseY = (1.0 - _smoothstep(0.18, 0.90, p)) * 18.0;
 
             final showWf = prefs.seekWaveform &&
                 (widget.store.state.waveform?.isNotEmpty ?? false);
@@ -2236,14 +2368,24 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             final arcY = math.sin(p * math.pi) * (st.portrait ? 16.0 : 9.0);
 
             final artSt = ps.artStyle;
+            final hasCurSong = cur != null;
             final drawerKeepBlur = _smoothstep(0.05, 0.50, d);
-            final solidBlend = (artSt.sol * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0);
-            final solidTargetRect = computeSolidArtRect(size, st.portrait);
+            // Only engage Solid full-bleed geometry when an actual track is loaded (prevents weird empty fog-square!)
+            final solidBlend =
+                hasCurSong ? (artSt.sol * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0) : 0.0;
+            // Interpolate Solid target box continuously across Portrait <-> Landscape via `portP`!
+            final solidTargetRect = Rect.lerp(
+              computeSolidArtRect(size, false),
+              computeSolidArtRect(size, true),
+              portP,
+            )!;
             final baseArtTarget = Rect.lerp(st.artRect, solidTargetRect, solidBlend)!;
-            final fullArtRad =
-                28.0 * artSt.mat + 0.0 * artSt.sol + 0.0 * artSt.lean + 14.0 * artSt.ev;
-            final themeArtScale =
-                1.0 * artSt.mat + 1.0 * artSt.sol + 0.95 * artSt.lean + 0.89 * artSt.ev;
+            final fullArtRad = hasCurSong
+                ? (28.0 * artSt.mat + 0.0 * artSt.sol + 0.0 * artSt.lean + 14.0 * artSt.ev)
+                : 28.0;
+            final themeArtScale = hasCurSong
+                ? (1.0 * artSt.mat + 1.0 * artSt.sol + 0.95 * artSt.lean + 0.89 * artSt.ev)
+                : 1.0;
             final targetArtW = lerpDouble(
                 st.artRect.width * themeArtScale, solidTargetRect.width, solidBlend)!;
             final morphArtW = lerpDouble(miniArtRect.width, targetArtW, scaleP)!;
@@ -2377,143 +2519,134 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 lerpDouble(1.0, 1.0 - 0.075 * pauseDim, p)!;
             final double subTabReveal = _smoothstep(0.30, 0.96, d);
             final bool solidSharpReady = backdropFullUrl.isNotEmpty &&
-                _SolidBleedCache.get(backdropFullUrl, wantPortrait, size) != null;
+                _SolidBleedCache.getBest(backdropFullUrl, wantPortrait, size) != null;
 
             return Stack(
               fit: StackFit.expand,
               children: [
                 // ================================================================
-                // LAYER 1: Expanding Full-Screen Backdrop Shell & Full-Only Chrome
+                // LAYER 1: Full-Window Seamless Blooming Backdrop & Full-Only Chrome
+                //          (ZERO harsh rectangular shell box cutting through the rising jacket!)
                 // ================================================================
                 if (p > 0.001)
                   Positioned.fromRect(
-                    rect: shellRect,
-                    child: Opacity(
-                      opacity: shellAlpha,
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(shellRadius),
-                        child: IgnorePointer(
-                          ignoring: p < 0.35,
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              // 1a) Cached full-window smooth 2-pass blurred / SolidBleed / NothingAtmosphere backdrop
-                              Positioned(
-                                left: -shellRect.left,
-                                top: -shellRect.top,
-                                width: size.width,
-                                height: size.height,
-                                child: cachedBackdrop,
-                              ),
+                    rect: full,
+                    child: IgnorePointer(
+                      ignoring: p < 0.35,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          // 1a) Seamless full-window smooth blurred / SolidBleed / NothingAtmosphere backdrop
+                          Opacity(
+                            opacity: backdropAlpha,
+                            child: cachedBackdrop,
+                          ),
 
-                              // 1b) Smooth spring pause/scrub dark veil
-                              if (pauseDim > 0.005)
-                                ColoredBox(
-                                  color: Colors.black
-                                      .withValues(alpha: 0.16 * pauseDim * p),
-                                ),
+                          // 1b) Smooth spring pause/scrub dark veil
+                          if (pauseDim > 0.005)
+                            ColoredBox(
+                              color: Colors.black
+                                  .withValues(alpha: 0.16 * pauseDim * backdropAlpha),
+                            ),
 
-                              // 1c) 144Hz GPU Audio Spectrum rising flush from window bottom edge!
-                              if (prefs.spectrumEnabled && p > 0.35 && d < 0.78)
-                                Positioned(
-                                  key: const Key('now_playing_spectrum_slot'),
-                                  left: 0,
-                                  right: 0,
-                                  bottom: 0,
-                                  height: (size.height *
-                                          (prefs.spectrumHeight / 100.0) *
-                                          0.56)
-                                      .clamp(130.0, 420.0),
-                                  child: IgnorePointer(
-                                    child: Opacity(
-                                      opacity: chromeAlpha *
-                                          (1.0 - _smoothstep(0.0, 0.72, d)),
-                                      child: AudioSpectrumView(
-                                        tick: widget.store.tickNotifier,
-                                        color: Color.lerp(
-                                          ps.primary,
-                                          kNothingRed,
-                                          0.35 *
-                                              math.max(ps.artStyle.ev, ps.ctrlStyle.ev),
-                                        )!,
-                                        motionBlur: prefs.spectrumMotionBlur,
-                                        opacityPct: prefs.spectrumOpacity,
-                                        gapPct: prefs.spectrumGap,
-                                        smoothPct: prefs.spectrumSmoothPct,
-                                      ),
-                                    ),
+                          // 1c) 144Hz GPU Audio Spectrum rising flush from window bottom edge!
+                          if (prefs.spectrumEnabled && p > 0.35 && d < 0.78)
+                            Positioned(
+                              key: const Key('now_playing_spectrum_slot'),
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              height: (size.height *
+                                      (prefs.spectrumHeight / 100.0) *
+                                      0.56)
+                                  .clamp(130.0, 420.0),
+                              child: IgnorePointer(
+                                child: Opacity(
+                                  opacity: chromeAlpha *
+                                      (1.0 - _smoothstep(0.0, 0.72, d)),
+                                  child: AudioSpectrumView(
+                                    tick: widget.store.tickNotifier,
+                                    color: Color.lerp(
+                                      ps.primary,
+                                      kNothingRed,
+                                      0.35 *
+                                          math.max(ps.artStyle.ev, ps.ctrlStyle.ev),
+                                    )!,
+                                    motionBlur: prefs.spectrumMotionBlur,
+                                    opacityPct: prefs.spectrumOpacity,
+                                    gapPct: prefs.spectrumGap,
+                                    smoothPct: prefs.spectrumSmoothPct,
                                   ),
                                 ),
+                              ),
+                            ),
 
-                              // 1d) Full-Window Coordinates Stage (Full-only chrome & 3-tab panel)
-                              Positioned(
-                                left: -shellRect.left,
-                                top: -shellRect.top,
-                                width: size.width,
-                                height: size.height,
-                                child: Opacity(
-                                  opacity: chromeAlpha,
-                                  child: Stack(
-                                    children: [
-                                      // Top Header
-                                      Positioned(
-                                        left: st.padH,
-                                        right: st.padH,
-                                        top: st.padTop,
-                                        height: 42,
-                                        child: Opacity(
-                                          opacity: st.portrait
-                                              ? (1.0 - _smoothstep(0.0, 0.38, d))
-                                              : 1.0,
-                                          child: IgnorePointer(
-                                            ignoring: st.portrait && d > 0.32,
-                                            child: _buildTopHeader(ps, prefs),
-                                          ),
+                          // 1d) Full-Window Coordinates Stage (Full-only chrome & 3-tab panel)
+                          Positioned.fill(
+                            child: Opacity(
+                              opacity: chromeAlpha,
+                              child: Transform.translate(
+                                offset: Offset(0, chromeRiseY),
+                                child: Stack(
+                                  children: [
+                                    // Top Header
+                                    Positioned(
+                                      left: st.padH,
+                                      right: st.padH,
+                                      top: st.padTop,
+                                      height: 42,
+                                      child: Opacity(
+                                        opacity: st.portrait
+                                            ? (1.0 - _smoothstep(0.0, 0.38, d))
+                                            : 1.0,
+                                        child: IgnorePointer(
+                                          ignoring: st.portrait && d > 0.32,
+                                          child: _buildTopHeader(ps, prefs),
                                         ),
                                       ),
+                                    ),
 
-                                      // Full-only Control Extras (Actions, Chips, Timestamps, Shuffle/Repeat, Error)
-                                      ..._buildFullOnlyControlExtras(
-                                        st: st,
-                                        ps: ps,
-                                        chromeAlpha: chromeAlpha,
-                                      ),
+                                    // Full-only Control Extras (Actions, Chips, Timestamps, Shuffle/Repeat, Error)
+                                    ..._buildFullOnlyControlExtras(
+                                      st: st,
+                                      ps: ps,
+                                      chromeAlpha: chromeAlpha,
+                                    ),
 
-                                      // Frameless 3-Tab Panel (Queue / Lyrics / Related)
-                                      if (subTabReveal > 0.01 && _subTab != null)
-                                        Positioned.fromRect(
-                                          rect: st.subTabPanelRect,
-                                          child: Opacity(
-                                            opacity: subTabReveal,
-                                            child: Transform.translate(
-                                              offset: Offset(
-                                                  0, (1.0 - subTabReveal) * 22.0),
-                                              child: Transform.scale(
-                                                scale: 0.96 + 0.04 * subTabReveal,
-                                                child: _buildAnimatedSubTabSwitcher(
-                                                    _subTab!, ps),
-                                              ),
+                                    // Frameless 3-Tab Panel (Queue / Lyrics / Related)
+                                    if (subTabReveal > 0.01 && _subTab != null)
+                                      Positioned.fromRect(
+                                        rect: st.subTabPanelRect,
+                                        child: Opacity(
+                                          opacity: subTabReveal,
+                                          child: Transform.translate(
+                                            offset: Offset(
+                                                0, (1.0 - subTabReveal) * 22.0),
+                                            child: Transform.scale(
+                                              scale: 0.96 + 0.04 * subTabReveal,
+                                              child: _buildAnimatedSubTabSwitcher(
+                                                  _subTab!, ps),
                                             ),
                                           ),
                                         ),
-
-                                      // Bottom 3-Tab Liquid Pill Strip
-                                      Positioned(
-                                        left: st.padH,
-                                        right: st.padH,
-                                        bottom: st.padBot,
-                                        height: 48,
-                                        child: Center(
-                                          child: _buildStageStrip(ps, prefs.blur),
-                                        ),
                                       ),
-                                    ],
-                                  ),
+
+                                    // Bottom 3-Tab Liquid Pill Strip
+                                    Positioned(
+                                      left: st.padH,
+                                      right: st.padH,
+                                      bottom: st.padBot,
+                                      height: 48,
+                                      child: Center(
+                                        child: _buildStageStrip(ps, prefs.blur),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            ],
+                            ),
                           ),
-                        ),
+                        ],
                       ),
                     ),
                   ),
@@ -2607,12 +2740,19 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   }) {
     final cur = widget.store.state.current;
     final hasSong = cur != null;
-    // In narrow collapsed dock (`barW == 64`), only the centered circular jacket is visible at p=0;
-    // hovering PlayBar smoothly reveals title/seek/transport once width clears > 135px!
+    // In narrow collapsed dock (`barW == 64`), fade Title/Seek/Transport out cleanly BEFORE the jacket
+    // reaches the 64px circle on collapse (prevents overlap collision!) and reveal smoothly on hover!
+    final double narrowCollapsed =
+        (dm.narrowP * (1.0 - dm.barContentReveal)).clamp(0.0, 1.0);
+    final double expandReveal = lerpDouble(
+      _smoothstep(0.0, 0.24, p),
+      _smoothstep(0.32, 0.78, p),
+      narrowCollapsed,
+    )!;
     final double barItemVis = lerpDouble(
             _smoothstep(0.32, 0.92, dm.barContentReveal),
             1.0,
-            _smoothstep(0.0, 0.24, p))!
+            expandReveal)!
         .clamp(0.0, 1.0);
 
     Widget wrapTrackPose(Widget child, {required bool apply}) {
@@ -2648,15 +2788,18 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final sm = computeSolidExpandMorph(p);
     final drawerKeepBlur = _smoothstep(0.05, 0.50, d);
     final dragKeepBlur = solidDragMix.clamp(0.0, 1.0);
-    final solidHide = solidSharpReady
+    final solidHide = (hasSong && solidSharpReady)
         ? (sm.artHide * artSt.sol * (1.0 - drawerKeepBlur) * (1.0 - dragKeepBlur))
             .clamp(0.0, 1.0)
         : 0.0;
     final solidRestFade = (1.0 - solidHide).clamp(0.0, 1.0);
-    final shadowVis = (artSt.mat + 0.35 * artSt.lean).clamp(0.0, 1.0) * solidRestFade;
+    final shadowVis =
+        (hasSong ? (artSt.mat + 0.35 * artSt.lean).clamp(0.0, 1.0) * solidRestFade : 0.75);
 
-    final solidFeatherStr =
-        (artSt.sol * sm.artEdgeFeatherPrimary * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0);
+    // NEVER fog-feather the empty grey placeholder when nothing is playing!
+    final solidFeatherStr = hasSong
+        ? (artSt.sol * sm.artEdgeFeatherPrimary * (1.0 - drawerKeepBlur)).clamp(0.0, 1.0)
+        : 0.0;
 
     Widget artCard = DecoratedBox(
       decoration: BoxDecoration(
@@ -2680,6 +2823,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         radius: morphArtRad,
         cs: cs,
         animateLoad: false,
+        fixedCachePx: 512,
       ),
     );
 
