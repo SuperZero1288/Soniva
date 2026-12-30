@@ -554,17 +554,31 @@ ChipPopupMorphFrame computeChipPopupMorphFrame(
 /// GPU-cached blurred artwork backdrop with silky 650ms cross-fade on track changes!
 /// Keeps the previous blurred backdrop underneath until the new artwork decodes & dissolves in ->
 /// ZERO hard cut or dark flash when switching songs, and ZERO per-frame blur recompute during morph!
+/// GPU-cached blurred artwork backdrop with silky 650ms cross-fade + authentic 4-theme Jacket backdrops:
+/// - Material / Lean: creamy 2-pass blurred atmospheric gradient
+/// - Solid (`SolidBleed`): full-bleed optical watercolor melt across Portrait & Landscape with zero hard seam!
+/// - Everything (`NothingAtmosphere` + `NothingDotField`): deep moody graded frosted wash + 1px micro-grain + sparse dot field!
 class _CachedBlurredBackdrop extends StatefulWidget {
   final String artUrl;
+  final String artFullUrl;
   final Map<String, String> headers;
   final Color baseBg;
   final bool dark;
+  final PlayerThemeWeights artStyle;
+  final bool portrait;
+  final double drawerP;
+  final bool fgInvertDots;
 
   const _CachedBlurredBackdrop({
     required this.artUrl,
+    required this.artFullUrl,
     required this.headers,
     required this.baseBg,
     required this.dark,
+    required this.artStyle,
+    required this.portrait,
+    required this.drawerP,
+    required this.fgInvertDots,
   });
 
   @override
@@ -579,6 +593,7 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
     value: 1.0,
   );
   late String _curUrl = widget.artUrl;
+  late String _curFullUrl = widget.artFullUrl;
   String _prevUrl = '';
   bool _awaitingFrame = false;
 
@@ -600,6 +615,7 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
         _prevUrl = _curUrl;
       }
       _curUrl = widget.artUrl;
+      _curFullUrl = widget.artFullUrl;
       if (_curUrl.isEmpty) {
         _awaitingFrame = false;
         _fadeCtrl.forward(from: 0.0);
@@ -609,6 +625,8 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
         _fadeCtrl.stop();
         _fadeCtrl.value = 0.0;
       }
+    } else if (widget.artFullUrl != _curFullUrl) {
+      _curFullUrl = widget.artFullUrl;
     }
   }
 
@@ -624,13 +642,16 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
     super.dispose();
   }
 
-  Widget _blurredLayer(String url, {required bool isCurrent}) {
+  Widget _blurredLayer(String url, {required bool isCurrent, bool boostSat = false}) {
     if (url.isEmpty) return const SizedBox.shrink();
     return RepaintBoundary(
-      key: ValueKey('backdrop_$url'),
+      key: ValueKey('backdrop_${url}_$boostSat'),
       child: ImageFiltered(
         // Decoding at 160px wide + sigma 14 yields identical creamy atmospheric gradients with ~100x less VRAM/fillrate!
-        imageFilter: buildSmoothBlurFilter(14.0),
+        imageFilter: buildSmoothBlurFilter(
+          boostSat ? 17.0 : 14.0,
+          boostSaturation: boostSat,
+        ),
         child: Image.network(
           url,
           headers: widget.headers,
@@ -655,8 +676,184 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
     );
   }
 
+  /// Authentic Solid full-bleed optical watercolor melt (`SolidBleed` parity):
+  /// Edge-to-edge crisp artwork dissolving via C1 smoothstep gradient directly into the saturated ambient wash!
+  Widget _buildSolidFullBleedLayer(double solW) {
+    final fullUrl = _curFullUrl.isNotEmpty ? _curFullUrl : _curUrl;
+    if (fullUrl.isEmpty || solW <= 0.01) return const SizedBox.shrink();
+    final drawerFade = (1.0 - _smoothstep(0.05, 0.55, widget.drawerP)).clamp(0.0, 1.0);
+    final sharpVis = (solW * drawerFade).clamp(0.0, 1.0);
+
+    return Opacity(
+      opacity: solW.clamp(0.0, 1.0),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // 1) Lush saturated ambient wash covering the entire canvas
+          Transform.scale(
+            scale: 1.16,
+            child: _blurredLayer(_curUrl, isCurrent: false, boostSat: true),
+          ),
+
+          // 2) Full-bleed edge-to-edge artwork melting via C1 smoothstep into the controls region
+          if (sharpVis > 0.01)
+            Opacity(
+              opacity: sharpVis,
+              child: LayoutBuilder(builder: (_, box) {
+                if (widget.portrait) {
+                  final coverH = math.min(box.maxHeight * 0.68, box.maxWidth * 1.15);
+                  return Align(
+                    alignment: Alignment.topCenter,
+                    child: SizedBox(
+                      width: box.maxWidth,
+                      height: coverH,
+                      child: ShaderMask(
+                        blendMode: BlendMode.dstIn,
+                        shaderCallback: (b) => const LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          stops: [0.0, 0.10, 0.64, 0.80, 0.92, 1.0],
+                          colors: [
+                            Color(0x55FFFFFF),
+                            Colors.white,
+                            Colors.white,
+                            Color(0xB8FFFFFF),
+                            Color(0x38FFFFFF),
+                            Colors.transparent,
+                          ],
+                        ).createShader(b),
+                        child: Image.network(
+                          fullUrl,
+                          headers: widget.headers,
+                          cacheWidth: 640,
+                          fit: BoxFit.cover,
+                          alignment: const Alignment(0, -0.15),
+                          gaplessPlayback: true,
+                          errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                        ),
+                      ),
+                    ),
+                  );
+                }
+                // Landscape: expansive left-half full-bleed cover melting cleanly rightward across center seam
+                final coverW = (box.maxWidth * 0.56).clamp(240.0, box.maxWidth);
+                return Align(
+                  alignment: Alignment.centerLeft,
+                  child: SizedBox(
+                    width: coverW,
+                    height: box.maxHeight,
+                    child: ShaderMask(
+                      blendMode: BlendMode.dstIn,
+                      shaderCallback: (b) => const LinearGradient(
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                        stops: [0.0, 0.56, 0.74, 0.89, 1.0],
+                        colors: [
+                          Colors.white,
+                          Colors.white,
+                          Color(0xBCFFFFFF),
+                          Color(0x36FFFFFF),
+                          Colors.transparent,
+                        ],
+                      ).createShader(b),
+                      child: Image.network(
+                        fullUrl,
+                        headers: widget.headers,
+                        cacheWidth: 640,
+                        fit: BoxFit.cover,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            ),
+
+          // 3) Readability scrim strictly on controls region (artwork stays radiant!)
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: widget.portrait ? Alignment.topCenter : Alignment.centerLeft,
+                end: widget.portrait ? Alignment.bottomCenter : Alignment.centerRight,
+                stops: widget.portrait
+                    ? const [0.0, 0.12, 0.44, 0.62, 0.82, 1.0]
+                    : const [0.0, 0.30, 0.54, 1.0],
+                colors: widget.portrait
+                    ? [
+                        Colors.black.withValues(alpha: 0.22),
+                        Colors.transparent,
+                        Colors.transparent,
+                        widget.baseBg.withValues(alpha: 0.48),
+                        widget.baseBg.withValues(alpha: 0.76),
+                        widget.baseBg.withValues(alpha: 0.90),
+                      ]
+                    : [
+                        Colors.transparent,
+                        Colors.transparent,
+                        widget.baseBg.withValues(alpha: 0.54),
+                        widget.baseBg.withValues(alpha: 0.84),
+                      ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Authentic Everything (Nothing OS) frosted atmosphere + 1px physical grain + fixed dot-matrix!
+  Widget _buildEverythingAtmosphere(double evW) {
+    if (evW <= 0.01) return const SizedBox.shrink();
+    final veilBase = widget.dark ? Colors.black : const Color(0xFFF4F4F6);
+    return Opacity(
+      opacity: evW.clamp(0.0, 1.0),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // Moody dark/light graded veil over the blurred artwork (`NothingAtmosphere.draw`)
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                stops: const [0.0, 0.34, 0.70, 1.0],
+                colors: widget.dark
+                    ? [
+                        veilBase.withValues(alpha: 0.72),
+                        veilBase.withValues(alpha: 0.56),
+                        veilBase.withValues(alpha: 0.62),
+                        veilBase.withValues(alpha: 0.86),
+                      ]
+                    : [
+                        veilBase.withValues(alpha: 0.76),
+                        veilBase.withValues(alpha: 0.62),
+                        veilBase.withValues(alpha: 0.68),
+                        veilBase.withValues(alpha: 0.84),
+                      ],
+              ),
+            ),
+          ),
+          // Subtle 1:1 physical-pixel micro-grain ("若干粒子化")
+          NothingGrainOverlay(opacity: evW),
+          // Fixed sparse 60px dot-matrix on background (unless PC foreground inverted dots are active!)
+          if (!widget.fgInvertDots)
+            NothingDotFieldOverlay(
+              dark: widget.dark,
+              strength: evW,
+              invertForeground: false,
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final solW = widget.artStyle.sol.clamp(0.0, 1.0);
+    final evW = widget.artStyle.ev.clamp(0.0, 1.0);
+    final stdScrimW = (1.0 - solW - evW).clamp(0.0, 1.0);
+
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -671,20 +868,23 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
               child: child,
             ),
           ),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              stops: const [0.0, 0.55, 1.0],
-              colors: [
-                widget.baseBg.withValues(alpha: widget.dark ? 0.40 : 0.52),
-                widget.baseBg.withValues(alpha: widget.dark ? 0.74 : 0.80),
-                widget.baseBg.withValues(alpha: 0.94),
-              ],
+        if (stdScrimW > 0.01)
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                stops: const [0.0, 0.55, 1.0],
+                colors: [
+                  widget.baseBg.withValues(alpha: (widget.dark ? 0.40 : 0.52) * stdScrimW),
+                  widget.baseBg.withValues(alpha: (widget.dark ? 0.74 : 0.80) * stdScrimW),
+                  widget.baseBg.withValues(alpha: 0.94 * stdScrimW),
+                ],
+              ),
             ),
           ),
-        ),
+        if (solW > 0.01) _buildSolidFullBleedLayer(solW),
+        if (evW > 0.01) _buildEverythingAtmosphere(evW),
       ],
     );
   }
@@ -1000,14 +1200,8 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     final cur = widget.store.state.current;
     final backdropArtUrl =
         cur != null ? widget.store.artUrl(cur.th, size: 512) : '';
-
-    // Pre-build GPU-cached blurred backdrop OUTSIDE per-frame AnimatedBuilder!
-    final cachedBackdrop = _CachedBlurredBackdrop(
-      artUrl: backdropArtUrl,
-      headers: widget.store.authHeaders,
-      baseBg: baseBg,
-      dark: ps.dark,
-    );
+    final backdropFullUrl =
+        cur != null ? widget.store.artUrl(cur.th, size: 640) : '';
 
     return AnimatedBuilder(
       animation: Listenable.merge([
@@ -1021,8 +1215,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         _dockUltraCtrl,
         _popupCtrl,
       ]),
-      child: cachedBackdrop,
-      builder: (context, backdropChild) {
+      builder: (context, _) {
         final p = widget.expandAnim.value.clamp(0.0, 1.0);
         final d = _drawerCtrl.value.clamp(0.0, 1.0);
         final pauseDim = _pauseDimCtrl.value.clamp(0.0, 1.0);
@@ -1030,6 +1223,17 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
         final size = MediaQuery.sizeOf(context);
         final wantPortrait = size.height > size.width;
+        final cachedBackdrop = _CachedBlurredBackdrop(
+          artUrl: backdropArtUrl,
+          artFullUrl: backdropFullUrl,
+          headers: widget.store.authHeaders,
+          baseBg: baseBg,
+          dark: ps.dark,
+          artStyle: ps.artStyle,
+          portrait: wantPortrait,
+          drawerP: d,
+          fgInvertDots: prefs.desktopEvForegroundInvertDots,
+        );
         if (_lastPortraitTarget == null) {
           _lastPortraitTarget = wantPortrait;
           _portraitCtrl.value = wantPortrait ? 1.0 : 0.0;
@@ -1143,8 +1347,12 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         final scaleP = p * p * (3.0 - 2.0 * p);
         final arcY = math.sin(p * math.pi) * (st.portrait ? 16.0 : 9.0);
 
+        final artSt = ps.artStyle;
+        final fullArtRad = 28.0 * artSt.mat + 0.0 * artSt.sol + 0.0 * artSt.lean + 14.0 * artSt.ev;
+        final themeArtScale =
+            1.0 * artSt.mat + 1.0 * artSt.sol + 0.95 * artSt.lean + 0.89 * artSt.ev;
         final morphArtW =
-            lerpDouble(miniArtRect.width, st.artRect.width, scaleP)!;
+            lerpDouble(miniArtRect.width, st.artRect.width * themeArtScale, scaleP)!;
         final morphArtRect = Rect.fromCenter(
           center: Offset(
             lerpDouble(miniArtRect.center.dx, st.artRect.center.dx, p)!,
@@ -1155,7 +1363,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         );
         final morphArtRad = lerpDouble(
           22.0,
-          st.portrait ? lerpDouble(28.0, 14.0, d)! : 28.0,
+          st.portrait ? lerpDouble(fullArtRad, 14.0, d)! : fullArtRad,
           p,
         )!;
         final morphTitleRect = Rect.lerp(miniTitleRect, st.titleRect, p)!;
@@ -1291,13 +1499,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          // 1a) Cached full-window smooth 2-pass blurred backdrop
+                          // 1a) Cached full-window smooth 2-pass blurred / SolidBleed / NothingAtmosphere backdrop
                           Positioned(
                             left: -shellRect.left,
                             top: -shellRect.top,
                             width: size.width,
                             height: size.height,
-                            child: backdropChild!,
+                            child: cachedBackdrop,
                           ),
 
                           // 1b) Smooth spring pause/scrub dark veil
@@ -1324,7 +1532,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                       (1.0 - _smoothstep(0.0, 0.72, d)),
                                   child: AudioSpectrumView(
                                     tick: widget.store.tickNotifier,
-                                    color: ps.primary,
+                                    color: Color.lerp(
+                                      ps.primary,
+                                      kNothingRed,
+                                      0.35 * math.max(ps.artStyle.ev, ps.ctrlStyle.ev),
+                                    )!,
                                     motionBlur: prefs.spectrumMotionBlur,
                                     opacityPct: prefs.spectrumOpacity,
                                     gapPct: prefs.spectrumGap,
@@ -1510,32 +1722,62 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       );
     }
 
-    // 1) SINGLE JACKET (never unmounts; zero grey flash via lowResUrl + animateLoad: false!)
+    // 1) SINGLE JACKET (never unmounts; morphs smoothly across Material / Solid / Lean / Everything!)
+    final artSt = ps.artStyle;
+    final evHaloVis =
+        (artSt.ev * _smoothstep(0.45, 0.92, p) * (st.portrait ? (1.0 - _smoothstep(0.10, 0.45, d)) : 1.0))
+            .clamp(0.0, 1.0);
+    // In Solid mode when full-bleed backdrop covers resting jacket, melt floating card away cleanly (no double image!)
+    final solidRestFade =
+        1.0 - _smoothstep(0.55, 0.95, artSt.sol * p * (1.0 - _smoothstep(0.05, 0.45, d)));
+    final shadowVis = (artSt.mat + 0.35 * artSt.lean).clamp(0.0, 1.0) * solidRestFade;
+
     final Widget jacketVisual = Stack(
+      clipBehavior: Clip.none,
       fit: StackFit.expand,
       children: [
-        DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(morphArtRad),
-            boxShadow: p > 0.02
-                ? [
-                    BoxShadow(
-                      color: Colors.black.withValues(
-                          alpha: 0.36 * p * (1.0 - 0.32 * pauseDim)),
-                      blurRadius: (34.0 - 10.0 * pauseDim) * p,
-                      offset: Offset(0, (14.0 - 4.0 * pauseDim) * p),
-                    ),
-                  ]
-                : const [],
+        // Everything (Nothing OS) matte hardware plinth + 4 corner L-brackets + red live LED + 5-dot Glyph bar!
+        if (evHaloVis > 0.01)
+          Positioned(
+            left: -20,
+            right: -20,
+            top: -20,
+            bottom: -22,
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _NothingArtHaloPainter(
+                  strength: evHaloVis,
+                  playing: widget.store.state.playing,
+                  dark: ps.dark,
+                ),
+              ),
+            ),
           ),
-          child: SonivaArt(
-            url: shownArt512,
-            lowResUrl: shownArt120,
-            headers: widget.store.authHeaders,
-            size: morphArtRect.width,
-            radius: morphArtRad,
-            cs: cs,
-            animateLoad: false,
+        Opacity(
+          opacity: (hasSong ? solidRestFade : 1.0).clamp(0.0, 1.0),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(morphArtRad),
+              boxShadow: (p > 0.02 && shadowVis > 0.02)
+                  ? [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                            alpha: 0.36 * p * shadowVis * (1.0 - 0.32 * pauseDim)),
+                        blurRadius: (34.0 - 10.0 * pauseDim) * p,
+                        offset: Offset(0, (14.0 - 4.0 * pauseDim) * p),
+                      ),
+                    ]
+                  : const [],
+            ),
+            child: SonivaArt(
+              url: shownArt512,
+              lowResUrl: shownArt120,
+              headers: widget.store.authHeaders,
+              size: morphArtRect.width,
+              radius: morphArtRad,
+              cs: cs,
+              animateLoad: false,
+            ),
           ),
         ),
         if (widget.store.state.state == 'LOADING' && p > 0.55)
@@ -1734,61 +1976,132 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             ),
           ),
 
-        // 4) ONE Prev / Play / Next Transport Trio! (Zero 60Hz rebuilds!)
+        // 4) ONE Prev / Play / Next Transport Trio! (4 Control Themes: Material / Solid / Lean / Everything!)
         Positioned.fromRect(
           rect: morphTransportRect,
-          child: Row(
-            mainAxisAlignment: skipVis > 0.05
-                ? MainAxisAlignment.spaceBetween
-                : MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              if (skipVis > 0.05)
-                Opacity(
-                  opacity: skipVis,
-                  child: M3IconBtn(
-                    icon: Icons.skip_previous_rounded,
-                    size: skipSz * skipVis,
-                    iconSize: skipIconSz * skipVis,
-                    bg: cs.onSurface.withValues(alpha: 0.09 * p),
-                    fg: hasSong
-                        ? cs.onSurface
-                        : cs.onSurfaceVariant.withValues(alpha: 0.42),
-                    radius: skipSz * 0.5,
-                    onTap: () => _triggerTrackSkip(-1),
-                  ),
+          child: Builder(builder: (_) {
+            final ct = ps.ctrlStyle;
+            final fgInk = cs.dark ? Colors.white : cs.onSurface;
+            final effMat = ct.mat * p + (1.0 - p);
+            final effSol = ct.sol * p;
+            final effLean = ct.lean * p;
+            final effEv = ct.ev * p;
+
+            final playIconBoost =
+                1.0 * effMat + 1.28 * effSol + 0.90 * effLean + 1.06 * effEv;
+            final skipIconBoost =
+                1.0 * effMat + 1.22 * effSol + 0.92 * effLean + 0.96 * effEv;
+
+            final playFillW = (effMat + effEv).clamp(0.0, 1.0);
+            final playBg = !hasSong
+                ? cs.surfaceHighest.withValues(alpha: playFillW)
+                : Color.lerp(
+                    cs.primary,
+                    kNothingRed,
+                    (effEv / math.max(0.01, playFillW)).clamp(0.0, 1.0),
+                  )!
+                    .withValues(alpha: playFillW);
+            final playFg = !hasSong
+                ? cs.onSurfaceVariant.withValues(alpha: 0.55)
+                : Color.lerp(
+                    Color.lerp(
+                      cs.onPrimary,
+                      fgInk,
+                      (effSol + effLean).clamp(0.0, 1.0),
+                    )!,
+                    Colors.white,
+                    effEv,
+                  )!;
+
+            final skipBg = Color.lerp(
+              cs.onSurface.withValues(alpha: 0.09 * effMat * p),
+              (cs.dark ? const Color(0xFFEDEDED) : Colors.white)
+                  .withValues(alpha: effEv),
+              effEv,
+            )!;
+            final skipFg = !hasSong
+                ? cs.onSurfaceVariant.withValues(alpha: 0.42)
+                : Color.lerp(
+                    Color.lerp(cs.onSurface, fgInk, (effSol + effLean).clamp(0.0, 1.0))!,
+                    const Color(0xFF0D0E10),
+                    effEv,
+                  )!;
+
+            final leanRingCol = effLean > 0.02
+                ? fgInk.withValues(alpha: 0.88 * effLean)
+                : null;
+            final effPlayRad = lerpDouble(playRad, playSz * 0.5, (effSol + effLean + effEv).clamp(0.0, 1.0))!;
+
+            Widget ringWrap(Widget child, double sz) {
+              if (leanRingCol == null) return child;
+              return Container(
+                width: sz,
+                height: sz,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(color: leanRingCol, width: 1.5),
                 ),
-              M3IconBtn(
-                icon: statePlaying
-                    ? Icons.pause_rounded
-                    : Icons.play_arrow_rounded,
-                size: playSz,
-                iconSize: playIconSz,
-                bg: hasSong ? cs.primary : cs.surfaceHighest,
-                fg: hasSong
-                    ? cs.onPrimary
-                    : cs.onSurfaceVariant.withValues(alpha: 0.55),
-                radius: playRad,
-                pressedRadius: playSz * 0.24,
-                onTap: () => widget.store.postAction({'cmd': 'toggle'}),
-              ),
-              if (skipVis > 0.05)
-                Opacity(
-                  opacity: skipVis,
-                  child: M3IconBtn(
-                    icon: Icons.skip_next_rounded,
-                    size: skipSz * skipVis,
-                    iconSize: skipIconSz * skipVis,
-                    bg: cs.onSurface.withValues(alpha: 0.09 * p),
-                    fg: hasSong
-                        ? cs.onSurface
-                        : cs.onSurfaceVariant.withValues(alpha: 0.42),
-                    radius: skipSz * 0.5,
-                    onTap: () => _triggerTrackSkip(1),
+                alignment: Alignment.center,
+                child: child,
+              );
+            }
+
+            return Row(
+              mainAxisAlignment: skipVis > 0.05
+                  ? MainAxisAlignment.spaceBetween
+                  : MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                if (skipVis > 0.05)
+                  Opacity(
+                    opacity: skipVis,
+                    child: ringWrap(
+                      M3IconBtn(
+                        icon: Icons.skip_previous_rounded,
+                        size: skipSz * skipVis,
+                        iconSize: skipIconSz * skipIconBoost * skipVis,
+                        bg: skipBg,
+                        fg: skipFg,
+                        radius: skipSz * 0.5,
+                        onTap: () => _triggerTrackSkip(-1),
+                      ),
+                      skipSz * skipVis,
+                    ),
                   ),
+                ringWrap(
+                  M3IconBtn(
+                    icon: statePlaying
+                        ? Icons.pause_rounded
+                        : Icons.play_arrow_rounded,
+                    size: playSz,
+                    iconSize: playIconSz * playIconBoost,
+                    bg: playBg,
+                    fg: playFg,
+                    radius: effPlayRad,
+                    pressedRadius: effPlayRad * 0.72,
+                    onTap: () => widget.store.postAction({'cmd': 'toggle'}),
+                  ),
+                  playSz,
                 ),
-            ],
-          ),
+                if (skipVis > 0.05)
+                  Opacity(
+                    opacity: skipVis,
+                    child: ringWrap(
+                      M3IconBtn(
+                        icon: Icons.skip_next_rounded,
+                        size: skipSz * skipVis,
+                        iconSize: skipIconSz * skipIconBoost * skipVis,
+                        bg: skipBg,
+                        fg: skipFg,
+                        radius: skipSz * 0.5,
+                        onTap: () => _triggerTrackSkip(1),
+                      ),
+                      skipSz * skipVis,
+                    ),
+                  ),
+              ],
+            );
+          }),
         ),
       ],
     );
@@ -1912,6 +2225,40 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     final hideBpmChip = popupActive &&
                         _popup == _PlayerPopup.bpm &&
                         _popupAnchorKey == _bpmChipKey;
+                    final ct = ps.ctrlStyle;
+                    final evCtrl = ct.ev;
+                    final fgInk = ps.dark ? Colors.white : ps.onSurface;
+                    final chipFill = Color.lerp(
+                      Color.lerp(
+                        ps.secondaryContainer.withValues(alpha: 0.85),
+                        fgInk.withValues(alpha: 0.13),
+                        (ct.sol + ct.lean).clamp(0.0, 1.0),
+                      )!,
+                      ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
+                      evCtrl,
+                    )!;
+                    final chipFg = Color.lerp(
+                      ps.onSecondaryContainer,
+                      ps.onSurface,
+                      (ct.sol + ct.lean + evCtrl).clamp(0.0, 1.0),
+                    )!;
+                    final bpmChipBg = Color.lerp(
+                      Color.lerp(
+                        ps.surfaceHigh.withValues(alpha: 0.85),
+                        fgInk.withValues(alpha: 0.13),
+                        (ct.sol + ct.lean).clamp(0.0, 1.0),
+                      )!,
+                      ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
+                      evCtrl,
+                    )!;
+                    final bpmIconCol = bpmEst
+                        ? Color.lerp(
+                            kAmberWarn,
+                            ps.dark ? kNothingRedFgDark : kNothingRedFgLight,
+                            evCtrl,
+                          )!
+                        : Color.lerp(ps.primary, ps.onSurface, evCtrl)!;
+
                     return Row(
                       children: [
                         Opacity(
@@ -1925,15 +2272,14 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                               padding: const EdgeInsets.symmetric(
                                   horizontal: 11, vertical: 5),
                               decoration: BoxDecoration(
-                                color: ps.secondaryContainer
-                                    .withValues(alpha: 0.85),
+                                color: chipFill,
                                 borderRadius: BorderRadius.circular(99),
                               ),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Icon(Icons.speaker_rounded,
-                                      size: 15, color: ps.onSecondaryContainer),
+                                      size: 15, color: chipFg),
                                   const SizedBox(width: 6),
                                   ConstrainedBox(
                                     constraints: BoxConstraints(
@@ -1944,10 +2290,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontFamily: kFontSans,
+                                        fontFamily: evCtrl > 0.5 ? kFontMono : kFontSans,
                                         fontSize: 12,
                                         fontWeight: FontWeight.w600,
-                                        color: ps.onSecondaryContainer,
+                                        color: chipFg,
                                       ),
                                     ),
                                   ),
@@ -1962,7 +2308,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 10, vertical: 5),
                             decoration: BoxDecoration(
-                              color: ps.onSurface.withValues(alpha: 0.10),
+                              color: Color.lerp(
+                                ps.onSurface.withValues(alpha: 0.10),
+                                ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
+                                evCtrl,
+                              ),
                               borderRadius: BorderRadius.circular(99),
                             ),
                             child: Text(
@@ -1974,10 +2324,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                           ? 'SoundCloud'
                                           : 'YouTube Music',
                               style: TextStyle(
-                                fontFamily: kFontSans,
+                                fontFamily: evCtrl > 0.5 ? kFontMono : kFontSans,
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w600,
-                                color: ps.onSurfaceVariant,
+                                color: evCtrl > 0.5 ? ps.onSurface : ps.onSurfaceVariant,
                               ),
                             ),
                           ),
@@ -2003,18 +2353,18 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                   padding: const EdgeInsets.symmetric(
                                       horizontal: 11, vertical: 5),
                                   decoration: BoxDecoration(
-                                    color:
-                                        ps.surfaceHigh.withValues(alpha: 0.85),
+                                    color: bpmChipBg,
                                     borderRadius: BorderRadius.circular(99),
                                   ),
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
-                                      Icon(Icons.music_note_rounded,
+                                      Icon(
+                                          bpmEst
+                                              ? Icons.warning_amber_rounded
+                                              : Icons.music_note_rounded,
                                           size: 15,
-                                          color: bpmEst
-                                              ? kAmberWarn
-                                              : ps.primary),
+                                          color: bpmIconCol),
                                       const SizedBox(width: 4),
                                       OdometerText(
                                         value: hasBpm ? bpmVal : 0,
@@ -2079,7 +2429,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         ),
       ),
 
-      // Shuffle Button
+      // Shuffle Button (matte circular hardware pill in Everything!)
       Positioned.fromRect(
         rect: st.shuffleRect,
         child: IgnorePointer(
@@ -2091,10 +2441,11 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               size: st.shufBtnSz,
               iconSize: st.shufBtnSz * 0.50,
               bg: widget.store.state.shuffle
-                  ? ps.secondaryContainer
-                  : Colors.transparent,
+                  ? Color.lerp(ps.secondaryContainer, kNothingRed, ps.ctrlStyle.ev)!
+                  : (ps.dark ? const Color(0xFF141416) : const Color(0xFFEAEAEF))
+                      .withValues(alpha: 0.92 * ps.ctrlStyle.ev),
               fg: widget.store.state.shuffle
-                  ? ps.onSecondaryContainer
+                  ? Color.lerp(ps.onSecondaryContainer, Colors.white, ps.ctrlStyle.ev)!
                   : ps.onSurfaceVariant,
               onTap: () => widget.store.postAction({'cmd': 'shuffle'}),
             ),
@@ -2113,8 +2464,13 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               icon: repOne ? Icons.repeat_one_rounded : Icons.repeat_rounded,
               size: st.shufBtnSz,
               iconSize: st.shufBtnSz * 0.50,
-              bg: repOn ? ps.secondaryContainer : Colors.transparent,
-              fg: repOn ? ps.onSecondaryContainer : ps.onSurfaceVariant,
+              bg: repOn
+                  ? Color.lerp(ps.secondaryContainer, kNothingRed, ps.ctrlStyle.ev)!
+                  : (ps.dark ? const Color(0xFF141416) : const Color(0xFFEAEAEF))
+                      .withValues(alpha: 0.92 * ps.ctrlStyle.ev),
+              fg: repOn
+                  ? Color.lerp(ps.onSecondaryContainer, Colors.white, ps.ctrlStyle.ev)!
+                  : ps.onSurfaceVariant,
               onTap: () => widget.store.postAction({'cmd': 'repeat'}),
             ),
           ),
@@ -2264,38 +2620,72 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
   Widget _buildStageStrip(SonivaScheme ps, bool blur) {
     final sel = _subTab?.index;
+    final ct = ps.ctrlStyle;
+    final fgInk = ps.dark ? Colors.white : ps.onSurface;
+    final isSolid = ct.sol > 0.5;
+    final stripTint = Color.lerp(
+      Color.lerp(
+        ps.surfaceHigh,
+        fgInk.withValues(alpha: 0.14),
+        ct.lean,
+      )!,
+      ps.dark ? const Color(0xFF0E0E0E) : Colors.white,
+      ct.ev,
+    )!;
+    final activePill = Color.lerp(
+      Color.lerp(
+        ps.secondaryContainer,
+        fgInk.withValues(alpha: 0.18),
+        (ct.sol + ct.lean).clamp(0.0, 1.0),
+      )!,
+      ps.inverseSurface,
+      ct.ev,
+    )!;
+    final activeFg = Color.lerp(
+      Color.lerp(ps.onSecondaryContainer, fgInk, (ct.sol + ct.lean).clamp(0.0, 1.0))!,
+      ps.inverseOnSurface,
+      ct.ev,
+    )!;
+
+    final bar = LiquidTabBar(
+      items: const [
+        (
+          label: '次に再生',
+          icon: Icons.queue_music_rounded,
+          selectedIcon: Icons.queue_music_rounded,
+        ),
+        (
+          label: '歌詞',
+          icon: Icons.lyrics_outlined,
+          selectedIcon: Icons.lyrics_rounded,
+        ),
+        (
+          label: '関連',
+          icon: Icons.explore_outlined,
+          selectedIcon: Icons.explore_rounded,
+        ),
+      ],
+      selectedIndex: sel,
+      slotWidth: 118,
+      height: 48,
+      pillHeight: 36,
+      pillColor: activePill,
+      activeFg: activeFg,
+      inactiveFg: isSolid ? fgInk.withValues(alpha: 0.85) : ps.onSurfaceVariant,
+      fontFamily: ct.ev > 0.5 ? kFontMono : kFontSans,
+      onSelect: (i) => _toggleSubTab(PlayerSubTab.values[i]),
+    );
+
+    if (isSolid) {
+      // Solid: clean borderless floating tabs matching Apple Music / mobile Solid screenshot!
+      return SizedBox(height: 48, child: bar);
+    }
     return FrostedGlass(
       borderRadius: BorderRadius.circular(24),
-      tint: ps.surfaceHigh,
-      blur: blur,
+      tint: stripTint,
+      blur: blur && ct.ev < 0.5,
       height: 48,
-      child: LiquidTabBar(
-        items: const [
-          (
-            label: '次に再生',
-            icon: Icons.queue_music_rounded,
-            selectedIcon: Icons.queue_music_rounded,
-          ),
-          (
-            label: '歌詞',
-            icon: Icons.lyrics_outlined,
-            selectedIcon: Icons.lyrics_rounded,
-          ),
-          (
-            label: '関連',
-            icon: Icons.explore_outlined,
-            selectedIcon: Icons.explore_rounded,
-          ),
-        ],
-        selectedIndex: sel,
-        slotWidth: 118,
-        height: 48,
-        pillHeight: 36,
-        pillColor: ps.secondaryContainer,
-        activeFg: ps.onSecondaryContainer,
-        inactiveFg: ps.onSurfaceVariant,
-        onSelect: (i) => _toggleSubTab(PlayerSubTab.values[i]),
-      ),
+      child: bar,
     );
   }
 
@@ -3605,6 +3995,93 @@ List<double> computeJacketFadeMaskStops(
   final s0 = (fadeStartPx / w).clamp(0.0, 0.96).toDouble();
   final s1 = (s0 + (1.0 - s0) * 0.65).clamp(s0, 0.99).toDouble();
   return [0.0, s0, s1, 1.0];
+}
+
+/// Exact port of mobile `NothingArtHaloView` (`PlayerView.kt:3040-3100`):
+/// Opaque matte hardware plinth (`#0E0E0E` dark / `#FFFFFF` light), 4 precision L-brackets,
+/// top-left 2 micro-dots, top-right Signal Red live LED dot (`#D71921`), and bottom 5-dot Glyph bar!
+class _NothingArtHaloPainter extends CustomPainter {
+  final double strength;
+  final bool playing;
+  final bool dark;
+
+  const _NothingArtHaloPainter({
+    required this.strength,
+    required this.playing,
+    required this.dark,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = strength.clamp(0.0, 1.0);
+    if (s <= 0.01 || size.width <= 32 || size.height <= 32) return;
+    final w = size.width;
+    final h = size.height;
+
+    // 1) Matte hardware plinth covering background dot field cleanly (zero outline border)
+    const pl = 6.0;
+    const pt = 6.0;
+    final pr = w - 6.0;
+    final pb = h - 5.0;
+    final plinthR = math.min(18.0, math.min(pr - pl, pb - pt) * 0.22);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTRB(pl, pt, pr, pb),
+        Radius.circular(plinthR),
+      ),
+      Paint()
+        ..color = (dark ? const Color(0xFF0E0E0E) : Colors.white)
+            .withValues(alpha: 0.98 * s),
+    );
+
+    // 2) Four precision corner registration brackets (L-ticks) outside the plinth
+    const tk = 7.0;
+    const o = 1.5;
+    final tickPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.square
+      ..strokeWidth = 1.15
+      ..color = (dark ? const Color(0xFF4A4A4A) : const Color(0xFF9A9A9A))
+          .withValues(alpha: 0.72 * s);
+    canvas.drawLine(const Offset(o, o + tk), const Offset(o, o), tickPaint);
+    canvas.drawLine(const Offset(o, o), const Offset(o + tk, o), tickPaint);
+    canvas.drawLine(Offset(w - o - tk, o), Offset(w - o, o), tickPaint);
+    canvas.drawLine(Offset(w - o, o), Offset(w - o, o + tk), tickPaint);
+    canvas.drawLine(Offset(o, h - o - tk), Offset(o, h - o), tickPaint);
+    canvas.drawLine(Offset(o, h - o), Offset(o + tk, h - o), tickPaint);
+    canvas.drawLine(Offset(w - o - tk, h - o), Offset(w - o, h - o), tickPaint);
+    canvas.drawLine(Offset(w - o, h - o), Offset(w - o, h - o - tk), tickPaint);
+
+    // 3) Top-left 2 micro-index dots & top-right Signal Red live LED dot (#D71921)
+    final dotPaint = Paint();
+    dotPaint.color = (dark ? const Color(0xFF5A5A5A) : const Color(0xFF9A9A9A))
+        .withValues(alpha: s);
+    canvas.drawCircle(const Offset(pl + 10.0, pt + 10.5), 1.4, dotPaint);
+    canvas.drawCircle(const Offset(pl + 14.8, pt + 10.5), 1.4, dotPaint);
+
+    final ledCol = playing
+        ? kNothingRed
+        : (dark ? const Color(0xFF333333) : const Color(0xFFCFCFCF));
+    dotPaint.color = ledCol.withValues(alpha: s);
+    canvas.drawCircle(Offset(pr - 11.0, pt + 11.0), 3.6, dotPaint);
+
+    // 4) Bottom bezel 5-dot Glyph Matrix indicator strip
+    final botY = pb - 7.0;
+    const pitch = 6.8;
+    final baseLit = playing ? 0.86 : 0.28;
+    final glyphCol = dark ? Colors.white : const Color(0xFF1C1C1C);
+    for (int i = -2; i <= 2; i++) {
+      final scale = i.abs() == 2 ? 0.45 : (i.abs() == 1 ? 0.72 : 1.0);
+      dotPaint.color = glyphCol.withValues(alpha: baseLit * scale * s);
+      canvas.drawCircle(Offset(w * 0.5 + i * pitch, botY), 1.3, dotPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _NothingArtHaloPainter old) =>
+      (old.strength - strength).abs() > 0.005 ||
+      old.playing != playing ||
+      old.dark != dark;
 }
 
 /// Exact viewport-centered, Apple-Music-smooth Synced Lyrics View:

@@ -560,6 +560,19 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
             onSelect: (i) =>
                 store.setPref('app_theme', AppThemeStyle.fromPickerIndex(i)),
           ),
+          CollapsibleSection(
+            expanded: isEv,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: _toggleRow(
+                'ドットを手前に表示（色反転）',
+                'PC限定・Everything のドットを画面最前面に固定し背後の色を反転',
+                prefs.desktopEvForegroundInvertDots,
+                cs,
+                (v) => store.setPref('desktop_ev_foreground_invert_dots', v),
+              ),
+            ),
+          ),
           const SizedBox(height: 14),
           _subLabel('テーマモード', cs),
           const SizedBox(height: 8),
@@ -751,6 +764,24 @@ class _SonivaSetupPopupState extends State<SonivaSetupPopup>
       rightCard: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          _subLabel('ジャケット表示', cs),
+          const SizedBox(height: 6),
+          M3ConnectedGroup(
+            labels: PlayerThemeStyle.labels,
+            selected: prefs.playerArtTheme.clamp(0, 3),
+            cs: cs,
+            onSelect: (i) => store.setPref('player_art_theme', i),
+          ),
+          const SizedBox(height: 12),
+          _subLabel('コントロール', cs),
+          const SizedBox(height: 6),
+          M3ConnectedGroup(
+            labels: PlayerThemeStyle.labels,
+            selected: prefs.playerCtrlTheme.clamp(0, 3),
+            cs: cs,
+            onSelect: (i) => store.setPref('player_ctrl_theme', i),
+          ),
+          const SizedBox(height: 12),
           _toggleRow(
             'シークバーに音量波形を表示',
             '曲の音量変化に合わせた分離型波形を表示',

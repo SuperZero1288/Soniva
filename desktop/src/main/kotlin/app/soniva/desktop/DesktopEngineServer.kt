@@ -80,6 +80,7 @@ class DesktopEngineServer(
         private const val KEY_TAB_LABELS = "desktop_show_tab_labels"
         private const val KEY_WM_MANAGED = "desktop_wm_managed"
         private const val KEY_UI_SCALE_IDX = "desktop_ui_scale_idx"
+        private const val KEY_EV_FG_INVERT_DOTS = "desktop_ev_foreground_invert_dots"
 
         fun resolveDesktopUiScale(): Float {
             val s = Prefs.prefStore
@@ -705,6 +706,7 @@ class DesktopEngineServer(
                         KEY_WM_MANAGED -> Prefs.prefStore.putBoolean(KEY_WM_MANAGED, p.optBoolean(k))
                         KEY_UI_SCALE_IDX -> Prefs.prefStore.putInt(KEY_UI_SCALE_IDX, p.optInt(k).coerceIn(0, 2))
                         KEY_UI_SCALE -> Prefs.prefStore.putFloat(KEY_UI_SCALE, p.optDouble(k, 1.15).toFloat().coerceIn(0.85f, 1.40f))
+                        KEY_EV_FG_INVERT_DOTS -> Prefs.prefStore.putBoolean(KEY_EV_FG_INVERT_DOTS, p.optBoolean(k))
                     }
                 }
                 if (audioChanged) {
@@ -965,11 +967,23 @@ class DesktopEngineServer(
 
     private fun buildPlayerScheme(): Scheme {
         val dark = isDark()
-        return if (isMono()) Scheme.monochrome(dark) else Scheme(effectiveSeed(), dark)
+        return when {
+            PlayerTheme.isEverythingArt() || PlayerTheme.isEverythingCtrl() ->
+                Scheme.everything(dark = dark || !PlayerTheme.isEverythingArt())
+            isMono() -> Scheme.monochrome(dark)
+            else -> Scheme(effectiveSeed(), dark)
+        }
     }
 
-    private fun schemeToJson(s: Scheme, appThemeId: Int = AppTheme.MATERIAL): JSONObject = JSONObject().apply {
+    private fun schemeToJson(
+        s: Scheme,
+        appThemeId: Int = AppTheme.MATERIAL,
+        artThemeId: Int = PlayerTheme.MATERIAL,
+        ctrlThemeId: Int = PlayerTheme.MATERIAL,
+    ): JSONObject = JSONObject().apply {
         put("appTheme", appThemeId)
+        put("artTheme", artThemeId)
+        put("ctrlTheme", ctrlThemeId)
         put("dark", s.dark)
         put("primary", s.primary)
         put("onPrimary", s.onPrimary)
@@ -1118,6 +1132,7 @@ class DesktopEngineServer(
                 put(KEY_WM_MANAGED, Prefs.prefStore.getBoolean(KEY_WM_MANAGED, false))
                 put(KEY_UI_SCALE_IDX, Prefs.prefStore.getInt(KEY_UI_SCALE_IDX, 1))
                 put(KEY_UI_SCALE, resolveDesktopUiScale().toDouble())
+                put(KEY_EV_FG_INVERT_DOTS, Prefs.prefStore.getBoolean(KEY_EV_FG_INVERT_DOTS, false))
             })
 
             put("eqBuiltins", JSONArray().apply {
@@ -1154,8 +1169,16 @@ class DesktopEngineServer(
 
             put("discord", JSONObject().put("status", DesktopDiscordIpc.status).put("active", DesktopDiscordIpc.isActive))
             put("watchedDirs", JSONArray(DesktopLocalLibrary.watchedDirectories().map { it.absolutePath }))
-            put("coreScheme", schemeToJson(buildCoreScheme(), Prefs.appTheme))
-            put("playerScheme", schemeToJson(buildPlayerScheme(), AppTheme.MATERIAL))
+            put("coreScheme", schemeToJson(buildCoreScheme(), appThemeId = Prefs.appTheme))
+            put(
+                "playerScheme",
+                schemeToJson(
+                    buildPlayerScheme(),
+                    appThemeId = AppTheme.MATERIAL,
+                    artThemeId = Prefs.playerArtTheme,
+                    ctrlThemeId = Prefs.playerCtrlTheme,
+                ),
+            )
             lastUpdateJson?.let { put("update", it) }
         }
     }

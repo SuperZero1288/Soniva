@@ -1,5 +1,5 @@
 import 'dart:math' as math;
-import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
@@ -8,6 +8,222 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
 
 import 'models.dart';
+
+/// Fixed sparse architectural dot-matrix grid matching mobile `NothingDotField` (`Blur.kt:990`).
+/// - Default (`invertForeground == false`): subtle fixed dots on the background canvas.
+/// - PC-exclusive (`invertForeground == true`): fixed foreground dots rendered with `BlendMode.difference`
+///   against pure white, computing the exact GPU inverse color of whatever sits behind every single dot!
+const double kNothingDotStep = 60.0;
+const double kNothingDotRadius = 1.05;
+
+void paintNothingDotField(
+  Canvas canvas,
+  Size size, {
+  required bool dark,
+  required double strength,
+  bool invertForeground = false,
+  double step = kNothingDotStep,
+  double radius = kNothingDotRadius,
+  Rect? bounds,
+}) {
+  final a = strength.clamp(0.0, 1.0);
+  if (a <= 0.01) return;
+  final rect = bounds ?? (Offset.zero & size);
+  if (rect.width <= 1.0 || rect.height <= 1.0) return;
+
+  final paint = Paint()..isAntiAlias = true;
+  if (invertForeground) {
+    // Pure white under BlendMode.difference -> |dstRGB - 1| == exact pixel inverse behind every dot!
+    paint.blendMode = BlendMode.difference;
+    paint.color = Colors.white.withValues(alpha: a);
+  } else {
+    paint.color = (dark ? Colors.white : Colors.black)
+        .withValues(alpha: (dark ? 0.24 : 0.18) * a);
+  }
+
+  final s = math.max(8.0, step);
+  final r = math.max(0.55, radius);
+  for (double y = rect.top + s * 0.5; y < rect.bottom; y += s) {
+    for (double x = rect.left + s * 0.5; x < rect.right; x += s) {
+      canvas.drawCircle(Offset(x, y), r, paint);
+    }
+  }
+}
+
+class NothingDotFieldOverlay extends StatelessWidget {
+  final bool dark;
+  final double strength;
+  final bool invertForeground;
+
+  const NothingDotFieldOverlay({
+    super.key,
+    required this.dark,
+    required this.strength,
+    this.invertForeground = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (strength <= 0.01) return const SizedBox.shrink();
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _NothingDotFieldPainter(
+            dark: dark,
+            strength: strength,
+            invertForeground: invertForeground,
+          ),
+          size: Size.infinite,
+        ),
+      ),
+    );
+  }
+}
+
+class _NothingDotFieldPainter extends CustomPainter {
+  final bool dark;
+  final double strength;
+  final bool invertForeground;
+
+  const _NothingDotFieldPainter({
+    required this.dark,
+    required this.strength,
+    required this.invertForeground,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    paintNothingDotField(
+      canvas,
+      size,
+      dark: dark,
+      strength: strength,
+      invertForeground: invertForeground,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _NothingDotFieldPainter old) =>
+      old.dark != dark ||
+      (old.strength - strength).abs() > 0.005 ||
+      old.invertForeground != invertForeground;
+}
+
+/// Deterministic 1:1 physical-pixel subtle micro-grain tile matching mobile `NothingAtmosphere.generateGrainPixels` (`Blur.kt:1121`).
+class NothingGrainOverlay extends StatefulWidget {
+  final double opacity;
+  const NothingGrainOverlay({super.key, required this.opacity});
+
+  @override
+  State<NothingGrainOverlay> createState() => _NothingGrainOverlayState();
+}
+
+class _NothingGrainOverlayState extends State<NothingGrainOverlay> {
+  static ui.Image? _sharedTile;
+  static bool _building = false;
+  static final List<VoidCallback> _waiters = [];
+
+  @override
+  void initState() {
+    super.initState();
+    if (_sharedTile == null) _ensureTile();
+  }
+
+  void _onTileReady() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _waiters.remove(_onTileReady);
+    super.dispose();
+  }
+
+  void _ensureTile() {
+    _waiters.add(_onTileReady);
+    if (_building) return;
+    _building = true;
+    const dim = 128;
+    final rgba = Uint8List(dim * dim * 4);
+    int st = 0x4E544847;
+    double nextUnit() {
+      st = (st * 1664525 + 1013904223) & 0xFFFFFFFF;
+      return (st / 0x7FFFFFFF) - 1.0;
+    }
+
+    for (int i = 0; i < dim * dim; i++) {
+      final v = ((nextUnit() + nextUnit() + nextUnit()) * 0.57735).clamp(-1.4, 1.4);
+      final off = i * 4;
+      if (v >= 0) {
+        final a = (v * 0.042 * 255).round().clamp(0, 14);
+        rgba[off] = 255;
+        rgba[off + 1] = 255;
+        rgba[off + 2] = 255;
+        rgba[off + 3] = a;
+      } else {
+        final a = (-v * 0.052 * 255).round().clamp(0, 18);
+        rgba[off] = 0;
+        rgba[off + 1] = 0;
+        rgba[off + 2] = 0;
+        rgba[off + 3] = a;
+      }
+    }
+    ui.decodeImageFromPixels(rgba, dim, dim, ui.PixelFormat.rgba8888, (img) {
+      _sharedTile = img;
+      _building = false;
+      for (final cb in List<VoidCallback>.of(_waiters)) {
+        cb();
+      }
+      _waiters.clear();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tile = _sharedTile;
+    if (tile == null || widget.opacity <= 0.01) return const SizedBox.shrink();
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _NothingGrainPainter(tile, widget.opacity.clamp(0.0, 1.0)),
+          size: Size.infinite,
+        ),
+      ),
+    );
+  }
+}
+
+class _NothingGrainPainter extends CustomPainter {
+  final ui.Image tile;
+  final double opacity;
+  const _NothingGrainPainter(this.tile, this.opacity);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final shader = ImageShader(
+      tile,
+      TileMode.repeated,
+      TileMode.repeated,
+      Float64List.fromList(const [
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+      ]),
+    );
+    canvas.drawRect(
+      Offset.zero & size,
+      Paint()
+        ..shader = shader
+        ..filterQuality = FilterQuality.none
+        ..color = Colors.white.withValues(alpha: opacity),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _NothingGrainPainter old) =>
+      !identical(old.tile, tile) || (old.opacity - opacity).abs() > 0.01;
+}
 
 const String kFontSans = 'Geist';
 const String kFontMono = 'Geist Mono';
@@ -2187,8 +2403,8 @@ double targetWaveformBaselineFrac(int pos) => switch (pos) {
       _ => 0.59,
     };
 
-/// Shared exact port of mobile `SeekWaveformRenderer.draw` (`Widgets.kt:611-730`) +
-/// `WavySeek.onDraw` colored baseline track — used by BOTH real `WavySeekBar` AND Appearance Live Preview!
+/// Shared exact port of mobile `SeekWaveformRenderer.draw` (`Widgets.kt:620-735`) across ALL 4 Control themes
+/// (Material pill bars, Solid denser bars, Lean razor-sharp bars, Everything Nothing dot-matrix LED columns w/ red peaks!).
 void drawMobileSeekWaveform({
   required Canvas canvas,
   required double left,
@@ -2207,27 +2423,51 @@ void drawMobileSeekWaveform({
   required Color inactiveColor,
   required double unitPx,
   double dragFrac = 0.0,
+  double matW = 1.0,
+  double solidW = 0.0,
+  double leanW = 0.0,
+  double evW = 0.0,
 }) {
   if (vis <= 0.01 || peaks.isEmpty) return;
   final w = right - left;
   if (w <= 4.0) return;
 
-  final pitch = math.max(1.5, 5.2 * unitPx);
-  final count = (w / pitch).round().clamp(18, 128);
+  final pitch =
+      math.max(1.5, (5.2 * matW + 3.9 * solidW + 2.7 * leanW + 7.4 * evW) * unitPx);
+  final count = (w / pitch).round().clamp(18, evW > 0.5 ? 52 : 128);
   final step = w / count;
-  final barW = math.max(1.0 * unitPx, step * 0.62);
-  final cornerR = Radius.circular(barW * 0.50);
-  final gap = 2.1 * unitPx;
+  final fillRatio = 0.62 * matW + 0.64 * solidW + 0.58 * leanW + 0.64 * evW;
+  final barW = math.max(1.0 * unitPx, step * fillRatio);
+  final cornerR = barW * (0.50 * matW + 0.42 * solidW + 0.50 * evW);
+  final gap = (2.1 * matW + 1.5 * solidW + 0.85 * leanW + 2.2 * evW) * unitPx;
 
   final upAvail = math.max(1.5 * unitPx, cy - top - gap - 0.8 * unitPx);
   final downAvail = math.max(1.5 * unitPx, bottom - cy - gap - 0.8 * unitPx);
   final minBarH = 1.6 * unitPx;
 
-  final unplayedBase = inactiveColor.withValues(alpha: 0.24);
-  final bufferedBase = Color.lerp(unplayedBase, activeColor, 0.28)!;
-  final lowerAlphaScale = lerpDouble(1.0, 0.56, bothWeight.clamp(0.0, 1.0))!;
+  final playedBase = Color.lerp(
+    activeColor,
+    Colors.white,
+    (0.52 * solidW + 0.82 * leanW).clamp(0.0, 1.0),
+  )!;
+  final unplayedAlpha =
+      (0.24 * matW + 0.26 * solidW + 0.40 * leanW + 0.26 * evW).clamp(0.15, 0.50);
+  final unplayedBase = Color.lerp(
+    inactiveColor.withValues(alpha: unplayedAlpha),
+    Colors.white.withValues(alpha: unplayedAlpha),
+    (solidW + leanW).clamp(0.0, 1.0),
+  )!;
+  final bufferedBase = Color.lerp(unplayedBase, playedBase, 0.28)!;
+  final lowerAlphaScale = lerpDouble(
+    1.0,
+    0.56 * matW + 0.50 * solidW + 0.42 * leanW + 0.52 * evW,
+    bothWeight.clamp(0.0, 1.0),
+  )!;
   final pLen = peaks.length;
   final paint = Paint()..style = PaintingStyle.fill;
+  final dotMode = evW > 0.5;
+  final dotR = math.max(1.45 * unitPx, step * 0.32);
+  final dotPitchY = math.max(3.1 * unitPx, dotR * 2.35);
 
   for (int i = 0; i < count; i++) {
     final f = (i + 0.5) / count;
@@ -2247,30 +2487,42 @@ void drawMobileSeekWaveform({
     final playedMix = ((progress - (f - 0.5 / count)) * count).clamp(0.0, 1.0);
     final Color colBase;
     if (playedMix >= 0.99) {
-      colBase = activeColor;
+      colBase = playedBase;
     } else if (playedMix <= 0.01) {
       colBase = f <= buffered ? bufferedBase : unplayedBase;
     } else {
       colBase = Color.lerp(
-          f <= buffered ? bufferedBase : unplayedBase, activeColor, playedMix)!;
+          f <= buffered ? bufferedBase : unplayedBase, playedBase, playedMix)!;
     }
     final baseA = (colBase.a * vis).clamp(0.0, 1.0);
 
     final bxL = left + i * step + (step - barW) * 0.5;
+    final bxC = bxL + barW * 0.5;
     if (upWeight > 0.01) {
       final bh = math.min(
         upAvail,
         math.max(minBarH, upAvail * amp * dragBoost) * upWeight * vis,
       );
       if (bh > 0.5) {
-        paint.color = colBase.withValues(alpha: (baseA * upWeight).clamp(0.0, 1.0));
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTWH(bxL, cy - gap - bh, barW, bh),
-            cornerR,
-          ),
-          paint,
-        );
+        if (dotMode) {
+          final dots = math.max(1, (bh / dotPitchY).floor());
+          final aUp = (baseA * upWeight).clamp(0.0, 1.0);
+          for (int d = 0; d < dots; d++) {
+            final isRedPeak = playedMix >= 0.5 && d == dots - 1 && amp > 0.76;
+            paint.color = (isRedPeak ? kNothingRed : colBase).withValues(alpha: aUp);
+            canvas.drawCircle(
+                Offset(bxC, cy - gap - dotR - d * dotPitchY), dotR, paint);
+          }
+        } else {
+          paint.color = colBase.withValues(alpha: (baseA * upWeight).clamp(0.0, 1.0));
+          final r = Rect.fromLTWH(bxL, cy - gap - bh, barW, bh);
+          if (cornerR > 0.4) {
+            canvas.drawRRect(
+                RRect.fromRectAndRadius(r, Radius.circular(cornerR)), paint);
+          } else {
+            canvas.drawRect(r, paint);
+          }
+        }
       }
     }
     if (downWeight > 0.01) {
@@ -2279,15 +2531,24 @@ void drawMobileSeekWaveform({
         math.max(minBarH, downAvail * amp * dragBoost) * downWeight * vis,
       );
       if (bh > 0.5) {
-        paint.color = colBase.withValues(
-            alpha: (baseA * downWeight * lowerAlphaScale).clamp(0.0, 1.0));
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTWH(bxL, cy + gap, barW, bh),
-            cornerR,
-          ),
-          paint,
-        );
+        final aDn = (baseA * downWeight * lowerAlphaScale).clamp(0.0, 1.0);
+        if (dotMode) {
+          final dots = math.max(1, (bh / dotPitchY).floor());
+          paint.color = colBase.withValues(alpha: aDn);
+          for (int d = 0; d < dots; d++) {
+            canvas.drawCircle(
+                Offset(bxC, cy + gap + dotR + d * dotPitchY), dotR, paint);
+          }
+        } else {
+          paint.color = colBase.withValues(alpha: aDn);
+          final r = Rect.fromLTWH(bxL, cy + gap, barW, bh);
+          if (cornerR > 0.4) {
+            canvas.drawRRect(
+                RRect.fromRectAndRadius(r, Radius.circular(cornerR)), paint);
+          } else {
+            canvas.drawRect(r, paint);
+          }
+        }
       }
     }
   }
@@ -2343,6 +2604,7 @@ class _WavySeekBarState extends State<WavySeekBar>
   bool get _needsWaveTick =>
       widget.playing &&
       widget.expandP > 0.18 &&
+      widget.cs.ctrlStyle.mat > 0.02 &&
       !(widget.showWaveform && (widget.peaks?.isNotEmpty ?? false));
 
   void _syncWaveTick() {
@@ -2574,13 +2836,32 @@ class _WavySeekPainter extends CustomPainter {
     final p = progress.clamp(0.0, 1.0);
     final thumbX = left + span * p;
 
+    final ct = cs.ctrlStyle;
+    final matW = ct.mat.clamp(0.0, 1.0);
+    final solW = ct.sol.clamp(0.0, 1.0);
+    final leanW = ct.lean.clamp(0.0, 1.0);
+    final evW = ct.ev.clamp(0.0, 1.0);
+    final dg = dragBoost.clamp(0.0, 1.0);
+    final fgInk = cs.dark ? Colors.white : cs.onSurface;
+
     final detailT = ((ep - 0.18) / 0.72).clamp(0.0, 1.0);
     final detailSmooth = detailT * detailT * (3.0 - 2.0 * detailT);
     final hasPeaks = peaks != null && peaks!.isNotEmpty;
     final waveVis = hasPeaks ? (waveOn * detailSmooth).clamp(0.0, 1.0) : 0.0;
     final cy = lerpDouble(size.height * 0.5, size.height * waveCyFrac, waveVis)!;
 
-    // 0) Exact mobile loudness waveform bars around baseline `cy`!
+    final activeCol = Color.lerp(
+      cs.primary,
+      fgInk,
+      (0.78 * solW + 0.88 * leanW + 0.94 * evW).clamp(0.0, 1.0),
+    )!;
+    final fullInactCol = Color.lerp(
+      cs.secondaryContainer.withValues(alpha: cs.dark ? 0.88 : 0.78),
+      fgInk.withValues(alpha: (0.24 * solW + 0.28 * leanW + 0.24 * evW).clamp(0.20, 0.34)),
+      (solW + leanW + evW).clamp(0.0, 1.0),
+    )!;
+
+    // 0) Exact mobile 4-theme loudness waveform bars / Nothing dot-matrix columns around baseline `cy`!
     if (waveVis > 0.01) {
       drawMobileSeekWaveform(
         canvas: canvas,
@@ -2596,29 +2877,39 @@ class _WavySeekPainter extends CustomPainter {
         downWeight: waveDown,
         bothWeight: waveBoth,
         vis: waveVis,
-        activeColor: cs.primary,
-        inactiveColor: cs.secondaryContainer,
+        activeColor: activeCol,
+        inactiveColor: fullInactCol,
         unitPx: 1.0,
-        dragFrac: dragBoost,
+        dragFrac: dg,
+        matW: matW,
+        solidW: solW,
+        leanW: leanW,
+        evW: evW,
       );
     }
 
-    // 1) Exact mobile baseline track (morphs 4.0px wavy -> 2.2px sleek straight line through waveform!)
-    final fullStroke = lerpDouble(4.0, 2.2, waveVis)!;
+    // 1) Exact mobile 4-theme baseline track (`Widgets.kt:990-1035`)
+    final matStroke = lerpDouble(4.0, 2.2, waveVis)!;
+    final solStroke = lerpDouble(5.8 + 2.4 * dg, 2.2 + 1.0 * dg, waveVis)!;
+    const leanStroke = 1.4;
+    final evStroke = lerpDouble(2.4 + 0.8 * dg, 1.6, waveVis)!;
+    final fullStroke =
+        matStroke * matW + solStroke * solW + leanStroke * leanW + evStroke * evW;
     final strokeW = lerpDouble(2.6, fullStroke, ep)!;
-    final gap = 6.0 * detailSmooth * (1.0 - 0.55 * waveVis);
+    final cap = (leanW > 0.5 && ep > 0.5) ? StrokeCap.butt : StrokeCap.round;
+    final gap = 6.0 * detailSmooth * matW * (1.0 - 0.55 * waveVis);
     final activeEnd = math.max(left, thumbX - gap);
     final inactiveStart = math.min(right, thumbX + gap);
 
     final trackColor = Color.lerp(
       cs.onSurface.withValues(alpha: 0.15),
-      cs.secondaryContainer.withValues(alpha: cs.dark ? 0.88 : 0.78),
+      fullInactCol,
       ep,
     )!;
     final trackPaint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = strokeW
-      ..strokeCap = StrokeCap.round
+      ..strokeCap = cap
       ..color = trackColor;
 
     if (inactiveStart < right) {
@@ -2631,8 +2922,8 @@ class _WavySeekPainter extends CustomPainter {
           Paint()
             ..style = PaintingStyle.stroke
             ..strokeWidth = strokeW
-            ..strokeCap = StrokeCap.round
-            ..color = cs.primary.withValues(alpha: 0.36),
+            ..strokeCap = cap
+            ..color = activeCol.withValues(alpha: 0.34),
         );
       }
     }
@@ -2641,11 +2932,11 @@ class _WavySeekPainter extends CustomPainter {
       final activePaint = Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = strokeW
-        ..strokeCap = StrokeCap.round
+        ..strokeCap = cap
         ..strokeJoin = StrokeJoin.round
-        ..color = cs.primary;
-      // Material wave smoothly flattens out into the sleek baseline when waveform is ON (mobile parity!)
-      final waveAmp = 3.2 * amp * detailSmooth * (1.0 - 0.85 * waveVis);
+        ..color = activeCol;
+      // Material wave smoothly flattens in Solid, Lean, Everything, or when waveform is ON!
+      final waveAmp = 3.2 * amp * detailSmooth * matW * (1.0 - 0.85 * waveVis);
       if (waveAmp > 0.15) {
         final path = Path();
         final steps = ((activeEnd - left) / 2.2).ceil().clamp(6, 440);
@@ -2669,29 +2960,66 @@ class _WavySeekPainter extends CustomPainter {
     }
 
     if (detailSmooth > 0.02) {
-      // Mobile M3E end-stop dot (fades gently when waveform active)
-      if (waveVis < 0.95) {
-        canvas.drawCircle(
-          Offset(right, cy),
-          2.2 * detailSmooth,
-          Paint()
-            ..color = cs.primary.withValues(alpha: detailSmooth * (1.0 - waveVis)),
+      // 4a) Material vertical pill thumb + end-stop dot
+      final matA = detailSmooth * matW;
+      if (matA > 0.02) {
+        if (waveVis < 0.95) {
+          canvas.drawCircle(
+            Offset(right, cy),
+            2.2 * matA,
+            Paint()..color = activeCol.withValues(alpha: matA * (1.0 - waveVis)),
+          );
+        }
+        final tw = dragging ? 2.2 : lerpDouble(2.0, 4.0, detailSmooth)!;
+        final stdTh = dragging ? 30.0 : hovered ? 28.0 : 26.0;
+        final wfTh = math.max(stdTh, size.height - 6.0);
+        final th = lerpDouble(3.0, lerpDouble(stdTh, wfTh, waveVis)!, matA)!;
+        final thumbCy = lerpDouble(cy, size.height * 0.5, waveVis)!;
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromCenter(center: Offset(thumbX, thumbCy), width: tw, height: th),
+            Radius.circular(tw * 0.5),
+          ),
+          Paint()..color = activeCol.withValues(alpha: matA),
         );
       }
 
-      // Exact mobile tall vertical pill thumb spanning waveform cleanly when active!
-      final tw = dragging ? 2.2 : lerpDouble(2.0, 4.0, detailSmooth)!;
-      final stdTh = dragging ? 30.0 : hovered ? 28.0 : 26.0;
-      final wfTh = math.max(stdTh, size.height - 6.0);
-      final th = lerpDouble(3.0, lerpDouble(stdTh, wfTh, waveVis)!, detailSmooth)!;
-      final thumbCy = lerpDouble(cy, size.height * 0.5, waveVis)!;
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          Rect.fromCenter(center: Offset(thumbX, thumbCy), width: tw, height: th),
-          Radius.circular(tw * 0.5),
-        ),
-        Paint()..color = cs.primary.withValues(alpha: detailSmooth),
-      );
+      // 4b) Solid subtle drag glow dot (Apple Music sleek capsule)
+      final solA = detailSmooth * solW;
+      if (solA > 0.02 && (dg > 0.02 || hovered)) {
+        final r = lerpDouble(4.2, 7.0, dg)!;
+        canvas.drawCircle(
+          Offset(thumbX, cy),
+          r,
+          Paint()..color = activeCol.withValues(alpha: solA * (hovered ? 0.65 : dg)),
+        );
+      }
+
+      // 4c) Lean tall razor-thin vertical crosshair playhead (`Widgets.kt:1070`)
+      final leanA = detailSmooth * leanW;
+      if (leanA > 0.02) {
+        final lw = lerpDouble(1.4, 2.2, dg)!;
+        final leanTop = lerpDouble(cy - 13.5, 1.5, waveVis)!.clamp(1.0, size.height);
+        final leanBot =
+            lerpDouble(cy + 13.5, size.height - 1.5, waveVis)!.clamp(1.0, size.height);
+        final midY = (leanTop + leanBot) * 0.5;
+        final halfH = ((leanBot - leanTop) * 0.5) * leanA;
+        canvas.drawRect(
+          Rect.fromLTRB(thumbX - lw * 0.5, midY - halfH, thumbX + lw * 0.5, midY + halfH),
+          Paint()..color = activeCol.withValues(alpha: leanA),
+        );
+      }
+
+      // 4d) Everything crisp circular signal-red playhead dot (`#D71921`)
+      final evA = detailSmooth * evW;
+      if (evA > 0.02) {
+        final dotR = lerpDouble(hovered ? 5.6 : 4.8, 7.0, dg)! * evA;
+        canvas.drawCircle(
+          Offset(thumbX, cy),
+          dotR,
+          Paint()..color = kNothingRed.withValues(alpha: evA),
+        );
+      }
     }
   }
 
@@ -2713,7 +3041,8 @@ class _WavySeekPainter extends CustomPainter {
       !identical(old.peaks, peaks) ||
       old.cs.primary != cs.primary ||
       old.cs.secondaryContainer != cs.secondaryContainer ||
-      old.cs.onSurface != cs.onSurface;
+      old.cs.onSurface != cs.onSurface ||
+      !old.cs.ctrlStyle.approxEq(cs.ctrlStyle);
 }
 
 /// M3 Expressive smooth spring-gliding Volume Slider matching `WavySeekBar`'s feel:

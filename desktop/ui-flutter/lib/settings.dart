@@ -951,6 +951,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   store.setPref('app_theme', AppThemeStyle.fromPickerIndex(i));
                 },
               ),
+              // PC-exclusive Everything foreground inverted dot-matrix toggle
+              CollapsibleSection(
+                key: const Key('ev_fg_invert_dots_collapsible'),
+                expanded: isEv,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: _switchRow(
+                    'ドットを手前に表示（色反転）',
+                    'PC限定・Everything のドットを画面最前面に固定し、背後の色の反転色で描画',
+                    prefs.desktopEvForegroundInvertDots,
+                    cs,
+                    (v) {
+                      _setFocus(PreviewFocus.full);
+                      store.setPref('desktop_ev_foreground_invert_dots', v);
+                    },
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -1269,7 +1287,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               _sectionTitle('再生画面のテーマ', cs),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
+              Text(
+                'ジャケット表示',
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 6),
+              M3ConnectedGroup(
+                key: const Key('player_art_theme_picker'),
+                labels: PlayerThemeStyle.labels,
+                selected: prefs.playerArtTheme.clamp(0, 3),
+                cs: cs,
+                onSelect: (i) {
+                  _setFocus(PreviewFocus.artwork);
+                  store.setPref('player_art_theme', i);
+                },
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'コントロール',
+                style: TextStyle(
+                  fontFamily: kFontSans,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 6),
+              M3ConnectedGroup(
+                key: const Key('player_ctrl_theme_picker'),
+                labels: PlayerThemeStyle.labels,
+                selected: prefs.playerCtrlTheme.clamp(0, 3),
+                cs: cs,
+                onSelect: (i) {
+                  _setFocus(PreviewFocus.controls);
+                  store.setPref('player_ctrl_theme', i);
+                },
+              ),
+              const SizedBox(height: 12),
               _switchRow(
                 'シークバーに音量波形を表示',
                 '曲の音量変化に合わせた分離型波形シークバーを表示',
@@ -2788,6 +2848,53 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
   late final AnimationController _playerFocusCtrl =
       AnimationController.unbounded(vsync: this, value: 0.0);
 
+  // Mobile `PlayerThemePreviewView` modular Jacket & Control theme morph springs + one-shot selection FX!
+  late final AnimationController _solArtCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.playerArtTheme == PlayerThemeStyle.solid
+          ? 1.0
+          : 0.0);
+  late final AnimationController _leanArtCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.playerArtTheme == PlayerThemeStyle.lean
+          ? 1.0
+          : 0.0);
+  late final AnimationController _evArtCtrl = AnimationController.unbounded(
+      vsync: this,
+      value:
+          widget.store.state.prefs.playerArtTheme == PlayerThemeStyle.everything
+              ? 1.0
+              : 0.0);
+  late final AnimationController _solCtrlCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.playerCtrlTheme == PlayerThemeStyle.solid
+          ? 1.0
+          : 0.0);
+  late final AnimationController _leanCtrlCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.playerCtrlTheme == PlayerThemeStyle.lean
+          ? 1.0
+          : 0.0);
+  late final AnimationController _evCtrlCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.store.state.prefs.playerCtrlTheme ==
+              PlayerThemeStyle.everything
+          ? 1.0
+          : 0.0);
+  late final AnimationController _artFxCtrl =
+      AnimationController.unbounded(vsync: this, value: 1.0);
+  late final AnimationController _ctrlFxCtrl =
+      AnimationController.unbounded(vsync: this, value: 1.0);
+  late int _artFxTarget = widget.store.state.prefs.playerArtTheme;
+  late int _ctrlFxTarget = widget.store.state.prefs.playerCtrlTheme;
+
+  static final SpringDescription _solidArtSpring =
+      SpringDescription.withDampingRatio(mass: 1.0, stiffness: 140, ratio: 0.96);
+  static final SpringDescription _leanArtSpring =
+      SpringDescription.withDampingRatio(mass: 1.0, stiffness: 210, ratio: 0.94);
+  static final SpringDescription _evArtSpring =
+      SpringDescription.withDampingRatio(mass: 1.0, stiffness: 185, ratio: 0.95);
+
   late final Ticker _ticker;
   double _animTime = 0.0;
   Duration _lastTick = Duration.zero;
@@ -2827,11 +2934,13 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
 
   bool _needsPreviewTicker() {
     final p = widget.store.state.prefs;
-    // Animate only when Audio Spectrum is visible OR wavy seekbar is visible (waveform OFF)
+    // Animate when Audio Spectrum is visible OR Material wavy seekbar is visible
+    final matCtrlW =
+        (1.0 - _solCtrlCtrl.value - _leanCtrlCtrl.value - _evCtrlCtrl.value)
+            .clamp(0.0, 1.0);
     return p.spectrumEnabled ||
         _specOnCtrl.value > 0.01 ||
-        !p.seekWaveform ||
-        _waveOnCtrl.value < 0.99;
+        ((!p.seekWaveform || _waveOnCtrl.value < 0.99) && matCtrlW > 0.02);
   }
 
   void _syncPreviewTicker() {
@@ -3071,6 +3180,42 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       _spring(_catBgGrayCtrl, p.homeCategoryBg == 2 ? 1.0 : 0.0,
           SonivaMotion.spatialDefault);
     }
+    if (p.playerArtTheme != op.playerArtTheme) {
+      final spec = switch (p.playerArtTheme) {
+        PlayerThemeStyle.solid => _solidArtSpring,
+        PlayerThemeStyle.lean => _leanArtSpring,
+        PlayerThemeStyle.everything => _evArtSpring,
+        _ => SonivaMotion.liquid,
+      };
+      _spring(_solArtCtrl,
+          p.playerArtTheme == PlayerThemeStyle.solid ? 1.0 : 0.0, spec);
+      _spring(_leanArtCtrl,
+          p.playerArtTheme == PlayerThemeStyle.lean ? 1.0 : 0.0, spec);
+      _spring(_evArtCtrl,
+          p.playerArtTheme == PlayerThemeStyle.everything ? 1.0 : 0.0, spec);
+      _artFxTarget = p.playerArtTheme;
+      _artFxCtrl.value = 0.0;
+      _artFxCtrl.animateWith(
+          SpringSimulation(SonivaMotion.effectsSlow, 0.0, 1.0, 0.0));
+    }
+    if (p.playerCtrlTheme != op.playerCtrlTheme) {
+      _spring(
+          _solCtrlCtrl,
+          p.playerCtrlTheme == PlayerThemeStyle.solid ? 1.0 : 0.0,
+          SonivaMotion.liquid);
+      _spring(
+          _leanCtrlCtrl,
+          p.playerCtrlTheme == PlayerThemeStyle.lean ? 1.0 : 0.0,
+          SonivaMotion.liquid);
+      _spring(
+          _evCtrlCtrl,
+          p.playerCtrlTheme == PlayerThemeStyle.everything ? 1.0 : 0.0,
+          SonivaMotion.liquid);
+      _ctrlFxTarget = p.playerCtrlTheme;
+      _ctrlFxCtrl.value = 0.0;
+      _ctrlFxCtrl.animateWith(
+          SpringSimulation(SonivaMotion.effectsSlow, 0.0, 1.0, 0.0));
+    }
     _lastPrefs = p;
     _syncPreviewTicker();
     _frameN.value = (_frameN.value + 1) & 0x7FFFFFFF;
@@ -3158,6 +3303,14 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
     _panYCtrl.dispose();
     _homeFocusCtrl.dispose();
     _playerFocusCtrl.dispose();
+    _solArtCtrl.dispose();
+    _leanArtCtrl.dispose();
+    _evArtCtrl.dispose();
+    _solCtrlCtrl.dispose();
+    _leanCtrlCtrl.dispose();
+    _evCtrlCtrl.dispose();
+    _artFxCtrl.dispose();
+    _ctrlFxCtrl.dispose();
     super.dispose();
   }
 
@@ -3234,6 +3387,8 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
       error: base.error,
       onError: base.onError,
       style: base.style,
+      artStyle: base.artStyle,
+      ctrlStyle: base.ctrlStyle,
     );
   }
 
@@ -3370,6 +3525,14 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                           _panYCtrl,
                           _homeFocusCtrl,
                           _playerFocusCtrl,
+                          _solArtCtrl,
+                          _leanArtCtrl,
+                          _evArtCtrl,
+                          _solCtrlCtrl,
+                          _leanCtrlCtrl,
+                          _evCtrlCtrl,
+                          _artFxCtrl,
+                          _ctrlFxCtrl,
                           _frameN,
                         ]),
                         builder: (_, _) {
@@ -3410,6 +3573,16 @@ class _LiveAppearancePreviewCardState extends State<_LiveAppearancePreviewCard>
                                 uiScaleP: _uiScaleCtrl.value.clamp(0.85, 1.40),
                                 catAccentP: _catBgAccentCtrl.value.clamp(0.0, 1.0),
                                 catGrayP: _catBgGrayCtrl.value.clamp(0.0, 1.0),
+                                solArtP: _solArtCtrl.value.clamp(0.0, 1.0),
+                                leanArtP: _leanArtCtrl.value.clamp(0.0, 1.0),
+                                evArtP: _evArtCtrl.value.clamp(0.0, 1.0),
+                                solCtrlP: _solCtrlCtrl.value.clamp(0.0, 1.0),
+                                leanCtrlP: _leanCtrlCtrl.value.clamp(0.0, 1.0),
+                                evCtrlP: _evCtrlCtrl.value.clamp(0.0, 1.0),
+                                artFxP: _artFxCtrl.value.clamp(0.0, 1.0),
+                                artFxTarget: _artFxTarget,
+                                ctrlFxP: _ctrlFxCtrl.value.clamp(0.0, 1.0),
+                                ctrlFxTarget: _ctrlFxTarget,
                                 zoom: _zoomCtrl.value.clamp(0.85, 2.6),
                                 panX: _panXCtrl.value,
                                 panY: _panYCtrl.value,
@@ -3462,6 +3635,16 @@ class _DualPreviewPainter extends CustomPainter {
   final double uiScaleP;
   final double catAccentP;
   final double catGrayP;
+  final double solArtP;
+  final double leanArtP;
+  final double evArtP;
+  final double solCtrlP;
+  final double leanCtrlP;
+  final double evCtrlP;
+  final double artFxP;
+  final int artFxTarget;
+  final double ctrlFxP;
+  final int ctrlFxTarget;
   final double zoom;
   final double panX;
   final double panY;
@@ -3496,6 +3679,16 @@ class _DualPreviewPainter extends CustomPainter {
     required this.uiScaleP,
     required this.catAccentP,
     required this.catGrayP,
+    required this.solArtP,
+    required this.leanArtP,
+    required this.evArtP,
+    required this.solCtrlP,
+    required this.leanCtrlP,
+    required this.evCtrlP,
+    required this.artFxP,
+    required this.artFxTarget,
+    required this.ctrlFxP,
+    required this.ctrlFxTarget,
     required this.zoom,
     required this.panX,
     required this.panY,
@@ -3796,6 +3989,21 @@ class _DualPreviewPainter extends CustomPainter {
     canvas.clipRRect(frameR);
     canvas.drawRect(hr, Paint()..color = cs.surface);
 
+    // Everything background fixed dot-matrix (mobile NothingCanvasFrame parity!)
+    final fgInvert = prefs.desktopEvForegroundInvertDots;
+    if (!fgInvert && cs.style.ev > 0.01) {
+      paintNothingDotField(
+        canvas,
+        hr.size,
+        dark: cs.dark,
+        strength: cs.style.ev,
+        invertForeground: false,
+        step: math.max(10.0, 14.0 * u),
+        radius: math.max(0.55, 0.55 * u),
+        bounds: hr,
+      );
+    }
+
     _paintWindowChrome(canvas, hr, u, cs.onSurface, cs.onSurfaceVariant);
 
     final scaleF = uiScaleP / 1.15;
@@ -4039,6 +4247,20 @@ class _DualPreviewPainter extends CustomPainter {
     // Authentic 4-Pill Desktop Floating Dock on top of Home content!
     _paintDesktopDock(canvas, hr, u, cs, playerMode: false);
 
+    // PC-exclusive Foreground Color-Inverted Everything Dots right inside preview!
+    if (fgInvert && cs.style.ev > 0.01) {
+      paintNothingDotField(
+        canvas,
+        hr.size,
+        dark: cs.dark,
+        strength: cs.style.ev,
+        invertForeground: true,
+        step: math.max(10.0, 14.0 * u),
+        radius: math.max(0.55, 0.62 * u),
+        bounds: hr,
+      );
+    }
+
     if (homeDim > 0.01) {
       canvas.drawRect(
           hr, Paint()..color = Colors.black.withValues(alpha: 0.42 * homeDim));
@@ -4051,27 +4273,24 @@ class _DualPreviewPainter extends CustomPainter {
     final frameR = RRect.fromRectAndRadius(pr, Radius.circular(14 * u));
     canvas.clipRRect(frameR);
 
-    // Rich atmospheric Now Playing backdrop (uses pre-baked blurred image -> ZERO GPU saveLayer blur/frame!)
+    final solArtW = solArtP.clamp(0.0, 1.0);
+    final leanArtW = leanArtP.clamp(0.0, 1.0);
+    final evArtW = evArtP.clamp(0.0, 1.0);
+    final matArtW = (1.0 - solArtW - leanArtW - evArtW).clamp(0.0, 1.0);
+    final solCtrlW = solCtrlP.clamp(0.0, 1.0);
+    final leanCtrlW = leanCtrlP.clamp(0.0, 1.0);
+    final evCtrlW = evCtrlP.clamp(0.0, 1.0);
+    final matCtrlW = (1.0 - solCtrlW - leanCtrlW - evCtrlW).clamp(0.0, 1.0);
+    final fgInk = ps.dark ? Colors.white : ps.onSurface;
+    final fgInvert = prefs.desktopEvForegroundInvertDots;
+
+    // 1) Atmospheric base backdrop (Material / Lean / Solid / Everything)
     final baseBg =
         Color.lerp(ps.surface, ps.primaryContainer, ps.dark ? 0.16 : 0.14)!;
     canvas.drawRect(pr, Paint()..color = baseBg);
     final bgImg = artBlurred ?? artImage;
     if (bgImg != null) {
       _drawImageCover(canvas, bgImg, pr, Radius.zero, 1.0);
-      canvas.drawRect(
-        pr,
-        Paint()
-          ..shader = LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            stops: const [0.0, 0.55, 1.0],
-            colors: [
-              baseBg.withValues(alpha: ps.dark ? 0.40 : 0.52),
-              baseBg.withValues(alpha: ps.dark ? 0.74 : 0.80),
-              baseBg.withValues(alpha: 0.94),
-            ],
-          ).createShader(pr),
-      );
     } else {
       canvas.drawRect(
         pr,
@@ -4088,10 +4307,108 @@ class _DualPreviewPainter extends CustomPainter {
       );
     }
 
+    // 1b) Solid full-bleed optical melt (mobile PlayerThemePreviewView 2-stage ambient -> crisp bleed!)
+    if (solArtW > 0.01) {
+      final sharpA = ((solArtW - 0.72) / 0.26).clamp(0.0, 1.0);
+      final bleedRect = Rect.lerp(
+        Rect.fromLTWH(pr.left, pr.top, pr.width, pr.height * 0.64),
+        Rect.fromLTWH(pr.left, pr.top, pr.width * 0.54, pr.height),
+        landP,
+      )!;
+      if (sharpA > 0.01) {
+        canvas.saveLayer(pr, Paint());
+        if (artImage != null) {
+          _drawImageCover(canvas, artImage!, bleedRect, Radius.zero, sharpA);
+        } else {
+          canvas.drawRect(
+            bleedRect,
+            Paint()
+              ..shader = LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  ps.primary.withValues(alpha: sharpA),
+                  Color.lerp(ps.primary, ps.tertiary, 0.52)!
+                      .withValues(alpha: sharpA),
+                ],
+              ).createShader(bleedRect),
+          );
+        }
+        canvas.drawRect(
+          bleedRect,
+          Paint()
+            ..blendMode = BlendMode.dstIn
+            ..shader = LinearGradient(
+              begin: landP < 0.5 ? Alignment.topCenter : Alignment.centerLeft,
+              end: landP < 0.5 ? Alignment.bottomCenter : Alignment.centerRight,
+              stops: const [0.0, 0.55, 0.80, 1.0],
+              colors: const [
+                Colors.white,
+                Colors.white,
+                Color(0x88FFFFFF),
+                Colors.transparent,
+              ],
+            ).createShader(bleedRect),
+        );
+        canvas.restore();
+      }
+    }
+
+    // 1c) Non-Everything readability scrim
+    final nonEv = (1.0 - evArtW).clamp(0.0, 1.0);
+    if (nonEv > 0.01) {
+      canvas.drawRect(
+        pr,
+        Paint()
+          ..shader = LinearGradient(
+            begin: landP < 0.5 ? Alignment.topCenter : Alignment.centerLeft,
+            end: landP < 0.5 ? Alignment.bottomCenter : Alignment.centerRight,
+            stops: const [0.0, 0.52, 1.0],
+            colors: [
+              baseBg.withValues(
+                  alpha: lerpDouble(ps.dark ? 0.40 : 0.52, 0.14, solArtW)! * nonEv),
+              baseBg.withValues(
+                  alpha: lerpDouble(ps.dark ? 0.74 : 0.80, 0.56, solArtW)! * nonEv),
+              baseBg.withValues(alpha: 0.90 * nonEv),
+            ],
+          ).createShader(pr),
+      );
+    }
+
+    // 1d) Everything frosted moody atmosphere + sparse fixed dots
+    if (evArtW > 0.01) {
+      final veilBase = ps.dark ? Colors.black : const Color(0xFFF4F4F6);
+      canvas.drawRect(
+        pr,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            stops: const [0.0, 0.42, 1.0],
+            colors: [
+              veilBase.withValues(alpha: (ps.dark ? 0.70 : 0.74) * evArtW),
+              veilBase.withValues(alpha: (ps.dark ? 0.56 : 0.62) * evArtW),
+              veilBase.withValues(alpha: (ps.dark ? 0.84 : 0.82) * evArtW),
+            ],
+          ).createShader(pr),
+      );
+      if (!fgInvert) {
+        paintNothingDotField(
+          canvas,
+          pr.size,
+          dark: ps.dark,
+          strength: evArtW,
+          invertForeground: false,
+          step: math.max(9.0, 13.5 * u),
+          radius: math.max(0.55, 0.55 * u),
+          bounds: pr,
+        );
+      }
+    }
+
     _paintWindowChrome(canvas, pr, u, ps.onSurface, ps.onSurfaceVariant);
 
-    // Live animated Audio Spectrum honoring ALL 7 mobile params (density/gap/height/opacity/layout/motionBlur/smooth)
-    // rising flush from the very bottom edge (`pr.bottom`)!
+    // 2) Live animated Audio Spectrum (tinted w/ Nothing Red in Everything mode!)
     if (specOnP > 0.01 && specLive.isNotEmpty) {
       final n = specLive.length;
       final sw = pr.width / n;
@@ -4102,11 +4419,16 @@ class _DualPreviewPainter extends CustomPainter {
       final maxH = pr.height * 0.56 * hScale * specOnP;
       final opScale = (prefs.spectrumOpacity.clamp(15, 100) / 100.0) * specOnP;
       final rad = Radius.circular(bw * 0.5);
+      final spCol = Color.lerp(
+        ps.primary,
+        kNothingRed,
+        0.35 * math.max(evArtW, evCtrlW),
+      )!;
       final spPaint = Paint();
 
       void drawBars(List<double> vals, double layerAlpha) {
         spPaint.color =
-            ps.primary.withValues(alpha: (layerAlpha * opScale).clamp(0.0, 1.0));
+            spCol.withValues(alpha: (layerAlpha * opScale).clamp(0.0, 1.0));
         for (int i = 0; i < vals.length; i++) {
           final bh = math.max(1.5, vals[i].clamp(0.0, 1.0) * maxH);
           final x = pr.left + i * sw + (sw - bw) * 0.5;
@@ -4129,96 +4451,214 @@ class _DualPreviewPainter extends CustomPainter {
       drawBars(specLive, 0.58);
     }
 
-    // Jacket morphing smoothly Portrait <-> Landscape (draws REAL playing artwork when loaded!)
+    // 3) Jacket morphing seamlessly across Material (rounded) <-> Solid (full-bleed expand) <-> Lean (0px sharp square) <-> Everything (hardware plinth + L-brackets + red LED + 5-dot bar)!
     final stageTop = pr.top + 16 * u;
     final stageH = pr.height - 40 * u;
-    final artS = math.min(
+    final matSide = math.min(
       pr.width * (0.56 * (1 - landP) + 0.39 * landP),
       stageH * (0.44 * (1 - landP) + 0.78 * landP),
     );
-    final artX =
-        pr.left + pr.width * (0.50 * (1 - landP) + 0.25 * landP) - artS * 0.5;
-    final artY =
-        stageTop + stageH * (0.26 * (1 - landP) + 0.48 * landP) - artS * 0.5;
-    final artRect = Rect.fromLTWH(artX, artY, artS, artS);
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-          artRect.shift(Offset(0, 3 * u)), Radius.circular(10 * u)),
-      Paint()
-        ..color = Colors.black.withValues(alpha: 0.30)
-        ..maskFilter = MaskFilter.blur(BlurStyle.normal, 7 * u),
-    );
-    if (artImage != null) {
-      _drawImageCover(canvas, artImage!, artRect, Radius.circular(10 * u), 1.0);
-    } else {
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(artRect, Radius.circular(10 * u)),
-        Paint()
-          ..shader = LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [ps.primary, Color.lerp(ps.primary, ps.tertiary, 0.52)!],
-          ).createShader(artRect),
-      );
-      canvas.drawCircle(
-        artRect.center,
-        artS * 0.26,
-        Paint()..color = Colors.white.withValues(alpha: 0.18),
-      );
-      canvas.drawCircle(
-        artRect.center,
-        artS * 0.10,
-        Paint()..color = ps.onPrimary.withValues(alpha: 0.75),
-      );
+    final solSide = lerpDouble(pr.width, math.min(pr.height, pr.width * 0.54), landP)!;
+    final artS = (matSide * matArtW +
+            solSide * solArtW +
+            (matSide * 0.94) * leanArtW +
+            (matSide * 0.86) * evArtW)
+        .clamp(18.0, pr.width);
+    final matCX = pr.left + pr.width * (0.50 * (1 - landP) + 0.25 * landP);
+    final matCY = stageTop + stageH * (0.26 * (1 - landP) + 0.48 * landP);
+    final solCX = pr.left + pr.width * (0.50 * (1 - landP) + 0.26 * landP);
+    final solCY = pr.top + pr.height * (0.31 * (1 - landP) + 0.50 * landP);
+    final sqCX = lerpDouble(matCX, solCX, solArtW)!;
+    final sqCY = lerpDouble(matCY, solCY, solArtW)!;
+    final artRect = Rect.fromCenter(
+        center: Offset(sqCX, sqCY), width: artS, height: artS);
+    final sqRad = 10.0 * u * matArtW + 6.5 * u * evArtW;
+    final sqAlpha = (1.0 - ((solArtW - 0.80) / 0.18).clamp(0.0, 1.0));
+
+    if (sqAlpha > 0.01) {
+      // Celebratory Material selection glow pulse (`PlayerThemePreviewView.kt:2415`)
+      if (artFxTarget == PlayerThemeStyle.material && artFxP < 0.98) {
+        final ringA = math.sin(artFxP * math.pi) * 0.38;
+        final ringR = math.max(1.0, artS * lerpDouble(0.52, 0.86, artFxP)!);
+        canvas.drawCircle(
+          artRect.center,
+          ringR,
+          Paint()
+            ..shader = RadialGradient(
+              colors: [ps.primary.withValues(alpha: ringA), Colors.transparent],
+              stops: const [0.45, 1.0],
+            ).createShader(Rect.fromCircle(center: artRect.center, radius: ringR)),
+        );
+      }
+
+      // Everything hardware plinth + 4 precision corner brackets + 2 micro-dots + Signal Red live LED + 5-dot Glyph bar!
+      if (evArtW > 0.02) {
+        final fxPulse = (artFxTarget == PlayerThemeStyle.everything && artFxP < 0.98)
+            ? math.sin(artFxP * math.pi)
+            : 0.0;
+        final plPad = 6.2 * u;
+        final pbPad = 7.0 * u;
+        final plR = Rect.fromLTRB(
+          artRect.left - plPad,
+          artRect.top - plPad,
+          artRect.right + plPad,
+          artRect.bottom + pbPad,
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(plR, Radius.circular(8.0 * u)),
+          Paint()
+            ..color = (ps.dark ? const Color(0xFF0E0E0E) : Colors.white)
+                .withValues(alpha: 0.98 * evArtW),
+        );
+        final bk = 3.6 * u;
+        final bo = 2.2 * u;
+        final bL = plR.left - bo;
+        final bT = plR.top - bo;
+        final bR = plR.right + bo;
+        final bB = plR.bottom + bo;
+        final tkCol = Color.lerp(
+          ps.dark ? const Color(0xFF4A4A4A) : const Color(0xFF9A9A9A),
+          fgInk,
+          fxPulse * 0.85,
+        )!;
+        final tkP = Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.square
+          ..strokeWidth = 0.85 * u
+          ..color = tkCol.withValues(alpha: lerpDouble(0.70, 1.0, fxPulse)! * evArtW);
+        canvas.drawLine(Offset(bL, bT + bk), Offset(bL, bT), tkP);
+        canvas.drawLine(Offset(bL, bT), Offset(bL + bk, bT), tkP);
+        canvas.drawLine(Offset(bR - bk, bT), Offset(bR, bT), tkP);
+        canvas.drawLine(Offset(bR, bT), Offset(bR, bT + bk), tkP);
+        canvas.drawLine(Offset(bL, bB - bk), Offset(bL, bB), tkP);
+        canvas.drawLine(Offset(bL, bB), Offset(bL + bk, bB), tkP);
+        canvas.drawLine(Offset(bR - bk, bB), Offset(bR, bB), tkP);
+        canvas.drawLine(Offset(bR, bB), Offset(bR, bB - bk), tkP);
+
+        final dotP = Paint()
+          ..color = (ps.dark ? const Color(0xFF5A5A5A) : const Color(0xFF9A9A9A))
+              .withValues(alpha: evArtW);
+        canvas.drawCircle(
+            Offset(plR.left + 4.4 * u, plR.top + 4.8 * u), 0.72 * u, dotP);
+        canvas.drawCircle(
+            Offset(plR.left + 6.6 * u, plR.top + 4.8 * u), 0.72 * u, dotP);
+        canvas.drawCircle(
+          Offset(plR.right - 5.0 * u, plR.top + 5.0 * u),
+          1.75 * u,
+          Paint()..color = kNothingRed.withValues(alpha: evArtW),
+        );
+        final botY = plR.bottom - pbPad * 0.45;
+        final lit = (0.86 + fxPulse * 0.35).clamp(0.0, 1.0);
+        for (int di = -2; di <= 2; di++) {
+          final sc = di.abs() == 2 ? 0.45 : (di.abs() == 1 ? 0.72 : 1.0);
+          canvas.drawCircle(
+            Offset(artRect.center.dx + di * 3.4 * u, botY),
+            0.70 * u,
+            Paint()..color = fgInk.withValues(alpha: lit * sc * evArtW),
+          );
+        }
+      }
+
+      if (matArtW > 0.05) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+              artRect.shift(Offset(0, 3 * u)), Radius.circular(sqRad)),
+          Paint()
+            ..color = Colors.black.withValues(alpha: 0.30 * matArtW * sqAlpha)
+            ..maskFilter = MaskFilter.blur(BlurStyle.normal, 7 * u),
+        );
+      }
+      if (artImage != null) {
+        _drawImageCover(canvas, artImage!, artRect, Radius.circular(sqRad), sqAlpha);
+      } else {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(artRect, Radius.circular(sqRad)),
+          Paint()
+            ..shader = LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                ps.primary.withValues(alpha: sqAlpha),
+                Color.lerp(ps.primary, ps.tertiary, 0.52)!
+                    .withValues(alpha: sqAlpha),
+              ],
+            ).createShader(artRect),
+        );
+        canvas.drawCircle(
+          artRect.center,
+          artS * 0.26,
+          Paint()..color = Colors.white.withValues(alpha: 0.18 * sqAlpha),
+        );
+        canvas.drawCircle(
+          artRect.center,
+          artS * 0.10,
+          Paint()..color = ps.onPrimary.withValues(alpha: 0.75 * sqAlpha),
+        );
+      }
+
+      // Celebratory Lean sharp hairline square flash (`PlayerThemePreviewView.kt:2487`)
+      if (artFxTarget == PlayerThemeStyle.lean && artFxP < 0.98) {
+        canvas.drawRect(
+          artRect,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.15 * u
+            ..color = fgInk.withValues(alpha: math.sin(artFxP * math.pi) * 0.72),
+        );
+      }
     }
 
-    // Controls block (Right half in Landscape, stacked under jacket in Portrait)
+    // 4) Controls block (Right half in Landscape, stacked under jacket in Portrait)
     final ctrlL = pr.left + 14 * u + (pr.width * 0.49 - 14 * u) * landP;
     final ctrlW = math.max(36.0, pr.right - 14 * u - ctrlL);
     final ty = stageTop + stageH * (0.54 * (1 - landP) + 0.14 * landP);
     final scaleF = (uiScaleP / 1.15).clamp(0.85, 1.22);
 
     _drawText(canvas, title, Offset(ctrlL, ty), 9.2 * u * scaleF, ps.onSurface,
-        bold: true);
+        bold: leanCtrlW < 0.5);
     _drawText(canvas, artist, Offset(ctrlL, ty + 11.5 * u * scaleF),
         6.6 * u * scaleF, ps.onSurfaceVariant);
 
-    // 3 Action circles (Like / Add / Share) on right of title
     for (int i = 0; i < 3; i++) {
       canvas.drawCircle(
         Offset(ctrlL + ctrlW - (2 - i) * 9.5 * u - 4 * u, ty + 7 * u),
         3.8 * u,
-        Paint()..color = ps.onSurface.withValues(alpha: 0.12),
+        Paint()..color = fgInk.withValues(alpha: 0.13),
       );
     }
 
-    // Output / Source / BPM chips row
+    // Output / Source / BPM chips row (adapts to Everything matte dark/light pills!)
     final chipY = ty + 22 * u * scaleF;
     double cx = ctrlL;
+    final evChipBg = ps.dark ? const Color(0xFF0E0E0E) : Colors.white;
     for (final (lbl, accent) in const [('スピーカー', false), ('YTM', false), ('128 BPM', true)]) {
       final cw = (12 + lbl.length * 3.4) * u;
       if (cx + cw > ctrlL + ctrlW) break;
+      final bg = Color.lerp(
+        accent
+            ? Color.lerp(ps.primaryContainer.withValues(alpha: 0.9),
+                fgInk.withValues(alpha: 0.13), (solCtrlW + leanCtrlW).clamp(0.0, 1.0))!
+            : fgInk.withValues(alpha: 0.11),
+        evChipBg,
+        evCtrlW,
+      )!;
       canvas.drawRRect(
         RRect.fromRectAndRadius(
             Rect.fromLTWH(cx, chipY, cw, 9 * u), Radius.circular(4.5 * u)),
-        Paint()
-          ..color = accent
-              ? ps.primaryContainer.withValues(alpha: 0.9)
-              : ps.onSurface.withValues(alpha: 0.10),
+        Paint()..color = bg,
       );
       _drawText(
         canvas,
         lbl,
         Offset(cx + 4 * u, chipY + 1.8 * u),
         4.3 * u,
-        accent ? ps.onPrimaryContainer : ps.onSurfaceVariant,
+        (accent && matCtrlW > 0.5) ? ps.onPrimaryContainer : ps.onSurface,
         bold: accent,
       );
       cx += cw + 3.5 * u;
     }
 
-    // Exact mobile SeekWaveformRenderer + WavySeek baseline (100% identical to real WavySeekBar!)
-    // 0 = UPPER (上側のみ), 1 = LOWER (下側のみ), 2 = BOTH (両方)
+    // 5) 4-Theme Seekbar + Optional Theme-Adapted Loudness Waveform (Material / Solid / Lean / Everything!)
     final seekBoxH = lerpDouble(16.0, 26.0, waveOnP)! * u;
     final seekTop = chipY + 11 * u;
     final seekBot = seekTop + seekBoxH;
@@ -4237,6 +4677,12 @@ class _DualPreviewPainter extends CustomPainter {
     const prog = 0.42;
     final thumbX = ctrlL + ctrlW * prog;
     final wfUnit = math.max(0.42, 0.52 * u);
+    final activeCol = Color.lerp(
+      ps.primary,
+      fgInk,
+      (0.75 * solCtrlW + 0.86 * leanCtrlW + 0.94 * evCtrlW).clamp(0.0, 1.0),
+    )!;
+    final inactCol = fgInk.withValues(alpha: 0.24);
 
     if (waveOnP > 0.01) {
       drawMobileSeekWaveform(
@@ -4253,93 +4699,274 @@ class _DualPreviewPainter extends CustomPainter {
         downWeight: dnWeight,
         bothWeight: wBoth,
         vis: waveOnP,
-        activeColor: ps.primary,
-        inactiveColor: ps.secondaryContainer,
+        activeColor: activeCol,
+        inactiveColor: inactCol,
         unitPx: wfUnit,
+        matW: matCtrlW,
+        solidW: solCtrlW,
+        leanW: leanCtrlW,
+        evW: evCtrlW,
       );
     }
 
-    // Mobile baseline stroke through `sy` (morphs 2.4px wavy -> 1.3px sleek colored line through waveform!)
-    final baseStroke = lerpDouble(2.4, 1.3, waveOnP)! * u;
-    final thumbGap = 3.2 * u * (1.0 - 0.55 * waveOnP);
-    final inactiveStart = math.min(ctrlL + ctrlW, thumbX + thumbGap);
-    if (inactiveStart < ctrlL + ctrlW) {
-      canvas.drawLine(
-        Offset(inactiveStart, sy),
-        Offset(ctrlL + ctrlW, sy),
-        Paint()
-          ..strokeWidth = baseStroke
-          ..strokeCap = StrokeCap.round
-          ..color = ps.secondaryContainer.withValues(alpha: 0.85),
+    // 5a) Solid capsule seekbar + celebratory glossy sheen sweep (`PlayerThemePreviewView.kt:2593`)
+    if (solCtrlW > 0.01) {
+      final barH = lerpDouble(4.2 * u, 1.8 * u, waveOnP)!;
+      final barR = barH * 0.5;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromLTRB(ctrlL, sy - barR, ctrlL + ctrlW, sy + barR),
+            Radius.circular(barR)),
+        Paint()..color = inactCol.withValues(alpha: inactCol.a * solCtrlW),
       );
-    }
-    final actEnd = math.max(ctrlL, thumbX - thumbGap);
-    if (actEnd > ctrlL + 0.5) {
-      final waveAmp = 2.0 * u * (1.0 - 0.85 * waveOnP);
-      if (waveAmp > 0.12) {
-        final wavePath = Path();
-        const steps = 28;
-        for (int i = 0; i <= steps; i++) {
-          final f = i / steps;
-          final x = ctrlL + (actEnd - ctrlL) * f;
-          final env = math.min(f * 5, (1 - f) * 5).clamp(0.0, 1.0);
-          final y = sy + math.sin(f * math.pi * 6 - timeSec * 4.2) * waveAmp * env;
-          if (i == 0) {
-            wavePath.moveTo(x, y);
-          } else {
-            wavePath.lineTo(x, y);
-          }
-        }
-        canvas.drawPath(
-          wavePath,
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromLTRB(ctrlL, sy - barR, thumbX, sy + barR),
+            Radius.circular(barR)),
+        Paint()..color = activeCol.withValues(alpha: solCtrlW),
+      );
+      if (ctrlFxTarget == PlayerThemeStyle.solid && ctrlFxP < 0.98) {
+        final sheenX = lerpDouble(ctrlL - 12 * u, ctrlL + ctrlW + 12 * u, ctrlFxP)!;
+        final sheenA = math.sin(ctrlFxP * math.pi) * 0.78;
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+              Rect.fromLTRB(ctrlL, sy - barR, ctrlL + ctrlW, sy + barR),
+              Radius.circular(barR)),
           Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = baseStroke
-            ..strokeCap = StrokeCap.round
-            ..color = ps.primary,
-        );
-      } else {
-        canvas.drawLine(
-          Offset(ctrlL, sy),
-          Offset(actEnd, sy),
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = baseStroke
-            ..strokeCap = StrokeCap.round
-            ..color = ps.primary,
+            ..shader = LinearGradient(
+              colors: [
+                Colors.transparent,
+                Colors.white.withValues(alpha: sheenA),
+                Colors.transparent,
+              ],
+            ).createShader(
+                Rect.fromLTRB(sheenX - 16 * u, sy - barR, sheenX + 16 * u, sy + barR)),
         );
       }
     }
-    // Tall M3E vertical pill thumb spanning full waveform cleanly
-    final thumbCy = lerpDouble(sy, seekTop + seekBoxH * 0.5, waveOnP)!;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromCenter(
-            center: Offset(thumbX, thumbCy),
-            width: 2.2 * u,
-            height: lerpDouble(12.0 * u, seekBoxH - 2.0 * u, waveOnP)!),
-        Radius.circular(1.2 * u),
-      ),
-      Paint()..color = ps.primary,
-    );
 
-    // Transport Controls (Shuffle / Prev / Play / Next / Repeat)
+    // 5b) Material wavy seekbar + vertical pill thumb + wave pulse FX
+    if (matCtrlW > 0.01) {
+      final baseStroke = lerpDouble(2.4, 1.3, waveOnP)! * u;
+      final thumbGap = 3.2 * u * (1.0 - 0.55 * waveOnP);
+      final inactiveStart = math.min(ctrlL + ctrlW, thumbX + thumbGap);
+      if (inactiveStart < ctrlL + ctrlW) {
+        canvas.drawLine(
+          Offset(inactiveStart, sy),
+          Offset(ctrlL + ctrlW, sy),
+          Paint()
+            ..strokeWidth = baseStroke
+            ..strokeCap = StrokeCap.round
+            ..color = ps.secondaryContainer.withValues(alpha: 0.85 * matCtrlW),
+        );
+      }
+      final actEnd = math.max(ctrlL, thumbX - thumbGap);
+      if (actEnd > ctrlL + 0.5) {
+        final pulse = (ctrlFxTarget == PlayerThemeStyle.material && ctrlFxP < 0.98)
+            ? 1.0 + math.sin(ctrlFxP * math.pi) * 0.85
+            : 1.0;
+        final waveAmp = 2.0 * u * matCtrlW * (1.0 - 0.85 * waveOnP) * pulse;
+        if (waveAmp > 0.12) {
+          final wavePath = Path();
+          const steps = 28;
+          for (int i = 0; i <= steps; i++) {
+            final f = i / steps;
+            final x = ctrlL + (actEnd - ctrlL) * f;
+            final env = math.min(f * 5, (1 - f) * 5).clamp(0.0, 1.0);
+            final y = sy + math.sin(f * math.pi * 6 - timeSec * 4.2) * waveAmp * env;
+            if (i == 0) {
+              wavePath.moveTo(x, y);
+            } else {
+              wavePath.lineTo(x, y);
+            }
+          }
+          canvas.drawPath(
+            wavePath,
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = baseStroke
+              ..strokeCap = StrokeCap.round
+              ..color = activeCol.withValues(alpha: matCtrlW),
+          );
+        } else {
+          canvas.drawLine(
+            Offset(ctrlL, sy),
+            Offset(actEnd, sy),
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = baseStroke
+              ..strokeCap = StrokeCap.round
+              ..color = activeCol.withValues(alpha: matCtrlW),
+          );
+        }
+      }
+      final thumbCy = lerpDouble(sy, seekTop + seekBoxH * 0.5, waveOnP)!;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(
+              center: Offset(thumbX, thumbCy),
+              width: 2.2 * u,
+              height: lerpDouble(12.0 * u, seekBoxH - 2.0 * u, waveOnP)!),
+          Radius.circular(1.2 * u),
+        ),
+        Paint()..color = activeCol.withValues(alpha: matCtrlW),
+      );
+    }
+
+    // 5c) Lean razor-thin hairline baseline + tall vertical crosshair playhead
+    if (leanCtrlW > 0.01) {
+      final lw = 1.05 * u;
+      canvas.drawLine(
+        Offset(thumbX, sy),
+        Offset(ctrlL + ctrlW, sy),
+        Paint()
+          ..strokeWidth = lw
+          ..color = inactCol.withValues(alpha: inactCol.a * leanCtrlW),
+      );
+      canvas.drawLine(
+        Offset(ctrlL, sy),
+        Offset(thumbX, sy),
+        Paint()
+          ..strokeWidth = lw
+          ..color = activeCol.withValues(alpha: leanCtrlW),
+      );
+      final curTop = lerpDouble(sy - 7.8 * u, seekTop, waveOnP)!;
+      final curBot = lerpDouble(sy + 7.8 * u, seekBot, waveOnP)!;
+      canvas.drawRect(
+        Rect.fromLTRB(thumbX - lw * 0.5, curTop, thumbX + lw * 0.5, curBot),
+        Paint()..color = fgInk.withValues(alpha: 0.96 * leanCtrlW),
+      );
+    }
+
+    // 5d) Everything crisp track + crimson red playhead dot (w/ selection pulse FX!)
+    if (evCtrlW > 0.01) {
+      canvas.drawLine(
+        Offset(thumbX, sy),
+        Offset(ctrlL + ctrlW, sy),
+        Paint()
+          ..strokeWidth = 1.6 * u
+          ..strokeCap = StrokeCap.round
+          ..color = fgInk.withValues(alpha: 0.24 * evCtrlW),
+      );
+      canvas.drawLine(
+        Offset(ctrlL, sy),
+        Offset(thumbX, sy),
+        Paint()
+          ..strokeWidth = 1.6 * u
+          ..strokeCap = StrokeCap.round
+          ..color = fgInk.withValues(alpha: 0.96 * evCtrlW),
+      );
+      final dotPulse = (ctrlFxTarget == PlayerThemeStyle.everything && ctrlFxP < 0.98)
+          ? 1.0 + math.sin(ctrlFxP * math.pi) * 0.55
+          : 1.0;
+      canvas.drawCircle(
+        Offset(thumbX, sy),
+        3.0 * u * evCtrlW * dotPulse,
+        Paint()..color = kNothingRed.withValues(alpha: evCtrlW),
+      );
+    }
+
+    // 6) 4-Theme Transport Controls (Material tonal / Solid borderless / Lean thin rings / Everything Red Play + White Skips!)
     final cy = seekBot + 16 * u;
     final cxMid = ctrlL + ctrlW * 0.5;
+    final borderlessOrRing = (solCtrlW + leanCtrlW).clamp(0.0, 1.0);
+    final pillBounce = (ctrlFxTarget == PlayerThemeStyle.material ||
+            ctrlFxTarget == PlayerThemeStyle.everything)
+        ? (1.0 + (ctrlFxP < 0.98 ? math.sin(ctrlFxP * math.pi) * 0.10 : 0.0))
+        : 1.0;
+    final playR = 11.2 * u * pillBounce;
+    final skipR = 7.2 * u * lerpDouble(1.0, pillBounce, 0.8)!;
+    final skipOff = 22.0 * u;
+
+    final fillCircleW = (matCtrlW + evCtrlW).clamp(0.0, 1.0);
+    if (fillCircleW > 0.01) {
+      final evShare = (evCtrlW / math.max(0.01, fillCircleW)).clamp(0.0, 1.0);
+      final playFill = Color.lerp(ps.primary, kNothingRed, evShare)!;
+      final skipFill = Color.lerp(
+        ps.secondaryContainer,
+        ps.dark ? const Color(0xFFEDEDED) : Colors.white,
+        evShare,
+      )!;
+      final playRad = lerpDouble(7.5 * u, playR, evShare)!;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(center: Offset(cxMid, cy), width: playR * 2, height: playR * 2),
+          Radius.circular(playRad),
+        ),
+        Paint()..color = playFill.withValues(alpha: fillCircleW),
+      );
+      canvas.drawCircle(Offset(cxMid - skipOff, cy), skipR,
+          Paint()..color = skipFill.withValues(alpha: fillCircleW));
+      canvas.drawCircle(Offset(cxMid + skipOff, cy), skipR,
+          Paint()..color = skipFill.withValues(alpha: fillCircleW));
+    }
+
+    if (leanCtrlW > 0.01) {
+      final ringScale = (ctrlFxTarget == PlayerThemeStyle.lean && ctrlFxP < 0.98)
+          ? lerpDouble(0.84, 1.0, ctrlFxP)!
+          : 1.0;
+      final rp = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.1 * u
+        ..color = fgInk.withValues(alpha: 0.88 * leanCtrlW);
+      canvas.drawCircle(Offset(cxMid, cy), playR * ringScale, rp);
+      canvas.drawCircle(Offset(cxMid - skipOff, cy), skipR * ringScale, rp);
+      canvas.drawCircle(Offset(cxMid + skipOff, cy), skipR * ringScale, rp);
+    }
+
+    // Crisp pause bars & skip chevrons on top of Play/Prev/Next
+    final glyphPulse = (ctrlFxTarget == PlayerThemeStyle.solid && ctrlFxP < 0.98)
+        ? 1.0 + math.sin(ctrlFxP * math.pi) * 0.12
+        : 1.0;
+    final playGlyphCol = Color.lerp(
+      Color.lerp(ps.onPrimary, fgInk, borderlessOrRing)!,
+      Colors.white,
+      evCtrlW,
+    )!;
+    final skipGlyphCol = Color.lerp(
+      Color.lerp(ps.onSecondaryContainer, fgInk, borderlessOrRing)!,
+      const Color(0xFF0D0E10),
+      evCtrlW,
+    )!;
+    final barH = (7.2 * matCtrlW + 10.5 * solCtrlW + 6.8 * leanCtrlW + 8.0 * evCtrlW) *
+        u *
+        glyphPulse;
+    final barW = math.max(1.4, 2.2 * u);
+    final pgP = Paint()..color = playGlyphCol;
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-          Rect.fromCenter(
-              center: Offset(cxMid, cy), width: 22 * u, height: 22 * u),
-          Radius.circular(8 * u)),
-      Paint()..color = ps.primary,
+          Rect.fromCenter(center: Offset(cxMid - 2.3 * u, cy), width: barW, height: barH),
+          Radius.circular(barW * 0.5)),
+      pgP,
     );
-    canvas.drawCircle(Offset(cxMid - 21 * u, cy), 5 * u,
-        Paint()..color = ps.secondaryContainer);
-    canvas.drawCircle(Offset(cxMid + 21 * u, cy), 5 * u,
-        Paint()..color = ps.secondaryContainer);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+          Rect.fromCenter(center: Offset(cxMid + 2.3 * u, cy), width: barW, height: barH),
+          Radius.circular(barW * 0.5)),
+      pgP,
+    );
+    final sDotR = (2.2 * matCtrlW + 3.0 * solCtrlW + 2.1 * leanCtrlW + 2.3 * evCtrlW) *
+        u *
+        glyphPulse;
+    canvas.drawCircle(Offset(cxMid - skipOff, cy), sDotR, Paint()..color = skipGlyphCol);
+    canvas.drawCircle(Offset(cxMid + skipOff, cy), sDotR, Paint()..color = skipGlyphCol);
 
     // Compact Now Playing Floating Dock (w/ collapse circle!)
     _paintDesktopDock(canvas, pr, u, ps, playerMode: true);
+
+    // PC-exclusive Foreground Color-Inverted Everything Dots inside Player preview!
+    if (fgInvert && math.max(cs.style.ev, evArtW) > 0.01) {
+      paintNothingDotField(
+        canvas,
+        pr.size,
+        dark: ps.dark,
+        strength: math.max(cs.style.ev, evArtW),
+        invertForeground: true,
+        step: math.max(9.0, 13.5 * u),
+        radius: math.max(0.55, 0.62 * u),
+        bounds: pr,
+      );
+    }
 
     if (playerDim > 0.01) {
       canvas.drawRect(

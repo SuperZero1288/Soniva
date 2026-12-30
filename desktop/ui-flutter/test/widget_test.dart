@@ -952,7 +952,7 @@ void main() {
     }
   });
 
-  testWidgets('Appearance shows ONLY Global App Theme picker and locks accents in Everything mode',
+  testWidgets('Appearance exposes App, Jacket, Control themes & PC-exclusive Everything inverted dots',
       (tester) async {
     tester.view.physicalSize = const Size(1360, 840);
     tester.view.devicePixelRatio = 1.0;
@@ -972,16 +972,20 @@ void main() {
     expect(find.text('アプリ全体のテーマ'), findsOneWidget);
     expect(find.text('デザインスタイル'), findsOneWidget);
     expect(find.byKey(const Key('app_theme_picker')), findsOneWidget);
-    expect(find.text('Solid'), findsOneWidget);
-    expect(find.text('Graphite'), findsOneWidget);
-    expect(find.text('Everything'), findsOneWidget);
-    // Scope guard: Jacket / Controls player themes must NOT be added yet!
-    expect(find.text('ジャケット表示'), findsNothing);
-    expect(find.text('コントロール'), findsNothing);
+    expect(find.byKey(const Key('player_art_theme_picker')), findsOneWidget);
+    expect(find.byKey(const Key('player_ctrl_theme_picker')), findsOneWidget);
+    expect(find.text('ジャケット表示'), findsOneWidget);
+    expect(find.text('コントロール'), findsOneWidget);
+    expect(find.text('Lean'), findsNWidgets(2));
+    expect(tester.getSize(find.byKey(const Key('ev_fg_invert_dots_collapsible'))).height, 0.0);
 
-    // Everything mode collapses accent controls and shows mobile signal-red notice
+    // Everything mode collapses accent controls, shows red notice, expands PC-exclusive dot toggle, and draws fixed BG dots
     store.state = EngineState(
-      prefs: const PrefsData(appTheme: AppThemeStyle.everything, dynPlayer: false),
+      prefs: const PrefsData(
+        appTheme: AppThemeStyle.everything,
+        dynPlayer: false,
+        desktopEvForegroundInvertDots: false,
+      ),
       coreScheme: SonivaScheme.fromJson({
         'appTheme': AppThemeStyle.everything,
         'dark': true,
@@ -995,6 +999,67 @@ void main() {
 
     expect(tester.getSize(find.byKey(const Key('everything_accent_locked_notice'))).height, greaterThan(20.0));
     expect(tester.getSize(find.byKey(const Key('accent_controls_collapsible'))).height, 0.0);
+    expect(tester.getSize(find.byKey(const Key('ev_fg_invert_dots_collapsible'))).height, greaterThan(20.0));
+    expect(find.byKey(const Key('everything_bg_dots')), findsOneWidget);
+    expect(find.byKey(const Key('everything_fg_invert_dots')), findsNothing);
+
+    // Enabling PC-exclusive foreground inverted dots moves dot layer to foreground with BlendMode.difference!
+    store.state = EngineState(
+      prefs: const PrefsData(
+        appTheme: AppThemeStyle.everything,
+        dynPlayer: false,
+        desktopEvForegroundInvertDots: true,
+      ),
+      coreScheme: SonivaScheme.fromJson({
+        'appTheme': AppThemeStyle.everything,
+        'dark': true,
+        'primary': 0xFFFFFFFF,
+        'surface': 0xFF000000,
+      }),
+    );
+    store.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+
+    expect(find.byKey(const Key('everything_bg_dots')), findsNothing);
+    expect(find.byKey(const Key('everything_fg_invert_dots')), findsOneWidget);
+
+    // Cycle all 4 Jacket & Control themes in Live Preview + Now Playing with zero layout/paint errors
+    for (final t in const [
+      PlayerThemeStyle.solid,
+      PlayerThemeStyle.lean,
+      PlayerThemeStyle.everything,
+      PlayerThemeStyle.material,
+    ]) {
+      store.state = EngineState(
+        current: const Song(v: 'vid_t', t: '2001 TG-Technology', artistText: 'レイニーポップ'),
+        playing: true,
+        dur: 237000,
+        prefs: PrefsData(
+          appTheme: AppThemeStyle.everything,
+          playerArtTheme: t,
+          playerCtrlTheme: t,
+          seekWaveform: true,
+          spectrumEnabled: true,
+          desktopEvForegroundInvertDots: true,
+        ),
+        coreScheme: SonivaScheme.fromJson({
+          'appTheme': AppThemeStyle.everything,
+          'dark': true,
+          'primary': 0xFFFFFFFF,
+          'surface': 0xFF000000,
+        }),
+        playerScheme: SonivaScheme.fromJson({
+          'artTheme': t,
+          'ctrlTheme': t,
+          'dark': true,
+          'primary': t == PlayerThemeStyle.everything ? 0xFFFFFFFF : 0xFFD0BCFF,
+          'surface': t == PlayerThemeStyle.everything ? 0xFF000000 : 0xFF141218,
+        }),
+      );
+      store.notifyListeners();
+      await tester.pump(const Duration(milliseconds: 160));
+    }
     store.dispose();
   });
 }

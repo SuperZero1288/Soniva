@@ -363,11 +363,25 @@ class _SonivaShellState extends State<SonivaShell>
               ),
             );
 
+            final bool fgInvertDots =
+                store.state.prefs.desktopEvForegroundInvertDots;
+
             return Scaffold(
               backgroundColor: cs.surface,
               body: Stack(
                 fit: StackFit.expand,
                 children: [
+                  // 0) Fixed sparse Everything dot-matrix on background canvas (mobile `NothingCanvasFrame` parity!)
+                  if (!fgInvertDots && cs.style.ev > 0.01)
+                    Positioned.fill(
+                      child: NothingDotFieldOverlay(
+                        key: const Key('everything_bg_dots'),
+                        dark: cs.dark,
+                        strength: cs.style.ev,
+                        invertForeground: false,
+                      ),
+                    ),
+
                   // 1) Main Content: Offstage + TickerMode paused whenever Now Playing or Setup Popup
                   //    fully covers the screen -> ZERO wasted background tickers or overdraw!
                   AnimatedBuilder(
@@ -439,6 +453,29 @@ class _SonivaShellState extends State<SonivaShell>
                           store, cs, ps, _expandCtrl.value.clamp(0.0, 1.0)),
                     ),
                   ),
+
+                  // 8) PC-Exclusive Foreground Inverted Everything Dots (`BlendMode.difference` over entire UI!)
+                  if (fgInvertDots)
+                    Positioned.fill(
+                      child: AnimatedBuilder(
+                        animation: _expandCtrl,
+                        builder: (_, _) {
+                          final p = _expandCtrl.value.clamp(0.0, 1.0);
+                          final evStrength =
+                              cs.style.ev * (1.0 - p) +
+                                  math.max(cs.style.ev, ps.artStyle.ev) * p;
+                          if (evStrength <= 0.01) {
+                            return const SizedBox.shrink();
+                          }
+                          return NothingDotFieldOverlay(
+                            key: const Key('everything_fg_invert_dots'),
+                            dark: cs.dark,
+                            strength: evStrength,
+                            invertForeground: true,
+                          );
+                        },
+                      ),
+                    ),
                 ],
               ),
             );

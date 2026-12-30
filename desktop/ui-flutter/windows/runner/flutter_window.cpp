@@ -165,6 +165,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
   }
 
+  // Apply edge/corner resize cursors before Flutter's cursor handler resets them to IDC_ARROW.
+  if (message == WM_SETCURSOR) {
+    const WPARAM hit = static_cast<WPARAM>(LOWORD(lparam));
+    if (hit == HTLEFT || hit == HTRIGHT || hit == HTTOP || hit == HTBOTTOM ||
+        hit == HTTOPLEFT || hit == HTTOPRIGHT || hit == HTBOTTOMLEFT ||
+        hit == HTBOTTOMRIGHT) {
+      return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+    }
+  }
+
   if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,

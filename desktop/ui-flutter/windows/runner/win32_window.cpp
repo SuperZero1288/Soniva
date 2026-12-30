@@ -46,6 +46,25 @@ bool IsResizeHitCode(WPARAM hit) {
   }
 }
 
+LPWSTR ResizeCursorForHit(WPARAM hit) {
+  switch (hit) {
+    case HTLEFT:
+    case HTRIGHT:
+      return IDC_SIZEWE;
+    case HTTOP:
+    case HTBOTTOM:
+      return IDC_SIZENS;
+    case HTTOPLEFT:
+    case HTBOTTOMRIGHT:
+      return IDC_SIZENWSE;
+    case HTTOPRIGHT:
+    case HTBOTTOMLEFT:
+      return IDC_SIZENESW;
+    default:
+      return nullptr;
+  }
+}
+
 using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
 
 void EnableFullDpiSupportIfAvailable(HWND hwnd) {
@@ -510,11 +529,26 @@ Win32Window::MessageHandler(HWND hwnd,
       break;
     }
 
+    case WM_SETCURSOR: {
+      // Because WM-exempt windows strip WS_THICKFRAME, DefWindowProc won't draw resize arrows;
+      // explicitly apply the matching directional cursor for edge/corner hover and active drag.
+      const WPARAM hit =
+          resizing_ ? resize_hit_ : static_cast<WPARAM>(LOWORD(lparam));
+      if (LPWSTR cid = ResizeCursorForHit(hit); cid != nullptr) {
+        SetCursor(LoadCursorW(nullptr, cid));
+        return TRUE;
+      }
+      break;
+    }
+
     case WM_NCLBUTTONDOWN: {
       if (!wm_managed_ && IsResizeHitCode(wparam)) {
         resizing_ = true;
         has_pending_resize_ = false;
         resize_hit_ = wparam;
+        if (LPWSTR cid = ResizeCursorForHit(wparam); cid != nullptr) {
+          SetCursor(LoadCursorW(nullptr, cid));
+        }
         GetCursorPos(&resize_start_pt_);
         GetWindowRect(hwnd, &resize_start_rect_);
         pending_resize_rect_ = resize_start_rect_;

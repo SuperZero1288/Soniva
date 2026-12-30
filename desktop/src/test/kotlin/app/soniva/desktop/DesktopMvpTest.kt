@@ -476,6 +476,20 @@ class DesktopMvpTest {
             assertEquals(AppTheme.MATERIAL, matCore.getInt("appTheme"))
             assertTrue(matCore.getInt("surface") != 0xFF000000.toInt())
 
+            // PC-exclusive Everything foreground inverted dots pref & Player Jacket/Controls themes
+            val playerRes = postCmd("""{"cmd":"set_prefs","prefs":{"app_theme":2,"player_art_theme":3,"player_ctrl_theme":2,"desktop_ev_foreground_invert_dots":true,"theme_mode":1}}""")
+                .getJSONObject("state")
+            assertTrue(playerRes.getJSONObject("prefs").getBoolean("desktop_ev_foreground_invert_dots"))
+            assertEquals(3, playerRes.getJSONObject("prefs").getInt("player_art_theme"))
+            assertEquals(2, playerRes.getJSONObject("prefs").getInt("player_ctrl_theme"))
+            val evLightPlayer = playerRes.getJSONObject("playerScheme")
+            assertEquals(3, evLightPlayer.getInt("artTheme"))
+            assertEquals(2, evLightPlayer.getInt("ctrlTheme"))
+            assertFalse("Everything Jacket respects Light mode", evLightPlayer.getBoolean("dark"))
+            assertEquals(app.soniva.ui.Scheme.NOTHING_RED, evLightPlayer.getInt("error"))
+            // Reset player themes back to Material dark
+            postCmd("""{"cmd":"set_prefs","prefs":{"player_art_theme":0,"player_ctrl_theme":0,"theme_mode":2,"desktop_ev_foreground_invert_dots":false}}""")
+
             // Verify Http.client is initialized synchronously by DesktopBootstrap.init(asyncServices = true)
             DesktopBootstrap.init(filesDir = dir, cacheDir = File(dir, "cache"), headless = true, asyncServices = true)
             assertNotNull("Http.client must be live before SONIVA_ENGINE_READY", app.soniva.net.Http.client)

@@ -80,6 +80,70 @@ class AppThemeWeights {
       (ev - o.ev).abs() < 0.005;
 }
 
+/// Now Playing modular Jacket & Controls Theme IDs matching `:core` `PlayerTheme` (`Policies.kt`).
+class PlayerThemeStyle {
+  static const int material = 0;
+  static const int solid = 1;
+  static const int lean = 2;
+  static const int everything = 3;
+
+  static const List<String> labels = [
+    'Material',
+    'Solid',
+    'Lean',
+    'Everything',
+  ];
+
+  static String label(int id) => switch (id) {
+        solid => 'Solid',
+        lean => 'Lean',
+        everything => 'Everything',
+        _ => 'Material',
+      };
+}
+
+/// Smooth simplex weights `(mat, sol, lean, ev)` for Now Playing Jacket & Controls themes.
+class PlayerThemeWeights {
+  final double mat;
+  final double sol;
+  final double lean;
+  final double ev;
+
+  const PlayerThemeWeights({
+    this.mat = 1.0,
+    this.sol = 0.0,
+    this.lean = 0.0,
+    this.ev = 0.0,
+  });
+
+  factory PlayerThemeWeights.forTheme(int id) => switch (id) {
+        PlayerThemeStyle.solid =>
+          const PlayerThemeWeights(mat: 0, sol: 1, lean: 0, ev: 0),
+        PlayerThemeStyle.lean =>
+          const PlayerThemeWeights(mat: 0, sol: 0, lean: 1, ev: 0),
+        PlayerThemeStyle.everything =>
+          const PlayerThemeWeights(mat: 0, sol: 0, lean: 0, ev: 1),
+        _ => const PlayerThemeWeights(mat: 1, sol: 0, lean: 0, ev: 0),
+      };
+
+  static PlayerThemeWeights lerp(
+      PlayerThemeWeights a, PlayerThemeWeights b, double t) {
+    final tc = t.clamp(0.0, 1.0);
+    return PlayerThemeWeights(
+      mat: lerpDouble(a.mat, b.mat, tc)!,
+      sol: lerpDouble(a.sol, b.sol, tc)!,
+      lean: lerpDouble(a.lean, b.lean, tc)!,
+      ev: lerpDouble(a.ev, b.ev, tc)!,
+    );
+  }
+
+  bool approxEq(PlayerThemeWeights o) =>
+      (mat - o.mat).abs() < 0.005 &&
+      (sol - o.sol).abs() < 0.005 &&
+      (lean - o.lean).abs() < 0.005 &&
+      (ev - o.ev).abs() < 0.005;
+}
+
 Color argbColor(int argb) => Color(argb & 0xFFFFFFFF);
 
 String fmtTimeMs(int ms) {
@@ -695,6 +759,8 @@ class UpdateInfo {
 
 class PrefsData {
   final int appTheme;
+  final int playerArtTheme;
+  final int playerCtrlTheme;
   final int themeMode;
   final int seed;
   final bool dynPlayer;
@@ -744,9 +810,12 @@ class PrefsData {
   final bool desktopWmManaged;
   final int desktopUiScaleIdx;
   final double desktopUiScale;
+  final bool desktopEvForegroundInvertDots;
 
   const PrefsData({
     this.appTheme = 0,
+    this.playerArtTheme = 0,
+    this.playerCtrlTheme = 0,
     this.themeMode = 2,
     this.seed = 0xFF6750A4,
     this.dynPlayer = true,
@@ -796,6 +865,7 @@ class PrefsData {
     this.desktopWmManaged = false,
     this.desktopUiScaleIdx = 1,
     this.desktopUiScale = 1.15,
+    this.desktopEvForegroundInvertDots = false,
   });
 
   static double _resolveUiScale(Map<String, dynamic> j) {
@@ -810,6 +880,10 @@ class PrefsData {
 
   factory PrefsData.fromJson(Map<String, dynamic> j) => PrefsData(
         appTheme: (j['app_theme'] as num?)?.toInt() ?? 0,
+        playerArtTheme:
+            ((j['player_art_theme'] as num?)?.toInt() ?? 0).clamp(0, 3),
+        playerCtrlTheme:
+            ((j['player_ctrl_theme'] as num?)?.toInt() ?? 0).clamp(0, 3),
         themeMode: (j['theme_mode'] as num?)?.toInt() ?? 2,
         seed: (j['seed'] as num?)?.toInt() ?? 0xFF6750A4,
         dynPlayer: j['dyn_player'] != false,
@@ -859,6 +933,8 @@ class PrefsData {
         desktopWmManaged: j['desktop_wm_managed'] == true,
         desktopUiScaleIdx: (j['desktop_ui_scale_idx'] as num?)?.toInt() ?? 1,
         desktopUiScale: _resolveUiScale(j),
+        desktopEvForegroundInvertDots:
+            j['desktop_ev_foreground_invert_dots'] == true,
       );
 }
 
@@ -889,6 +965,8 @@ class SonivaScheme {
   final Color error;
   final Color onError;
   final AppThemeWeights style;
+  final PlayerThemeWeights artStyle;
+  final PlayerThemeWeights ctrlStyle;
 
   const SonivaScheme({
     this.dark = true,
@@ -917,6 +995,8 @@ class SonivaScheme {
     this.error = const Color(0xFFF2B8B5),
     this.onError = const Color(0xFF601410),
     this.style = const AppThemeWeights(),
+    this.artStyle = const PlayerThemeWeights(),
+    this.ctrlStyle = const PlayerThemeWeights(),
   });
 
   factory SonivaScheme.fromJson(Map<String, dynamic> j) => SonivaScheme(
@@ -961,6 +1041,10 @@ class SonivaScheme {
         error: argbColor((j['error'] as num?)?.toInt() ?? 0xFFF2B8B5),
         onError: argbColor((j['onError'] as num?)?.toInt() ?? 0xFF601410),
         style: AppThemeWeights.forTheme((j['appTheme'] as num?)?.toInt() ?? 0),
+        artStyle:
+            PlayerThemeWeights.forTheme((j['artTheme'] as num?)?.toInt() ?? 0),
+        ctrlStyle:
+            PlayerThemeWeights.forTheme((j['ctrlTheme'] as num?)?.toInt() ?? 0),
       );
 
   static SonivaScheme lerp(SonivaScheme a, SonivaScheme b, double t) {
@@ -997,6 +1081,8 @@ class SonivaScheme {
       error: Color.lerp(a.error, b.error, tc)!,
       onError: Color.lerp(a.onError, b.onError, tc)!,
       style: AppThemeWeights.lerp(a.style, b.style, tc),
+      artStyle: PlayerThemeWeights.lerp(a.artStyle, b.artStyle, tc),
+      ctrlStyle: PlayerThemeWeights.lerp(a.ctrlStyle, b.ctrlStyle, tc),
     );
   }
 
@@ -1086,6 +1172,8 @@ class SonivaScheme {
   bool approxEq(SonivaScheme o) =>
       dark == o.dark &&
       style.approxEq(o.style) &&
+      artStyle.approxEq(o.artStyle) &&
+      ctrlStyle.approxEq(o.ctrlStyle) &&
       primary.toARGB32() == o.primary.toARGB32() &&
       surface.toARGB32() == o.surface.toARGB32() &&
       primaryContainer.toARGB32() == o.primaryContainer.toARGB32();
