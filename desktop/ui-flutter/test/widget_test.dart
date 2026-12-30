@@ -1,5 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:soniva_ui/engine.dart';
 import 'package:soniva_ui/main.dart';
@@ -1355,6 +1356,118 @@ void main() {
       ),
       findsNothing,
     );
+    expect(tester.takeException(), isNull);
+    store.dispose();
+  });
+
+  test('computeSpectrumTrailBands draws shutter trails strictly above live bar (zero opacity jump)', () {
+    // Motion blur OFF -> zero trail segments
+    expect(
+      computeSpectrumTrailBands(liveH: 60, t1H: 80, t2H: 95, t3H: 110, motionBlur: false),
+      isEmpty,
+    );
+    // Steady or rising bar with motion blur ON -> zero overlap onto live bar!
+    expect(
+      computeSpectrumTrailBands(liveH: 80, t1H: 80, t2H: 70, t3H: 60, motionBlur: true),
+      isEmpty,
+    );
+    // Falling bar -> strictly non-overlapping bands strictly >= liveH!
+    final segs = computeSpectrumTrailBands(
+        liveH: 40, t1H: 70, t2H: 90, t3H: 110, motionBlur: true);
+    expect(segs.length, 3);
+    expect(segs[0].baseH, 40);
+    expect(segs[0].topH, 70);
+    expect(segs[1].baseH, 70);
+    expect(segs[1].topH, 90);
+    expect(segs[2].baseH, 90);
+    expect(segs[2].topH, 110);
+  });
+
+  testWidgets('Volume chip blurs ungrouped above 3-tab strip, Search bar blocks shortcuts, Artists render & Now Playing artist jumps to Artist page',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 840);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..activeTab = DesktopTab.search
+      ..searchData = const SearchData(
+        shelves: [
+          Shelf(
+            title: 'アーティスト',
+            listStyle: true,
+            items: [
+              MediaItem(
+                kind: 'artist',
+                title: 'Kenshi Yonezu',
+                subtitle: 'アーティスト • 700万人',
+                browseId: 'UCUCeZaZeZ-AAgzCHixNgSQw',
+              ),
+            ],
+          ),
+        ],
+      )
+      ..state = EngineState(
+        playing: true,
+        volume: 0.5,
+        current: const Song(
+          v: 'v1',
+          t: 'Kick Back',
+          a: [RefItem(n: 'Kenshi Yonezu', i: 'UCUCeZaZeZ-AAgzCHixNgSQw')],
+        ),
+        prefs: const PrefsData(
+          blur: true,
+          spectrumEnabled: true,
+          playerArtTheme: PlayerThemeStyle.solid,
+        ),
+        playerScheme: SonivaScheme.fromJson({
+          'artTheme': PlayerThemeStyle.solid,
+          'dark': true,
+          'surface': 0xFF141218,
+          'primary': 0xFFD0BCFF,
+        }),
+      );
+
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pumpAndSettle();
+
+    // 1) Artist row MUST appear inside `listStyle: true` Search shelf!
+    expect(find.byType(MediaRowTile), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(MediaRowTile),
+        matching: find.text('Kenshi Yonezu'),
+      ),
+      findsOneWidget,
+    );
+
+    // 2) Focus Search bar -> typing `m` / `Space` MUST NOT trigger global mute/toggle shortcuts!
+    await tester.tap(find.byType(TextField).first);
+    await tester.pump();
+    expect(isTextInputFocused(), isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyM);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    expect(store.muted, isFalse);
+
+    // 3) Volume chip uses standalone ungrouped FrostedGlass(blur: true)
+    final volGlass = tester.widget<FrostedGlass>(
+      find.byKey(const Key('dock_volume_chip')),
+    );
+    expect(volGlass.grouped, isFalse);
+    expect(volGlass.blur, isTrue);
+
+    // 4) Expand Now Playing -> unfocuses Search bar; tap Artist link -> collapses & opens Artist browse page!
+    await tester.tap(find.byKey(const Key('playbar_expand_area')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(isTextInputFocused(), isFalse);
+    expect(find.byKey(const Key('now_playing_spectrum_slot')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('now_playing_artist_link')));
+    await tester.pump();
+    expect(store.browse, isNotNull);
     expect(tester.takeException(), isNull);
     store.dispose();
   });

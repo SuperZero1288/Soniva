@@ -1858,6 +1858,12 @@ class MorphNowPlayingOverlay extends StatefulWidget {
     DockMetrics dm,
     Widget playBarShell,
   ) dockBuilder;
+  final Widget Function(
+    BuildContext context,
+    double expandP,
+    SonivaScheme dockScheme,
+    DockMetrics dm,
+  )? dockOverlayBuilder;
 
   const MorphNowPlayingOverlay({
     super.key,
@@ -1869,6 +1875,7 @@ class MorphNowPlayingOverlay extends StatefulWidget {
     required this.onCollapse,
     required this.showDock,
     required this.dockBuilder,
+    this.dockOverlayBuilder,
   });
 
   @override
@@ -2591,12 +2598,49 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
             final bool solidSharpReady = backdropFullUrl.isNotEmpty &&
                 _SolidBleedCache.getBest(backdropFullUrl, wantPortrait, size) != null;
 
+            final bool solidSpectrumFront = ps.artStyle.sol > 0.5;
+            final Widget? audioSpectrumSlot =
+                (prefs.spectrumEnabled && p > 0.35 && d < 0.78)
+                    ? Positioned(
+                        key: const Key('now_playing_spectrum_slot'),
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        height: (size.height *
+                                (prefs.spectrumHeight / 100.0) *
+                                0.56)
+                            .clamp(130.0, 420.0),
+                        child: IgnorePointer(
+                          child: Opacity(
+                            opacity: chromeAlpha *
+                                (1.0 - _smoothstep(0.0, 0.72, d)),
+                            child: AudioSpectrumView(
+                              tick: widget.store.tickNotifier,
+                              color: Color.lerp(
+                                Color.lerp(
+                                  ps.primary,
+                                  ps.dark ? Colors.white : ps.onSurface,
+                                  0.42 * ps.artStyle.sol,
+                                )!,
+                                kNothingRed,
+                                0.35 *
+                                    math.max(ps.artStyle.ev, ps.ctrlStyle.ev),
+                              )!,
+                              motionBlur: prefs.spectrumMotionBlur,
+                              opacityPct: prefs.spectrumOpacity,
+                              gapPct: prefs.spectrumGap,
+                              smoothPct: prefs.spectrumSmoothPct,
+                            ),
+                          ),
+                        ),
+                      )
+                    : null;
+
             return Stack(
               fit: StackFit.expand,
               children: [
                 // ================================================================
-                // LAYER 1: Full-Window Seamless Blooming Backdrop & Audio Spectrum
-                //          (ZERO harsh rectangular shell box cutting through the rising jacket!)
+                // LAYER 1: Full-Window Seamless Blooming Backdrop (+ non-Solid Spectrum behind jacket!)
                 // ================================================================
                 if (p > 0.001)
                   Positioned.fromRect(
@@ -2619,37 +2663,9 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                   .withValues(alpha: 0.16 * pauseDim * backdropAlpha),
                             ),
 
-                          // 1c) 144Hz GPU Audio Spectrum rising flush from window bottom edge!
-                          if (prefs.spectrumEnabled && p > 0.35 && d < 0.78)
-                            Positioned(
-                              key: const Key('now_playing_spectrum_slot'),
-                              left: 0,
-                              right: 0,
-                              bottom: 0,
-                              height: (size.height *
-                                      (prefs.spectrumHeight / 100.0) *
-                                      0.56)
-                                  .clamp(130.0, 420.0),
-                              child: IgnorePointer(
-                                child: Opacity(
-                                  opacity: chromeAlpha *
-                                      (1.0 - _smoothstep(0.0, 0.72, d)),
-                                  child: AudioSpectrumView(
-                                    tick: widget.store.tickNotifier,
-                                    color: Color.lerp(
-                                      ps.primary,
-                                      kNothingRed,
-                                      0.35 *
-                                          math.max(ps.artStyle.ev, ps.ctrlStyle.ev),
-                                    )!,
-                                    motionBlur: prefs.spectrumMotionBlur,
-                                    opacityPct: prefs.spectrumOpacity,
-                                    gapPct: prefs.spectrumGap,
-                                    smoothPct: prefs.spectrumSmoothPct,
-                                  ),
-                                ),
-                              ),
-                            ),
+                          // 1c) Non-Solid (Material/Lean/Everything): Audio Spectrum behind jacket!
+                          if (!solidSpectrumFront && audioSpectrumSlot != null)
+                            audioSpectrumSlot,
                         ],
                       ),
                     ),
@@ -2699,6 +2715,10 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     portraitDrawerActive: portraitDrawerActive,
                     trackPose: trackPose,
                   ),
+
+                // LAYER 3.2: Solid Jacket ONLY — Audio Spectrum rises cleanly IN FRONT OF Solid jacket!
+                if (p > 0.001 && solidSpectrumFront && audioSpectrumSlot != null)
+                  audioSpectrumSlot,
 
                 // ================================================================
                 // LAYER 3.5: Full-Only Interactive Chrome (ABOVE `singleJacket` so
@@ -2771,6 +2791,22 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                           ),
                         ),
                       ),
+                    ),
+                  ),
+
+                // ================================================================
+                // LAYER 3.8: Floating Dock Overlays (Volume % Frosted Pill ABOVE 3-Tab Strip
+                //            so standalone BackdropFilter blurs `"関連"` & stage cleanly!)
+                // ================================================================
+                if (widget.showDock && widget.dockOverlayBuilder != null)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: kDockHeight + kDockBottomPad + 48.0,
+                    child: IgnorePointer(
+                      child: widget.dockOverlayBuilder!(
+                          context, p, dockScheme, dm),
                     ),
                   ),
 
@@ -3214,16 +3250,27 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               ),
             ),
             SizedBox(height: lerpDouble(1.0, 3.0, p)!),
-            Text(
-              artistLine,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            _ClickableArtistText(
+              key: const Key('now_playing_artist_link'),
+              text: artistLine,
+              enabled: p > 0.65 &&
+                  !portraitDrawerActive &&
+                  !showErr &&
+                  shownSong != null &&
+                  shownSong.displayArtist.isNotEmpty,
               style: TextStyle(
                 fontFamily: kFontSans,
                 fontSize: artistSz,
                 color: showErr ? cs.error : cs.onSurfaceVariant,
                 height: 1.15,
               ),
+              hoverColor: cs.onSurface,
+              onTap: shownSong != null
+                  ? () {
+                      widget.onCollapse();
+                      unawaited(widget.store.openArtistFromSong(shownSong));
+                    }
+                  : null,
             ),
           ],
         ),
@@ -5104,6 +5151,58 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
 /// Mobile `OutsideScrimView` parity: dims ONLY outside the rounded popup card cutout
 /// so frosted glass stays genuinely semi-transparent without double-darkening!
+class _ClickableArtistText extends StatefulWidget {
+  final String text;
+  final bool enabled;
+  final TextStyle style;
+  final Color hoverColor;
+  final VoidCallback? onTap;
+
+  const _ClickableArtistText({
+    super.key,
+    required this.text,
+    required this.enabled,
+    required this.style,
+    required this.hoverColor,
+    this.onTap,
+  });
+
+  @override
+  State<_ClickableArtistText> createState() => _ClickableArtistTextState();
+}
+
+class _ClickableArtistTextState extends State<_ClickableArtistText> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final activeHover = widget.enabled && _hovered;
+    final txt = Text(
+      widget.text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: activeHover
+          ? widget.style.copyWith(
+              color: widget.hoverColor,
+              decoration: TextDecoration.underline,
+              decorationColor: widget.hoverColor.withValues(alpha: 0.72),
+            )
+          : widget.style,
+    );
+    if (!widget.enabled || widget.onTap == null) return txt;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: txt,
+      ),
+    );
+  }
+}
+
 class _InsetRectClipper extends CustomClipper<Rect> {
   final double inset;
   const _InsetRectClipper(this.inset);

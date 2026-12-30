@@ -21,6 +21,16 @@ void main() {
   runApp(const SonivaRootApp());
 }
 
+/// Reliably detects whether ANY text input (`TextField` / `EditableText`) holds keyboard focus:
+/// `EditableText` wraps an inner `Focus` widget, so `primaryFocus.context.widget` is `Focus` — NOT `EditableText`!
+bool isTextInputFocused([FocusNode? focus]) {
+  final ctx = (focus ?? FocusManager.instance.primaryFocus)?.context;
+  if (ctx == null) return false;
+  if (ctx.widget is EditableText) return true;
+  return ctx.findAncestorWidgetOfExactType<EditableText>() != null ||
+      ctx.findAncestorStateOfType<EditableTextState>() != null;
+}
+
 class SonivaRootApp extends StatefulWidget {
   final SonivaStore? injectedStore;
   const SonivaRootApp({super.key, this.injectedStore});
@@ -222,6 +232,9 @@ class _SonivaShellState extends State<SonivaShell>
       _playerTo, Curves.easeInOutCubic.transform(_schemeCtrl.value));
 
   void _setPlayerExpanded(bool open) {
+    if (open) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
     _playerOpen = open;
     _expandCtrl.animateWith(SpringSimulation(
       SonivaMotion.playerExpand,
@@ -236,11 +249,9 @@ class _SonivaShellState extends State<SonivaShell>
 
   KeyEventResult _onKey(FocusNode node, KeyEvent ev) {
     if (ev is! KeyDownEvent) return KeyEventResult.ignored;
-    final primaryFocus = FocusManager.instance.primaryFocus;
-    if (primaryFocus?.context?.widget is EditableText) {
-      if (ev.logicalKey != LogicalKeyboardKey.escape) {
-        return KeyEventResult.ignored;
-      }
+    // Never hijack ANY key (Space, M, Arrows, IME Escape/Enter) while a text input is focused!
+    if (isTextInputFocused(FocusManager.instance.primaryFocus)) {
+      return KeyEventResult.ignored;
     }
     final ctrl = HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
@@ -414,6 +425,8 @@ class _SonivaShellState extends State<SonivaShell>
                     dockBuilder: (ctx, expandP, dockScheme, dm, playBarShell) =>
                         _buildBottomDock(
                             store, dockScheme, expandP, dm, playBarShell),
+                    dockOverlayBuilder: (ctx, expandP, dockScheme, dm) =>
+                        _buildDockVolumeOverlay(store, dockScheme, dm),
                   ),
 
                   // 4) Blurred-Backdrop Popup Setup Wizard / Update Complete Overlay!
@@ -737,55 +750,6 @@ class _SonivaShellState extends State<SonivaShell>
       ),
     );
 
-    // Floating 3D Cylindrical Odometer Volume Chip centered above `dm.volRect`!
-    final volChip = ValueListenableBuilder<bool>(
-      valueListenable: _volHoverN,
-      builder: (_, volHover, _) => AnimatedOpacity(
-        duration: const Duration(milliseconds: 160),
-        opacity: volHover ? 1.0 : 0.0,
-        child: AnimatedSlide(
-          duration: const Duration(milliseconds: 200),
-          curve: SonivaMotion.sharpEnter,
-          offset: volHover ? Offset.zero : const Offset(0, 0.25),
-          child: IgnorePointer(
-            child: FrostedGlass(
-              borderRadius: BorderRadius.circular(99),
-              tint: cs.surfaceHighest,
-              blur: blur && volHover,
-              height: 33,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.24),
-                  blurRadius: 10,
-                  offset: const Offset(0, 3),
-                ),
-              ],
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    isZero
-                        ? Icons.volume_off_rounded
-                        : Icons.volume_up_rounded,
-                    size: 15,
-                    color: isZero ? cs.error : cs.signalAccent,
-                  ),
-                  const SizedBox(width: 4),
-                  OdometerText(
-                    value: effVol * 100.0,
-                    suffix: '%',
-                    fontSize: 12.5,
-                    color: isZero ? cs.error : cs.onSurface,
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-
     // (4) Rightmost Settings Circle Button (remains fixed 64x64 even in narrow mode!)
     final setActive = p <= 0.55 && store.activeTab == DesktopTab.settings;
     final setBtn = SpringPress(
@@ -850,10 +814,6 @@ class _SonivaShellState extends State<SonivaShell>
     return LayoutBuilder(
       builder: (_, box) {
         final winW = box.maxWidth;
-        const chipW = 86.0;
-        final chipLeft = (dm.volRect.center.dx - chipW * 0.5)
-            .clamp(8.0, math.max(8.0, winW - chipW - 8.0))
-            .toDouble();
         final rzLeft = dm.narrowP > 0.05 ? dm.rightZoneRect.left : 0.0;
         final rzW = math.max(1.0, winW - rzLeft);
 
@@ -911,17 +871,83 @@ class _SonivaShellState extends State<SonivaShell>
                     ),
                   ),
                 ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
 
-                // Floating 3D Cylindrical Volume % Odometer Chip directly above Volume pill
-                Positioned(
-                  left: chipLeft,
-                  bottom: kDockBottomPad + kDockHeight + 8.0,
-                  width: chipW,
-                  child: Center(child: volChip),
+  /// Floating frosted 3D Odometer Volume % pill rendered on Layer 3.8 (ABOVE 3-tab strip)
+  /// with standalone ungrouped `BackdropFilter` so real frosted blur applies over `"関連"` & stage!
+  Widget _buildDockVolumeOverlay(
+      SonivaStore store, SonivaScheme cs, DockMetrics dm) {
+    final blur = store.state.prefs.blur;
+    final effVol = store.effectiveVolume;
+    final isZero = store.muted || effVol < 0.005;
+    final volChip = ValueListenableBuilder<bool>(
+      valueListenable: _volHoverN,
+      builder: (_, volHover, _) => AnimatedOpacity(
+        duration: const Duration(milliseconds: 160),
+        opacity: volHover ? 1.0 : 0.0,
+        child: AnimatedSlide(
+          duration: const Duration(milliseconds: 200),
+          curve: SonivaMotion.sharpEnter,
+          offset: volHover ? Offset.zero : const Offset(0, 0.25),
+          child: FrostedGlass(
+            key: const Key('dock_volume_chip'),
+            grouped: false,
+            borderRadius: BorderRadius.circular(99),
+            tint: cs.dockFill(),
+            blur: blur,
+            height: 34,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.24),
+                blurRadius: 10,
+                offset: const Offset(0, 3),
+              ),
+            ],
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  isZero ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                  size: 15,
+                  color: isZero ? cs.error : cs.signalAccent,
+                ),
+                const SizedBox(width: 4),
+                OdometerText(
+                  value: effVol * 100.0,
+                  suffix: '%',
+                  fontSize: 12.5,
+                  color: isZero ? cs.error : cs.onSurface,
                 ),
               ],
             ),
           ),
+        ),
+      ),
+    );
+    return LayoutBuilder(
+      builder: (_, box) {
+        final winW = box.maxWidth;
+        const chipW = 90.0;
+        final chipLeft = (dm.volRect.center.dx - chipW * 0.5)
+            .clamp(8.0, math.max(8.0, winW - chipW - 8.0))
+            .toDouble();
+        return Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned(
+              left: chipLeft,
+              bottom: kDockBottomPad + kDockHeight + 8.0,
+              width: chipW,
+              child: Center(child: volChip),
+            ),
+          ],
         );
       },
     );

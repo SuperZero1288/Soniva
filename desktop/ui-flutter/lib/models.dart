@@ -247,6 +247,13 @@ class Song {
     return extra;
   }
 
+  RefItem? get primaryArtistRef {
+    for (final r in a) {
+      if (r.i.isNotEmpty) return r;
+    }
+    return null;
+  }
+
   bool get isLocal => v.startsWith('local:');
   bool get isSoundCloud => v.startsWith('sc:');
 

@@ -1173,6 +1173,7 @@ class FrostedGlass extends StatefulWidget {
   final Color tint;
   final bool blur;
   final double sigma;
+  final bool grouped;
   final List<BoxShadow>? boxShadow;
   final EdgeInsetsGeometry? padding;
   final double? width;
@@ -1185,6 +1186,7 @@ class FrostedGlass extends StatefulWidget {
     required this.tint,
     required this.blur,
     this.sigma = 24,
+    this.grouped = true,
     this.boxShadow,
     this.padding,
     this.width,
@@ -1249,19 +1251,26 @@ class _FrostedGlassState extends State<FrostedGlass>
           child: child,
         );
 
-        // Keep BackdropFilter.grouped permanently in the tree via `enabled:` so toggling Material Blur
-        // NEVER remounts descendant state, and dock pills inside BackdropGroup share ONE GPU readback!
+        // Keep BackdropFilter permanently in the tree via `enabled:` so toggling Material Blur
+        // NEVER remounts descendant state; `grouped: false` blurs live pixels directly behind floating overlays!
+        final filter = buildSmoothBlurFilter(
+          curSigma,
+          boostSaturation: true,
+          saturationMix: t,
+        );
         final clipped = ClipRRect(
           borderRadius: widget.borderRadius,
-          child: BackdropFilter.grouped(
-            enabled: curSigma > 0.06,
-            filter: buildSmoothBlurFilter(
-              curSigma,
-              boostSaturation: true,
-              saturationMix: t,
-            ),
-            child: inner,
-          ),
+          child: widget.grouped
+              ? BackdropFilter.grouped(
+                  enabled: curSigma > 0.06,
+                  filter: filter,
+                  child: inner,
+                )
+              : BackdropFilter(
+                  enabled: curSigma > 0.06,
+                  filter: filter,
+                  child: inner,
+                ),
         );
 
         if (widget.boxShadow == null || widget.boxShadow!.isEmpty) {
@@ -3716,6 +3725,34 @@ class _AudioSpectrumViewState extends State<AudioSpectrumView>
   }
 }
 
+/// Pure non-overlapping shutter-echo trail segments strictly ABOVE the live bar (unit-tested):
+/// Guarantees toggling `motionBlur` ON/OFF NEVER alters the opacity of the live bar body!
+typedef SpectrumTrailSeg = ({double baseH, double topH, double alphaScale, double widthScale});
+
+List<SpectrumTrailSeg> computeSpectrumTrailBands({
+  required double liveH,
+  required double t1H,
+  required double t2H,
+  required double t3H,
+  required bool motionBlur,
+}) {
+  if (!motionBlur) return const [];
+  final out = <SpectrumTrailSeg>[];
+  double floorH = liveH;
+  if (t1H > floorH + 0.4) {
+    out.add((baseH: floorH, topH: t1H, alphaScale: 0.44, widthScale: 1.05));
+    floorH = t1H;
+  }
+  if (t2H > floorH + 0.4) {
+    out.add((baseH: floorH, topH: t2H, alphaScale: 0.28, widthScale: 1.11));
+    floorH = t2H;
+  }
+  if (t3H > floorH + 0.4) {
+    out.add((baseH: floorH, topH: t3H, alphaScale: 0.15, widthScale: 1.17));
+  }
+  return out;
+}
+
 class _SpectrumPainter extends CustomPainter {
   final (Float64List, Float64List, Float64List, Float64List) Function()
       getBuffers;
@@ -3743,31 +3780,82 @@ class _SpectrumPainter extends CustomPainter {
     final r = Radius.circular(bw * 0.5);
     final maxH = size.height * 0.94;
     final paint = Paint();
+    // Exact constant primary-bar opacity regardless of `motionBlur` ON/OFF!
+    final liveAlpha = (0.72 * opacity).clamp(0.0, 1.0);
+    final tipCol = Color.lerp(color, Colors.white, 0.22)!;
 
-    void pass(Float64List vals, double a) {
-      paint.color = color.withValues(alpha: (a * opacity).clamp(0.0, 1.0));
-      for (int i = 0; i < vals.length; i++) {
-        final v = vals[i];
-        if (v <= 0.001) continue;
-        final bh = math.max(2.0, v.clamp(0.0, 1.0) * maxH);
-        final x = i * step + (step - bw) * 0.5;
-        canvas.drawRRect(
-          RRect.fromRectAndCorners(
-            Rect.fromLTWH(x, size.height - bh, bw, bh),
-            topLeft: r,
-            topRight: r,
-          ),
-          paint,
+    // 1) Optional falling shutter-echo trails drawn STRICTLY ABOVE `bhLive` (zero alpha stacking on bar body!)
+    if (motionBlur) {
+      for (int i = 0; i < n; i++) {
+        final bhLive = live[i] <= 0.001
+            ? 0.0
+            : math.max(2.0, live[i].clamp(0.0, 1.0) * maxH);
+        final bh1 = t1[i] <= 0.001
+            ? 0.0
+            : math.max(2.0, t1[i].clamp(0.0, 1.0) * maxH);
+        final bh2 = t2[i] <= 0.001
+            ? 0.0
+            : math.max(2.0, t2[i].clamp(0.0, 1.0) * maxH);
+        final bh3 = t3[i] <= 0.001
+            ? 0.0
+            : math.max(2.0, t3[i].clamp(0.0, 1.0) * maxH);
+        final segs = computeSpectrumTrailBands(
+          liveH: bhLive,
+          t1H: bh1,
+          t2H: bh2,
+          t3H: bh3,
+          motionBlur: true,
         );
+        if (segs.isEmpty) continue;
+        final cx = i * step + step * 0.5;
+        for (final seg in segs) {
+          final ew = bw * seg.widthScale;
+          final er = Radius.circular(ew * 0.5);
+          paint.color = tipCol.withValues(
+              alpha: (liveAlpha * seg.alphaScale).clamp(0.0, 1.0));
+          canvas.drawRRect(
+            RRect.fromRectAndCorners(
+              Rect.fromLTRB(
+                cx - ew * 0.5,
+                size.height - seg.topH,
+                cx + ew * 0.5,
+                size.height - seg.baseH,
+              ),
+              topLeft: er,
+              topRight: er,
+            ),
+            paint,
+          );
+        }
       }
     }
 
-    if (motionBlur) {
-      pass(t3, 0.14);
-      pass(t2, 0.24);
-      pass(t1, 0.36);
+    // 2) Crisp bottom-anchored primary bars with identical opacity whether motionBlur is ON or OFF!
+    paint.shader = LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: const [0.0, 0.52, 1.0],
+      colors: [
+        tipCol.withValues(alpha: (liveAlpha * 1.08).clamp(0.0, 1.0)),
+        color.withValues(alpha: liveAlpha),
+        color.withValues(alpha: (liveAlpha * 1.04).clamp(0.0, 1.0)),
+      ],
+    ).createShader(Rect.fromLTWH(0, size.height - maxH, size.width, maxH));
+    for (int i = 0; i < n; i++) {
+      final v = live[i];
+      if (v <= 0.001) continue;
+      final bh = math.max(2.0, v.clamp(0.0, 1.0) * maxH);
+      final x = i * step + (step - bw) * 0.5;
+      canvas.drawRRect(
+        RRect.fromRectAndCorners(
+          Rect.fromLTWH(x, size.height - bh, bw, bh),
+          topLeft: r,
+          topRight: r,
+        ),
+        paint,
+      );
     }
-    pass(live, 0.56);
+    paint.shader = null;
   }
 
   @override

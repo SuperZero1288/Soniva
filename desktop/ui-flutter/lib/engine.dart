@@ -816,6 +816,43 @@ class SonivaStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Opens the artist page for [song]: uses direct channel `browseId` when present,
+  /// otherwise resolves the matching artist via search (falling back to search results).
+  Future<void> openArtistFromSong(Song song) async {
+    final direct = song.primaryArtistRef;
+    if (direct != null) {
+      await openBrowse(direct.i);
+      return;
+    }
+    final name = song.displayArtist.trim();
+    if (name.isEmpty) return;
+    if (!song.isLocal) {
+      try {
+        final q = name.split(RegExp(r'[、,&/]')).first.trim();
+        if (q.isNotEmpty) {
+          final sd = SearchData.fromJson(
+              await getJson('/api/search?q=${Uri.encodeQueryComponent(q)}'));
+          for (final sh in sd.shelves) {
+            for (final it in sh.items) {
+              if (it.kind == 'artist' && it.browseId.isNotEmpty) {
+                await openBrowse(it.browseId, params: it.params);
+                return;
+              }
+            }
+          }
+          for (final it in sd.items) {
+            if (it.kind == 'artist' && it.browseId.isNotEmpty) {
+              await openBrowse(it.browseId, params: it.params);
+              return;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    selectTab(DesktopTab.search);
+    await submitSearch(name);
+  }
+
   Future<void> updateSearchInput(String q) async {
     searchQuery = q;
     _suggestDebounce?.cancel();

@@ -303,6 +303,113 @@ class _SongRowTileState extends State<SongRowTile> {
   }
 }
 
+/// Interactive vertical row for non-song search/browse items (Artist with circular avatar, Album, Playlist).
+class MediaRowTile extends StatefulWidget {
+  final SonivaStore store;
+  final MediaItem item;
+  final SonivaScheme cs;
+
+  const MediaRowTile({
+    super.key,
+    required this.store,
+    required this.item,
+    required this.cs,
+  });
+
+  @override
+  State<MediaRowTile> createState() => _MediaRowTileState();
+}
+
+class _MediaRowTileState extends State<MediaRowTile> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final isArtist = widget.item.kind == 'artist';
+    final cs = widget.cs;
+    final sub = widget.item.displaySubtitle.isNotEmpty
+        ? widget.item.displaySubtitle
+        : (isArtist
+            ? 'アーティスト'
+            : widget.item.kind == 'album'
+                ? 'アルバム'
+                : 'プレイリスト');
+
+    return MouseRegion(
+      cursor: widget.item.browseId.isNotEmpty
+          ? SystemMouseCursors.click
+          : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: SpringPress(
+        scaleTo: 0.985,
+        onTap: widget.item.browseId.isNotEmpty
+            ? () => widget.store
+                .openBrowse(widget.item.browseId, params: widget.item.params)
+            : null,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: _hovered
+                ? cs.onSurface.withValues(alpha: 0.06)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(18),
+          ),
+          child: Row(
+            children: [
+              SonivaArt(
+                url: widget.store.artUrl(widget.item.displayThumb, size: 140),
+                headers: widget.store.authHeaders,
+                size: 52,
+                radius: isArtist ? 26 : 12,
+                cs: cs,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.item.displayTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      sub,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (widget.item.browseId.isNotEmpty)
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 20,
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.72),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class MediaCardTile extends StatefulWidget {
   final SonivaStore store;
   final MediaItem item;
@@ -1361,27 +1468,51 @@ class BrowseScreen extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 10),
-                    SmoothDesktopScroll(
-                      axis: Axis.horizontal,
-                      fadeSurface: cs.surface,
-                      child: Row(
-                        children: [
-                          for (final it in sh.items) ...[
-                            MediaCardTile(
-                              store: store,
-                              item: it,
-                              shelfSongs: sh.items
-                                  .map((e) => e.asSong)
-                                  .whereType<Song>()
-                                  .toList(),
-                              shelfTitle: sh.title,
-                              cs: cs,
-                            ),
-                            const SizedBox(width: 6),
+                    if (sh.isSongList || sh.listStyle)
+                      for (final it in sh.items)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: it.asSong != null
+                              ? SongRowTile(
+                                  store: store,
+                                  song: it.asSong!,
+                                  queueSongs: sh.items
+                                      .map((e) => e.asSong)
+                                      .whereType<Song>()
+                                      .toList(),
+                                  index: sh.items
+                                      .map((e) => e.asSong)
+                                      .whereType<Song>()
+                                      .toList()
+                                      .indexWhere((s) => s.v == it.asSong!.v)
+                                      .clamp(0, 9999),
+                                  queueTitle: sh.title,
+                                  cs: cs,
+                                )
+                              : MediaRowTile(store: store, item: it, cs: cs),
+                        )
+                    else
+                      SmoothDesktopScroll(
+                        axis: Axis.horizontal,
+                        fadeSurface: cs.surface,
+                        child: Row(
+                          children: [
+                            for (final it in sh.items) ...[
+                              MediaCardTile(
+                                store: store,
+                                item: it,
+                                shelfSongs: sh.items
+                                    .map((e) => e.asSong)
+                                    .whereType<Song>()
+                                    .toList(),
+                                shelfTitle: sh.title,
+                                cs: cs,
+                              ),
+                              const SizedBox(width: 6),
+                            ],
                           ],
-                        ],
+                        ),
                       ),
-                    ),
                   ],
               ],
             ),
@@ -1728,17 +1859,21 @@ class _SearchScreenState extends State<SearchScreen> {
                       ),
                       const SizedBox(height: 10),
                       if (sh.isSongList || sh.listStyle)
-                        for (int i = 0; i < sSongs.length; i++)
+                        for (final it in filtered)
                           Padding(
                             padding: const EdgeInsets.only(bottom: 4),
-                            child: SongRowTile(
-                              store: store,
-                              song: sSongs[i],
-                              queueSongs: sSongs,
-                              index: i,
-                              queueTitle: sh.title,
-                              cs: cs,
-                            ),
+                            child: it.asSong != null
+                                ? SongRowTile(
+                                    store: store,
+                                    song: it.asSong!,
+                                    queueSongs: sSongs,
+                                    index: sSongs
+                                        .indexWhere((s) => s.v == it.asSong!.v)
+                                        .clamp(0, math.max(0, sSongs.length - 1)),
+                                    queueTitle: sh.title,
+                                    cs: cs,
+                                  )
+                                : MediaRowTile(store: store, item: it, cs: cs),
                           )
                       else
                         SmoothDesktopScroll(
@@ -1764,41 +1899,49 @@ class _SearchScreenState extends State<SearchScreen> {
                 );
               }),
             ],
-            Builder(builder: (_) {
-              final direct = store.searchData.items
-                  .map((e) => e.asSong)
-                  .whereType<Song>()
-                  .where(_matchSong)
-                  .toList();
-              if (direct.isEmpty) return const SizedBox.shrink();
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '検索結果',
-                    style: TextStyle(
-                      fontFamily: kFontSans,
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  for (int i = 0; i < direct.length; i++)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 4),
-                      child: SongRowTile(
-                        store: store,
-                        song: direct[i],
-                        queueSongs: direct,
-                        index: i,
-                        queueTitle: '検索結果',
-                        cs: cs,
+            if (store.searchData.shelves.isEmpty)
+              Builder(builder: (_) {
+                final directItems = store.searchData.items.where((it) {
+                  final s = it.asSong;
+                  return s != null
+                      ? _matchSong(s)
+                      : (store.searchFilter == 0 || store.searchFilter == 1);
+                }).toList();
+                if (directItems.isEmpty) return const SizedBox.shrink();
+                final directSongs =
+                    directItems.map((e) => e.asSong).whereType<Song>().toList();
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '検索結果',
+                      style: TextStyle(
+                        fontFamily: kFontSans,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurface,
                       ),
                     ),
-                ],
-              );
-            }),
+                    const SizedBox(height: 10),
+                    for (final it in directItems)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: it.asSong != null
+                            ? SongRowTile(
+                                store: store,
+                                song: it.asSong!,
+                                queueSongs: directSongs,
+                                index: directSongs
+                                    .indexWhere((s) => s.v == it.asSong!.v)
+                                    .clamp(0, math.max(0, directSongs.length - 1)),
+                                queueTitle: '検索結果',
+                                cs: cs,
+                              )
+                            : MediaRowTile(store: store, item: it, cs: cs),
+                      ),
+                  ],
+                );
+              }),
           ],
         ],
       ),
