@@ -74,7 +74,7 @@ class DesktopEngineServer(
     private val version: String = ENGINE_VERSION,
 ) {
     companion object {
-        const val ENGINE_VERSION = "00.01.000-beta.1"
+        const val ENGINE_VERSION = "00.01.000-beta.2"
         const val DESKTOP_REPOSITORY = "SuperZero1288/Soniva-Desktop"
         const val DESKTOP_RELEASES_API = "https://api.github.com/repos/$DESKTOP_REPOSITORY/releases?per_page=15"
         const val DESKTOP_TRUSTED_DOWNLOAD_PREFIX = "https://github.com/$DESKTOP_REPOSITORY/releases/download/"

@@ -5,7 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 UI_DIR="$ROOT_DIR/desktop/ui-flutter"
-VERSION="${SONIVA_VERSION:-00.01.000-beta.1}"
+VERSION="${SONIVA_VERSION:-00.01.000-beta.2}"
 ARCH_LABEL="$([[ "$(uname -m)" == "arm64" ]] && echo "arm64" || echo "x64")"
 APP_BUNDLE="$ROOT_DIR/desktop/build/dist/Soniva.app"
 DMG_STAGE="$ROOT_DIR/desktop/build/dist/dmg-stage"
