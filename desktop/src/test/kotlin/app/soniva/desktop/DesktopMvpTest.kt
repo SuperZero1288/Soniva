@@ -948,4 +948,166 @@ class DesktopMvpTest {
         assertEquals(1, artists.size)
         assertEquals("UCcamellia", artists[0].browseId)
     }
+
+    @Test
+    fun `DesktopTvHome parses TVHTML5 FEtopics_music shelves and personalizes clean-install Speed Dial and Home`() {
+        val tvJson = org.json.JSONObject(
+            """
+            {
+              "contents": {
+                "tvBrowseRenderer": {
+                  "content": {
+                    "tvSurfaceContentRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [
+                            {
+                              "shelfRenderer": {
+                                "headerRenderer": { "heroCarouselHeaderRenderer": {} },
+                                "content": {
+                                  "horizontalListRenderer": {
+                                    "items": [
+                                      {
+                                        "tileRenderer": {
+                                          "onSelectCommand": { "watchEndpoint": { "videoId": "promo999" } },
+                                          "onLongPressCommand": { "showMenuCommand": { "title": { "simpleText": "Promo Banner" } } }
+                                        }
+                                      }
+                                    ]
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "shelfRenderer": {
+                                "headerRenderer": {
+                                  "shelfHeaderRenderer": {
+                                    "avatarLockup": {
+                                      "avatarLockupRenderer": {
+                                        "title": { "runs": [{ "text": "もう一度聴く" }] }
+                                      }
+                                    }
+                                  }
+                                },
+                                "content": {
+                                  "horizontalListRenderer": {
+                                    "items": [
+                                      {
+                                        "tileRenderer": {
+                                          "header": {
+                                            "tileHeaderRenderer": {
+                                              "thumbnail": { "thumbnails": [{ "url": "https://lh3.googleusercontent.com/art=w544-h544", "width": 544 }] },
+                                              "thumbnailOverlays": [
+                                                { "thumbnailOverlayTimeStatusRenderer": { "text": { "simpleText": "4:37" }, "icon": { "iconType": "AUDIO" } } }
+                                              ]
+                                            }
+                                          },
+                                          "metadata": {
+                                            "tileMetadataRenderer": {
+                                              "title": { "simpleText": "crystallized" },
+                                              "lines": [
+                                                { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "かめりあ" } } }] } },
+                                                { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "100万回視聴" } } }] } }
+                                              ]
+                                            }
+                                          },
+                                          "onSelectCommand": { "watchEndpoint": { "videoId": "dkYHgxfQZBA", "playlistId": "RDdkYHgxfQZBA" } }
+                                        }
+                                      }
+                                    ]
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "shelfRenderer": {
+                                "headerRenderer": {
+                                  "shelfHeaderRenderer": {
+                                    "avatarLockup": {
+                                      "avatarLockupRenderer": {
+                                        "title": { "runs": [{ "text": "人気ランキング" }] }
+                                      }
+                                    }
+                                  }
+                                },
+                                "content": {
+                                  "horizontalListRenderer": {
+                                    "items": [
+                                      {
+                                        "tileRenderer": {
+                                          "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Guest Top 100" } } },
+                                          "onSelectCommand": { "watchEndpoint": { "videoId": "guestChart1" } }
+                                        }
+                                      }
+                                    ]
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val (parsedShelves, _) = DesktopTvHome.parseTvBrowsePage(tvJson)
+        // Nameless hero carousel is dropped; named shelves (with avatarLockup title) are parsed cleanly
+        assertEquals(listOf("もう一度聴く", "人気ランキング"), parsedShelves.map { it.title })
+        val firstSong = parsedShelves[0].items.first() as app.soniva.model.Song
+        assertEquals("dkYHgxfQZBA", firstSong.videoId)
+        assertEquals("crystallized", firstSong.title)
+        assertEquals("かめりあ", firstSong.artistText)
+        assertEquals(277, firstSong.durationSec)
+        assertFalse(firstSong.isVideo)
+
+        // Music history filter keeps YTM art tracks, Topic channels & MV songs, drops long non-music videos
+        val rawHistory = listOf(
+            app.soniva.model.Song("ytm1", "エヌ", listOf(app.soniva.model.Ref("Artist - Topic", null)), null, 210, "https://lh3.googleusercontent.com/x", isVideo = false),
+            app.soniva.model.Song("vlog1", "マイクラ実況 Part 42", listOf(app.soniva.model.Ref("Gamer", null)), null, 2400, "https://i.ytimg.com/vi/vlog1/hqdefault.jpg", isVideo = true),
+            app.soniva.model.Song("mv1", "新曲 Official Music Video", listOf(app.soniva.model.Ref("IndieBand", null)), null, 240, "https://i.ytimg.com/vi/mv1/hqdefault.jpg", isVideo = true),
+        )
+        val filteredHist = DesktopTvHome.filterMusicHistorySongs(rawHistory)
+        assertEquals(listOf("ytm1", "mv1"), filteredHist.map { it.videoId })
+
+        // Clean-install assembly: empty local history -> Speed Dial & Home use user's own tracks, never guest charts
+        val liked = listOf(
+            app.soniva.model.Song("like1", "俤", listOf(app.soniva.model.Ref("Or_Should_I", "UC1")), null, 283, "https://i.ytimg.com/vi/like1/hqdefault.jpg"),
+        )
+        val mix = listOf(
+            app.soniva.model.Song("mix1", "Recommended Track", listOf(app.soniva.model.Ref("SimilarArtist", "UC2")), null, 220, "https://lh3.googleusercontent.com/m"),
+        )
+        val guestPage = app.soniva.model.HomePage(
+            chips = listOf(app.soniva.model.Chip("リラックス", "p1")),
+            shelves = listOf(
+                app.soniva.model.Shelf(
+                    "ゲスト急上昇",
+                    listOf(app.soniva.model.Song("guest99", "Guest Pop", emptyList(), null, 180, null)),
+                ),
+            ),
+            continuation = null,
+        )
+        val assembled = DesktopTvHome.assembleHome(
+            chips = guestPage.chips,
+            localHistory = emptyList(),
+            musicHistory = filteredHist,
+            likedSongs = liked,
+            userPlaylists = listOf(app.soniva.model.Playlist("VLPL1", "My Playlist", "10曲", null)),
+            mixSongs = mix,
+            relatedShelves = emptyList(),
+            tvTopicsShelves = parsedShelves,
+            tvMixedShelves = emptyList(),
+            guestFallback = guestPage,
+        )
+        assertEquals(listOf("リラックス"), assembled.chips.map { it.title })
+        assertTrue(assembled.speedDialSongs.map { it.videoId }.containsAll(listOf("ytm1", "mv1", "like1", "mix1", "dkYHgxfQZBA")))
+        assertFalse("Guest songs must not pollute logged-in Speed Dial", assembled.speedDialSongs.any { it.videoId == "guest99" || it.videoId == "guestChart1" })
+        assertEquals("あなたへのおすすめミックス", assembled.shelves.first().title)
+        assertTrue(assembled.shelves.first().listStyle)
+        assertFalse("Guest fallback shelves must not appear when personalized shelves exist", assembled.shelves.any { it.title == "ゲスト急上昇" })
+    }
 }

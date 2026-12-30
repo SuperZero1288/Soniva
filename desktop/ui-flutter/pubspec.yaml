@@ -1,7 +1,7 @@
 name: soniva_ui
 description: "Soniva Desktop — Native GPU Flutter UI (Material 3 Expressive + Mobile Animations + Headless Audio Engine)"
 publish_to: 'none'
-version: 0.1.0+2
+version: 0.1.0+3
 
 environment:
   sdk: ^3.11.0

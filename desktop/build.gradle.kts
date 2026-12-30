@@ -6,7 +6,7 @@ plugins {
     application
 }
 
-val sonivaVersion = System.getenv("SONIVA_VERSION")?.takeIf { it.isNotBlank() } ?: "00.01.000-beta.2"
+val sonivaVersion = System.getenv("SONIVA_VERSION")?.takeIf { it.isNotBlank() } ?: "00.01.000-beta.3"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17

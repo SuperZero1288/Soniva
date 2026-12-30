@@ -338,7 +338,7 @@ namespace SonivaInstaller {
 
         public static string PayloadVersion() {
             using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(VersionResource)) {
-                if (s == null) return "00.01.000-beta.2";
+                if (s == null) return "00.01.000-beta.3";
                 using (var r = new StreamReader(s, Encoding.UTF8)) return r.ReadToEnd().Trim();
             }
         }

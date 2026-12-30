@@ -9,6 +9,7 @@ import app.soniva.SpectrumParams
 import app.soniva.auth.Accounts
 import app.soniva.model.Album
 import app.soniva.model.Artist
+import app.soniva.model.BrowsePage
 import app.soniva.model.CamelotKey
 import app.soniva.model.Category
 import app.soniva.model.HomePage
@@ -75,7 +76,7 @@ class DesktopEngineServer(
     private val version: String = ENGINE_VERSION,
 ) {
     companion object {
-        const val ENGINE_VERSION = "00.01.000-beta.2"
+        const val ENGINE_VERSION = "00.01.000-beta.3"
         const val DESKTOP_REPOSITORY = "SuperZero1288/Soniva-Desktop"
         const val DESKTOP_RELEASES_API = "https://api.github.com/repos/$DESKTOP_REPOSITORY/releases?per_page=15"
         const val DESKTOP_TRUSTED_DOWNLOAD_PREFIX = "https://github.com/$DESKTOP_REPOSITORY/releases/download/"
@@ -559,11 +560,17 @@ class DesktopEngineServer(
         DesktopBootstrap.awaitServicesReady()
         val q = parseQuery(ex.requestURI.rawQuery)
         val moodParams = q["mood"]?.takeIf { it.isNotBlank() }
+        val hist = History.list()
+        val useTvAuthHome = ServicePolicy.ytmEnabled() &&
+            moodParams == null &&
+            Prefs.loggedIn &&
+            !Prefs.ytCookie.contains("SAPISID")
+
         // Fetch YTM, SoundCloud, and Local in parallel instead of sequentially!
         val ytmF = java.util.concurrent.CompletableFuture.supplyAsync({
             if (!ServicePolicy.ytmEnabled()) return@supplyAsync null
-            fun fetchPage(): HomePage? = try {
-                YTM.home(moodParams)
+            fun fetchWebPage(params: String?): HomePage? = try {
+                YTM.home(params)
             } catch (t: Throwable) {
                 SonivaRuntime.logW("Home", "YTM.home failed: ${t.message}", t)
                 null
@@ -571,10 +578,14 @@ class DesktopEngineServer(
             if (Prefs.visitorData.isEmpty()) {
                 try { YTM.warmup() } catch (_: Throwable) { }
             }
-            var page = fetchPage()
+            if (useTvAuthHome) {
+                val tvHome = DesktopTvHome.fetchAuthenticatedHome(hist) { fetchWebPage(null) }
+                if (tvHome != null) return@supplyAsync tvHome
+            }
+            var page = fetchWebPage(moodParams)
             if (page == null || page.shelves.isEmpty()) {
                 try { YTM.warmup() } catch (_: Throwable) { }
-                page = fetchPage() ?: page
+                page = fetchWebPage(moodParams) ?: page
             }
             if (page != null && moodParams == null) {
                 val merged = ArrayList<Shelf>(page.shelves)
@@ -616,11 +627,12 @@ class DesktopEngineServer(
                 }
             } else emptyList()
         }, SonivaRuntime.io)
-        val home = ytmF.join()
+        val ytmResult = ytmF.join()
         val scShelves = scF.join()
         val localSongs = locF.join()
 
-        val hist = History.list()
+        val tvHome = ytmResult as? DesktopTvHome.TvAuthHomeResult
+        val webHome = ytmResult as? HomePage
         val mask = Prefs.speedDialMask
         val speedDial = ArrayList<Song>()
         val seenIds = HashSet<String>()
@@ -635,17 +647,23 @@ class DesktopEngineServer(
             if (allow && seenIds.add(s.videoId)) speedDial.add(s)
         }
         hist.forEach(::addSd)
-        home?.shelves?.forEach { sh -> sh.items.filterIsInstance<Song>().forEach(::addSd) }
+        if (tvHome != null) {
+            tvHome.speedDialSongs.forEach(::addSd)
+        } else {
+            webHome?.shelves?.forEach { sh -> sh.items.filterIsInstance<Song>().forEach(::addSd) }
+        }
         scShelves.forEach { sh -> sh.items.filterIsInstance<Song>().forEach(::addSd) }
         localSongs.forEach(::addSd)
 
         val allShelves = ArrayList<Shelf>()
-        home?.shelves?.let { allShelves.addAll(it) }
+        if (tvHome != null) allShelves.addAll(tvHome.shelves)
+        else webHome?.shelves?.let { allShelves.addAll(it) }
         allShelves.addAll(scShelves)
 
+        val chips = tvHome?.chips ?: webHome?.chips.orEmpty()
         val root = JSONObject().apply {
             put("chips", JSONArray().apply {
-                home?.chips?.forEach { c ->
+                chips.forEach { c ->
                     put(JSONObject().put("title", c.title).put("params", c.params ?: "").put("browseId", c.browseId))
                 }
             })
@@ -706,18 +724,31 @@ class DesktopEngineServer(
         val page = if (SoundCloud.isPlaylist(id)) {
             SoundCloud.playlist(SoundCloud.playlistId(id))
         } else {
-            YTM.browse(id, params)
+            try {
+                YTM.browse(id, params)
+            } catch (t: Throwable) {
+                if (id.startsWith("VLRD") || id.startsWith("RD")) {
+                    val pid = id.removePrefix("VL")
+                    val wq = try { YTM.next(null, pid) } catch (_: Throwable) { null }
+                    if (wq != null && wq.songs.isNotEmpty()) {
+                        BrowsePage(title = "ミックス", songs = wq.songs, thumb = wq.songs.firstOrNull()?.thumb, playlistId = pid)
+                    } else throw t
+                } else throw t
+            }
         }
+        val finalSongs = if (page.songs.isEmpty() && (id.startsWith("VLRD") || id.startsWith("RD"))) {
+            try { YTM.next(null, id.removePrefix("VL")).songs } catch (_: Throwable) { emptyList() }
+        } else page.songs
         val root = JSONObject().apply {
-            put("title", page.title)
+            put("title", page.title.ifEmpty { if (id.startsWith("VLRD") || id.startsWith("RD")) "ミックス" else "" })
             put("subtitle", page.subtitle)
             put("secondSubtitle", page.secondSubtitle)
             put("description", page.description)
-            put("thumb", page.thumb ?: "")
+            put("thumb", page.thumb ?: finalSongs.firstOrNull()?.thumb ?: "")
             put("bannerThumb", page.bannerThumb ?: "")
             put("isArtist", page.isArtist)
             put("isAlbum", page.isAlbum)
-            put("songs", JSONArray().apply { page.songs.forEach { put(songToJson(it)) } })
+            put("songs", JSONArray().apply { finalSongs.forEach { put(songToJson(it)) } })
             put("shelves", JSONArray().apply { page.shelves.forEach { put(shelfToJson(it)) } })
         }
         sendJson(ex, 200, root)

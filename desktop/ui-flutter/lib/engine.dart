@@ -166,6 +166,8 @@ class SonivaStore extends ChangeNotifier {
   String? _pendingEqCsv;
   Timer? _suggestDebounce;
   String _lastStateRaw = '';
+  int _homeReqGen = 0;
+  int _libReqGen = 0;
 
   void _notify() {
     if (!_disposed) notifyListeners();
@@ -360,7 +362,6 @@ class SonivaStore extends ChangeNotifier {
     engineStatus = '';
     _notify();
     unawaited(refreshHome());
-    unawaited(refreshLibrary());
     unawaited(refreshLibrary());
   }
 
@@ -842,16 +843,21 @@ class SonivaStore extends ChangeNotifier {
     if (mood != null || activeMood == null) {
       // keep activeMood unless explicitly changed via selectMood
     }
+    final gen = ++_homeReqGen;
     homeLoading = true;
     notifyListeners();
     try {
       final path = activeMood != null && activeMood!.isNotEmpty
           ? '/api/home?mood=${Uri.encodeQueryComponent(activeMood!)}'
           : '/api/home';
-      home = HomeData.fromJson(await getJson(path));
+      final data = HomeData.fromJson(await getJson(path));
+      if (_disposed || gen != _homeReqGen) return;
+      home = data;
     } catch (e) {
+      if (_disposed || gen != _homeReqGen) return;
       showSnack('ホーム取得エラー: $e');
     }
+    if (_disposed || gen != _homeReqGen) return;
     homeLoading = false;
     notifyListeners();
   }
@@ -996,13 +1002,18 @@ class SonivaStore extends ChangeNotifier {
   }
 
   Future<void> refreshLibrary() async {
+    final gen = ++_libReqGen;
     libraryLoading = true;
     _notify();
     try {
-      library = LibraryData.fromJson(await getJson('/api/library'));
+      final data = LibraryData.fromJson(await getJson('/api/library'));
+      if (_disposed || gen != _libReqGen) return;
+      library = data;
     } catch (e) {
+      if (_disposed || gen != _libReqGen) return;
       showSnack('ライブラリ取得エラー: $e');
     }
+    if (_disposed || gen != _libReqGen) return;
     libraryLoading = false;
     _notify();
   }
