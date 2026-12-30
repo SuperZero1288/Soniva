@@ -378,8 +378,8 @@ void main() {
     }
     expect(find.text('出力デバイスを選択'), findsNothing);
 
-    // Tap BPM chip (first OdometerText is the Now Playing BPM chip; last is the hidden dock volume chip!)
-    await tester.tap(find.byType(OdometerText).first);
+    // Tap BPM chip via explicit key (independent of Layer 3.5 vs Dock tree order!)
+    await tester.tap(find.byKey(const Key('player_bpm_chip')));
     for (int i = 0; i < 6; i++) {
       await tester.pump(const Duration(milliseconds: 80));
     }
@@ -1292,6 +1292,71 @@ void main() {
     expect(loc.sourceKind, TrackSourceKind.local);
     expect(loc.resolvedPlayerChip, 'ローカル');
     expect(trackSourceIcon(loc.sourceKind), Icons.folder_outlined);
+  });
+
+  testWidgets('Portrait Solid header 3 buttons stay clickable and BPM popup never scrolls',
+      (tester) async {
+    tester.view.physicalSize = const Size(480, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final store = SonivaStore()
+      ..homeLoading = false
+      ..state = EngineState(
+        playing: true,
+        current: const Song(v: 'v1', t: 'Portrait Song', artistText: 'Artist'),
+        bpm: const BpmInfo(
+          value: 150.0,
+          isEst: true,
+          rangeSummary: '148–152 BPM',
+          key: 'C Major',
+          camelot: '8B',
+          sourceLabel: '端末内解析',
+          caution: '端末内解析のため、実際の BPM と異なる場合があります。',
+        ),
+        prefs: const PrefsData(playerArtTheme: PlayerThemeStyle.solid),
+        playerScheme: SonivaScheme.fromJson({
+          'artTheme': PlayerThemeStyle.solid,
+          'dark': true,
+          'surface': 0xFF141218,
+          'primary': 0xFFD0BCFF,
+        }),
+      );
+    await tester.pumpWidget(SonivaRootApp(injectedStore: store));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('playbar_expand_area')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    // 1) Top-right Quick Settings button in Portrait Solid MUST receive tap (never blocked by jacket!)
+    await tester.tap(find.byIcon(Icons.auto_awesome_rounded));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('DSEE 高域補完'), findsOneWidget);
+
+    // Dismiss Quick popup via close button
+    await tester.tap(find.byKey(const Key('chip_popup_close')));
+    for (int i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    expect(find.text('DSEE 高域補完'), findsNothing);
+
+    // 2) BPM popup with full range/key/source/2-line caution MUST NEVER wrap in Scrollable!
+    await tester.tap(find.byKey(const Key('player_bpm_chip')));
+    for (int i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    expect(find.text('解析ソース: 端末内解析'), findsOneWidget);
+    expect(find.textContaining('端末内解析のため'), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.text('解析ソース: 端末内解析'),
+        matching: find.byType(SingleChildScrollView),
+      ),
+      findsNothing,
+    );
+    expect(tester.takeException(), isNull);
+    store.dispose();
   });
 }
 

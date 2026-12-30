@@ -1136,15 +1136,16 @@ ImageFilter buildSmoothBlurFilter(
   double sigma, {
   bool boostSaturation = false,
   double saturationMix = 1.0,
+  TileMode tileMode = TileMode.clamp,
 }) {
   final pass = (sigma.clamp(0.0, 48.0) * 0.68).clamp(0.0, 11.5);
   if (pass <= 0.04) {
-    return ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0, tileMode: TileMode.clamp);
+    return ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0, tileMode: tileMode);
   }
   final first = ImageFilter.blur(
     sigmaX: pass,
     sigmaY: pass,
-    tileMode: TileMode.clamp,
+    tileMode: tileMode,
   );
   final satT = boostSaturation ? saturationMix.clamp(0.0, 1.0) : 0.0;
   final mid = satT > 0.01
@@ -1157,7 +1158,7 @@ ImageFilter buildSmoothBlurFilter(
     outer: ImageFilter.blur(
       sigmaX: pass,
       sigmaY: pass,
-      tileMode: TileMode.clamp,
+      tileMode: tileMode,
     ),
     inner: mid,
   );

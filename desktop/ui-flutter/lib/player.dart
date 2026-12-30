@@ -2595,7 +2595,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               fit: StackFit.expand,
               children: [
                 // ================================================================
-                // LAYER 1: Full-Window Seamless Blooming Backdrop & Full-Only Chrome
+                // LAYER 1: Full-Window Seamless Blooming Backdrop & Audio Spectrum
                 //          (ZERO harsh rectangular shell box cutting through the rising jacket!)
                 // ================================================================
                 if (p > 0.001)
@@ -2650,72 +2650,6 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                 ),
                               ),
                             ),
-
-                          // 1d) Full-Window Coordinates Stage (Full-only chrome & 3-tab panel)
-                          Positioned.fill(
-                            child: Opacity(
-                              opacity: chromeAlpha,
-                              child: Transform.translate(
-                                offset: Offset(0, chromeRiseY),
-                                child: Stack(
-                                  children: [
-                                    // Top Header
-                                    Positioned(
-                                      left: st.padH,
-                                      right: st.padH,
-                                      top: st.padTop,
-                                      height: 42,
-                                      child: Opacity(
-                                        opacity: st.portrait
-                                            ? (1.0 - _smoothstep(0.0, 0.38, d))
-                                            : 1.0,
-                                        child: IgnorePointer(
-                                          ignoring: st.portrait && d > 0.32,
-                                          child: _buildTopHeader(ps, prefs),
-                                        ),
-                                      ),
-                                    ),
-
-                                    // Full-only Control Extras (Actions, Chips, Timestamps, Shuffle/Repeat, Error)
-                                    ..._buildFullOnlyControlExtras(
-                                      st: st,
-                                      ps: ps,
-                                      chromeAlpha: chromeAlpha,
-                                    ),
-
-                                    // Frameless 3-Tab Panel (Queue / Lyrics / Related)
-                                    if (subTabReveal > 0.01 && _subTab != null)
-                                      Positioned.fromRect(
-                                        rect: st.subTabPanelRect,
-                                        child: Opacity(
-                                          opacity: subTabReveal,
-                                          child: Transform.translate(
-                                            offset: Offset(
-                                                0, (1.0 - subTabReveal) * 22.0),
-                                            child: Transform.scale(
-                                              scale: 0.96 + 0.04 * subTabReveal,
-                                              child: _buildAnimatedSubTabSwitcher(
-                                                  _subTab!, ps),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-
-                                    // Bottom 3-Tab Liquid Pill Strip
-                                    Positioned(
-                                      left: st.padH,
-                                      right: st.padH,
-                                      bottom: st.padBot,
-                                      height: 48,
-                                      child: Center(
-                                        child: _buildStageStrip(ps, prefs.blur),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
                         ],
                       ),
                     ),
@@ -2764,6 +2698,80 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     jacketPauseScale: jacketPauseScale,
                     portraitDrawerActive: portraitDrawerActive,
                     trackPose: trackPose,
+                  ),
+
+                // ================================================================
+                // LAYER 3.5: Full-Only Interactive Chrome (ABOVE `singleJacket` so
+                //            Portrait/Solid top 3 buttons, actions & chips NEVER get blocked!)
+                // ================================================================
+                if (p > 0.001)
+                  Positioned.fromRect(
+                    rect: full,
+                    child: IgnorePointer(
+                      ignoring: p < 0.35,
+                      child: Opacity(
+                        opacity: chromeAlpha,
+                        child: Transform.translate(
+                          offset: Offset(0, chromeRiseY),
+                          child: Stack(
+                            children: [
+                              // Top Header (`v`, title, EQ / Output / DSEE)
+                              Positioned(
+                                left: st.padH,
+                                right: st.padH,
+                                top: st.padTop,
+                                height: 42,
+                                child: Opacity(
+                                  opacity: st.portrait
+                                      ? (1.0 - _smoothstep(0.0, 0.38, d))
+                                      : 1.0,
+                                  child: IgnorePointer(
+                                    ignoring: st.portrait && d > 0.32,
+                                    child: _buildTopHeader(ps, prefs),
+                                  ),
+                                ),
+                              ),
+
+                              // Full-only Control Extras (Actions, Chips, Timestamps, Shuffle/Repeat, Error)
+                              ..._buildFullOnlyControlExtras(
+                                st: st,
+                                ps: ps,
+                                chromeAlpha: chromeAlpha,
+                              ),
+
+                              // Frameless 3-Tab Panel (Queue / Lyrics / Related)
+                              if (subTabReveal > 0.01 && _subTab != null)
+                                Positioned.fromRect(
+                                  rect: st.subTabPanelRect,
+                                  child: Opacity(
+                                    opacity: subTabReveal,
+                                    child: Transform.translate(
+                                      offset: Offset(
+                                          0, (1.0 - subTabReveal) * 22.0),
+                                      child: Transform.scale(
+                                        scale: 0.96 + 0.04 * subTabReveal,
+                                        child: _buildAnimatedSubTabSwitcher(
+                                            _subTab!, ps),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+
+                              // Bottom 3-Tab Liquid Pill Strip
+                              Positioned(
+                                left: st.padH,
+                                right: st.padH,
+                                bottom: st.padBot,
+                                height: 48,
+                                child: Center(
+                                  child: _buildStageStrip(ps, prefs.blur),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
 
                 // ================================================================
@@ -2906,7 +2914,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       final bloomSigma = 6.5 * math.sin(math.pi * ct);
       artInner = ImageFiltered(
         enabled: bloomSigma > 0.10,
-        imageFilter: buildSmoothBlurFilter(bloomSigma),
+        imageFilter: buildSmoothBlurFilter(bloomSigma, tileMode: TileMode.decal),
         child: Stack(
           fit: StackFit.expand,
           children: [
@@ -2942,9 +2950,17 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       child: artInner,
     );
 
-    // True C1 zero-derivative S-curve 4-side feather with 3-4% outer transparent buffer
-    // so NO vertical/horizontal edge line or Mach band can EVER appear on any artwork!
+    // True C1 zero-derivative S-curve 4-side feather with a 4px inner clip moat BEFORE `ShaderMask`:
+    // In Skia, anti-aliased `dstIn` at a fractional `maskRect` leaves `(1-c)*dst` (1px outline at rest,
+    // thick frame when `ImageFiltered` blurs outside `maskRect`!). Clipping child 4px strictly inside
+    // `maskRect`'s `0.00` transparent band guarantees `dst == 0` at every boundary -> ZERO frame ever!
     if (solidFeatherStr > 0.02 && solidRestFade > 0.01) {
+      final solidInset =
+          lerpDouble(0.0, 4.0, _smoothstep(0.02, 0.30, solidFeatherStr))!;
+      artCard = ClipRect(
+        clipper: _InsetRectClipper(solidInset),
+        child: artCard,
+      );
       Color maskCol(double targetAlpha) => Color.lerp(
             Colors.white,
             Colors.white.withValues(alpha: targetAlpha),
@@ -3687,6 +3703,7 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                   onTap: () =>
                                       _openPopup(_PlayerPopup.bpm, _bpmChipKey),
                                   child: Container(
+                                    key: const Key('player_bpm_chip'),
                                     padding: const EdgeInsets.symmetric(
                                         horizontal: 11, vertical: 5),
                                     decoration: BoxDecoration(
@@ -3874,31 +3891,40 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           fg: ps.onSurface,
           onTap: widget.onCollapse,
         ),
-        const Spacer(),
-        Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Text(
-              '再生中',
-              style: TextStyle(
-                fontFamily: kFontSans,
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                color: ps.onSurfaceVariant,
+        Expanded(
+          child: IgnorePointer(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    '再生中',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: ps.onSurfaceVariant,
+                    ),
+                  ),
+                  Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: kFontSans,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: ps.onSurface,
+                    ),
+                  ),
+                ],
               ),
             ),
-            Text(
-              sub,
-              style: TextStyle(
-                fontFamily: kFontSans,
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-                color: ps.onSurface,
-              ),
-            ),
-          ],
+          ),
         ),
-        const Spacer(),
         Row(
           children: [
             M3IconBtn(
@@ -4430,18 +4456,18 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         : 'システム出力';
     final b = widget.store.state.bpm;
 
-    final double cardW = math.min(win.width - 48.0, centeredHero ? 344.0 : 430.0);
+    final double cardW = math.min(win.width - 48.0, centeredHero ? 360.0 : 430.0);
     double bpmCardH() {
-      double h = 148.0;
+      double h = 156.0;
       if (b != null) {
-        if (b.rangeSummary.isNotEmpty) h += 36.0;
-        if (b.key.isNotEmpty) h += 34.0;
-        if (b.sourceLabel.isNotEmpty) h += 26.0;
-        if (b.caution.isNotEmpty) h += 46.0;
+        if (b.rangeSummary.isNotEmpty) h += 40.0;
+        if (b.key.isNotEmpty) h += 36.0;
+        if (b.sourceLabel.isNotEmpty) h += 28.0;
+        if (b.caution.isNotEmpty) h += 76.0;
       } else {
-        h += 28.0;
+        h += 32.0;
       }
-      return h.clamp(168.0, math.min(340.0, win.height - 140.0));
+      return h.clamp(176.0, math.min(400.0, win.height - 96.0));
     }
 
     final double estCardH = switch (pop) {
@@ -4802,10 +4828,12 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     alignment: Alignment.topCenter,
                     child: Padding(
                       padding: EdgeInsets.fromLTRB(20, bodyTop, 20, 16),
-                      child: SingleChildScrollView(
-                        physics: const BouncingScrollPhysics(),
-                        child: bodyContent,
-                      ),
+                      child: isBpm
+                          ? bodyContent
+                          : SingleChildScrollView(
+                              physics: const BouncingScrollPhysics(),
+                              child: bodyContent,
+                            ),
                     ),
                   ),
                 ),
@@ -5076,6 +5104,21 @@ class _MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
 /// Mobile `OutsideScrimView` parity: dims ONLY outside the rounded popup card cutout
 /// so frosted glass stays genuinely semi-transparent without double-darkening!
+class _InsetRectClipper extends CustomClipper<Rect> {
+  final double inset;
+  const _InsetRectClipper(this.inset);
+
+  @override
+  Rect getClip(Size size) {
+    final m = inset.clamp(0.0, math.min(size.width, size.height) * 0.25);
+    return Rect.fromLTRB(m, m, size.width - m, size.height - m);
+  }
+
+  @override
+  bool shouldReclip(covariant _InsetRectClipper old) =>
+      (old.inset - inset).abs() > 0.05;
+}
+
 class _OutsideCutoutScrimPainter extends CustomPainter {
   final Rect cutoutRect;
   final double cutoutRadius;
@@ -5408,7 +5451,7 @@ class _JacketSwipeDeckState extends State<_JacketSwipeDeck>
                   opacity: alpha,
                   child: ImageFiltered(
                     enabled: sigma > 0.10,
-                    imageFilter: buildSmoothBlurFilter(sigma),
+                    imageFilter: buildSmoothBlurFilter(sigma, tileMode: TileMode.decal),
                     child: child,
                   ),
                 ),
