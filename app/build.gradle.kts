@@ -6,8 +6,8 @@ plugins {
 }
 
 // Single source of truth for FORM Versioning System 1.0 (canonical SemVer -> padded FORM display & GitHub tag)
-val canonicalVersion = "0.4.0-beta.1"
-val appVersionCode = 97
+val canonicalVersion = "0.4.0-beta.2"
+val appVersionCode = 98
 val formMatch = Regex("""^([0-9]+)\.([0-9]+)\.([0-9]+)(-(?:dev|alpha|beta|rc)\.[1-9][0-9]*)?$""")
     .matchEntire(canonicalVersion)
     ?: throw GradleException("Invalid FORM canonical version: $canonicalVersion")

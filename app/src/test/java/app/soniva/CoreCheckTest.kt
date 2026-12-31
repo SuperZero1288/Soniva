@@ -3508,25 +3508,22 @@ class CoreCheckTest {
     }
 
     @Test
-    fun supernova3DSpaceProjectionAndReleaseNotesMarkdown() {
+    fun supernovaFLauncherHorizontalTiltAndReleaseNotesMarkdown() {
         val m = app.soniva.ui.SupernovaMotion()
         repeat(420) { m.advance(1f / 60f) }
         assertTrue(m.born)
-        m.steer(horizontalFraction = 0.9f, verticalFraction = 0.15f)
+        m.steer(horizontalFraction = 0.9f)
         repeat(60) { m.advance(1f / 60f) }
-        assertTrue(m.tilt > 0.25f && m.tiltY < -0.20f)
+        assertTrue(m.tilt > 0.25f)
+        m.steer(horizontalFraction = 0.1f)
+        repeat(60) { m.advance(1f / 60f) }
+        assertTrue(m.tilt < -0.25f)
         m.pressCore()
         repeat(40) { m.advance(1f / 60f) }
-        assertTrue(kotlin.math.abs(m.tiltY) < 0.12f)
-
-        val pose = app.soniva.ui.SupernovaSpace3D.pose(tiltX = 0.4f, tiltY = -0.3f, age = 1.5f, animated = false)
-        assertTrue(pose.yawDeg > 5f && pose.pitchDeg > 4f)
-        val farOut = FloatArray(5); val midOut = FloatArray(5); val nearOut = FloatArray(5)
-        assertTrue(app.soniva.ui.SupernovaSpace3D.project(0f, 0f, 440f, pose, farOut))
-        assertTrue(app.soniva.ui.SupernovaSpace3D.project(0f, 0f, 0f, pose, midOut))
-        assertTrue(app.soniva.ui.SupernovaSpace3D.project(0f, 0f, -120f, pose, nearOut))
-        assertTrue(nearOut[3] > midOut[3] && midOut[3] > farOut[3])
-        assertTrue(farOut[0] > 0f && nearOut[0] < 0f)
+        assertTrue(kotlin.math.abs(m.tilt) < 0.12f && m.compression > 0.2f && m.travel > 0f)
+        m.release()
+        repeat(40) { m.advance(1f / 60f) }
+        assertEquals(0f, m.compression, 0.001f)
 
         val md = app.soniva.net.ReleaseNotesMarkdown.parse("## 新機能\n- **サブディスプレイ対応** と `FORM 00.03.000-beta.1`\n<details><summary>SHA</summary>abc</details>")
         assertEquals(2, md.blocks.size)

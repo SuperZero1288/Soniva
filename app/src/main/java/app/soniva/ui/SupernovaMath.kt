@@ -321,10 +321,6 @@ class SupernovaMotion {
         private set
     private var targetTilt = 0f
     private var tiltSpeed = 0f
-    var tiltY = 0f
-        private set
-    private var targetTiltY = 0f
-    private var tiltYSpeed = 0f
     var elapsed = 0f
         private set
     var pressingCore = false
@@ -361,8 +357,6 @@ class SupernovaMotion {
                 age += dt
                 tiltSpeed += ((targetTilt - tilt) * 175f - 19f * tiltSpeed) * dt
                 tilt += tiltSpeed * dt
-                tiltYSpeed += ((targetTiltY - tiltY) * 175f - 19f * tiltYSpeed) * dt
-                tiltY += tiltYSpeed * dt
                 if (exploding) {
                     novaAge += dt
                 } else {
@@ -385,18 +379,14 @@ class SupernovaMotion {
         }
     }
 
-    fun steer(horizontalFraction: Float, verticalFraction: Float = 0.5f) {
-        if (born && !exploding) {
-            targetTilt = horizontalFraction.coerceIn(0f, 1f) - 0.5f
-            targetTiltY = verticalFraction.coerceIn(0f, 1f) - 0.5f
-        }
+    fun steer(horizontalFraction: Float) {
+        if (born && !exploding) targetTilt = horizontalFraction.coerceIn(0f, 1f) - 0.5f
     }
 
-    /** Only a new long press after the reveal may start the supernova explosion. */
+    /** Only a new press after the reveal may start the second act. */
     fun pressCore() {
         if (born && !exploding) {
             targetTilt = 0f
-            targetTiltY = 0f
             pressingCore = true
         }
     }
@@ -404,7 +394,6 @@ class SupernovaMotion {
     fun release() {
         pressingCore = false
         targetTilt = 0f
-        targetTiltY = 0f
         if (returning || born) return
         returning = true
         releasedAt = charge

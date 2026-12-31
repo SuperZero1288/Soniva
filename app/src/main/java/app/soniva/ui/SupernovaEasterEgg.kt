@@ -1056,7 +1056,7 @@ class SupernovaStageOverlay private constructor(
     fun updatePointer(x: Float, y: Float) {
         if (motion.returning || closing || motion.exploding) return
         if (motion.born) {
-            if (width > 0 && height > 0 && animated) motion.steer(x / width, y / height)
+            if (width > 0 && animated) motion.steer(x / width)
             return
         }
         targetX = x.coerceIn(0f, max(width.toFloat(), startRect.right))
@@ -1390,20 +1390,9 @@ class SupernovaStageOverlay private constructor(
                 canvas.scale(scale, scale, w * 0.5f, h * 0.5f)
             }
             if (animated) {
-                art.draw(
-                    canvas,
-                    w,
-                    h,
-                    age,
-                    motion.tilt,
-                    motion.compression,
-                    motion.travel,
-                    motion.novaAge,
-                    tiltY = motion.tiltY,
-                    animated = true,
-                )
+                art.draw(canvas, w, h, age, motion.tilt, motion.compression, motion.travel, motion.novaAge)
             } else {
-                art.draw(canvas, w, h, age, 0f, animated = false)
+                art.draw(canvas, w, h, age, 0f)
             }
             canvas.restoreToCount(saved)
             if (progress > 0f) homeReturn?.draw(canvas, w, h, progress)
@@ -1691,8 +1680,8 @@ class SupernovaStageOverlay private constructor(
         val fade = ramp(0.72f, 1.04f, age) * (1f - ramp(0f, 0.19f, motion.novaAge))
         if (fade <= 0f) return
         val size = 48f * density
-        val right = w - 16f * density - Insets.right
-        val top = max(Insets.top + 12f * density, min(56f * density, height * 0.10f))
+        val right = w - 16f * density
+        val top = min(56f * density, height * 0.10f)
         closeButton.set(right - size, top, right, top + size)
         val x = closeButton.centerX()
         val y = closeButton.centerY()
