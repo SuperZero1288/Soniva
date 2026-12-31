@@ -1194,6 +1194,27 @@ class DesktopMvpTest {
                 .getJSONObject("state").getJSONObject("prefs")
             assertTrue(s4.getBoolean("desktop_motion_blur"))
 
+            // Universal macOS asset selection prefers universal -> matching arch -> fallback
+            val prefix = DesktopEngineServer.DESKTOP_TRUSTED_DOWNLOAD_PREFIX + "FORM-00.02.000-beta.1/"
+            val macAssets = listOf(
+                app.soniva.net.GitHubUpdater.AssetInfo("Soniva-00.02.000-beta.1-macos-arm64.dmg", "${prefix}Soniva-00.02.000-beta.1-macos-arm64.dmg", 50_000_000L),
+                app.soniva.net.GitHubUpdater.AssetInfo("Soniva-00.02.000-beta.1-macos-universal.dmg", "${prefix}Soniva-00.02.000-beta.1-macos-universal.dmg", 72_000_000L),
+                app.soniva.net.GitHubUpdater.AssetInfo("Soniva-00.02.000-beta.1-macos-x64.dmg", "${prefix}Soniva-00.02.000-beta.1-macos-x64.dmg", 50_000_000L),
+            )
+            assertEquals(
+                "Soniva-00.02.000-beta.1-macos-universal.dmg",
+                DesktopEngineServer.pickDesktopReleaseAsset(macAssets, osName = "Mac OS X", osArch = "x86_64")?.name,
+            )
+            val splitAssets = macAssets.filterNot { "universal" in it.name }
+            assertEquals(
+                "Soniva-00.02.000-beta.1-macos-x64.dmg",
+                DesktopEngineServer.pickDesktopReleaseAsset(splitAssets, osName = "Mac OS X", osArch = "x86_64")?.name,
+            )
+            assertEquals(
+                "Soniva-00.02.000-beta.1-macos-arm64.dmg",
+                DesktopEngineServer.pickDesktopReleaseAsset(splitAssets, osName = "Mac OS X", osArch = "aarch64")?.name,
+            )
+
             // Verify pausing mid-crossfade preserves dual-deck crossfade state & resumes cleanly
             val wavA = File(dir, "mixA.wav")
             val wavB = File(dir, "mixB.wav")

@@ -100,8 +100,11 @@ class DesktopEngineServer(
         fun pickDesktopReleaseAsset(
             assets: List<GitHubUpdater.AssetInfo>,
             osName: String = System.getProperty("os.name", ""),
+            osArch: String = System.getProperty("os.arch", ""),
         ): GitHubUpdater.AssetInfo? {
             val os = osName.lowercase()
+            val arch = osArch.lowercase()
+            val isArm = "aarch64" in arch || "arm64" in arch
             val exts = when {
                 "win" in os -> listOf("-setup.exe", ".exe", ".zip")
                 "mac" in os -> listOf(".dmg", ".pkg", ".zip")
@@ -109,8 +112,14 @@ class DesktopEngineServer(
             }
             val trusted = assets.filter { isTrustedDesktopDownloadUrl(it.downloadUrl) }
             for (ext in exts) {
-                val hit = trusted.firstOrNull { it.name.lowercase().endsWith(ext) }
-                if (hit != null) return hit
+                val matching = trusted.filter { it.name.lowercase().endsWith(ext) }
+                if (matching.isEmpty()) continue
+                if ("mac" in os) {
+                    matching.firstOrNull { "universal" in it.name.lowercase() }?.let { return it }
+                    val archHint = if (isArm) "arm64" else "x64"
+                    matching.firstOrNull { archHint in it.name.lowercase() }?.let { return it }
+                }
+                return matching.first()
             }
             return null
         }

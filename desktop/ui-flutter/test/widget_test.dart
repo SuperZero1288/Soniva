@@ -2687,6 +2687,21 @@ Soniva Desktop（`FORM 00.01.000-beta.2`）です。
     expect(tester.takeException(), isNull);
     store.dispose();
   });
+
+  test('resolveEngineRuntimeSubdirs picks matching native arm64 vs x64 JRE on Universal macOS bundles', () {
+    final intel = resolveEngineRuntimeSubdirs(isMacOS: true, macArch: 'x86_64');
+    expect(intel.first, 'Resources/runtime-x64/bin');
+    expect(intel.indexOf('Resources/runtime-x64/bin'),
+        lessThan(intel.indexOf('Resources/runtime-arm64/bin')));
+
+    final appleSilicon = resolveEngineRuntimeSubdirs(isMacOS: true, macArch: 'arm64');
+    expect(appleSilicon.first, 'Resources/runtime-arm64/bin');
+    expect(appleSilicon.indexOf('Resources/runtime-arm64/bin'),
+        lessThan(appleSilicon.indexOf('Resources/runtime-x64/bin')));
+
+    final win = resolveEngineRuntimeSubdirs(isMacOS: false);
+    expect(win.first, 'runtime/bin');
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {

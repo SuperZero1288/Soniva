@@ -548,6 +548,8 @@ object FfmpegLocator {
         ) else listOf(
             "/opt/homebrew/bin/ffmpeg",
             "/usr/local/bin/ffmpeg",
+            "/opt/local/bin/ffmpeg",
+            "${System.getProperty("user.home")}/Library/Application Support/Soniva/bin/ffmpeg",
             "/usr/bin/ffmpeg",
         )
         for (p in osCandidates) {
@@ -1585,7 +1587,13 @@ class JvmPcmDseeDeck(
         if (ffmpeg == null) {
             val winDec = WinMediaFoundationLocator.find()
             if (winDec != null) return openWinMediaFoundationStream(winDec, target, startMs, hintDurMs)
-            throw IOException("FFmpeg が見つかりません。PATH または %APPDATA%\\Soniva\\bin\\ffmpeg.exe に配置してください。")
+            val os = System.getProperty("os.name", "").lowercase()
+            val msg = when {
+                "mac" in os -> "FFmpeg が見つかりません。ターミナルで \"brew install ffmpeg\" を実行してください。"
+                "win" in os -> "FFmpeg が見つかりません。PATH または %APPDATA%\\Soniva\\bin\\ffmpeg.exe に配置してください。"
+                else -> "FFmpeg が見つかりません。パッケージマネージャで ffmpeg をインストールしてください。"
+            }
+            throw IOException(msg)
         }
         val sr = DesktopMasterMixer.MASTER_SR
         val ch = 2

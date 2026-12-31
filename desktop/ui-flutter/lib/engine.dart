@@ -108,6 +108,42 @@ class WindowBridge {
   }
 }
 
+/// Ordered runtime `bin/` search subdirectories prioritizing matching native macOS CPU architecture
+/// (`arm64` Apple Silicon vs `x86_64` Intel Mac) so Universal `.app` bundles NEVER hit `Bad CPU type` (unit-tested).
+List<String> resolveEngineRuntimeSubdirs({
+  required bool isMacOS,
+  String macArch = '',
+}) {
+  if (!isMacOS) {
+    return const [
+      'runtime/bin',
+      'Resources/runtime/bin',
+      'lib/soniva/runtime/bin',
+      'jre/bin',
+    ];
+  }
+  final a = macArch.trim().toLowerCase();
+  final bool isIntel = a.contains('x86_64') || a.contains('amd64') || a == 'x64';
+  if (isIntel) {
+    return const [
+      'Resources/runtime-x64/bin',
+      'runtime-x64/bin',
+      'Resources/runtime/bin',
+      'runtime/bin',
+      'Resources/runtime-arm64/bin',
+      'jre/bin',
+    ];
+  }
+  return const [
+    'Resources/runtime-arm64/bin',
+    'runtime-arm64/bin',
+    'Resources/runtime/bin',
+    'runtime/bin',
+    'Resources/runtime-x64/bin',
+    'jre/bin',
+  ];
+}
+
 enum DesktopTab { home, search, library, settings }
 
 enum LibraryTab { ytm, soundCloud, local, history, setlists }
@@ -318,31 +354,44 @@ class SonivaStore extends ChangeNotifier {
     if (runtime == null) {
       throw StateError('Soniva headless engine JARs not found (run :desktop:prepareEngineLibs)');
     }
-    final (javaBin, classpath) = runtime;
+    final (javaCandidates, classpath) = runtime;
     // Ultra-lean JVM flags: C1-only JIT (-XX:TieredStopAtLevel=1) cuts ~30MB C2 compiler RAM + faster boot;
     // SerialGC with aggressive heap shrinking returns freed RAM to OS after continuous playback!
-    final proc = await Process.start(
-      javaBin,
-      [
-        '-Djava.awt.headless=true',
-        '-Xms8m',
-        '-Xmx96m',
-        '-Xss256k',
-        '-XX:+UseSerialGC',
-        '-XX:TieredStopAtLevel=1',
-        '-XX:ReservedCodeCacheSize=16m',
-        '-XX:MaxMetaspaceSize=48m',
-        '-XX:CompressedClassSpaceSize=16m',
-        '-XX:MinHeapFreeRatio=10',
-        '-XX:MaxHeapFreeRatio=25',
-        '-cp',
-        classpath,
-        'app.soniva.desktop.EngineMainKt',
-        '--port',
-        '0',
-      ],
-      mode: ProcessStartMode.normal,
-    );
+    final jvmArgs = <String>[
+      '-Djava.awt.headless=true',
+      '-Xms8m',
+      '-Xmx96m',
+      '-Xss256k',
+      '-XX:+UseSerialGC',
+      '-XX:TieredStopAtLevel=1',
+      '-XX:ReservedCodeCacheSize=16m',
+      '-XX:MaxMetaspaceSize=48m',
+      '-XX:CompressedClassSpaceSize=16m',
+      '-XX:MinHeapFreeRatio=10',
+      '-XX:MaxHeapFreeRatio=25',
+      '-cp',
+      classpath,
+      'app.soniva.desktop.EngineMainKt',
+      '--port',
+      '0',
+    ];
+    Process? proc;
+    Object? lastLaunchErr;
+    for (final javaBin in javaCandidates) {
+      try {
+        proc = await Process.start(
+          javaBin,
+          jvmArgs,
+          mode: ProcessStartMode.normal,
+        );
+        break;
+      } catch (e) {
+        lastLaunchErr = e;
+      }
+    }
+    if (proc == null) {
+      throw lastLaunchErr ?? StateError('Java runtime could not be launched');
+    }
     _engineProc = proc;
 
     final readyComp = Completer<(int, String)>();
@@ -385,7 +434,7 @@ class SonivaStore extends ChangeNotifier {
     unawaited(refreshLibrary());
   }
 
-  Future<(String, String)?> _locateEngineRuntime() async {
+  Future<(List<String>, String)?> _locateEngineRuntime() async {
     final exeDir = File(Platform.resolvedExecutable).parent;
     final sep = Platform.isWindows ? ';' : ':';
     final javaName = Platform.isWindows ? 'java.exe' : 'java';
@@ -438,39 +487,44 @@ class SonivaStore extends ChangeNotifier {
     }
     if (jars.isEmpty) return null;
 
-    String javaBin = javaName;
+    String macArch = '';
+    if (Platform.isMacOS) {
+      try {
+        final r = Process.runSync('uname', const ['-m']);
+        if (r.exitCode == 0) macArch = r.stdout.toString().trim();
+      } catch (_) {}
+    }
+
+    final javaCandidates = <String>[];
+    final seenJava = <String>{};
+    void addJava(String p) {
+      if (p.isNotEmpty && seenJava.add(p)) javaCandidates.add(p);
+    }
+
     final envJava = Platform.environment['SONIVA_JAVA_BIN'];
     if (envJava != null && await File(envJava).exists()) {
-      javaBin = envJava;
-    } else {
-      bool found = false;
+      addJava(envJava);
+    }
+    final rtSubs = resolveEngineRuntimeSubdirs(
+      isMacOS: Platform.isMacOS,
+      macArch: macArch,
+    );
+    // Prioritize matching architecture subdirectory across all roots first before trying fallbacks!
+    for (final sub in rtSubs) {
       for (final root in roots) {
-        for (final sub in [
-          'runtime/bin',
-          'Resources/runtime/bin',
-          'lib/soniva/runtime/bin',
-          'jre/bin',
-        ]) {
-          final cand = File(
-              '${root.path}${Platform.pathSeparator}$sub${Platform.pathSeparator}$javaName');
-          if (await cand.exists()) {
-            javaBin = cand.path;
-            found = true;
-            break;
-          }
-        }
-        if (found) break;
-      }
-      if (!found) {
-        final jh = Platform.environment['JAVA_HOME'];
-        if (jh != null) {
-          final cand =
-              File('$jh${Platform.pathSeparator}bin${Platform.pathSeparator}$javaName');
-          if (await cand.exists()) javaBin = cand.path;
-        }
+        final cand = File(
+            '${root.path}${Platform.pathSeparator}$sub${Platform.pathSeparator}$javaName');
+        if (await cand.exists()) addJava(cand.path);
       }
     }
-    return (javaBin, jars.join(sep));
+    final jh = Platform.environment['JAVA_HOME'];
+    if (jh != null) {
+      final cand =
+          File('$jh${Platform.pathSeparator}bin${Platform.pathSeparator}$javaName');
+      if (await cand.exists()) addJava(cand.path);
+    }
+    addJava(javaName);
+    return (javaCandidates, jars.join(sep));
   }
 
   Future<bool> _hasJars(Directory dir) async {
