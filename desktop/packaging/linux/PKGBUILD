@@ -2,8 +2,8 @@
 # Arch Linux PKGBUILD for Soniva Desktop (Flutter GPU UI + Headless JVM Audio/API Engine)
 # Optimized for Arch Linux + Hyprland (Wayland) + NVIDIA GPUs.
 pkgname=soniva-desktop
-pkgver=00.02.000.beta.1
-_rawver='00.02.000-beta.1'
+pkgver=00.02.000.beta.2
+_rawver='00.02.000-beta.2'
 pkgrel=1
 pkgdesc='Native GPU-accelerated desktop client for Soniva (YouTube Music, SoundCloud, Local Hi-Res DSEE/EQ)'
 arch=('x86_64' 'aarch64')

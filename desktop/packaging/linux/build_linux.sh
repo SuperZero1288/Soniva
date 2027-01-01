@@ -7,7 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 UI_DIR="$ROOT_DIR/desktop/ui-flutter"
-VERSION="${SONIVA_VERSION:-00.02.000-beta.1}"
+VERSION="${SONIVA_VERSION:-00.02.000-beta.2}"
 ARCH="$(uname -m)"
 FLUTTER_ARCH="$([[ "$ARCH" == "aarch64" ]] && echo "arm64" || echo "x64")"
 DEB_ARCH="$([[ "$ARCH" == "aarch64" ]] && echo "arm64" || echo "amd64")"
