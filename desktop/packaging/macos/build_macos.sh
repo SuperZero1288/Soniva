@@ -134,8 +134,11 @@ def check_spf2(label, target, start_ms=0, min_frames=24000, use_pipe=True):
     pcm_bytes = len(data) - 20
     frames = pcm_bytes // (out_ch * 4)
     assert frames >= min_frames, f"{label}: too few frames {frames} (expected >= {min_frames})"
-    # Verify non-silent finite float audio
-    floats = struct.unpack(f"<{min(4096, frames * out_ch)}f", data[20:20 + min(4096, frames * out_ch) * 4])
+    # Verify non-silent finite float audio past AAC priming delay (2112 frames)
+    mid_frame = frames // 2
+    sample_count = min(4096, (frames - mid_frame) * out_ch)
+    byte_off = 20 + mid_frame * out_ch * 4
+    floats = struct.unpack(f"<{sample_count}f", data[byte_off:byte_off + sample_count * 4])
     peak = max(abs(x) for x in floats if math.isfinite(x))
     assert peak > 0.05, f"{label}: audio peak too quiet ({peak})"
     print(f"  PASS {label}: sr={out_sr} ch={out_ch} durMs={dur_ms} frames={frames} peak={peak:.3f}")
