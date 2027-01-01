@@ -149,18 +149,19 @@ object DesktopMediaProbe {
             }
         }
 
-        // 3) Zero-dependency OS duration probes when ffprobe is absent (Windows MF / macOS afinfo)
+        // 3) Zero-dependency OS duration probes when ffprobe is absent (Windows MF / macOS CoreAudio / afinfo)
         if (durSec <= 0) {
-            val winDec = WinMediaFoundationLocator.find()
-            if (winDec != null) {
+            val nativeDec = WinMediaFoundationLocator.find() ?: MacCoreAudioLocator.find()
+            if (nativeDec != null) {
                 val out = runBoundedProcess(
-                    listOf(winDec, "--probe", file.absolutePath),
+                    listOf(nativeDec, "--probe", file.absolutePath),
                     timeoutMs = 3_000L,
                     maxBytes = 256,
                 )?.toString(Charsets.UTF_8)?.trim()
                 val ms = out?.toLongOrNull() ?: 0L
                 if (ms > 0L) durSec = ((ms + 500L) / 1000L).toInt().coerceAtLeast(1)
-            } else if (System.getProperty("os.name", "").lowercase(Locale.US).contains("mac")) {
+            }
+            if (durSec <= 0 && System.getProperty("os.name", "").lowercase(Locale.US).contains("mac")) {
                 val out = runBoundedProcess(
                     listOf("afinfo", file.absolutePath),
                     timeoutMs = 3_000L,
@@ -301,8 +302,8 @@ object DesktopMediaProbe {
         }
         val ff = FfmpegLocator.find()
         if (ff == null) {
-            val winDec = WinMediaFoundationLocator.find() ?: return null
-            return decodeWithWinMediaFoundation(winDec, file, sampleRate, startSec, maxDurationSec)
+            val nativeDec = WinMediaFoundationLocator.find() ?: MacCoreAudioLocator.find() ?: return null
+            return decodeWithNativeSpf2Decoder(nativeDec, file, sampleRate, startSec, maxDurationSec)
         }
         return try {
             val cmd = ArrayList<String>(14).apply {
@@ -325,9 +326,9 @@ object DesktopMediaProbe {
         } catch (_: Throwable) { null }
     }
 
-    /** Bounded Windows Media Foundation PCM reader for BPM, waveform, and outro silence analysis without FFmpeg. */
-    private fun decodeWithWinMediaFoundation(
-        winDec: String,
+    /** Bounded native OS (Windows Media Foundation / macOS CoreAudio) SPF2/SPC PCM reader without FFmpeg. */
+    private fun decodeWithNativeSpf2Decoder(
+        decBin: String,
         file: File,
         targetSr: Int,
         startSec: Double,
@@ -335,22 +336,31 @@ object DesktopMediaProbe {
     ): ShortArray? {
         val startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L)
         val proc = try {
-            ProcessBuilder(winDec, file.absolutePath, startMs.toString())
+            ProcessBuilder(decBin, file.absolutePath, startMs.toString())
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
         } catch (_: Throwable) { return null }
         return try {
             val bis = BufferedInputStream(proc.inputStream, 32768)
-            val hdr = ByteArray(12)
+            val hdr = ByteArray(20)
             var read = 0
             while (read < 12) {
                 val n = bis.read(hdr, read, 12 - read)
                 if (n < 0) break
                 read += n
             }
-            val isSpc = read == 12 && hdr[0] == 'S'.code.toByte() && hdr[1] == 'P'.code.toByte() && hdr[2] == 'C'.code.toByte()
-            val isFloat = isSpc && hdr[3] == 'F'.code.toByte()
-            val isPcm16 = isSpc && hdr[3] == 'M'.code.toByte()
+            val isV2 = read == 12 && hdr[0] == 'S'.code.toByte() && hdr[1] == 'P'.code.toByte() && hdr[3] == '2'.code.toByte() &&
+                (hdr[2] == 'F'.code.toByte() || hdr[2] == 'M'.code.toByte())
+            if (isV2) {
+                while (read < 20) {
+                    val n = bis.read(hdr, read, 20 - read)
+                    if (n < 0) break
+                    read += n
+                }
+            }
+            val isSpcV1 = !isV2 && read == 12 && hdr[0] == 'S'.code.toByte() && hdr[1] == 'P'.code.toByte() && hdr[2] == 'C'.code.toByte()
+            val isFloat = (isV2 && read == 20 && hdr[2] == 'F'.code.toByte()) || (isSpcV1 && hdr[3] == 'F'.code.toByte())
+            val isPcm16 = (isV2 && read == 20 && hdr[2] == 'M'.code.toByte()) || (isSpcV1 && hdr[3] == 'M'.code.toByte())
             if (!isFloat && !isPcm16) {
                 return null
             }

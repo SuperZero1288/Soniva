@@ -18,6 +18,7 @@ interface PlayerHost {
     fun supportsLinearMakeupBoost(deck: AudioDeck): Boolean = true
     fun supportsDirectProgressive(): Boolean = true
     fun supportsTempoMatch(): Boolean = true
+    fun supportsWebmAudio(): Boolean = true
     fun preferAdtsByDefault(): Boolean = false
     fun allowAdtsErrorFallback(): Boolean = false
 

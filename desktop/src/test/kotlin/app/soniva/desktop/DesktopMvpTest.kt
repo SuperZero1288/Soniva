@@ -1255,4 +1255,29 @@ class DesktopMvpTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `MacCoreAudioLocator resolves bundled Universal decoder relative to runtime java home`() {
+        assertTrue(MacCoreAudioLocator.isMacHost("Mac OS X"))
+        assertFalse(MacCoreAudioLocator.isMacHost("Windows 11"))
+        assertFalse(MacCoreAudioLocator.isMacHost("Linux"))
+
+        val fakeRes = File("/Applications/Soniva.app/Contents/Resources")
+        val paths = MacCoreAudioLocator.candidatePaths(
+            envOverride = null,
+            javaHome = File(fakeRes, "runtime-x64").path,
+            filesDir = File("/tmp/soniva-files"),
+            workDir = File("/tmp/work"),
+        )
+        assertEquals(
+            File(fakeRes, "bin/soniva-mac-dec").path,
+            paths.first().path,
+        )
+        val envPaths = MacCoreAudioLocator.candidatePaths(
+            envOverride = "/custom/soniva-mac-dec",
+            javaHome = File(fakeRes, "runtime-arm64").path,
+            filesDir = null,
+        )
+        assertEquals(File("/custom/soniva-mac-dec").path, envPaths.first().path)
+    }
 }

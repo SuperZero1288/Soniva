@@ -1518,7 +1518,7 @@ object AdtsCache {
             fullFile.setLastModified(System.currentTimeMillis())
             return LocalAdts(fullFile, 0L, true, -1L)
         }
-        val total = s.contentLength
+        val total = if (s.contentLength > 0L) s.contentLength else probeContentLength(s.url, s.userAgent)
         if (total in 1..FULL_TRACK_LIMIT) {
             val stamp = System.nanoTime()
             val mp4Tmp = File(dir, "${safeId}_$stamp.mp4.tmp")
@@ -1582,6 +1582,21 @@ object AdtsCache {
             return LocalAdts(winFile, startMs, false, nextMs)
         } finally {
             mp4Tmp.delete()
+        }
+    }
+
+    private fun probeContentLength(url: String, ua: String): Long {
+        val req = Request.Builder().url(url).header("User-Agent", ua).header("Range", "bytes=0-0").build()
+        return try {
+            Http.streamClient.newCall(req).execute().use { r ->
+                if (r.code() == 206) {
+                    r.header("Content-Range")?.substringAfter('/', "")?.trim()?.toLongOrNull() ?: -1L
+                } else {
+                    r.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+                }
+            }
+        } catch (_: Throwable) {
+            -1L
         }
     }
 

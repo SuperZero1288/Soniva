@@ -22,8 +22,10 @@ class DesktopPlayerHost(
     override fun supportsLinearMakeupBoost(deck: AudioDeck): Boolean = true
     override fun supportsDirectProgressive(): Boolean = false
     override fun supportsTempoMatch(): Boolean = true
-    override fun preferAdtsByDefault(): Boolean = false
-    override fun allowAdtsErrorFallback(): Boolean = false
+    // On macOS without FFmpeg, route YTM through native CoreAudio ADTS AAC (itag 141/140) -> 32-bit float soniva-mac-dec.
+    override fun supportsWebmAudio(): Boolean = FfmpegLocator.find() != null || !MacCoreAudioLocator.isMacHost()
+    override fun preferAdtsByDefault(): Boolean = FfmpegLocator.find() == null && MacCoreAudioLocator.isMacHost()
+    override fun allowAdtsErrorFallback(): Boolean = FfmpegLocator.find() == null && MacCoreAudioLocator.isMacHost()
 
     override fun resolveLocalSource(videoId: String): LocalAudioSource? {
         val f = DesktopLocalLibrary.resolveFile(videoId) ?: return null

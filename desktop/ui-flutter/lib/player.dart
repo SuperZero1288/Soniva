@@ -881,7 +881,7 @@ PlayerStageLayout computePlayerStageLayout({
     final ctrlW = math.min(500.0, stageW);
     final ctrlL = (size.width - ctrlW) * 0.5;
 
-    final titleH = lerpDouble(44.0, 60.0, vScale)!;
+    final titleH = lerpDouble(50.0, 66.0, vScale)!;
     final chipH = lerpDouble(28.0, 34.0, vScale)!;
     final effSeekH = showWaveform
         ? lerpDouble(34.0, 54.0, vScale)!
@@ -1018,7 +1018,7 @@ PlayerStageLayout computePlayerStageLayout({
 
   final chipH = lerpDouble(lerpDouble(28.0, 34.0, vScale)!, 28.0, d)!;
   final chipGap = lerpDouble(lerpDouble(6.0, 10.0, vScale)!, 6.0, d)!;
-  final titleH = lerpDouble(lerpDouble(46.0, 62.0, vScale)!, 46.0, d)!;
+  final titleH = lerpDouble(lerpDouble(52.0, 68.0, vScale)!, 52.0, d)!;
   final titleToChipGap = lerpDouble(lerpDouble(5.0, 8.0, vScale)!, 5.0, d)!;
   final transGap = lerpDouble(lerpDouble(6.0, 12.0, vScale)!, 6.0, d)!;
 
@@ -1865,33 +1865,44 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop>
 
   Widget _blurredLayer(String url, {required bool isCurrent, bool boostSat = false}) {
     if (url.isEmpty) return const SizedBox.shrink();
-    return RepaintBoundary(
+    // Blur strictly at tiny 160x160 resolution (25k px instead of 2–5M viewport px = >200x less GPU work!)
+    // then GPU-upscale smoothly via FittedBox(cover) -> ZERO Frame-1 expand hitch & ZERO re-blur on resize!
+    return FittedBox(
       key: ValueKey('backdrop_${url}_$boostSat'),
-      child: ImageFiltered(
-        // Decoding at 160px wide + sigma 14 yields identical creamy atmospheric gradients with ~100x less VRAM/fillrate!
-        imageFilter: buildSmoothBlurFilter(
-          boostSat ? 17.0 : 14.0,
-          boostSaturation: boostSat,
-        ),
-        child: Image.network(
-          url,
-          headers: widget.headers,
-          cacheWidth: 160,
-          fit: BoxFit.cover,
-          filterQuality: FilterQuality.medium,
-          gaplessPlayback: true,
-          frameBuilder: (ctx, child, frame, wasSyncLoaded) {
-            if (isCurrent && (wasSyncLoaded || frame != null) && _awaitingFrame) {
-              WidgetsBinding.instance.addPostFrameCallback((_) => _onNewArtFrameReady());
-            }
-            return child;
-          },
-          errorBuilder: (_, _, _) {
-            if (isCurrent && _awaitingFrame) {
-              WidgetsBinding.instance.addPostFrameCallback((_) => _onNewArtFrameReady());
-            }
-            return const SizedBox.shrink();
-          },
+      fit: BoxFit.cover,
+      clipBehavior: Clip.hardEdge,
+      child: SizedBox(
+        width: 160,
+        height: 160,
+        child: RepaintBoundary(
+          child: ImageFiltered(
+            imageFilter: buildSmoothBlurFilter(
+              boostSat ? 5.5 : 4.5,
+              boostSaturation: boostSat,
+            ),
+            child: Image.network(
+              url,
+              headers: widget.headers,
+              width: 160,
+              height: 160,
+              cacheWidth: 160,
+              fit: BoxFit.cover,
+              filterQuality: FilterQuality.medium,
+              gaplessPlayback: true,
+              frameBuilder: (ctx, child, frame, wasSyncLoaded) {
+                if (isCurrent && (wasSyncLoaded || frame != null) && _awaitingFrame) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) => _onNewArtFrameReady());
+                }
+                return child;
+              },
+              errorBuilder: (_, _, _) {
+                if (isCurrent && _awaitingFrame) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) => _onNewArtFrameReady());
+                }
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
         ),
       ),
     );
@@ -2735,11 +2746,11 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 : MediaQuery.sizeOf(context);
             _feedPredictiveSize(layoutSize);
             return AnimatedBuilder(
-              // `_popupCtrl` is isolated into Layer 4 so popup open/close NEVER rebuilds Dock, Backdrop, or Stage!
+              // `_popupCtrl` & `_pauseDimCtrl` are isolated to their own tiny subtrees so popup & pause/resume
+              // animations NEVER rebuild Dock, Backdrop, Chrome, SeekBar, or Transport!
               animation: Listenable.merge([
                 widget.expandAnim,
                 _drawerCtrl,
-                _pauseDimCtrl,
                 _trackCtrl,
                 _portraitCtrl,
                 _dockLblCtrl,
@@ -2754,7 +2765,6 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               builder: (context, _) {
                 final p = widget.expandAnim.value.clamp(0.0, 1.0);
                 final d = _drawerCtrl.value.clamp(0.0, 1.0);
-                final pauseDim = _pauseDimCtrl.value.clamp(0.0, 1.0);
                 final solidDragMix = _solidDragCtrl.value.clamp(0.0, 1.0);
                 final dockScheme = SonivaScheme.lerp(cs, ps, p);
 
@@ -2885,9 +2895,9 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 origin.left + lerpDouble(64.0, 57.0, dm.narrowP)!;
             final miniTitleRect = Rect.fromLTWH(
               miniTitleLeft,
-              origin.top + 10,
+              origin.top + 8,
               math.max(36.0, normalMiniTransportRect.left - miniTitleLeft - 4.0),
-              40,
+              44,
             );
             final normalMiniSeekRect = Rect.fromLTWH(
               origin.left + 26,
@@ -3173,8 +3183,6 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     (st.portrait ? (1.0 - _smoothstep(0.15, 0.45, d)) : 1.0);
             final double jacketSwipeZoneW =
                 lerpDouble(size.width, st.swipeZoneW, _smoothstep(0.55, 0.95, p))!;
-            final double jacketPauseScale =
-                lerpDouble(1.0, 1.0 - 0.075 * pauseDim, p)!;
             final double subTabReveal = _smoothstep(0.30, 0.96, d);
             final bool solidSharpReady = backdropFullUrl.isNotEmpty &&
                 _SolidBleedCache.getBest(backdropFullUrl, wantPortrait, size) != null;
@@ -3248,12 +3256,18 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                             child: RepaintBoundary(child: cachedBackdrop),
                           ),
 
-                          // 1b) Smooth spring pause/scrub dark veil
-                          if (pauseDim > 0.005)
-                            ColoredBox(
-                              color: Colors.black
-                                  .withValues(alpha: 0.16 * pauseDim * backdropAlpha),
-                            ),
+                          // 1b) Isolated spring pause/scrub dark veil (ZERO stage/dock rebuilds on play/pause!)
+                          AnimatedBuilder(
+                            animation: _pauseDimCtrl,
+                            builder: (_, _) {
+                              final pd = _pauseDimCtrl.value.clamp(0.0, 1.0);
+                              if (pd <= 0.005) return const SizedBox.shrink();
+                              return ColoredBox(
+                                color: Colors.black
+                                    .withValues(alpha: 0.16 * pd * backdropAlpha),
+                              );
+                            },
+                          ),
 
                           // 1c) Non-Solid (Material/Lean/Everything): Audio Spectrum behind jacket!
                           if (!solidSpectrumFront && audioSpectrumSlot != null)
@@ -3277,7 +3291,6 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     size: size,
                     p: p,
                     d: d,
-                    pauseDim: pauseDim,
                     solidDragMix: solidDragMix,
                     solidSharpReady: solidSharpReady,
                     dm: dm,
@@ -3295,7 +3308,6 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     morphTransportRect: morphTransportRect,
                     jacketMaskStrength: jacketMaskStrength,
                     jacketSwipeZoneW: jacketSwipeZoneW,
-                    jacketPauseScale: jacketPauseScale,
                     portraitDrawerActive: portraitDrawerActive,
                     trackPose: trackPose,
                     xfVis: xfVis,
@@ -3351,7 +3363,6 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                                 ..._buildFullOnlyControlExtras(
                                   st: st,
                                   ps: ps,
-                                  chromeAlpha: chromeAlpha,
                                   xfFullVis: xfFullVis,
                                 ),
 
@@ -3459,7 +3470,6 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     required Size size,
     required double p,
     required double d,
-    required double pauseDim,
     required double solidDragMix,
     required bool solidSharpReady,
     required DockMetrics dm,
@@ -3477,7 +3487,6 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     required Rect morphTransportRect,
     required double jacketMaskStrength,
     required double jacketSwipeZoneW,
-    required double jacketPauseScale,
     required bool portraitDrawerActive,
     required SonivaTransitionPose? trackPose,
     required double xfVis,
@@ -3603,22 +3612,29 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       artInner = buildArtImage(shownArt512, shownArt120);
     }
 
-    Widget artCard = DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(morphArtRad),
-        boxShadow: (p > 0.02 && shadowVis > 0.02)
-            ? [
-                BoxShadow(
-                  color: Colors.black.withValues(
-                      alpha: 0.36 * p * shadowVis * (1.0 - 0.32 * pauseDim)),
-                  blurRadius: (34.0 - 10.0 * pauseDim) * p,
-                  offset: Offset(0, (14.0 - 4.0 * pauseDim) * p),
+    Widget artCard = (p > 0.02 && shadowVis > 0.02)
+        ? AnimatedBuilder(
+            animation: _pauseDimCtrl,
+            child: artInner,
+            builder: (_, child) {
+              final pd = _pauseDimCtrl.value.clamp(0.0, 1.0);
+              return DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(morphArtRad),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(
+                          alpha: 0.36 * p * shadowVis * (1.0 - 0.32 * pd)),
+                      blurRadius: (34.0 - 10.0 * pd) * p,
+                      offset: Offset(0, (14.0 - 4.0 * pd) * p),
+                    ),
+                  ],
                 ),
-              ]
-            : const [],
-      ),
-      child: artInner,
-    );
+                child: child,
+              );
+            },
+          )
+        : artInner;
 
     // True C1 zero-derivative S-curve 4-side feather with a 4px inner clip moat BEFORE `ShaderMask`:
     // In Skia, anti-aliased `dstIn` at a fractional `maskRect` leaves `(1-c)*dst` (1px outline at rest,
@@ -3851,28 +3867,36 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
     }
 
     Widget singleJacketDeck = RepaintBoundary(
-      child: _JacketSwipeDeck(
-        artRect: morphArtRect,
-        portrait: st.portrait,
-        scale: jacketPauseScale,
-        maskStrength: solidSwipeMode ? 0.0 : jacketMaskStrength,
-        interactive: p > 0.65 && !portraitDrawerActive,
-        isMaterialSwipe: materialSwipeMode,
-        isSolidSwipe: solidSwipeMode,
-        onTapOverride: portraitDrawerActive && _subTab != null
-            ? () => _toggleSubTab(_subTab!)
-            : null,
-        onDragActiveChanged: (active) {
-          _solidDragCtrl.animateWith(SpringSimulation(
-            SonivaMotion.spatialFast,
-            _solidDragCtrl.value,
-            active ? 1.0 : 0.0,
-            _solidDragCtrl.velocity,
-          ));
-        },
-        onSwipeCommit: (dir) => _triggerTrackSkip(dir, fromJacketSwipe: true),
-        onDoubleTapSide: _triggerDoubleTapSeek,
+      child: AnimatedBuilder(
+        animation: _pauseDimCtrl,
         child: singleJacketChild,
+        builder: (_, child) {
+          final pd = _pauseDimCtrl.value.clamp(0.0, 1.0);
+          final jPauseScale = lerpDouble(1.0, 1.0 - 0.075 * pd, p)!;
+          return _JacketSwipeDeck(
+            artRect: morphArtRect,
+            portrait: st.portrait,
+            scale: jPauseScale,
+            maskStrength: solidSwipeMode ? 0.0 : jacketMaskStrength,
+            interactive: p > 0.65 && !portraitDrawerActive,
+            isMaterialSwipe: materialSwipeMode,
+            isSolidSwipe: solidSwipeMode,
+            onTapOverride: portraitDrawerActive && _subTab != null
+                ? () => _toggleSubTab(_subTab!)
+                : null,
+            onDragActiveChanged: (active) {
+              _solidDragCtrl.animateWith(SpringSimulation(
+                SonivaMotion.spatialFast,
+                _solidDragCtrl.value,
+                active ? 1.0 : 0.0,
+                _solidDragCtrl.velocity,
+              ));
+            },
+            onSwipeCommit: (dir) => _triggerTrackSkip(dir, fromJacketSwipe: true),
+            onDoubleTapSide: _triggerDoubleTapSeek,
+            child: child!,
+          );
+        },
       ),
     );
 
@@ -3901,13 +3925,13 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
       child: singleJacketDeck,
     );
 
-    // 2) SINGLE TITLE + ARTIST (smoothly scales with compact height; DraggableMarquee when expanded!)
-    final baseTitleCap = (st.titleRect.height * 0.44).clamp(16.0, 26.0);
+    // 2) SINGLE TITLE + ARTIST (smoothly scales with compact height; generous line height prevents descender clipping!)
+    final baseTitleCap = (st.titleRect.height * 0.39).clamp(16.0, 26.0);
     final fullTitleSz = st.portrait
         ? lerpDouble(baseTitleCap, 16.0, d)!
         : lerpDouble(baseTitleCap, 20.0, d)!;
     final fullArtistSz =
-        lerpDouble((st.titleRect.height * 0.25).clamp(12.5, 15.5), 13.0, d)!;
+        lerpDouble((st.titleRect.height * 0.235).clamp(12.5, 15.5), 13.0, d)!;
     final titleSz = lerpDouble(14.0, fullTitleSz, p)!;
     final artistSz = lerpDouble(12.0, fullArtistSz, p)!;
     final showErr = p < 0.25 &&
@@ -3918,28 +3942,27 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         : (shownSong?.displayArtist ??
             (p < 0.5 ? 'ホームや検索から曲を選んで再生' : '曲を選んで再生'));
 
-    Widget titleBody = ClipRect(
-      child: wrapTrackPose(
-        Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Flexible(
-              child: DraggableMarquee(
-                text: shownSong?.t ?? '再生中の曲はありません',
-                enabled: p > 0.85 && !portraitDrawerActive,
-                style: TextStyle(
-                  fontFamily: kFontSans,
-                  fontSize: titleSz,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurface,
-                  height: 1.15,
-                ),
+    final Widget titleCol = wrapTrackPose(
+      Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Flexible(
+            child: DraggableMarquee(
+              text: shownSong?.t ?? '再生中の曲はありません',
+              enabled: p > 0.85 && !portraitDrawerActive,
+              style: TextStyle(
+                fontFamily: kFontSans,
+                fontSize: titleSz,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurface,
+                height: 1.30,
               ),
             ),
-            SizedBox(height: lerpDouble(0.5, 2.5, p)!),
-            Flexible(
-              child: _ClickableArtistText(
+          ),
+          SizedBox(height: lerpDouble(0.0, 1.5, p)!),
+          Flexible(
+            child: _ClickableArtistText(
               key: const Key('now_playing_artist_link'),
               text: artistLine,
               enabled: p > 0.65 &&
@@ -3951,7 +3974,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                 fontFamily: kFontSans,
                 fontSize: artistSz,
                 color: showErr ? cs.error : cs.onSurfaceVariant,
-                height: 1.15,
+                height: 1.28,
               ),
               hoverColor: cs.onSurface,
               onTap: shownSong != null
@@ -3960,13 +3983,13 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       unawaited(widget.store.openArtistFromSong(shownSong));
                     }
                   : null,
-              ),
             ),
-          ],
-        ),
-        apply: true,
+          ),
+        ],
       ),
+      apply: true,
     );
+    Widget titleBody = trackPose != null ? ClipRect(child: titleCol) : titleCol;
 
     if (portraitDrawerActive && _subTab != null) {
       titleBody = GestureDetector(
@@ -4112,24 +4135,32 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       sg.t,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
+                      textHeightBehavior: const TextHeightBehavior(
+                        applyHeightToFirstAscent: true,
+                        applyHeightToLastDescent: true,
+                      ),
                       style: TextStyle(
                         fontFamily: kFontSans,
                         fontSize: 14,
                         fontWeight: FontWeight.w700,
                         color: ps.onSurface,
-                        height: 1.2,
+                        height: 1.30,
                       ),
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 1.5),
                     Text(
                       sg.displayArtist,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
+                      textHeightBehavior: const TextHeightBehavior(
+                        applyHeightToFirstAscent: true,
+                        applyHeightToLastDescent: true,
+                      ),
                       style: TextStyle(
                         fontFamily: kFontSans,
                         fontSize: 12,
                         color: ps.onSurfaceVariant,
-                        height: 1.2,
+                        height: 1.28,
                       ),
                     ),
                   ],
@@ -4537,7 +4568,6 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
   List<Widget> _buildFullOnlyControlExtras({
     required PlayerStageLayout st,
     required SonivaScheme ps,
-    required double chromeAlpha,
     double xfFullVis = 0.0,
   }) {
     final cur = widget.store.state.current;
@@ -4630,7 +4660,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
         ),
       ),
 
-      // Status Chips Row (smooth continuous fade via `st.chipsVis` — ZERO hard jump!)
+      // Status Chips Row (smooth continuous fade via `st.chipsVis`; BPM isolated so 20Hz ticks NEVER repaint chrome!)
       if (st.chipsVis > 0.01)
         Positioned.fromRect(
           rect: st.chipsRect,
@@ -4641,14 +4671,8 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
               child: Transform.scale(
                 scale: lerpDouble(0.94, 1.0, st.chipsVis)!,
                 alignment: Alignment.centerLeft,
-                child: ValueListenableBuilder<TickFrame>(
-                  valueListenable: widget.store.tickNotifier,
-                  builder: (_, tk, _) {
-                    final bpmVal =
-                        tk.liveBpm ?? widget.store.state.bpm?.value ?? 0.0;
-                    final bpmEst = tk.liveBpmEst ||
-                        (widget.store.state.bpm?.isEst ?? false);
-                    final hasBpm = bpmVal >= 25.0;
+                child: Builder(
+                  builder: (_) {
                     final popupActive =
                         _popup != null && (_popupOpen || _popupCtrl.value > 0.002);
                     final hideOutputChip = popupActive &&
@@ -4662,14 +4686,6 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                     final evCtrl = ps.ctrlStyle.ev;
                     final chipFill = chipPal.outputFill;
                     final chipFg = chipPal.outputFg;
-                    final bpmChipBg = chipPal.bpmFill;
-                    final bpmIconCol = bpmEst
-                        ? Color.lerp(
-                            kAmberWarn,
-                            ps.dark ? kNothingRedFgDark : kNothingRedFgLight,
-                            evCtrl,
-                          )!
-                        : Color.lerp(ps.primary, ps.onSurface, evCtrl)!;
 
                     return Row(
                       children: [
@@ -4765,59 +4781,21 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                           }),
                         ],
                         const Spacer(),
-                        // Instant 0-frame handoff `Opacity` while morphed into ChipMorphPopup
-                        // (also fades smoothly when Dual-Jacket per-track BPM chips are active during Mix crossfade!)
+                        // Isolated RepaintBoundary BPM chip: rebuilds ONLY when live BPM changes (0Hz at rest!)
                         Opacity(
                           opacity: hideBpmChip
                               ? 0.0
                               : (1.0 - _smoothstep(0.10, 0.55, xfFullVis))
                                   .clamp(0.0, 1.0),
-                          child: AnimatedOpacity(
-                            duration: const Duration(milliseconds: 240),
-                            curve: Curves.easeOutCubic,
-                            opacity: hasBpm ? 1.0 : 0.0,
-                            child: AnimatedScale(
-                              duration: const Duration(milliseconds: 240),
-                              curve: Curves.easeOutCubic,
-                              scale: hasBpm ? 1.0 : 0.88,
-                              child: IgnorePointer(
-                                ignoring: !hasBpm || hideBpmChip,
-                                child: SpringPress(
-                                  key: _bpmChipKey,
-                                  scaleTo: 0.94,
-                                  onTap: () =>
-                                      _openPopup(_PlayerPopup.bpm, _bpmChipKey),
-                                  child: Container(
-                                    key: const Key('player_bpm_chip'),
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 11, vertical: 5),
-                                    decoration: BoxDecoration(
-                                      color: bpmChipBg,
-                                      borderRadius: BorderRadius.circular(99),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                            bpmEst
-                                                ? Icons.warning_amber_rounded
-                                                : Icons.music_note_rounded,
-                                            size: 15,
-                                            color: bpmIconCol),
-                                        const SizedBox(width: 4),
-                                        OdometerText(
-                                          value: hasBpm ? bpmVal : 0,
-                                          suffix: bpmEst ? ' BPM~' : ' BPM',
-                                          fontSize: 12.5,
-                                          color: ps.onSurface,
-                                          suffixColor: ps.onSurfaceVariant,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
+                          child: _LiveBpmChip(
+                            chipKey: _bpmChipKey,
+                            tick: widget.store.tickNotifier,
+                            fallbackBpm: widget.store.state.bpm?.value ?? 0.0,
+                            fallbackEst: widget.store.state.bpm?.isEst ?? false,
+                            hideChip: hideBpmChip,
+                            ps: ps,
+                            chipPal: chipPal,
+                            onTap: () => _openPopup(_PlayerPopup.bpm, _bpmChipKey),
                           ),
                         ),
                       ],
@@ -4829,41 +4807,17 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
           ),
         ),
 
-      // Timestamps Row
+      // Timestamps Row (isolated RepaintBoundary: updates ONLY when whole second changes — 1Hz instead of 20Hz!)
       Positioned.fromRect(
         rect: st.timeRect,
         child: IgnorePointer(
           child: Opacity(
             opacity: extrasVis,
-            child: ValueListenableBuilder<TickFrame>(
-              valueListenable: widget.store.tickNotifier,
-              builder: (_, tk, _) {
-                final dur = math.max(1, widget.store.state.dur);
-                final pos = _scrubFrac != null
-                    ? (_scrubFrac! * dur).round()
-                    : tk.pos;
-                return Row(
-                  children: [
-                    Text(
-                      fmtTimeMs(pos),
-                      style: TextStyle(
-                        fontFamily: kFontMono,
-                        fontSize: 12,
-                        color: ps.onSurfaceVariant,
-                      ),
-                    ),
-                    const Spacer(),
-                    Text(
-                      fmtTimeMs(widget.store.state.dur),
-                      style: TextStyle(
-                        fontFamily: kFontMono,
-                        fontSize: 12,
-                        color: ps.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                );
-              },
+            child: _LiveTimeRow(
+              tick: widget.store.tickNotifier,
+              durMs: widget.store.state.dur,
+              scrubFrac: _scrubFrac,
+              color: ps.onSurfaceVariant,
             ),
           ),
         ),
@@ -6131,7 +6085,7 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
                       style: TextStyle(
                         fontFamily: evCtrl > 0.5 ? kFontMono : kFontSans,
                         fontSize: lerpDouble(12.0, 17.5, tc)!,
-                        height: 1.2,
+                        height: 1.30,
                         fontWeight: FontWeight.w600,
                         color: Color.lerp(
                           isIconBtnAnchor ? ps.onSurface : chipPal.outputFg,
@@ -6319,6 +6273,213 @@ class MorphNowPlayingOverlayState extends State<MorphNowPlayingOverlay>
 
 /// Mobile `OutsideScrimView` parity: dims ONLY outside the rounded popup card cutout
 /// so frosted glass stays genuinely semi-transparent without double-darkening!
+/// Isolated RepaintBoundary BPM chip that rebuilds ONLY when live BPM changes (0Hz at rest vs 20Hz!).
+class _LiveBpmChip extends StatefulWidget {
+  final GlobalKey chipKey;
+  final ValueListenable<TickFrame> tick;
+  final double fallbackBpm;
+  final bool fallbackEst;
+  final bool hideChip;
+  final SonivaScheme ps;
+  final PlayerChipPalette chipPal;
+  final VoidCallback onTap;
+
+  const _LiveBpmChip({
+    required this.chipKey,
+    required this.tick,
+    required this.fallbackBpm,
+    required this.fallbackEst,
+    required this.hideChip,
+    required this.ps,
+    required this.chipPal,
+    required this.onTap,
+  });
+
+  @override
+  State<_LiveBpmChip> createState() => _LiveBpmChipState();
+}
+
+class _LiveBpmChipState extends State<_LiveBpmChip> {
+  late double _bpmVal = widget.tick.value.liveBpm ?? widget.fallbackBpm;
+  late bool _bpmEst = widget.tick.value.liveBpmEst || widget.fallbackEst;
+
+  void _onTick() {
+    final tk = widget.tick.value;
+    final nextVal = tk.liveBpm ?? widget.fallbackBpm;
+    final nextEst = tk.liveBpmEst || widget.fallbackEst;
+    if ((nextVal - _bpmVal).abs() >= 0.25 || nextEst != _bpmEst) {
+      setState(() {
+        _bpmVal = nextVal;
+        _bpmEst = nextEst;
+      });
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.tick.addListener(_onTick);
+  }
+
+  @override
+  void didUpdateWidget(covariant _LiveBpmChip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.tick, widget.tick)) {
+      oldWidget.tick.removeListener(_onTick);
+      widget.tick.addListener(_onTick);
+    }
+    final tk = widget.tick.value;
+    _bpmVal = tk.liveBpm ?? widget.fallbackBpm;
+    _bpmEst = tk.liveBpmEst || widget.fallbackEst;
+  }
+
+  @override
+  void dispose() {
+    widget.tick.removeListener(_onTick);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasBpm = _bpmVal >= 25.0;
+    final evCtrl = widget.ps.ctrlStyle.ev;
+    final bpmIconCol = _bpmEst
+        ? Color.lerp(
+            kAmberWarn,
+            widget.ps.dark ? kNothingRedFgDark : kNothingRedFgLight,
+            evCtrl,
+          )!
+        : Color.lerp(widget.ps.primary, widget.ps.onSurface, evCtrl)!;
+
+    return RepaintBoundary(
+      child: AnimatedOpacity(
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+        opacity: hasBpm ? 1.0 : 0.0,
+        child: AnimatedScale(
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOutCubic,
+          scale: hasBpm ? 1.0 : 0.88,
+          child: IgnorePointer(
+            ignoring: !hasBpm || widget.hideChip,
+            child: SpringPress(
+              key: widget.chipKey,
+              scaleTo: 0.94,
+              onTap: widget.onTap,
+              child: Container(
+                key: const Key('player_bpm_chip'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                decoration: BoxDecoration(
+                  color: widget.chipPal.bpmFill,
+                  borderRadius: BorderRadius.circular(99),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _bpmEst
+                          ? Icons.warning_amber_rounded
+                          : Icons.music_note_rounded,
+                      size: 15,
+                      color: bpmIconCol,
+                    ),
+                    const SizedBox(width: 4),
+                    OdometerText(
+                      value: hasBpm ? _bpmVal : 0,
+                      suffix: _bpmEst ? ' BPM~' : ' BPM',
+                      fontSize: 12.5,
+                      color: widget.ps.onSurface,
+                      suffixColor: widget.ps.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Isolated RepaintBoundary timestamps row: rebuilds ONLY when displayed whole-second changes (1Hz vs 20Hz!).
+class _LiveTimeRow extends StatefulWidget {
+  final ValueListenable<TickFrame> tick;
+  final int durMs;
+  final double? scrubFrac;
+  final Color color;
+
+  const _LiveTimeRow({
+    required this.tick,
+    required this.durMs,
+    required this.scrubFrac,
+    required this.color,
+  });
+
+  @override
+  State<_LiveTimeRow> createState() => _LiveTimeRowState();
+}
+
+class _LiveTimeRowState extends State<_LiveTimeRow> {
+  late int _posSec = _calcPosMs() ~/ 1000;
+
+  int _calcPosMs() {
+    final dur = math.max(1, widget.durMs);
+    return widget.scrubFrac != null
+        ? (widget.scrubFrac! * dur).round()
+        : widget.tick.value.pos;
+  }
+
+  void _onTick() {
+    if (widget.scrubFrac != null) return;
+    final nextSec = _calcPosMs() ~/ 1000;
+    if (nextSec != _posSec) {
+      setState(() => _posSec = nextSec);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.tick.addListener(_onTick);
+  }
+
+  @override
+  void didUpdateWidget(covariant _LiveTimeRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.tick, widget.tick)) {
+      oldWidget.tick.removeListener(_onTick);
+      widget.tick.addListener(_onTick);
+    }
+    _posSec = _calcPosMs() ~/ 1000;
+  }
+
+  @override
+  void dispose() {
+    widget.tick.removeListener(_onTick);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = TextStyle(
+      fontFamily: kFontMono,
+      fontSize: 12,
+      color: widget.color,
+    );
+    return RepaintBoundary(
+      child: Row(
+        children: [
+          Text(fmtTimeMs(_posSec * 1000), style: style),
+          const Spacer(),
+          Text(fmtTimeMs(widget.durMs), style: style),
+        ],
+      ),
+    );
+  }
+}
+
 class _ClickableArtistText extends StatefulWidget {
   final String text;
   final bool enabled;
@@ -6349,6 +6510,10 @@ class _ClickableArtistTextState extends State<_ClickableArtistText> {
       widget.text,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
+      textHeightBehavior: const TextHeightBehavior(
+        applyHeightToFirstAscent: true,
+        applyHeightToLastDescent: true,
+      ),
       style: activeHover
           ? widget.style.copyWith(
               color: widget.hoverColor,

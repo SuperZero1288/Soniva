@@ -568,16 +568,29 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
   late Object _currentKey = widget.pageKey;
   Object? _outgoingKey;
   bool _forward = true;
+  // Flips AT MOST twice per transition (t=0 -> outgoing, t=0.5 -> incoming): ZERO per-frame widget rebuilds!
+  final ValueNotifier<bool> _showingOutN = ValueNotifier<bool>(false);
+
+  void _syncPhase() {
+    final showOut = _outgoingKey != null &&
+        _cached.containsKey(_outgoingKey) &&
+        _ctrl.value < kNonOverlapSplit;
+    if (_showingOutN.value != showOut) {
+      _showingOutN.value = showOut;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     _cached[widget.pageKey] = widget.child;
     _forward = widget.forward;
+    _ctrl.addListener(_syncPhase);
     _ctrl.addStatusListener((s) {
       if (s == AnimationStatus.completed) {
         final hadOut = _outgoingKey != null;
         _outgoingKey = null;
+        _showingOutN.value = false;
         final stale = _cached.keys
             .where((k) => k != _currentKey && !widget.keepAliveKeys.contains(k))
             .toList(growable: false);
@@ -615,6 +628,8 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
       _currentKey = nextKey;
       _forward = widget.forward;
       _cached[nextKey] = widget.child;
+      _ctrl.value = 0.0;
+      _syncPhase();
       _ctrl.forward(from: 0.0);
     } else {
       _cached[nextKey] = widget.child;
@@ -623,6 +638,8 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
 
   @override
   void dispose() {
+    _ctrl.removeListener(_syncPhase);
+    _showingOutN.dispose();
     _ctrl.dispose();
     super.dispose();
   }
@@ -632,105 +649,435 @@ class _SonivaTransitionSwitcherState extends State<SonivaTransitionSwitcher>
     // Guarantee `_currentKey` is ALWAYS present in `_cached` so a blank frame is impossible.
     _cached.putIfAbsent(_currentKey, () => widget.child);
     final bool blurEnabled = MotionBlurConfig.enabledOf(context);
-    return AnimatedBuilder(
-      animation: _ctrl,
-      builder: (_, _) {
-        final bool canShowOut =
-            _outgoingKey != null && _cached.containsKey(_outgoingKey);
-        final bool animating = canShowOut && _ctrl.value < 0.999;
-        final SonivaTransitionPose? pose = animating
-            ? computeSonivaTransitionPose(
-                _ctrl.value,
-                _forward,
-                slidePx: widget.slidePx,
-                maxBlur: widget.maxBlur,
-                minScale: widget.minScale,
-                blurEnabled: blurEnabled,
-              )
-            : null;
-        final Object visibleKey =
-            (pose != null && pose.showingOutgoing && canShowOut)
-                ? _outgoingKey!
-                : _currentKey;
+    final bool canShowOut =
+        _outgoingKey != null && _cached.containsKey(_outgoingKey);
 
-        // Always keep identical Stack -> Offstage -> TickerMode -> _decorate -> RepaintBoundary depth
-        // so adding a 2nd tab or toggling visibility/blur NEVER remounts any screen's State!
-        final children = <Widget>[];
-        for (final entry in _cached.entries) {
-          final isVis = entry.key == visibleKey;
-          final Widget decorated = _decorate(
-            RepaintBoundary(
-              key: ValueKey(entry.key),
-              child: entry.value,
-            ),
-            isVis ? pose : null,
-            blurEnabled,
-          );
-          children.add(
-            Offstage(
-              key: ValueKey('slot_${entry.key}'),
-              offstage: !isVis,
-              child: TickerMode(
-                enabled: isVis,
-                child: decorated,
-              ),
-            ),
-          );
-        }
-        return LayoutBuilder(
-          builder: (_, box) => Stack(
-            fit: box.hasBoundedWidth && box.hasBoundedHeight
-                ? StackFit.expand
-                : StackFit.loose,
-            children: children,
-          ),
+    // Hoist LayoutBuilder OUTSIDE animation so transitions trigger ZERO per-frame layout passes
+    // and ZERO per-frame Dart widget rebuilds (pure GPU TransformLayer + OpacityLayer updates!).
+    return LayoutBuilder(
+      builder: (_, box) {
+        final fit = box.hasBoundedWidth && box.hasBoundedHeight
+            ? StackFit.expand
+            : StackFit.loose;
+        return ValueListenableBuilder<bool>(
+          valueListenable: _showingOutN,
+          builder: (_, showingOut, _) {
+            final Object visibleKey =
+                (showingOut && canShowOut) ? _outgoingKey! : _currentKey;
+            final children = <Widget>[];
+            for (final entry in _cached.entries) {
+              final isVis = entry.key == visibleKey;
+              children.add(
+                Offstage(
+                  key: ValueKey('slot_${entry.key}'),
+                  offstage: !isVis,
+                  child: TickerMode(
+                    enabled: isVis,
+                    child: _SonivaTransitionPoseLayer(
+                      animation: _ctrl,
+                      active: isVis,
+                      hasOutgoing: canShowOut,
+                      forward: _forward,
+                      slidePx: widget.slidePx,
+                      maxBlur: widget.maxBlur,
+                      minScale: widget.minScale,
+                      blurEnabled: blurEnabled,
+                      clip: widget.clip,
+                      edgeFadePx: widget.edgeFadePx,
+                      activeEdgeFadePx: widget.activeEdgeFadePx,
+                      child: RepaintBoundary(
+                        key: ValueKey(entry.key),
+                        child: entry.value,
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }
+            return Stack(fit: fit, children: children);
+          },
         );
       },
     );
   }
+}
 
-  Widget _decorate(
-      Widget active, SonivaTransitionPose? pose, bool blurEnabled) {
-    // Hardware GPU-composited grouped transform + opacity + optional quantized blur:
-    // Moves ONE cached `RepaintBoundary` texture per page with ZERO per-widget re-layout!
-    final double sigma = (blurEnabled && pose != null)
-        ? quantizeBlurSigma(pose.blurSigma * 0.72, maxSigma: 6.0)
-        : 0.0;
-    final Widget transformed = IgnorePointer(
-      ignoring: pose?.showingOutgoing ?? false,
-      child: Transform.translate(
-        offset: Offset(pose?.tx ?? 0.0, 0.0),
-        child: Transform.scale(
-          scale: pose?.scale ?? 1.0,
-          alignment: Alignment.center,
-          child: MotionBlurOpacity(
-            opacity: pose?.opacity ?? 1.0,
-            blurSigma: sigma,
-            child: active,
-          ),
-        ),
-      ),
-    );
-    final Widget clipped = widget.clip ? ClipRect(child: transformed) : transformed;
-    if (widget.edgeFadePx <= 0.0 && widget.activeEdgeFadePx <= 0.0) {
-      return clipped;
+/// Pure RenderObject GPU-composited pose driver for `SonivaTransitionSwitcher`:
+/// Updates hardware `TransformLayer` + `OpacityLayer` (+ optional `ImageFilterLayer` / `ShaderMaskLayer`)
+/// straight from `_ctrl` on VSync with ZERO per-frame Dart widget rebuilds and ZERO `performLayout`!
+class _SonivaTransitionPoseLayer extends SingleChildRenderObjectWidget {
+  final Animation<double> animation;
+  final bool active;
+  final bool hasOutgoing;
+  final bool forward;
+  final double slidePx;
+  final double maxBlur;
+  final double minScale;
+  final bool blurEnabled;
+  final bool clip;
+  final double edgeFadePx;
+  final double activeEdgeFadePx;
+
+  const _SonivaTransitionPoseLayer({
+    required this.animation,
+    required this.active,
+    required this.hasOutgoing,
+    required this.forward,
+    required this.slidePx,
+    required this.maxBlur,
+    required this.minScale,
+    required this.blurEnabled,
+    required this.clip,
+    required this.edgeFadePx,
+    required this.activeEdgeFadePx,
+    super.child,
+  });
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderSonivaTransitionPose(
+        animation: animation,
+        active: active,
+        hasOutgoing: hasOutgoing,
+        forward: forward,
+        slidePx: slidePx,
+        maxBlur: maxBlur,
+        minScale: minScale,
+        blurEnabled: blurEnabled,
+        clip: clip,
+        edgeFadePx: edgeFadePx,
+        activeEdgeFadePx: activeEdgeFadePx,
+      );
+
+  @override
+  void updateRenderObject(
+      BuildContext context, covariant _RenderSonivaTransitionPose renderObject) {
+    renderObject
+      ..animation = animation
+      ..active = active
+      ..hasOutgoing = hasOutgoing
+      ..forward = forward
+      ..slidePx = slidePx
+      ..maxBlur = maxBlur
+      ..minScale = minScale
+      ..blurEnabled = blurEnabled
+      ..clip = clip
+      ..edgeFadePx = edgeFadePx
+      ..activeEdgeFadePx = activeEdgeFadePx;
+  }
+}
+
+class _RenderSonivaTransitionPose extends RenderProxyBox {
+  _RenderSonivaTransitionPose({
+    required Animation<double> animation,
+    required bool active,
+    required bool hasOutgoing,
+    required bool forward,
+    required double slidePx,
+    required double maxBlur,
+    required double minScale,
+    required bool blurEnabled,
+    required bool clip,
+    required double edgeFadePx,
+    required double activeEdgeFadePx,
+  })  : _animation = animation,
+        _active = active,
+        _hasOutgoing = hasOutgoing,
+        _forward = forward,
+        _slidePx = slidePx,
+        _maxBlur = maxBlur,
+        _minScale = minScale,
+        _blurEnabled = blurEnabled,
+        _clip = clip,
+        _edgeFadePx = edgeFadePx,
+        _activeEdgeFadePx = activeEdgeFadePx;
+
+  Animation<double> _animation;
+  bool _active;
+  bool _hasOutgoing;
+  bool _forward;
+  double _slidePx;
+  double _maxBlur;
+  double _minScale;
+  bool _blurEnabled;
+  bool _clip;
+  double _edgeFadePx;
+  double _activeEdgeFadePx;
+  bool _lastNeedsComp = false;
+
+  final LayerHandle<ShaderMaskLayer> _maskHandle =
+      LayerHandle<ShaderMaskLayer>();
+  final LayerHandle<ClipRectLayer> _clipHandle = LayerHandle<ClipRectLayer>();
+  final LayerHandle<TransformLayer> _transformHandle =
+      LayerHandle<TransformLayer>();
+  final LayerHandle<OpacityLayer> _opacityHandle = LayerHandle<OpacityLayer>();
+  final LayerHandle<ImageFilterLayer> _filterHandle =
+      LayerHandle<ImageFilterLayer>();
+
+  void _onTick() {
+    if (!_active || !_hasOutgoing) return;
+    final nowComp = _needsCompNow;
+    if (nowComp != _lastNeedsComp) {
+      _lastNeedsComp = nowComp;
+      markNeedsCompositingBitsUpdate();
     }
+    markNeedsPaint();
+  }
+
+  bool get _animating => _active && _hasOutgoing && _animation.value < 0.999;
+
+  bool get _needsCompNow =>
+      _animating || (_active && _edgeFadePx > 0.5);
+
+  @override
+  bool get alwaysNeedsCompositing => _needsCompNow;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _lastNeedsComp = _needsCompNow;
+    _animation.addListener(_onTick);
+  }
+
+  @override
+  void detach() {
+    _animation.removeListener(_onTick);
+    super.detach();
+  }
+
+  @override
+  void dispose() {
+    _maskHandle.layer = null;
+    _clipHandle.layer = null;
+    _transformHandle.layer = null;
+    _opacityHandle.layer = null;
+    _filterHandle.layer = null;
+    super.dispose();
+  }
+
+  set animation(Animation<double> v) {
+    if (identical(_animation, v)) return;
+    if (attached) _animation.removeListener(_onTick);
+    _animation = v;
+    if (attached) _animation.addListener(_onTick);
+    _syncCompAndPaint();
+  }
+
+  set active(bool v) {
+    if (_active == v) return;
+    _active = v;
+    _syncCompAndPaint();
+  }
+
+  set hasOutgoing(bool v) {
+    if (_hasOutgoing == v) return;
+    _hasOutgoing = v;
+    _syncCompAndPaint();
+  }
+
+  set forward(bool v) {
+    if (_forward == v) return;
+    _forward = v;
+    if (_animating) markNeedsPaint();
+  }
+
+  set slidePx(double v) {
+    if ((_slidePx - v).abs() < 0.01) return;
+    _slidePx = v;
+    if (_animating) markNeedsPaint();
+  }
+
+  set maxBlur(double v) {
+    if ((_maxBlur - v).abs() < 0.01) return;
+    _maxBlur = v;
+    if (_animating) markNeedsPaint();
+  }
+
+  set minScale(double v) {
+    if ((_minScale - v).abs() < 0.001) return;
+    _minScale = v;
+    if (_animating) markNeedsPaint();
+  }
+
+  set blurEnabled(bool v) {
+    if (_blurEnabled == v) return;
+    _blurEnabled = v;
+    if (_animating) markNeedsPaint();
+  }
+
+  set clip(bool v) {
+    if (_clip == v) return;
+    _clip = v;
+    if (_animating) markNeedsPaint();
+  }
+
+  set edgeFadePx(double v) {
+    if ((_edgeFadePx - v).abs() < 0.1) return;
+    _edgeFadePx = v;
+    _syncCompAndPaint();
+  }
+
+  set activeEdgeFadePx(double v) {
+    if ((_activeEdgeFadePx - v).abs() < 0.1) return;
+    _activeEdgeFadePx = v;
+    if (_animating) markNeedsPaint();
+  }
+
+  void _syncCompAndPaint() {
+    final nowComp = _needsCompNow;
+    if (nowComp != _lastNeedsComp) {
+      _lastNeedsComp = nowComp;
+      markNeedsCompositingBitsUpdate();
+    }
+    markNeedsPaint();
+  }
+
+  SonivaTransitionPose? _currentPose() {
+    if (!_animating) return null;
+    return computeSonivaTransitionPose(
+      _animation.value,
+      _forward,
+      slidePx: _slidePx,
+      maxBlur: _maxBlur,
+      minScale: _minScale,
+      blurEnabled: _blurEnabled,
+    );
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    final pose = _currentPose();
+    if (pose != null && pose.showingOutgoing) return false;
+    return super.hitTest(result, position: position);
+  }
+
+  void _clearAnimLayers() {
+    _clipHandle.layer = null;
+    _transformHandle.layer = null;
+    _opacityHandle.layer = null;
+    _filterHandle.layer = null;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final c = child;
+    if (c == null) return;
+    final pose = _currentPose();
+
     final double activeP = pose == null
         ? 0.0
-        : (pose.tx.abs() / math.max(1.0, widget.slidePx * 0.25))
-            .clamp(0.0, 1.0);
-    final double fadePx = widget.edgeFadePx +
-        (math.max(widget.edgeFadePx, widget.activeEdgeFadePx) -
-                widget.edgeFadePx) *
-            activeP;
-    return _ConditionalEdgeFade(
-      axis: Axis.horizontal,
-      fadeStartPx: fadePx,
-      fadeEndPx: fadePx,
-      startAlpha: fadePx > 0.5 ? 1.0 : 0.0,
-      endAlpha: fadePx > 0.5 ? 1.0 : 0.0,
-      child: clipped,
-    );
+        : (pose.tx.abs() / math.max(1.0, _slidePx * 0.25)).clamp(0.0, 1.0);
+    final double fadePx = _edgeFadePx +
+        (math.max(_edgeFadePx, _activeEdgeFadePx) - _edgeFadePx) * activeP;
+    final bool useMask = fadePx > 0.5 && size.width > 4.0 && size.height > 4.0;
+
+    void paintContent(PaintingContext ctx, Offset off) {
+      if (pose == null) {
+        _clearAnimLayers();
+        ctx.paintChild(c, off);
+        return;
+      }
+      if (pose.opacity <= 0.003) {
+        _clearAnimLayers();
+        return;
+      }
+
+      void paintTransformed(PaintingContext tCtx, Offset tOff) {
+        final double sc = pose.scale;
+        final double cx = size.width * 0.5;
+        final double cy = size.height * 0.5;
+        final m = Matrix4(
+          sc, 0.0, 0.0, 0.0,
+          0.0, sc, 0.0, 0.0,
+          0.0, 0.0, 1.0, 0.0,
+          pose.tx + cx * (1.0 - sc), cy * (1.0 - sc), 0.0, 1.0,
+        );
+        final int alpha = (pose.opacity * 255.0).round().clamp(0, 255);
+        final double sigma = _blurEnabled
+            ? quantizeBlurSigma(pose.blurSigma * 0.72, maxSigma: 6.0)
+            : 0.0;
+
+        void paintInner(PaintingContext innerCtx, Offset innerOff) {
+          if (sigma > 0.0) {
+            final fl = (_filterHandle.layer ?? ImageFilterLayer())
+              ..imageFilter = buildSmoothBlurFilter(
+                sigma,
+                tileMode: TileMode.decal,
+              )
+              ..offset = innerOff;
+            _filterHandle.layer = fl;
+            innerCtx.pushLayer(
+              fl,
+              (fCtx, fOff) => fCtx.paintChild(c, fOff),
+              Offset.zero,
+            );
+          } else {
+            _filterHandle.layer = null;
+            innerCtx.paintChild(c, innerOff);
+          }
+        }
+
+        _transformHandle.layer = tCtx.pushTransform(
+          needsCompositing,
+          tOff,
+          m,
+          (opCtx, opOff) {
+            if (alpha < 254) {
+              _opacityHandle.layer = opCtx.pushOpacity(
+                opOff,
+                alpha,
+                paintInner,
+                oldLayer: _opacityHandle.layer,
+              );
+            } else {
+              _opacityHandle.layer = null;
+              paintInner(opCtx, opOff);
+            }
+          },
+          oldLayer: _transformHandle.layer,
+        );
+      }
+
+      if (_clip) {
+        _clipHandle.layer = ctx.pushClipRect(
+          needsCompositing,
+          off,
+          Offset.zero & size,
+          paintTransformed,
+          oldLayer: _clipHandle.layer,
+        );
+      } else {
+        _clipHandle.layer = null;
+        paintTransformed(ctx, off);
+      }
+    }
+
+    if (!useMask) {
+      _maskHandle.layer = null;
+      paintContent(context, offset);
+      return;
+    }
+
+    final bounds = Offset.zero & size;
+    final sStop = (fadePx / math.max(1.0, size.width)).clamp(0.0, 0.35);
+    final eStop = 1.0 - sStop;
+    final shader = LinearGradient(
+      begin: Alignment.centerLeft,
+      end: Alignment.centerRight,
+      stops: [0.0, sStop, eStop, 1.0],
+      colors: const [
+        Colors.transparent,
+        Colors.white,
+        Colors.white,
+        Colors.transparent,
+      ],
+    ).createShader(bounds);
+    final maskLayer = (_maskHandle.layer ?? ShaderMaskLayer())
+      ..shader = shader
+      ..maskRect = offset & size
+      ..blendMode = BlendMode.dstIn;
+    _maskHandle.layer = maskLayer;
+    context.pushLayer(maskLayer, paintContent, offset);
   }
 }
 
@@ -1577,7 +1924,11 @@ ImageFilter buildSmoothAnisotropicBlur(
   return chain;
 }
 
-/// Builds a fast, zero-mosaic Gaussian `ImageFilter`:
+final ImageFilter _kIdentityBlurFilter =
+    ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0);
+final Map<int, ImageFilter> _smoothBlurFilterCache = {};
+
+/// Builds a fast, zero-mosaic Gaussian `ImageFilter` (cached by quantized parameters -> zero per-frame allocs!):
 /// - Quantizes `sigma` to `0.5px` steps so animated blurs never thrash Skia's kernel cache!
 /// - For `sigma <= 10.5` (strictly below Skia's coarse 8x/16x mipmap pixel-block threshold):
 ///   uses a SINGLE fast blur pass (halving GPU/CPU blur passes!).
@@ -1590,43 +1941,60 @@ ImageFilter buildSmoothBlurFilter(
 }) {
   final qSigma = quantizeBlurSigma(sigma, step: 0.5, maxSigma: 48.0);
   if (qSigma <= 0.0) {
-    return ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0, tileMode: tileMode);
+    return tileMode == TileMode.clamp
+        ? _kIdentityBlurFilter
+        : ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0, tileMode: tileMode);
   }
-  final satT = boostSaturation ? saturationMix.clamp(0.0, 1.0) : 0.0;
+  final satStep = boostSaturation
+      ? (saturationMix.clamp(0.0, 1.0) * 20.0).round()
+      : 0;
+  final cacheKey =
+      ((qSigma * 2.0).round() << 10) | (satStep << 4) | tileMode.index;
+  final cached = _smoothBlurFilterCache[cacheKey];
+  if (cached != null) return cached;
+
+  final satT = satStep / 20.0;
+  final ImageFilter built;
   if (qSigma <= 10.5) {
     final single = ImageFilter.blur(
       sigmaX: qSigma,
       sigmaY: qSigma,
       tileMode: tileMode,
     );
-    return satT > 0.02
+    built = satT > 0.02
         ? ImageFilter.compose(
             outer: ColorFilter.matrix(_lerpFrostSatMatrix(satT)),
             inner: single,
           )
         : single;
-  }
-  // Effective sigma of two cascaded Gaussians is `pass * sqrt(2)` -> `pass = qSigma * 0.55` stays <= 9.5!
-  final pass = quantizeBlurSigma(qSigma * 0.55, step: 0.5, maxSigma: 9.5);
-  final first = ImageFilter.blur(
-    sigmaX: pass,
-    sigmaY: pass,
-    tileMode: tileMode,
-  );
-  final mid = satT > 0.02
-      ? ImageFilter.compose(
-          outer: ColorFilter.matrix(_lerpFrostSatMatrix(satT)),
-          inner: first,
-        )
-      : first;
-  return ImageFilter.compose(
-    outer: ImageFilter.blur(
+  } else {
+    // Effective sigma of two cascaded Gaussians is `pass * sqrt(2)` -> `pass = qSigma * 0.55` stays <= 9.5!
+    final pass = quantizeBlurSigma(qSigma * 0.55, step: 0.5, maxSigma: 9.5);
+    final first = ImageFilter.blur(
       sigmaX: pass,
       sigmaY: pass,
       tileMode: tileMode,
-    ),
-    inner: mid,
-  );
+    );
+    final mid = satT > 0.02
+        ? ImageFilter.compose(
+            outer: ColorFilter.matrix(_lerpFrostSatMatrix(satT)),
+            inner: first,
+          )
+        : first;
+    built = ImageFilter.compose(
+      outer: ImageFilter.blur(
+        sigmaX: pass,
+        sigmaY: pass,
+        tileMode: tileMode,
+      ),
+      inner: mid,
+    );
+  }
+  if (_smoothBlurFilterCache.length > 96) {
+    _smoothBlurFilterCache.clear();
+  }
+  _smoothBlurFilterCache[cacheKey] = built;
+  return built;
 }
 
 /// Authentic mobile Material 3 Expressive creamy matte frosted blur (`Blur.kt` `GlassLayout`):
@@ -1717,7 +2085,7 @@ class _FrostedGlassState extends State<FrostedGlass>
         );
 
         // Keep BackdropFilter permanently in the tree via `enabled:` so toggling Material Blur
-        // NEVER remounts descendant state; skip allocating blur filters when disabled (`curSigma <= 0.20`).
+        // NEVER remounts descendant state; when blur is OFF (`qSigma == 0.0`), skip GPU ClipRRect mask!
         final qSigma = quantizeBlurSigma(curSigma, step: 0.5, maxSigma: 28.0);
         final filter = qSigma > 0.0
             ? buildSmoothBlurFilter(
@@ -1725,9 +2093,10 @@ class _FrostedGlassState extends State<FrostedGlass>
                 boostSaturation: true,
                 saturationMix: t,
               )
-            : ImageFilter.blur(sigmaX: 0.0, sigmaY: 0.0);
+            : _kIdentityBlurFilter;
         final clipped = ClipRRect(
           borderRadius: widget.borderRadius,
+          clipBehavior: qSigma > 0.0 ? Clip.antiAlias : Clip.none,
           child: widget.grouped
               ? BackdropFilter.grouped(
                   enabled: qSigma > 0.0,
@@ -3434,8 +3803,17 @@ class _WavySeekBarState extends State<WavySeekBar>
     }
     if (!_dragging && !_gliding) {
       final diff = (widget.progress - _playheadFilter.value).abs();
-      // Large jump (track switch or seek > 3.5%) snaps cleanly; normal playback ticks predictively glide!
-      if (!widget.playing || diff > 0.035) {
+      // While collapsed in the PlayBar (`expandP < 0.05`), skip 120Hz predictive ticker completely
+      // and only step when progress moves >= ~0.4px (cuts resting background repaints from 144Hz -> ~2Hz!).
+      if (widget.expandP < 0.05) {
+        _playheadTicker?.stop();
+        _lastPlayheadElapsed = Duration.zero;
+        if (!widget.playing || diff >= 0.0012 || widget.progress <= 0.0005 || widget.progress >= 0.9995) {
+          _playheadFilter.snap(widget.progress);
+          _glideCtrl.value = widget.progress;
+        }
+      } else if (!widget.playing || diff > 0.035) {
+        // Large jump (track switch or seek > 3.5%) snaps cleanly; normal expanded playback predictively glides!
         _playheadFilter.snap(widget.progress);
         _glideCtrl.value = widget.progress;
         _playheadTicker?.stop();
@@ -3543,9 +3921,7 @@ class _WavySeekBarState extends State<WavySeekBar>
                   ]),
                   builder: (_, _) => CustomPaint(
                     painter: _WavySeekPainter(
-                      progress: _dragging
-                          ? _dragFrac
-                          : (_gliding ? _glideCtrl.value : widget.progress),
+                      progress: _dragging ? _dragFrac : _glideCtrl.value,
                       buffered: widget.buffered,
                       phase: _waveCtrl.value * math.pi * 2,
                       amp: _dragging ? 0.0 : _ampCtrl.value,
@@ -5087,6 +5463,11 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
     _ticker = createTicker(_step);
   }
 
+  static const TextHeightBehavior _kDescenderSafeHeight = TextHeightBehavior(
+    applyHeightToFirstAscent: true,
+    applyHeightToLastDescent: true,
+  );
+
   TextPainter _ensurePainter(TextScaler scaler) {
     if (_tp == null || _tpText != widget.text || _tpStyle != widget.style) {
       _tp?.dispose();
@@ -5097,6 +5478,7 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
         maxLines: 1,
         textDirection: TextDirection.ltr,
         textScaler: scaler,
+        textHeightBehavior: _kDescenderSafeHeight,
       )..layout();
       _textW = _tp!.width;
     }
@@ -5154,6 +5536,7 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
         widget.text,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
+        textHeightBehavior: _kDescenderSafeHeight,
         style: widget.style,
       );
     }
@@ -5165,8 +5548,14 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
         final needsScroll = _textW > _viewW + 2;
         _syncTicker(needsScroll);
         if (!needsScroll) {
-          return Text(widget.text,
-              maxLines: 1, overflow: TextOverflow.clip, style: widget.style);
+          return Text(
+            widget.text,
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.visible,
+            textHeightBehavior: _kDescenderSafeHeight,
+            style: widget.style,
+          );
         }
         final loopSpan = _textW + _gap;
         return MouseRegion(
@@ -5190,7 +5579,8 @@ class _DraggableMarqueeState extends State<DraggableMarquee>
               child: ClipRect(
                 child: SizedBox(
                   width: _viewW,
-                  height: tp.height,
+                  // +4px vertical clearance preserves descenders (`g`, `y`, `p`, `j`, `q`) during horizontal marquee!
+                  height: tp.height + 4.0,
                   child: CustomPaint(
                     painter: _MarqueePainter(
                       tp: tp,
@@ -5221,8 +5611,8 @@ class _MarqueePainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final offset = offN.value;
-    tp.paint(canvas, Offset(-offset, 0));
-    tp.paint(canvas, Offset(loopSpan - offset, 0));
+    tp.paint(canvas, Offset(-offset, 1.0));
+    tp.paint(canvas, Offset(loopSpan - offset, 1.0));
   }
 
   @override

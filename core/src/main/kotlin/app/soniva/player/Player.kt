@@ -539,17 +539,18 @@ object Player {
             return
         }
         val metered = isMetered()
+        val allowWebm = !useAdts && host.supportsWebmAudio()
         SonivaRuntime.playBg({
             val cached = synchronized(streamCache) { streamCache[song.videoId] }
             var playerSong: Song? = null
-            var s = if (cached != null && cached.expiresAt > System.currentTimeMillis() + 60_000 && (!useAdts || cached.mime.contains("mp4"))) cached
-            else YTM.stream(song.videoId, !useAdts).also { playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
+            var s = if (cached != null && cached.expiresAt > System.currentTimeMillis() + 60_000 && (allowWebm || cached.mime.contains("mp4"))) cached
+            else YTM.stream(song.videoId, allowWebm).also { playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
             val localAdts = if (useAdts && s.mime.contains("mp4")) {
                 try {
                     AdtsCache.prepare(SonivaRuntime.cacheDir, song.videoId, s, startMs)
                 } catch (e: StreamGoneException) {
                     synchronized(streamCache) { streamCache.remove(song.videoId) }
-                    s = YTM.stream(song.videoId, !useAdts, excludeClient = s.client).also { if (playerSong == null) playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
+                    s = YTM.stream(song.videoId, allowWebm, excludeClient = s.client).also { if (playerSong == null) playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
                     AdtsCache.prepare(SonivaRuntime.cacheDir, song.videoId, s, startMs)
                 }
             } else null
@@ -559,7 +560,7 @@ object Player {
                     StreamProxy.prepareProgressive(song.videoId, s, metered, prog) { myToken != token }
                 } catch (e: StreamGoneException) {
                     synchronized(streamCache) { streamCache.remove(song.videoId) }
-                    s = YTM.stream(song.videoId, !useAdts, excludeClient = s.client).also { if (playerSong == null) playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
+                    s = YTM.stream(song.videoId, allowWebm, excludeClient = s.client).also { if (playerSong == null) playerSong = it.song }.stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
                     StreamProxy.prepareProgressive(song.videoId, s, metered, prog) { myToken != token }
                 } catch (_: Throwable) { null }
             } else null
@@ -950,9 +951,10 @@ object Player {
                     is SoundCloud.PlaybackSource.Hls -> Triple(src.stream, null as AdtsCache.LocalAdts?, Triple(null as StreamProxy.ProgressiveTrack?, null as File?, src.track as Any?))
                 }
             } else {
+                val allowWebm = !useAdts && host.supportsWebmAudio()
                 val cached = synchronized(streamCache) { streamCache[song.videoId] }
-                var s = if (cached != null && cached.expiresAt > System.currentTimeMillis() + 60_000 && (!useAdts || cached.mime.contains("mp4"))) cached
-                else YTM.stream(song.videoId, !useAdts).stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
+                var s = if (cached != null && cached.expiresAt > System.currentTimeMillis() + 60_000 && (allowWebm || cached.mime.contains("mp4"))) cached
+                else YTM.stream(song.videoId, allowWebm).stream.also { synchronized(streamCache) { streamCache[song.videoId] = it } }
                 val localAdts = if (useAdts && s.mime.contains("mp4")) {
                     try { AdtsCache.prepare(SonivaRuntime.cacheDir, song.videoId, s, nextInStartMs) } catch (_: Throwable) { null }
                 } else null

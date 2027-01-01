@@ -461,11 +461,10 @@ class _SonivaShellState extends State<SonivaShell>
                       ),
                     ),
 
-                  // 1) Main Content: Offstage + TickerMode paused whenever Now Playing or Setup Popup
-                  //    fully covers the screen -> ZERO wasted background tickers or overdraw!
+                  // 1) Main Content: GPU-cached RepaintBoundary + Offstage/TickerMode paused when covered!
                   AnimatedBuilder(
                     animation: _expandCtrl,
-                    child: mainContent,
+                    child: RepaintBoundary(child: mainContent),
                     builder: (_, child) {
                       final fullyCovered = _expandCtrl.value >= 0.999;
                       final pauseTickers =

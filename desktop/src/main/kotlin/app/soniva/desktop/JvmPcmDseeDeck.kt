@@ -586,6 +586,52 @@ object WinMediaFoundationLocator {
     }
 }
 
+/**
+ * Locates the bundled Universal macOS (`arm64` + `x86_64`) CoreAudio / AudioToolbox 32-bit Float decoder
+ * (`Soniva.app/Contents/Resources/bin/soniva-mac-dec`) so macOS plays audio out of the box without FFmpeg.
+ */
+object MacCoreAudioLocator {
+    @Volatile private var cached: String? = null
+
+    fun isMacHost(osName: String = System.getProperty("os.name", "")): Boolean =
+        osName.lowercase(Locale.US).contains("mac")
+
+    internal fun candidatePaths(
+        envOverride: String?,
+        javaHome: String?,
+        filesDir: File?,
+        workDir: File = File("."),
+    ): List<File> = buildList {
+        envOverride?.trim()?.takeIf { it.isNotEmpty() }?.let { add(File(it)) }
+        javaHome?.trim()?.takeIf { it.isNotEmpty() }?.let { jh ->
+            // Inside Soniva.app: java.home is Contents/Resources/runtime-{arm64,x64}
+            val jhFile = File(jh)
+            jhFile.parentFile?.let { add(File(it, "bin/soniva-mac-dec")) }
+            add(File(jhFile, "bin/soniva-mac-dec"))
+        }
+        filesDir?.let { add(File(it, "bin/soniva-mac-dec")) }
+        add(File(workDir, "bin/soniva-mac-dec"))
+        add(File(workDir, "desktop/build/dist/Soniva.app/Contents/Resources/bin/soniva-mac-dec"))
+    }
+
+    fun find(): String? {
+        if (!isMacHost()) return null
+        cached?.let { if (File(it).isFile && File(it).canExecute()) return it }
+        val dirs = candidatePaths(
+            envOverride = System.getenv("SONIVA_MAC_DECODER"),
+            javaHome = System.getProperty("java.home"),
+            filesDir = try { SonivaRuntime.filesDir } catch (_: Throwable) { null },
+        )
+        for (f in dirs) {
+            if (f.isFile && f.canExecute()) {
+                cached = f.absolutePath
+                return cached
+            }
+        }
+        return null
+    }
+}
+
 /** Abstract PCM output sink (real 24-bit/16-bit SourceDataLine in production; injectable capture sink for headless tests). */
 interface PcmAudioSink {
     val bufferFrames: Int
@@ -1585,11 +1631,11 @@ class JvmPcmDseeDeck(
     private fun openFfmpegStream(target: String, startMs: Long, hintDurMs: Int): PcmStream {
         val ffmpeg = FfmpegLocator.find()
         if (ffmpeg == null) {
-            val winDec = WinMediaFoundationLocator.find()
-            if (winDec != null) return openWinMediaFoundationStream(winDec, target, startMs, hintDurMs)
+            val nativeDec = WinMediaFoundationLocator.find() ?: MacCoreAudioLocator.find()
+            if (nativeDec != null) return openNativeSpf2Stream(nativeDec, target, startMs, hintDurMs)
             val os = System.getProperty("os.name", "").lowercase()
             val msg = when {
-                "mac" in os -> "FFmpeg が見つかりません。ターミナルで \"brew install ffmpeg\" を実行してください。"
+                "mac" in os -> "FFmpeg または同梱 CoreAudio デコーダーが見つかりません。Soniva を再インストールするか \"brew install ffmpeg\" を実行してください。"
                 "win" in os -> "FFmpeg が見つかりません。PATH または %APPDATA%\\Soniva\\bin\\ffmpeg.exe に配置してください。"
                 else -> "FFmpeg が見つかりません。パッケージマネージャで ffmpeg をインストールしてください。"
             }
@@ -1642,11 +1688,11 @@ class JvmPcmDseeDeck(
         }
     }
 
-    private fun openWinMediaFoundationStream(winDec: String, target: String, startMs: Long, hintDurMs: Int): PcmStream {
+    private fun openNativeSpf2Stream(decBin: String, target: String, startMs: Long, hintDurMs: Int): PcmStream {
         val resolvedTarget = if (target.startsWith("file:", ignoreCase = true)) {
             try { File(java.net.URI(target)).absolutePath } catch (_: Throwable) { target }
         } else target
-        val proc = ProcessBuilder(winDec, resolvedTarget, startMs.coerceAtLeast(0L).toString()).start()
+        val proc = ProcessBuilder(decBin, resolvedTarget, startMs.coerceAtLeast(0L).toString()).start()
         activeProcess = proc
         val errLines = java.util.Collections.synchronizedList(ArrayList<String>(4))
         val errThread = Thread({
@@ -1655,7 +1701,7 @@ class JvmPcmDseeDeck(
                     ls.forEach { line -> if (errLines.size < 4) errLines.add(line) }
                 }
             } catch (_: Throwable) { }
-        }, "soniva-winmf-err").apply { isDaemon = true }
+        }, "soniva-native-dec-err").apply { isDaemon = true }
         errThread.start()
 
         val bis = BufferedInputStream(proc.inputStream, 65536)

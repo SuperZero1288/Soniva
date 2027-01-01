@@ -2702,6 +2702,93 @@ Soniva Desktop（`FORM 00.01.000-beta.2`）です。
     final win = resolveEngineRuntimeSubdirs(isMacOS: false);
     expect(win.first, 'runtime/bin');
   });
+
+  testWidgets('DraggableMarquee preserves glyph descenders for both short and scrolling titles',
+      (tester) async {
+    const titleStyle = TextStyle(
+      fontFamily: kFontSans,
+      fontSize: 24,
+      fontWeight: FontWeight.w600,
+      height: 1.30,
+    );
+    await tester.pumpWidget(const MaterialApp(
+      home: Scaffold(
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: 320,
+              child: DraggableMarquee(
+                key: Key('short_descender_title'),
+                text: 'Magic gyjpq',
+                enabled: true,
+                style: titleStyle,
+              ),
+            ),
+            SizedBox(
+              width: 140,
+              child: DraggableMarquee(
+                key: Key('long_descender_title'),
+                text: 'Magic gyjpq Very Long Song Title For Marquee Clearance',
+                enabled: true,
+                style: titleStyle,
+              ),
+            ),
+          ],
+        ),
+      ),
+    ));
+    await tester.pump();
+    final shortSize = tester.getSize(find.byKey(const Key('short_descender_title')));
+    final longSize = tester.getSize(find.byKey(const Key('long_descender_title')));
+    expect(shortSize.height, greaterThanOrEqualTo(24 * 1.25));
+    expect(longSize.height, greaterThan(shortSize.height));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SonivaTransitionSwitcher drives GPU pose without per-frame child rebuilds',
+      (tester) async {
+    int pageABuilds = 0;
+    int pageBBuilds = 0;
+    Widget buildSwitcher(String key, bool motionBlur) => MaterialApp(
+          home: MotionBlurConfig(
+            enabled: motionBlur,
+            child: Scaffold(
+              body: SonivaTransitionSwitcher(
+                pageKey: key,
+                forward: true,
+                duration: const Duration(milliseconds: 300),
+                keepAliveKeys: const {'A'},
+                child: key == 'A'
+                    ? Builder(builder: (_) {
+                        pageABuilds++;
+                        return const Text('Page A');
+                      })
+                    : Builder(builder: (_) {
+                        pageBBuilds++;
+                        return const Text('Page B');
+                      }),
+              ),
+            ),
+          ),
+        );
+
+    await tester.pumpWidget(buildSwitcher('A', false));
+    await tester.pump();
+    final aInit = pageABuilds;
+
+    await tester.pumpWidget(buildSwitcher('B', false));
+    // Pump 18 frames across the full 300ms transition (t = 0 -> 1)
+    for (int i = 0; i < 18; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+
+    // Child pages must NOT rebuild on every VSync frame during the transition!
+    expect(pageABuilds - aInit, lessThanOrEqualTo(4));
+    expect(pageBBuilds, lessThanOrEqualTo(4));
+    expect(find.text('Page B'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _MountCounterWidget extends StatefulWidget {

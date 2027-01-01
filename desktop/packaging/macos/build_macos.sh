@@ -60,8 +60,135 @@ if [[ "$ARCHS" != *"arm64"* || "$ARCHS" != *"x86_64"* ]]; then
     exit 1
 fi
 
-mkdir -p "$APP_BUNDLE/Contents/Resources/engine"
+mkdir -p "$APP_BUNDLE/Contents/Resources/engine" "$APP_BUNDLE/Contents/Resources/bin"
 cp "$ROOT_DIR/desktop/build/engine-libs/"*.jar "$APP_BUNDLE/Contents/Resources/engine/"
+
+echo "==> [3.0/6] Compiling Universal macOS CoreAudio 32-bit Float decoder (arm64 + x86_64)..."
+MAC_DEC_SRC="$ROOT_DIR/desktop/native/macos/SonivaMacDecoder.swift"
+MAC_DEC_OUT="$APP_BUNDLE/Contents/Resources/bin/soniva-mac-dec"
+MAC_DEC_TMP="$ROOT_DIR/desktop/build/tmp-mac-dec"
+rm -rf "$MAC_DEC_TMP" && mkdir -p "$MAC_DEC_TMP"
+swiftc -O -parse-as-library -target arm64-apple-macos12.0 \
+    -framework Foundation -framework AudioToolbox \
+    "$MAC_DEC_SRC" -o "$MAC_DEC_TMP/soniva-mac-dec-arm64"
+swiftc -O -parse-as-library -target x86_64-apple-macos12.0 \
+    -framework Foundation -framework AudioToolbox \
+    "$MAC_DEC_SRC" -o "$MAC_DEC_TMP/soniva-mac-dec-x86_64"
+lipo -create -output "$MAC_DEC_OUT" \
+    "$MAC_DEC_TMP/soniva-mac-dec-arm64" \
+    "$MAC_DEC_TMP/soniva-mac-dec-x86_64"
+chmod +x "$MAC_DEC_OUT"
+DEC_ARCHS="$(lipo -archs "$MAC_DEC_OUT")"
+echo "Verified Universal decoder architectures: $DEC_ARCHS"
+if [[ "$DEC_ARCHS" != *"arm64"* || "$DEC_ARCHS" != *"x86_64"* ]]; then
+    echo "ERROR: soniva-mac-dec must be Universal (arm64 + x86_64), got: $DEC_ARCHS" >&2
+    exit 1
+fi
+
+echo "==> [3.0b/6] Smoke-testing soniva-mac-dec (local M4A, local ADTS AAC + seek + probe, HTTP 206 Range, HTTP streaming)..."
+python3 - "$MAC_DEC_OUT" "$MAC_DEC_TMP" <<'PY'
+import http.server, math, os, socketserver, struct, subprocess, sys, threading, wave
+
+dec, tmp = sys.argv[1], sys.argv[2]
+wav_p = os.path.join(tmp, "tone.wav")
+m4a_p = os.path.join(tmp, "tone.m4a")
+aac_p = os.path.join(tmp, "tone.aac")
+
+sr = 48000
+n_frames = sr * 2 # 2.0 seconds stereo 440Hz sine
+with wave.open(wav_p, "wb") as w:
+    w.setnchannels(2)
+    w.setsampwidth(2)
+    w.setframerate(sr)
+    samples = bytearray()
+    for i in range(n_frames):
+        v = int(16000 * math.sin(2.0 * math.pi * 440.0 * i / sr))
+        samples += struct.pack("<hh", v, v)
+    w.writeframes(samples)
+
+subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", wav_p, m4a_p], check=True)
+subprocess.run(["afconvert", "-f", "adts", "-d", "aac", wav_p, aac_p], check=True)
+
+def check_spf2(label, target, start_ms=0, min_frames=24000):
+    res = subprocess.run([dec, target, str(start_ms)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    assert res.returncode == 0, f"{label}: rc={res.returncode} stderr={res.stderr.decode()}"
+    data = res.stdout
+    assert len(data) >= 20, f"{label}: short stdout {len(data)}"
+    magic = data[:4]
+    assert magic == b"SPF2", f"{label}: bad magic {magic!r}"
+    out_sr, out_ch, out_bits, dur_ms = struct.unpack("<ihhq", data[4:20])
+    assert out_sr in (44100, 48000), f"{label}: bad sr {out_sr}"
+    assert out_ch == 2 and out_bits == 32, f"{label}: bad ch/bits {out_ch}/{out_bits}"
+    pcm_bytes = len(data) - 20
+    frames = pcm_bytes // (out_ch * 4)
+    assert frames >= min_frames, f"{label}: too few frames {frames} (expected >= {min_frames})"
+    # Verify non-silent finite float audio
+    floats = struct.unpack(f"<{min(4096, frames * out_ch)}f", data[20:20 + min(4096, frames * out_ch) * 4])
+    peak = max(abs(x) for x in floats if math.isfinite(x))
+    assert peak > 0.05, f"{label}: audio peak too quiet ({peak})"
+    print(f"  PASS {label}: sr={out_sr} ch={out_ch} durMs={dur_ms} frames={frames} peak={peak:.3f}")
+
+# 1) Probe duration
+probe = subprocess.run([dec, "--probe", m4a_p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=True)
+p_ms = int(probe.stdout.decode().strip())
+assert 1500 <= p_ms <= 2600, f"probe duration out of range: {p_ms}"
+print(f"  PASS --probe m4a: {p_ms}ms")
+
+# 2) Local M4A & Local ADTS AAC (with seek!)
+check_spf2("local M4A", m4a_p, 0, min_frames=80000)
+check_spf2("local ADTS AAC", aac_p, 0, min_frames=80000)
+check_spf2("local ADTS AAC seek 500ms", aac_p, 500, min_frames=50000)
+
+# 3) Local HTTP server (Range 206 M4A + unbounded streaming ADTS AAC)
+m4a_bytes = open(m4a_p, "rb").read()
+aac_bytes = open(aac_p, "rb").read()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.path.startswith("/range.m4a"):
+            total = len(m4a_bytes)
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                s, _, e = rng[6:].partition("-")
+                start = int(s) if s else 0
+                end = min(int(e), total - 1) if e else total - 1
+                chunk = m4a_bytes[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", "audio/mp4")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mp4")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                self.wfile.write(m4a_bytes)
+        elif self.path.startswith("/stream.aac"):
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/aac")
+            self.end_headers()
+            for off in range(0, len(aac_bytes), 4096):
+                self.wfile.write(aac_bytes[off:off + 4096])
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+try:
+    check_spf2("HTTP 206 Range M4A", f"http://127.0.0.1:{port}/range.m4a", 0, min_frames=80000)
+    check_spf2("HTTP streaming ADTS AAC", f"http://127.0.0.1:{port}/stream.aac", 0, min_frames=80000)
+finally:
+    srv.shutdown()
+    srv.server_close()
+PY
+rm -rf "$MAC_DEC_TMP"
 
 HOST_ARCH="$(uname -m)"
 HOST_JAVA_HOME="$(dirname "$(dirname "$(command -v jlink)")")"
@@ -152,12 +279,6 @@ fi
 
 echo "3) Gatekeeper 検疫属性を解除しています..."
 xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || sudo xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
-
-if ! command -v ffmpeg >/dev/null 2>&1 && [[ ! -x /opt/homebrew/bin/ffmpeg && ! -x /usr/local/bin/ffmpeg ]]; then
-    echo ""
-    echo "[ヒント] 音声再生には FFmpeg が必要です。未導入の場合は以下を実行してください:"
-    echo "  brew install ffmpeg"
-fi
 
 echo ""
 echo "インストールが完了しました！ Soniva を起動します..."
