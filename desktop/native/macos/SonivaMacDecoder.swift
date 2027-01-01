@@ -626,15 +626,18 @@ private func runDecoderMain() -> Int32 {
     let startMs: Int64 = (!probeOnly && args.count >= 3) ? (Int64(args[2]) ?? 0) : 0
 
     if !probeOnly {
-        // Exit immediately if parent JVM stdin pipe closes so orphan decoder processes never linger.
-        let watcher = Thread {
-            var buf = [UInt8](repeating: 0, count: 16)
-            while true {
-                let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
-                if n <= 0 { _exit(0) }
+        // Exit immediately if parent JVM's stdin pipe closes (only watch real pipes, never /dev/null or regular files).
+        var st = stat()
+        if fstat(STDIN_FILENO, &st) == 0 && (st.st_mode & S_IFMT) == S_IFIFO {
+            let watcher = Thread {
+                var buf = [UInt8](repeating: 0, count: 16)
+                while true {
+                    let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
+                    if n <= 0 { _exit(0) }
+                }
             }
+            watcher.start()
         }
-        watcher.start()
     }
 
     if target.hasPrefix("http://") || target.hasPrefix("https://") {

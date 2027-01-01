@@ -109,11 +109,23 @@ with wave.open(wav_p, "wb") as w:
 subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", wav_p, m4a_p], check=True)
 subprocess.run(["afconvert", "-f", "adts", "-d", "aac", wav_p, aac_p], check=True)
 
-def check_spf2(label, target, start_ms=0, min_frames=24000):
-    res = subprocess.run([dec, target, str(start_ms)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-    assert res.returncode == 0, f"{label}: rc={res.returncode} stderr={res.stderr.decode()}"
-    data = res.stdout
-    assert len(data) >= 20, f"{label}: short stdout {len(data)}"
+def check_spf2(label, target, start_ms=0, min_frames=24000, use_pipe=True):
+    if use_pipe:
+        # Mirror Java ProcessBuilder: keep stdin pipe open while reading full decoded PCM stdout
+        proc = subprocess.Popen([dec, target, str(start_ms)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            data = proc.stdout.read()
+            err = proc.stderr.read()
+            proc.stdin.close()
+            rc = proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    else:
+        res = subprocess.run([dec, target, str(start_ms)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        data, err, rc = res.stdout, res.stderr, res.returncode
+    assert rc == 0, f"{label}: rc={rc} stderr={err.decode(errors='replace')}"
+    assert len(data) >= 20, f"{label}: short stdout {len(data)} stderr={err.decode(errors='replace')}"
     magic = data[:4]
     assert magic == b"SPF2", f"{label}: bad magic {magic!r}"
     out_sr, out_ch, out_bits, dur_ms = struct.unpack("<ihhq", data[4:20])
@@ -129,13 +141,14 @@ def check_spf2(label, target, start_ms=0, min_frames=24000):
     print(f"  PASS {label}: sr={out_sr} ch={out_ch} durMs={dur_ms} frames={frames} peak={peak:.3f}")
 
 # 1) Probe duration
-probe = subprocess.run([dec, "--probe", m4a_p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=True)
+probe = subprocess.run([dec, "--probe", m4a_p], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=True)
 p_ms = int(probe.stdout.decode().strip())
 assert 1500 <= p_ms <= 2600, f"probe duration out of range: {p_ms}"
 print(f"  PASS --probe m4a: {p_ms}ms")
 
-# 2) Local M4A & Local ADTS AAC (with seek!)
-check_spf2("local M4A", m4a_p, 0, min_frames=80000)
+# 2) Local M4A (both live stdin pipe & DEVNULL) & Local ADTS AAC (with seek!)
+check_spf2("local M4A (pipe)", m4a_p, 0, min_frames=80000, use_pipe=True)
+check_spf2("local M4A (devnull)", m4a_p, 0, min_frames=80000, use_pipe=False)
 check_spf2("local ADTS AAC", aac_p, 0, min_frames=80000)
 check_spf2("local ADTS AAC seek 500ms", aac_p, 500, min_frames=50000)
 
