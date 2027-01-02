@@ -13,6 +13,7 @@ import 'package:flutter/services.dart';
 import 'engine.dart';
 import 'models.dart';
 import 'motion_kit.dart';
+import 'setup_popup.dart';
 
 const List<(String, int)> kSeedPalette = [
   ('パープル', 0xFF6750A4),
@@ -429,17 +430,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            'Soniva について',
-                            style: TextStyle(
-                              fontFamily: kFontSans,
-                              fontSize: 16.5,
-                              fontWeight: FontWeight.w600,
-                              color: cs.onSurface,
-                            ),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                'Soniva について',
+                                style: TextStyle(
+                                  fontFamily: kFontSans,
+                                  fontSize: 16.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.onSurface,
+                                ),
+                              ),
+                              if (splitFormVersionBadge(store.state.version).chip.isNotEmpty)
+                                Container(
+                                  key: const Key('settings_hub_channel_chip'),
+                                  margin: const EdgeInsets.only(left: 8),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: cs.tertiaryContainer,
+                                    borderRadius: BorderRadius.circular(99),
+                                  ),
+                                  child: Text(
+                                    splitFormVersionBadge(store.state.version).chip,
+                                    style: TextStyle(
+                                      fontFamily: kFontMono,
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: cs.onTertiaryContainer,
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
                           Text(
-                            'FORM ${store.state.version} • 更新確認・リンク・初期設定',
+                            '${splitFormVersionBadge(store.state.version).base} • 更新確認・リンク・初期設定',
                             style: TextStyle(
                               fontFamily: kFontSans,
                               fontSize: 13,
@@ -2095,22 +2121,52 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                         ),
                         const SizedBox(height: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: cs.primaryContainer,
-                            borderRadius: BorderRadius.circular(99),
-                          ),
-                          child: Text(
-                            'FORM ${store.state.version} • ${store.state.os}',
-                            style: TextStyle(
-                              fontFamily: kFontMono,
-                              fontSize: 12.5,
-                              color: cs.onPrimaryContainer,
-                            ),
-                          ),
-                        ),
+                        Builder(builder: (_) {
+                          final verBadge =
+                              splitFormVersionBadge(store.state.version);
+                          return Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: cs.primaryContainer,
+                                  borderRadius: BorderRadius.circular(99),
+                                ),
+                                child: Text(
+                                  '${verBadge.base} • ${store.state.os}',
+                                  style: TextStyle(
+                                    fontFamily: kFontMono,
+                                    fontSize: 12.5,
+                                    color: cs.onPrimaryContainer,
+                                  ),
+                                ),
+                              ),
+                              if (verBadge.chip.isNotEmpty)
+                                Container(
+                                  key: const Key('settings_about_channel_chip'),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: cs.tertiaryContainer,
+                                    borderRadius: BorderRadius.circular(99),
+                                  ),
+                                  child: Text(
+                                    verBadge.chip,
+                                    style: TextStyle(
+                                      fontFamily: kFontMono,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: cs.onTertiaryContainer,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          );
+                        }),
                         const SizedBox(height: 6),
                         Text(
                           'Flutter GPU Material 3 Expressive UI + Headless Audio Engine',

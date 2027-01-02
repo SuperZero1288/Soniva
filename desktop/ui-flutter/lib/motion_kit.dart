@@ -491,6 +491,9 @@ SonivaTransitionPose computeSonivaTransitionPose(
   final theta = math.pi * tc;
   // Unified gentle mountain envelope: 0 -> 1 (at t=0.5) -> 0
   final mountain = math.sin(theta).clamp(0.0, 1.0);
+  // Plush C2 zero-velocity & zero-acceleration floating bell (`sin³(πt)`) so shrinking floats softly!
+  final softBell = mountain * mountain;
+  final scaleBell = softBell * mountain;
   // Single continuous S-progression 0 -> 1 whose derivative is the same gentle mountain sin(πt)
   final s = 0.5 * (1.0 - math.cos(theta));
   final cosAbs = math.cos(theta).abs();
@@ -499,8 +502,8 @@ SonivaTransitionPose computeSonivaTransitionPose(
           ? math.pow(cosAbs, 1.15).toDouble()
           : (cosAbs * cosAbs))
       .clamp(0.0, 1.0);
-  final blurSigma = blurEnabled ? (maxBlur * mountain) : 0.0;
-  final scale = lerpDouble(1.0, minScale, mountain)!;
+  final blurSigma = blurEnabled ? (maxBlur * softBell) : 0.0;
+  final scale = lerpDouble(1.0, minScale, scaleBell)!;
 
   if (tc < kNonOverlapSplit) {
     return SonivaTransitionPose(

@@ -61,6 +61,10 @@ object GitHubUpdater {
     )
 
     private val channels = listOf("dev", "alpha", "beta", "rc", "")
+    // New FORM specification: MAJOR(2+ digits).CHANNEL(beta|rl).REVISION(0|[1-9]*) [-PATCH([1-9]*)]
+    private val formV2Regex = Regex(
+        """^([0-9]{2,9})\.(beta|rl)\.(0|[1-9][0-9]{0,8})(?:-([1-9][0-9]{0,8}))?$""",
+    )
     private val versionRegex = Regex(
         """([0-9]{1,9}(?:\.[0-9]{1,9}){1,3})(?:-(dev|alpha|beta|rc)\.([1-9][0-9]{0,8}))?""",
     )
@@ -73,14 +77,16 @@ object GitHubUpdater {
         val parts: List<Int>,
         val channel: String,
         val revision: Int,
+        val formStyle: Boolean = false,
+        val majorWidth: Int = 2,
     ) : Comparable<ParsedVersion> {
         val maturity: Int get() = channels.indexOf(channel)
-        val channelLabel: String get() = if (channel.isEmpty()) "STABLE" else channel.uppercase()
-        val prereleaseChip: String? get() = when {
-            channel.isEmpty() -> null
-            revision > 0 -> "${channel.uppercase()} $revision"
+        val channelLabel: String get() = when {
+            channel.isEmpty() -> if (formStyle) "RL" else "STABLE"
             else -> channel.uppercase()
         }
+        /** Simple release-channel tag for UI chips (e.g. "BETA", never "BETA 6" or "beta.6"). */
+        val prereleaseChip: String? get() = if (channel.isEmpty()) null else channel.uppercase()
 
         override fun compareTo(other: ParsedVersion): Int {
             val len = maxOf(parts.size, other.parts.size, 3)
@@ -98,12 +104,14 @@ object GitHubUpdater {
 
         /** Canonical SemVer 2.0.0 string without FORM prefix or leading zeroes (e.g. 1.4.2, 0.1.0-beta.1). */
         fun displayCanonical(): String {
+            if (formStyle) return displayForm(includePrefix = false)
             val core = displayCanonicalCore()
             return if (channel.isEmpty()) core else "$core-$channel.$revision"
         }
 
-        /** User-facing FORM core string with 2/2/3 minimum digit widths and no prerelease suffix (e.g. FORM 01.04.002). */
+        /** User-facing FORM core string (new FORM keeps full `00.beta.6[-patch]`; legacy FORM uses 2/2/3 widths). */
         fun displayFormCore(includePrefix: Boolean = true): String {
+            if (formStyle) return displayForm(includePrefix = includePrefix)
             val widths = intArrayOf(2, 2, 3)
             val core = (0 until 3).joinToString(".") { i ->
                 (parts.getOrNull(i) ?: 0).toString().padStart(widths[i], '0')
@@ -111,21 +119,28 @@ object GitHubUpdater {
             return if (includePrefix) "FORM $core" else core
         }
 
-        /** User-facing FORM display string with 2/2/3 minimum digit widths (e.g. FORM 01.04.002-beta.1). */
+        /** User-facing FORM display string (`FORM 00.beta.6`, `FORM 01.rl.0`, `FORM 01.beta.1-1`, or legacy `FORM 01.04.002-beta.1`). */
         fun displayForm(includePrefix: Boolean = true): String {
-            val core = displayFormCore(includePrefix = false)
-            val body = if (channel.isEmpty()) core else "$core-$channel.$revision"
+            val body = if (formStyle) {
+                val maj = (parts.getOrNull(0) ?: 0).toString().padStart(majorWidth.coerceAtLeast(2), '0')
+                val ch = if (channel.isEmpty()) "rl" else channel
+                val rev = parts.getOrNull(1) ?: 0
+                val patchSuffix = if (revision > 0) "-$revision" else ""
+                "$maj.$ch.$rev$patchSuffix"
+            } else {
+                val core = displayFormCore(includePrefix = false)
+                if (channel.isEmpty()) core else "$core-$channel.$revision"
+            }
             return if (includePrefix) "FORM $body" else body
         }
 
-        fun display(asForm: Boolean): String = if (asForm) displayForm() else displayCanonical()
+        fun display(asForm: Boolean): String = if (asForm || formStyle) displayForm() else displayCanonical()
     }
 
     /**
-     * Parses either a FORM display string (`FORM 00.01.000-beta.1`), a padded FORM GitHub
-     * tag (`FORM-00.01.000-beta.1`), or a canonical SemVer release tag (`0.1.0-beta.1`, `v0.1.0-beta.1`).
-     * Enforces FORM 1.0 rules: 2+/2+/3+ widths with `FORM ` / `FORM-`, no leading zeroes in canonical
-     * SemVer, and N >= 1 for prerelease identifiers (`dev.N`, `alpha.N`, `beta.N`, `rc.N`).
+     * Parses a FORM version (`FORM 00.beta.6`, `FORM 01.rl.0`, `FORM 01.beta.1-1`), a FORM GitHub tag
+     * (`FORM-00.beta.6`), a legacy FORM 1.0 version/tag (`FORM 00.04.000-beta.2`, `FORM-00.04.000-beta.2`),
+     * or a canonical SemVer release tag (`0.1.0-beta.1`, `v1.3.83`).
      */
     fun parseVersion(raw: String, isTag: Boolean = false): ParsedVersion? {
         val trimmed = raw.trim()
@@ -137,6 +152,31 @@ object GitHubUpdater {
             trimmed.startsWith("v", ignoreCase = true) -> trimmed.substring(1)
             else -> trimmed
         }
+
+        // 1) New FORM specification: MAJOR.CHANNEL.REVISION[-PATCH]
+        val fm = formV2Regex.matchEntire(body)
+        if (fm != null) {
+            val majRaw = fm.groupValues[1]
+            val maj = majRaw.toIntOrNull() ?: return null
+            val minWidth = maxOf(2, maj.toString().length)
+            if (majRaw != maj.toString().padStart(minWidth, '0')) return null
+            val chRaw = fm.groupValues[2]
+            val rev = fm.groupValues[3].toIntOrNull() ?: return null
+            val patch = fm.groupValues[4].toIntOrNull() ?: 0
+            // Normative FORM rules: MAJOR 00 allows beta only; 01.beta.0 does not exist (00.beta.x -> 01.rl.0).
+            if (maj == 0 && chRaw != "beta") return null
+            if (maj == 1 && chRaw == "beta" && rev == 0) return null
+            val normChannel = if (chRaw == "rl") "" else chRaw
+            return ParsedVersion(
+                parts = listOf(maj, rev, 0),
+                channel = normChannel,
+                revision = patch,
+                formStyle = true,
+                majorWidth = minWidth,
+            )
+        }
+
+        // 2) Legacy FORM 1.0 & canonical SemVer 2.0.0 compatibility
         val m = versionRegex.matchEntire(body) ?: return null
         val rawParts = m.groupValues[1].split('.')
         val ch = m.groupValues[2]
@@ -165,7 +205,11 @@ object GitHubUpdater {
     /** Formats a version string for user display without doubling `v` in front of `FORM ...`. */
     fun formatDisplay(ver: String): String {
         val t = ver.trim()
-        return if (t.startsWith("FORM ") || t.startsWith("v", ignoreCase = true)) t else "v$t"
+        return when {
+            t.startsWith("FORM ") || t.startsWith("v", ignoreCase = true) -> t
+            formV2Regex.matches(t) -> "FORM $t"
+            else -> "v$t"
+        }
     }
 
     /** Compact version text for tight UI tiles (omits `FORM ` prefix when surrounding UI identifies FORM). */
@@ -175,8 +219,8 @@ object GitHubUpdater {
     }
 
     /**
-     * Splits a version string into its clean base version (no inline `-beta.1` suffix) and an optional
-     * prerelease chip label (e.g. `"BETA 1"`, `"ALPHA 2"`, `"DEV 12"`, `"RC 1"`). Stable builds return `chip = null`.
+     * Splits a version string into its display base (`FORM 00.beta.6` / `00.beta.6` for new FORM, or core for legacy SemVer)
+     * and an optional simple channel tag chip (`"BETA"`, `"ALPHA"`, `"DEV"`, `"RC"`). Stable / `rl` builds return `chip = null`.
      */
     fun splitDisplay(ver: String, compact: Boolean = false, addVPrefix: Boolean = true): VersionBadge {
         val t = ver.trim()
@@ -184,9 +228,10 @@ object GitHubUpdater {
         val parsed = parseVersion(t)
         if (parsed != null) {
             val base = when {
+                parsed.formStyle -> parsed.displayForm(includePrefix = !compact && isForm)
                 isForm -> parsed.displayFormCore(includePrefix = !compact)
                 compact -> parsed.displayCanonicalCore()
-                addVPrefix -> if (t.startsWith("v", ignoreCase = true)) "v${parsed.displayCanonicalCore()}" else "v${parsed.displayCanonicalCore()}"
+                addVPrefix -> "v${parsed.displayCanonicalCore()}"
                 else -> if (t.startsWith("v", ignoreCase = true)) "v${parsed.displayCanonicalCore()}" else parsed.displayCanonicalCore()
             }
             return VersionBadge(base = base, chip = parsed.prereleaseChip, channel = parsed.channel)
@@ -195,15 +240,13 @@ object GitHubUpdater {
         if (loose != null) {
             val rawBase = loose.groupValues[1].trim()
             val ch = loose.groupValues[2].lowercase()
-            val rev = loose.groupValues[3]
             val base = when {
                 rawBase.startsWith("FORM ") -> if (compact) rawBase.removePrefix("FORM ") else rawBase
                 compact -> rawBase.removePrefix("v").removePrefix("V")
                 addVPrefix -> formatDisplay(rawBase)
                 else -> rawBase
             }
-            val chip = if (rev.isNotEmpty()) "${ch.uppercase()} $rev" else ch.uppercase()
-            return VersionBadge(base = base, chip = chip, channel = ch)
+            return VersionBadge(base = base, chip = ch.uppercase(), channel = ch)
         }
         val base = when {
             isForm && compact -> t.removePrefix("FORM ")

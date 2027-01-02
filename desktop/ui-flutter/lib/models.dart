@@ -1467,7 +1467,7 @@ class EngineState {
   final UpdateInfo? update;
 
   const EngineState({
-    this.version = '00.02.000-beta.2',
+    this.version = '00.beta.6',
     this.os = 'Desktop',
     this.current,
     this.activeSetlistId = '',
@@ -1512,7 +1512,7 @@ class EngineState {
   });
 
   factory EngineState.fromJson(Map<String, dynamic> j) => EngineState(
-        version: (j['version'] ?? '00.02.000-beta.2').toString(),
+        version: (j['version'] ?? '00.beta.6').toString(),
         os: (j['os'] ?? 'Desktop').toString(),
         current: j['current'] is Map<String, dynamic>
             ? Song.fromJson(j['current'] as Map<String, dynamic>)

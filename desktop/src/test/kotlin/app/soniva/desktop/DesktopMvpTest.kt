@@ -1280,4 +1280,47 @@ class DesktopMvpTest {
         )
         assertEquals(File("/custom/soniva-mac-dec").path, envPaths.first().path)
     }
+
+    @Test
+    fun `evaluateDesktopReleases upgrades cleanly from legacy FORM 1_0 to new FORM 00_beta_6 and 01_rl_0`() {
+        val prefix = DesktopEngineServer.DESKTOP_TRUSTED_DOWNLOAD_PREFIX
+        val beta6 = app.soniva.net.GitHubUpdater.ReleaseInfo(
+            tag = "FORM-00.beta.6",
+            title = "Soniva Desktop — FORM 00.beta.6",
+            body = "notes",
+            prerelease = true,
+            draft = false,
+            assets = listOf(
+                app.soniva.net.GitHubUpdater.AssetInfo(
+                    "Soniva-00.beta.6-windows-x64-setup.exe",
+                    "${prefix}FORM-00.beta.6/Soniva-00.beta.6-windows-x64-setup.exe",
+                    46_000_000L,
+                ),
+            ),
+        )
+        val upgrade = DesktopEngineServer.evaluateDesktopReleases("00.02.000-beta.2", listOf(beta6), "Windows 11")
+        assertTrue("Legacy 00.02.000-beta.2 must detect FORM-00.beta.6 as available", upgrade is app.soniva.net.GitHubUpdater.UpdateResult.Available)
+        assertEquals("FORM-00.beta.6", (upgrade as app.soniva.net.GitHubUpdater.UpdateResult.Available).tag)
+
+        val same = DesktopEngineServer.evaluateDesktopReleases("00.beta.6", listOf(beta6), "Windows 11")
+        assertTrue("00.beta.6 against FORM-00.beta.6 must be UpToDate", same is app.soniva.net.GitHubUpdater.UpdateResult.UpToDate)
+
+        val rl0 = app.soniva.net.GitHubUpdater.ReleaseInfo(
+            tag = "FORM-01.rl.0",
+            title = "Soniva Desktop — FORM 01.rl.0",
+            body = "stable",
+            prerelease = false,
+            draft = false,
+            assets = listOf(
+                app.soniva.net.GitHubUpdater.AssetInfo(
+                    "Soniva-01.rl.0-windows-x64-setup.exe",
+                    "${prefix}FORM-01.rl.0/Soniva-01.rl.0-windows-x64-setup.exe",
+                    46_000_000L,
+                ),
+            ),
+        )
+        val toRl = DesktopEngineServer.evaluateDesktopReleases("00.beta.6", listOf(beta6, rl0), "Windows 11")
+        assertTrue("00.beta.6 must promote to FORM-01.rl.0", toRl is app.soniva.net.GitHubUpdater.UpdateResult.Available)
+        assertEquals("FORM-01.rl.0", (toRl as app.soniva.net.GitHubUpdater.UpdateResult.Available).tag)
+    }
 }

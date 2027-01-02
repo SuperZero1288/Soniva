@@ -490,6 +490,14 @@ void main() {
     final dPeak = (peakPre.tx - p40.tx).abs();
     expect(dPeak, greaterThan(dStart * 2.0));
 
+    // Airy C2 floating shrink: scale eases gently out of 1.0 at [0..0.10] instead of sharp linear impulse!
+    final p20 = computeSonivaTransitionPose(0.20, true);
+    final p30 = computeSonivaTransitionPose(0.30, true);
+    final scaleDeltaStart = (start.scale - early.scale).abs();
+    final scaleDeltaMid = (p20.scale - p30.scale).abs();
+    expect(scaleDeltaStart, lessThan(0.005));
+    expect(scaleDeltaMid, greaterThan(scaleDeltaStart * 4.0));
+
     // Exact mathematical reflection symmetry across forward & back at mirrored times
     for (final delta in const [0.05, 0.15, 0.25, 0.35, 0.45]) {
       final fExit = computeSonivaTransitionPose(0.5 - delta, true);
@@ -514,14 +522,26 @@ void main() {
     expect(uiIndexToHomeCategoryBg(2), 0);
   });
 
-  test('splitFormVersionBadge splits FORM version & channel badge cleanly', () {
-    final full = splitFormVersionBadge('00.01.000-beta.1');
-    expect(full.base, 'FORM 00.01.000');
-    expect(full.chip, 'BETA 1');
+  test('splitFormVersionBadge splits FORM version & pure channel tag cleanly', () {
+    final beta = splitFormVersionBadge('00.beta.6');
+    expect(beta.base, 'FORM 00.beta.6');
+    expect(beta.chip, 'beta');
 
-    final right = splitFormVersionBadge('00.01.000-beta.1', omitPrefix: true);
-    expect(right.base, '00.01.000');
-    expect(right.chip, 'BETA 1');
+    final betaOmit = splitFormVersionBadge('00.beta.6', omitPrefix: true);
+    expect(betaOmit.base, '00.beta.6');
+    expect(betaOmit.chip, 'beta');
+
+    final betaPatch = splitFormVersionBadge('FORM-01.beta.1-2');
+    expect(betaPatch.base, 'FORM 01.beta.1-2');
+    expect(betaPatch.chip, 'beta');
+
+    final rl = splitFormVersionBadge('01.rl.0');
+    expect(rl.base, 'FORM 01.rl.0');
+    expect(rl.chip, '');
+
+    final legacy = splitFormVersionBadge('00.02.000-beta.2');
+    expect(legacy.base, 'FORM 00.02.000-beta.2');
+    expect(legacy.chip, 'beta');
   });
 
   test('PrefsData resolves continuous desktopUiScale and falls back from legacy index', () {

@@ -118,17 +118,52 @@ class CoreModuleTest {
         assertEquals("Soniva-FORM-00.02.000-beta.1.dmg", GitHubUpdater.pickBestDesktopAsset(assets, "Mac OS X")?.name)
         assertEquals("Soniva-FORM-00.02.000-beta.1.AppImage", GitHubUpdater.pickBestDesktopAsset(assets, "Linux")?.name)
 
-        // Prerelease badge splitting separates beta/alpha/dev/rc into chips cleanly
+        // Prerelease badge splitting uses simple channel tag ("BETA", "ALPHA", etc.) and full FORM version body
+        val newFormFull = GitHubUpdater.splitDisplay("FORM 00.beta.6", compact = false)
+        assertEquals(GitHubUpdater.VersionBadge("FORM 00.beta.6", "BETA", "beta"), newFormFull)
+        val newFormCompact = GitHubUpdater.splitDisplay("FORM 00.beta.6", compact = true)
+        assertEquals(GitHubUpdater.VersionBadge("00.beta.6", "BETA", "beta"), newFormCompact)
+        val newFormPatch = GitHubUpdater.splitDisplay("FORM 01.beta.2-1", compact = true)
+        assertEquals(GitHubUpdater.VersionBadge("01.beta.2-1", "BETA", "beta"), newFormPatch)
+        val newFormRl = GitHubUpdater.splitDisplay("FORM 01.rl.0", compact = false)
+        assertEquals(GitHubUpdater.VersionBadge("FORM 01.rl.0", null, ""), newFormRl)
+
         val betaFull = GitHubUpdater.splitDisplay("FORM 00.01.000-beta.1", compact = false)
-        assertEquals(GitHubUpdater.VersionBadge("FORM 00.01.000", "BETA 1", "beta"), betaFull)
+        assertEquals(GitHubUpdater.VersionBadge("FORM 00.01.000", "BETA", "beta"), betaFull)
         val betaCompact = GitHubUpdater.splitDisplay("FORM 00.01.000-beta.1", compact = true)
-        assertEquals(GitHubUpdater.VersionBadge("00.01.000", "BETA 1", "beta"), betaCompact)
+        assertEquals(GitHubUpdater.VersionBadge("00.01.000", "BETA", "beta"), betaCompact)
         val alphaFull = GitHubUpdater.splitDisplay("FORM 00.02.003-alpha.4", compact = false)
-        assertEquals(GitHubUpdater.VersionBadge("FORM 00.02.003", "ALPHA 4", "alpha"), alphaFull)
+        assertEquals(GitHubUpdater.VersionBadge("FORM 00.02.003", "ALPHA", "alpha"), alphaFull)
         val stableFull = GitHubUpdater.splitDisplay("FORM 01.00.000", compact = false)
         assertEquals(GitHubUpdater.VersionBadge("FORM 01.00.000", null, ""), stableFull)
         val looseAlpha = GitHubUpdater.splitDisplay("1.2.0-alpha", compact = false, addVPrefix = false)
         assertEquals(GitHubUpdater.VersionBadge("1.2.0", "ALPHA", "alpha"), looseAlpha)
+
+        // New FORM ordering rules & legacy FORM 1.0 -> new FORM upgrade continuity
+        val legacyBeta2 = GitHubUpdater.parseVersion("FORM 00.04.000-beta.2")!!
+        val formBeta6 = GitHubUpdater.parseVersion("FORM 00.beta.6")!!
+        val formBeta6P1 = GitHubUpdater.parseVersion("FORM 00.beta.6-1")!!
+        val formRl0 = GitHubUpdater.parseVersion("FORM 01.rl.0")!!
+        val form1Beta1 = GitHubUpdater.parseVersion("FORM 01.beta.1")!!
+        val form1Beta1P1 = GitHubUpdater.parseVersion("FORM 01.beta.1-1")!!
+        val form1Rl1 = GitHubUpdater.parseVersion("FORM 01.rl.1")!!
+        val form1Rl1P1 = GitHubUpdater.parseVersion("FORM 01.rl.1-1")!!
+        val form1Rl9 = GitHubUpdater.parseVersion("FORM 01.rl.9")!!
+        val form1Rl10 = GitHubUpdater.parseVersion("FORM 01.rl.10")!!
+        assertTrue(legacyBeta2 < formBeta6)
+        assertTrue(formBeta6 < formBeta6P1)
+        assertTrue(formBeta6P1 < formRl0)
+        assertTrue(formRl0 < form1Beta1)
+        assertTrue(form1Beta1 < form1Beta1P1)
+        assertTrue(form1Beta1P1 < form1Rl1)
+        assertTrue(form1Rl1 < form1Rl1P1)
+        assertTrue(form1Rl9 < form1Rl10)
+        assertEquals(null, GitHubUpdater.parseVersion("FORM 00.rl.0"))
+        assertEquals(null, GitHubUpdater.parseVersion("FORM 01.beta.0"))
+        assertEquals(null, GitHubUpdater.parseVersion("FORM 00.beta.06"))
+        assertEquals(null, GitHubUpdater.parseVersion("FORM 00.beta.6-0"))
+        assertEquals("FORM 00.beta.6", formBeta6.displayForm())
+        assertEquals("00.beta.6", formBeta6.displayForm(includePrefix = false))
     }
 
     @Test

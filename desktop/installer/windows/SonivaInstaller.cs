@@ -38,71 +38,100 @@ namespace SonivaInstaller {
             public string ChipText;
         }
 
+        private struct Parsed {
+            public int Major;
+            public int Revision;
+            public int Maturity; // 0=dev, 1=alpha, 2=beta, 3=rc, 4=rl/stable
+            public int Patch;
+            public string ChannelTag; // "beta", "alpha", "dev", "rc", or ""
+        }
+
         public static Badge SplitBadge(string raw, bool omitFormPrefix) {
-            string v = string.IsNullOrWhiteSpace(raw) ? "00.01.000" : raw.Trim();
-            if (v.StartsWith("FORM ", StringComparison.OrdinalIgnoreCase)) v = v.Substring(5).Trim();
-            int dash = v.IndexOf('-');
-            string core = dash >= 0 ? v.Substring(0, dash) : v;
-            string pre = dash >= 0 ? v.Substring(dash + 1) : "";
-            string chip = "";
-            if (pre.Length > 0) {
-                chip = pre.Replace('.', ' ').ToUpperInvariant();
-            }
+            string v = StripPrefix(raw);
+            if (v.Length == 0) v = "00.beta.6";
+            Parsed p = Parse(v);
             return new Badge {
-                BaseText = omitFormPrefix ? core : ("FORM " + core),
-                ChipText = chip,
+                BaseText = omitFormPrefix ? v : ("FORM " + v),
+                ChipText = p.ChannelTag,
             };
         }
 
         public static int Compare(string a, string b) {
-            int[] pa = ParseCore(a);
-            int[] pb = ParseCore(b);
-            for (int i = 0; i < 3; i++) {
-                if (pa[i] != pb[i]) return pa[i].CompareTo(pb[i]);
-            }
-            string preA = PrePart(a);
-            string preB = PrePart(b);
-            if (preA.Length == 0 && preB.Length == 0) return 0;
-            if (preA.Length == 0) return 1;
-            if (preB.Length == 0) return -1;
-            string[] ta = preA.Split('.');
-            string[] tb = preB.Split('.');
-            int n = Math.Min(ta.Length, tb.Length);
-            for (int i = 0; i < n; i++) {
-                int na, nb;
-                bool isNumA = int.TryParse(ta[i], out na);
-                bool isNumB = int.TryParse(tb[i], out nb);
-                int c = (isNumA && isNumB) ? na.CompareTo(nb) : string.Compare(ta[i], tb[i], StringComparison.OrdinalIgnoreCase);
-                if (c != 0) return c;
-            }
-            return ta.Length.CompareTo(tb.Length);
+            Parsed pa = Parse(a);
+            Parsed pb = Parse(b);
+            if (pa.Major != pb.Major) return pa.Major.CompareTo(pb.Major);
+            if (pa.Revision != pb.Revision) return pa.Revision.CompareTo(pb.Revision);
+            if (pa.Maturity != pb.Maturity) return pa.Maturity.CompareTo(pb.Maturity);
+            return pa.Patch.CompareTo(pb.Patch);
         }
 
         private static string StripPrefix(string v) {
-            if (string.IsNullOrWhiteSpace(v)) return "0.0.0";
+            if (string.IsNullOrWhiteSpace(v)) return "";
             v = v.Trim();
-            if (v.StartsWith("FORM ", StringComparison.OrdinalIgnoreCase)) v = v.Substring(5).Trim();
-            if (v.StartsWith("v", StringComparison.OrdinalIgnoreCase)) v = v.Substring(1).Trim();
+            if (v.StartsWith("FORM-", StringComparison.OrdinalIgnoreCase) ||
+                v.StartsWith("FORM ", StringComparison.OrdinalIgnoreCase)) {
+                v = v.Substring(5).Trim();
+            } else if (v.StartsWith("v", StringComparison.OrdinalIgnoreCase)) {
+                v = v.Substring(1).Trim();
+            }
             return v;
         }
 
-        private static int[] ParseCore(string v) {
-            string s = StripPrefix(v);
-            int dash = s.IndexOf('-');
-            if (dash >= 0) s = s.Substring(0, dash);
-            string[] parts = s.Split('.');
-            int[] r = new int[3];
-            for (int i = 0; i < 3 && i < parts.Length; i++) {
-                int val;
-                if (int.TryParse(parts[i], out val)) r[i] = val;
+        private static int ChannelMaturity(string ch) {
+            switch (ch.ToLowerInvariant()) {
+                case "dev": return 0;
+                case "alpha": return 1;
+                case "beta": return 2;
+                case "rc": return 3;
+                default: return 4; // rl / stable
             }
-            return r;
         }
 
-        private static string PrePart(string v) {
-            string s = StripPrefix(v);
+        private static Parsed Parse(string raw) {
+            string s = StripPrefix(raw);
+            if (s.Length == 0) return new Parsed { Major = 0, Revision = 0, Maturity = 4, Patch = 0, ChannelTag = "" };
+
+            // 1) FORM MAJOR.CHANNEL.REVISION[-PATCH] (e.g. 00.beta.6, 01.beta.1-2, 01.rl.0)
             int dash = s.IndexOf('-');
-            return dash >= 0 ? s.Substring(dash + 1) : "";
+            string left = dash >= 0 ? s.Substring(0, dash) : s;
+            string right = dash >= 0 ? s.Substring(dash + 1) : "";
+            string[] dotParts = left.Split('.');
+            if (dotParts.Length == 3 &&
+                (string.Equals(dotParts[1], "beta", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(dotParts[1], "rl", StringComparison.OrdinalIgnoreCase))) {
+                int maj = 0, rev = 0, patch = 0;
+                int.TryParse(dotParts[0], out maj);
+                int.TryParse(dotParts[2], out rev);
+                if (right.Length > 0) int.TryParse(right, out patch);
+                string ch = dotParts[1].ToLowerInvariant();
+                return new Parsed {
+                    Major = maj,
+                    Revision = rev,
+                    Maturity = ChannelMaturity(ch),
+                    Patch = patch,
+                    ChannelTag = ch == "beta" ? "beta" : "",
+                };
+            }
+
+            // 2) Legacy FORM 1.0 / SemVer compatibility (e.g. 00.02.000-beta.2)
+            int lMaj = 0, lRev = 0, lPatch = 0;
+            if (dotParts.Length >= 1) int.TryParse(dotParts[0], out lMaj);
+            if (dotParts.Length >= 2) int.TryParse(dotParts[1], out lRev);
+            string chTag = "";
+            int mat = 4;
+            if (right.Length > 0) {
+                string[] preParts = right.Split('.');
+                chTag = preParts[0].ToLowerInvariant();
+                mat = ChannelMaturity(chTag);
+                if (preParts.Length >= 2) int.TryParse(preParts[1], out lPatch);
+            }
+            return new Parsed {
+                Major = lMaj,
+                Revision = lRev,
+                Maturity = mat,
+                Patch = lPatch,
+                ChannelTag = chTag,
+            };
         }
     }
 
@@ -338,7 +367,7 @@ namespace SonivaInstaller {
 
         public static string PayloadVersion() {
             using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(VersionResource)) {
-                if (s == null) return "00.02.000-beta.2";
+                if (s == null) return "00.beta.6";
                 using (var r = new StreamReader(s, Encoding.UTF8)) return r.ReadToEnd().Trim();
             }
         }

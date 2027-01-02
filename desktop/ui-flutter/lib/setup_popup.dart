@@ -9,19 +9,32 @@ import 'models.dart';
 import 'motion_kit.dart';
 import 'settings.dart';
 
-/// Splits FORM versions like `00.01.000-beta.1` into base text + uppercase channel chip
-/// matching `SonivaInstaller.cs` `FormVersion.SplitBadge` (unit-tested).
+/// Formats FORM versions (`00.beta.6`, `01.beta.1-1`, `01.rl.0`, or legacy `00.02.000-beta.2`)
+/// keeping the full version string in `base` (`FORM 00.beta.6` / `00.beta.6`) and a pure channel
+/// tag in `chip` (`'beta'` for beta builds, `''` for `rl`/stable), matching `SonivaInstaller.cs`.
 ({String base, String chip}) splitFormVersionBadge(String raw,
     {bool omitPrefix = false}) {
-  final clean = raw.trim().replaceFirst(RegExp(r'^FORM\s*', caseSensitive: false), '');
-  final dashIdx = clean.indexOf('-');
-  final core = dashIdx >= 0 ? clean.substring(0, dashIdx) : clean;
-  final suffix = dashIdx >= 0 ? clean.substring(dashIdx + 1) : '';
+  final clean = raw
+      .trim()
+      .replaceFirst(RegExp(r'^FORM[-\s]+', caseSensitive: false), '');
   String chip = '';
-  if (suffix.isNotEmpty) {
-    chip = suffix.replaceAll('.', ' ').toUpperCase();
+  final formMatch = RegExp(
+    r'^[0-9]{2,}\.(beta|rl)\.(?:0|[1-9][0-9]*)(?:-[1-9][0-9]*)?$',
+    caseSensitive: false,
+  ).firstMatch(clean);
+  if (formMatch != null) {
+    final ch = formMatch.group(1)!.toLowerCase();
+    chip = ch == 'beta' ? 'beta' : '';
+  } else {
+    final legacyMatch = RegExp(
+      r'-(dev|alpha|beta|rc)(?:\.[0-9]+)?$',
+      caseSensitive: false,
+    ).firstMatch(clean);
+    if (legacyMatch != null) {
+      chip = legacyMatch.group(1)!.toLowerCase();
+    }
   }
-  final base = omitPrefix ? core : 'FORM $core';
+  final base = omitPrefix ? clean : 'FORM $clean';
   return (base: base, chip: chip);
 }
 
