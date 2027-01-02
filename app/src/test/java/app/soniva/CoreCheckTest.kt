@@ -3317,6 +3317,33 @@ class CoreCheckTest {
         assertEquals("FORM-00.01.000-beta.2", formBetaUp.tag)
         assertEquals(formTagUrl, formBetaUp.apkUrl)
         assertTrue(gu.evaluateReleases("FORM 00.01.000-beta.2", formRels) is app.soniva.net.GitHubUpdater.UpdateResult.UpToDate)
+        // 4) New FORM specification (FORM MAJOR.CHANNEL.REVISION[-PATCH]) & upgrade from legacy FORM 1.0
+        val newFormUrl = "https://github.com/SuperZero1288/Soniva/releases/download/FORM-00.beta.6/Soniva-FORM-00.beta.6.apk"
+        val newRlUrl = "https://github.com/SuperZero1288/Soniva/releases/download/FORM-01.rl.0/Soniva-FORM-01.rl.0.apk"
+        val newFormRels = listOf(
+            app.soniva.net.GitHubUpdater.ReleaseInfo("FORM-00.04.000-beta.2", "Soniva — FORM 00.04.000-beta.2", "", prerelease = true, draft = false, assets = emptyList()),
+            app.soniva.net.GitHubUpdater.ReleaseInfo("FORM-00.beta.6", "Soniva — FORM 00.beta.6", "Beta 6", prerelease = true, draft = false, assets = listOf(app.soniva.net.GitHubUpdater.AssetInfo("Soniva-FORM-00.beta.6.apk", newFormUrl, 8_700_000L))),
+        )
+        val legacyToNew = gu.evaluateReleases("FORM 00.04.000-beta.2", newFormRels) as app.soniva.net.GitHubUpdater.UpdateResult.Available
+        assertEquals("FORM 00.beta.6", legacyToNew.version)
+        assertEquals("FORM-00.beta.6", legacyToNew.tag)
+        assertEquals(newFormUrl, legacyToNew.apkUrl)
+        assertTrue(gu.evaluateReleases("FORM 00.beta.6", newFormRels) is app.soniva.net.GitHubUpdater.UpdateResult.UpToDate)
+        val betaToRl = gu.evaluateReleases(
+            "FORM 00.beta.6",
+            newFormRels + app.soniva.net.GitHubUpdater.ReleaseInfo("FORM-01.rl.0", "Soniva — FORM 01.rl.0", "", prerelease = false, draft = false, assets = listOf(app.soniva.net.GitHubUpdater.AssetInfo("Soniva-FORM-01.rl.0.apk", newRlUrl, 8_700_000L))),
+        ) as app.soniva.net.GitHubUpdater.UpdateResult.Available
+        assertEquals("FORM 01.rl.0", betaToRl.version)
+        assertTrue(
+            gu.evaluateReleases(
+                "FORM 01.rl.0",
+                listOf(app.soniva.net.GitHubUpdater.ReleaseInfo("FORM-01.beta.1", "Beta", "", prerelease = true, draft = false, assets = emptyList())),
+            ) is app.soniva.net.GitHubUpdater.UpdateResult.NoReleases,
+        )
+        assertEquals(null, gu.parseVersion("FORM 00.rl.0"))
+        assertEquals(null, gu.parseVersion("FORM 01.beta.0"))
+        assertEquals(null, gu.parseVersion("FORM 00.beta.06"))
+        assertEquals(null, gu.parseVersion("FORM 00.beta.6-0"))
         assertTrue(gu.evaluateReleases("FORM 01.03.083", rels) is app.soniva.net.GitHubUpdater.UpdateResult.UpToDate)
         assertTrue(gu.evaluateReleases("FORM 01.03.082", emptyList()) is app.soniva.net.GitHubUpdater.UpdateResult.NoReleases)
         assertTrue(gu.mapHttpFailure(404, null, null) is app.soniva.net.GitHubUpdater.UpdateResult.NoReleases)
@@ -3325,17 +3352,43 @@ class CoreCheckTest {
 
     @Test
     fun versionBadgeChipsAndSpinningRecordWidgetMath() {
-        // 1) UpdateNotice.splitBadges strips duplicate FORM prefix while keeping prerelease chips on both sides
+        // 1) UpdateNotice.splitBadges strips duplicate FORM prefix while keeping simple channel tags
         val (fromBeta, toBeta) = UpdateNotice.splitBadges("FORM 00.01.000-alpha.2", "FORM 00.01.000-beta.1")
         assertEquals("FORM 00.01.000", fromBeta.base)
-        assertEquals("ALPHA 2", fromBeta.chip)
+        assertEquals("ALPHA", fromBeta.chip)
         assertEquals("00.01.000", toBeta.base)
-        assertEquals("BETA 1", toBeta.chip)
+        assertEquals("BETA", toBeta.chip)
 
-        val (fromBetaToStable, toStable) = UpdateNotice.splitBadges("FORM 00.01.000-beta.1", "FORM 01.00.000")
-        assertEquals("BETA 1", fromBetaToStable.chip)
-        assertEquals("01.00.000", toStable.base)
+        val (fromLegacy, toForm6) = UpdateNotice.splitBadges("FORM 00.04.000-beta.2", "FORM 00.beta.6")
+        assertEquals("FORM 00.04.000", fromLegacy.base)
+        assertEquals("BETA", fromLegacy.chip)
+        assertEquals("00.beta.6", toForm6.base)
+        assertEquals("BETA", toForm6.chip)
+
+        val (fromBetaToStable, toStable) = UpdateNotice.splitBadges("FORM 00.beta.6", "FORM 01.rl.0")
+        assertEquals("FORM 00.beta.6", fromBetaToStable.base)
+        assertEquals("BETA", fromBetaToStable.chip)
+        assertEquals("01.rl.0", toStable.base)
         assertNull(toStable.chip)
+
+        // 1b) Premium block detection & scrolling artist hit-testing following live marquee offset
+        assertTrue(app.soniva.player.Player.isPremiumErrorMessage("この動画を視聴できるのは、Music Premium のメンバーのみです。"))
+        assertTrue(app.soniva.player.Player.isPremiumErrorMessage("This video is available to Music Premium members"))
+        assertTrue(app.soniva.player.Player.isPremiumErrorMessage("SoundCloud Go+ only"))
+        assertEquals(false, app.soniva.player.Player.isPremiumErrorMessage("ネットワーク接続エラー"))
+
+        val segs = listOf(
+            app.soniva.screens.TitleScrollMath.TextSegment(0f, 180f, 0),
+            app.soniva.screens.TitleScrollMath.TextSegment(200f, 380f, 1),
+            app.soniva.screens.TitleScrollMath.TextSegment(400f, 600f, 2),
+        )
+        val cx1 = app.soniva.screens.TitleScrollMath.resolveContentX(200f, 280f, 600f, 250f, 648f, canScroll = true)
+        assertEquals(450f, cx1, 0.01f)
+        assertEquals(2, app.soniva.screens.TitleScrollMath.hitSegmentIndex(cx1, segs))
+        assertEquals(-1f, app.soniva.screens.TitleScrollMath.resolveContentX(44f, 280f, 600f, 580f, 648f, canScroll = true), 0.01f)
+        val cx2 = app.soniva.screens.TitleScrollMath.resolveContentX(120f, 280f, 600f, 580f, 648f, canScroll = true)
+        assertEquals(52f, cx2, 0.01f)
+        assertEquals(0, app.soniva.screens.TitleScrollMath.hitSegmentIndex(cx2, segs))
 
         // 2) Record widget rules: 2x2 bounds, no jacket-shape overrides, Material/Solid/Everything backdrop support, safe spin frames
         val wm = app.soniva.widget.JacketWidgetMath
@@ -3363,8 +3416,11 @@ class CoreCheckTest {
 
         // 3) GitHubUpdater prerelease badge splitting & auto-update policy
         val gu = app.soniva.net.GitHubUpdater
-        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("FORM 00.01.000", "BETA 1", "beta"), gu.splitDisplay("FORM 00.01.000-beta.1", compact = false))
-        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("00.02.000", "BETA 1", "beta"), gu.splitDisplay("FORM 00.02.000-beta.1", compact = true))
+        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("FORM 00.01.000", "BETA", "beta"), gu.splitDisplay("FORM 00.01.000-beta.1", compact = false))
+        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("00.02.000", "BETA", "beta"), gu.splitDisplay("FORM 00.02.000-beta.1", compact = true))
+        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("FORM 00.beta.6", "BETA", "beta"), gu.splitDisplay("FORM 00.beta.6", compact = false))
+        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("00.beta.6", "BETA", "beta"), gu.splitDisplay("FORM 00.beta.6", compact = true))
+        assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("FORM 01.rl.0", null, ""), gu.splitDisplay("FORM 01.rl.0", compact = false))
         assertEquals(app.soniva.net.GitHubUpdater.VersionBadge("FORM 01.00.000", null, ""), gu.splitDisplay("FORM 01.00.000", compact = false))
 
         val interval = gu.AUTO_CHECK_INTERVAL_MS

@@ -5,19 +5,24 @@ plugins {
     id("com.android.application")
 }
 
-// Single source of truth for FORM Versioning System 1.0 (canonical SemVer -> padded FORM display & GitHub tag)
-val canonicalVersion = "0.4.0-beta.2"
-val appVersionCode = 98
-val formMatch = Regex("""^([0-9]+)\.([0-9]+)\.([0-9]+)(-(?:dev|alpha|beta|rc)\.[1-9][0-9]*)?$""")
-    .matchEntire(canonicalVersion)
-    ?: throw GradleException("Invalid FORM canonical version: $canonicalVersion")
-val formBody = formMatch.groupValues[1].padStart(2, '0') + "." +
-    formMatch.groupValues[2].padStart(2, '0') + "." +
-    formMatch.groupValues[3].padStart(3, '0') +
-    formMatch.groupValues[4]
-val formVersionName = "FORM $formBody"
-val formReleaseTag = "FORM-$formBody"
-val formIsPrerelease = formMatch.groupValues[4].isNotEmpty()
+// Single source of truth for FORM Versioning Specification (FORM MAJOR.CHANNEL.REVISION[-PATCH])
+val formVersionBody = "00.beta.6"
+val appVersionCode = 99
+val formMatch = Regex("""^([0-9]{2,})\.(beta|rl)\.(0|[1-9][0-9]*)(?:-([1-9][0-9]*))?$""")
+    .matchEntire(formVersionBody)
+    ?: throw GradleException("Invalid FORM version: $formVersionBody")
+val formMajor = formMatch.groupValues[1].toInt()
+val formChannel = formMatch.groupValues[2]
+val formRevision = formMatch.groupValues[3].toInt()
+if (formMajor == 0 && formChannel != "beta") {
+    throw GradleException("FORM 00 generation allows beta only: $formVersionBody")
+}
+if (formMajor == 1 && formChannel == "beta" && formRevision == 0) {
+    throw GradleException("FORM 01.beta.0 is forbidden (first MAJOR 01 version is 01.rl.0): $formVersionBody")
+}
+val formVersionName = "FORM $formVersionBody"
+val formReleaseTag = "FORM-$formVersionBody"
+val formIsPrerelease = formChannel == "beta"
 val formApkName = "Soniva-$formReleaseTag.apk"
 
 val releaseStore = file(
@@ -100,7 +105,7 @@ tasks.matching { it.name in setOf("validateSigningRelease", "packageRelease", "s
 tasks.register("printSonivaReleaseInfo") {
     doLast {
         println(
-            """{"version":"$canonicalVersion","version_name":"$formVersionName","version_code":$appVersionCode,"tag_name":"$formReleaseTag","name":"Soniva — $formVersionName","prerelease":$formIsPrerelease,"apk":"$formApkName"}"""
+            """{"version":"$formVersionBody","version_name":"$formVersionName","version_code":$appVersionCode,"tag_name":"$formReleaseTag","name":"Soniva — $formVersionName","prerelease":$formIsPrerelease,"apk":"$formApkName"}"""
         )
     }
 }

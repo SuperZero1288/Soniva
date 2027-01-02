@@ -3,11 +3,33 @@
 
   const REPO = 'SuperZero1288/Soniva';
   const RELEASES_URL = `https://github.com/${REPO}/releases`;
-  const FORM_RE = /^FORM-(?:\d{2}|[1-9]\d{2,})\.(?:\d{2}|[1-9]\d{2,})\.(?:\d{3}|[1-9]\d{3,})(?:-(dev|alpha|beta|rc)\.[1-9]\d*)?$/;
+  const FORM_V2_RE = /^FORM-(?:\d{2}|[1-9]\d{2,})\.(beta|rl)\.(?:0|[1-9]\d*)(?:-[1-9]\d*)?$/;
+  const FORM_V1_RE = /^FORM-(?:\d{2}|[1-9]\d{2,})\.(?:\d{2}|[1-9]\d{2,})\.(?:\d{3}|[1-9]\d{3,})(?:-(dev|alpha|beta|rc)\.[1-9]\d*)?$/;
   const CH_LABEL = { stable: '正式版', rc: 'RC', beta: 'ベータ版', alpha: 'アルファ版', dev: '開発版' };
+
+  function parseFormChannel(tag) {
+    if (typeof tag !== 'string') return null;
+    const m2 = FORM_V2_RE.exec(tag);
+    if (m2) return m2[1] === 'rl' ? 'stable' : m2[1];
+    const m1 = FORM_V1_RE.exec(tag);
+    if (m1) return m1[1] || 'stable';
+    return null;
+  }
   const REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   const FALLBACK_RELEASES = [
+    {
+      tag: 'FORM-00.beta.6',
+      name: 'Soniva — FORM 00.beta.6',
+      channel: 'beta',
+      publishedAt: '2027-01-02T13:37:00Z',
+      apkName: 'Soniva-FORM-00.beta.6.apk',
+      apkUrl: 'https://github.com/SuperZero1288/Soniva/releases/download/FORM-00.beta.6/Soniva-FORM-00.beta.6.apk',
+      size: 8670817,
+      htmlUrl: 'https://github.com/SuperZero1288/Soniva/releases/tag/FORM-00.beta.6',
+      sha256: 'c07139be2d2a98ca61ce5ae79d2cc9fda0ad4aa6ea571bdc48d5252214e264aa',
+      notes: '新 FORM バージョン体系（FORM 00.beta.6）への移行、プレミアム限定楽曲の鍵アイコン表示と下部通知、再生画面の長い作曲者名スクロールとタップ追従に対応した公開ベータ版です。',
+    },
     {
       tag: 'FORM-00.02.000-beta.1',
       name: 'Soniva — FORM 00.02.000-beta.1',
@@ -477,9 +499,8 @@
     for (const item of items) {
       if (!item || item.draft !== false || !Array.isArray(item.assets)) continue;
       const tag = item.tag_name;
-      const m = typeof tag === 'string' ? FORM_RE.exec(tag) : null;
-      if (!m) continue;
-      const channel = m[1] || 'stable';
+      const channel = parseFormChannel(tag);
+      if (!channel) continue;
       const expected = `Soniva-${tag}.apk`;
       const apk = item.assets.find((a) => a && a.name === expected && a.size > 0)
         || item.assets.find((a) => a && typeof a.name === 'string' && a.name.endsWith('.apk') && a.size > 0);

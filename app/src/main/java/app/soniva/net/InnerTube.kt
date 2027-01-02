@@ -1610,7 +1610,14 @@ object YTM {
                 try {
                     val j = cl.call(videoId, vd)
                     val status = j.str("playabilityStatus", "status")
-                    if (status != "OK") { lastErr = j.str("playabilityStatus", "reason") ?: status ?: lastErr; continue }
+                    if (status != "OK") {
+                        val reason = j.str("playabilityStatus", "reason") ?: status ?: lastErr
+                        lastErr = reason
+                        if (app.soniva.player.Player.isPremiumErrorMessage(reason)) {
+                            throw RuntimeException(reason)
+                        }
+                        continue
+                    }
                     val formats = j.arr("streamingData", "adaptiveFormats").objs().filter { it.optString("mimeType").startsWith("audio/") && it.has("url") }
                     if (formats.isEmpty()) { lastErr = "音声ストリームが見つかりません"; continue }
                     val f = pickBestAudioFormat(formats, allowWebm, Prefs.lowQuality) ?: continue

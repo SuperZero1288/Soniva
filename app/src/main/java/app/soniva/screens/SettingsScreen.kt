@@ -2850,7 +2850,7 @@ class SettingsScreen(main: MainActivity, private val category: SettingsCat? = nu
 
     private fun buildSonivaDetail(land: Boolean) {
         val s = Theme.scheme
-        val verRaw = versionName() ?: "FORM 00.01.000-beta.1"
+        val verRaw = versionName() ?: "FORM 00.beta.6"
         val verDisplay = app.soniva.net.GitHubUpdater.formatDisplay(verRaw)
         val verBadge = app.soniva.net.GitHubUpdater.splitDisplay(verRaw, compact = false)
         val verCompactBadge = app.soniva.net.GitHubUpdater.splitDisplay(verRaw, compact = true)

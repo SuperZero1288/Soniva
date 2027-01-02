@@ -104,6 +104,7 @@ import app.soniva.ui.text
 import app.soniva.ui.type
 import app.soniva.ui.vbox
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -256,15 +257,67 @@ object ArtSeekEdge {
     }
 }
 
-/** Pure-Kotlin offset wrapper for finger-draggable looping marquee titles (unit-tested on JVM). */
+/** Pure-Kotlin offset wrapper and hit-testing math for finger-draggable looping marquee text (unit-tested on JVM). */
 object TitleScrollMath {
     const val RESUME_DELAY_MS = 3_500L
+
+    data class TextSegment(val startX: Float, val endX: Float, val index: Int)
 
     fun wrapOffset(offset: Float, loopSpan: Float): Float {
         if (loopSpan <= 0f) return 0f
         var v = offset % loopSpan
         if (v < 0f) v += loopSpan
         return v
+    }
+
+    /**
+     * Maps a view-local tap [touchX] onto content-space X in `[0, textW]`, tracking live marquee [offset]
+     * across both wrapped copies and rejecting taps inside the blank loop gap (`-1f`).
+     */
+    fun resolveContentX(
+        touchX: Float,
+        viewW: Float,
+        textW: Float,
+        offset: Float,
+        loopSpan: Float,
+        canScroll: Boolean,
+        centerWhenFits: Boolean = false,
+        edgeSlopPx: Float = 0f,
+    ): Float {
+        if (textW <= 0f || viewW <= 0f || touchX < -edgeSlopPx || touchX > viewW + edgeSlopPx) return -1f
+        if (!canScroll) {
+            val drawX = if (centerWhenFits) ((viewW - textW) * 0.5f).coerceAtLeast(0f) else 0f
+            val local = touchX - drawX
+            return if (local in -edgeSlopPx..(textW + edgeSlopPx)) local.coerceIn(0f, textW) else -1f
+        }
+        val wrapped = wrapOffset(offset, loopSpan)
+        val local1 = touchX + wrapped
+        if (local1 in -edgeSlopPx..(textW + edgeSlopPx)) return local1.coerceIn(0f, textW)
+        val local2 = local1 - loopSpan
+        if (local2 in -edgeSlopPx..(textW + edgeSlopPx)) return local2.coerceIn(0f, textW)
+        return -1f
+    }
+
+    /** Returns the segment index containing [contentX] (or nearest within [tolerancePx]), or `-1` if none. */
+    fun hitSegmentIndex(contentX: Float, segments: List<TextSegment>, tolerancePx: Float = 0f): Int {
+        if (contentX < 0f || segments.isEmpty()) return -1
+        for (seg in segments) {
+            if (contentX >= seg.startX && contentX <= seg.endX) return seg.index
+        }
+        var bestIdx = -1
+        var bestDist = Float.MAX_VALUE
+        for (seg in segments) {
+            val d = when {
+                contentX < seg.startX -> seg.startX - contentX
+                contentX > seg.endX -> contentX - seg.endX
+                else -> 0f
+            }
+            if (d <= tolerancePx && d < bestDist) {
+                bestDist = d
+                bestIdx = seg.index
+            }
+        }
+        return bestIdx
     }
 }
 
@@ -1714,10 +1767,10 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         visibility = View.GONE
     }
     val title = DraggableMarqueeTitle(main)
-    val artist = TextView(main).apply {
-        setSingleLine()
-        ellipsize = TextUtils.TruncateAt.END
-        includeFontPadding = false
+    val artist = DraggableMarqueeTitle(main).apply {
+        fontWeight = 400
+        bold = false
+        textSizeSp = 15f
     }
     private val seek = WavySeek(main)
     private val prevBtn = IconBtn(main, Ic.PREV, IconStyle.TONAL, cs(54), cs(26), cs(54)).apply { forceCircle = true }
@@ -2098,6 +2151,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
     private var loShowChip = true
     private var lastTitleSp = -1f
     private var lastArtistSp = -1f
+    private var lastNotifiedErrorSeq = 0
     private var lastTimeSp = -1f
     private var lastTitleBold = false
     private var titleNeedLayout = true
@@ -2113,21 +2167,26 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
     private var seeking = false
 
     /**
-     * Smooth looping horizontal marquee title that also supports direct finger dragging when text overflows;
-     * pauses auto-scroll for 3.5 seconds after the user lifts their finger before gently resuming.
+     * Smooth looping horizontal marquee text that supports direct finger dragging when text overflows,
+     * plus tap hit-testing that follows the live scroll offset (including per-segment artist taps).
      */
     @SuppressLint("ViewConstructor")
     class DraggableMarqueeTitle(ctx: Context) : View(ctx) {
         private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
         private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
+        private val touchSlop = android.view.ViewConfiguration.get(ctx).scaledTouchSlop.toFloat()
         private var textW = 0f
         private var offset = 0f
         private var dragging = false
+        private var movedBeyondSlop = false
+        private var downX = 0f
+        private var downY = 0f
         private var lastTouchX = 0f
         private var autoPauseUntilMs = 0L
         private var lastMaskW = -1
         private var lastMaskLeftFade = false
         private var tickerAttached = false
+        private var measuredSegments: List<TitleScrollMath.TextSegment> = emptyList()
 
         var text: String = ""
             set(v) {
@@ -2139,6 +2198,13 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                 updateTicker()
                 invalidate()
             }
+        var clickableSegments: List<String> = emptyList()
+            set(v) {
+                if (field == v) return
+                field = v
+                recalcWidth()
+            }
+        var onTapText: ((segmentIndex: Int) -> Unit)? = null
         var textSizeSp: Float = 22f
             set(v) {
                 if (abs(field - v) < 0.05f) return
@@ -2148,11 +2214,21 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                 updateTicker()
                 invalidate()
             }
+        var fontWeight: Int = 700
+            set(v) {
+                if (field == v) return
+                field = v
+                tp.typeface = Fonts.weight(v, solid = false)
+                if (App.sdk < 21) tp.isFakeBoldText = v >= 600
+                recalcWidth()
+                invalidate()
+            }
         var bold: Boolean = true
             set(v) {
                 if (field == v) return
                 field = v
-                tp.typeface = Fonts.weight(if (v) 700 else 500, solid = false)
+                val w = if (v) 700 else if (fontWeight >= 600) 500 else fontWeight
+                tp.typeface = Fonts.weight(w, solid = false)
                 if (App.sdk < 21) tp.isFakeBoldText = v
                 recalcWidth()
                 invalidate()
@@ -2213,13 +2289,31 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
         init {
             tp.textSize = textSizeSp * resources.displayMetrics.scaledDensity
-            tp.typeface = Fonts.weight(700, solid = false)
-            if (App.sdk < 21) tp.isFakeBoldText = true
+            tp.typeface = Fonts.weight(fontWeight, solid = false)
+            if (App.sdk < 21) tp.isFakeBoldText = bold
         }
 
         private fun recalcWidth() {
             textW = if (text.isEmpty()) 0f else tp.measureText(text)
             if (!canScroll) offset = 0f
+            if (clickableSegments.isEmpty() || text.isEmpty()) {
+                measuredSegments = emptyList()
+            } else {
+                val out = ArrayList<TitleScrollMath.TextSegment>(clickableSegments.size)
+                var cursor = 0
+                clickableSegments.forEachIndexed { idx, name ->
+                    if (name.isNotEmpty()) {
+                        val pos = text.indexOf(name, cursor)
+                        if (pos >= 0) {
+                            val startX = if (pos == 0) 0f else tp.measureText(text, 0, pos)
+                            val endX = tp.measureText(text, 0, pos + name.length)
+                            out.add(TitleScrollMath.TextSegment(startX, endX, idx))
+                            cursor = pos + name.length
+                        }
+                    }
+                }
+                measuredSegments = out
+            }
         }
 
         private fun updateTicker() {
@@ -2249,30 +2343,77 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
 
         @SuppressLint("ClickableViewAccessibility")
         override fun onTouchEvent(ev: MotionEvent): Boolean {
-            if (!dragEnabled || !canScroll) return false
+            val allowDrag = dragEnabled && canScroll
+            val allowTap = onTapText != null
+            if (!allowDrag && !allowTap) return false
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    dragging = true
+                    downX = ev.x
+                    downY = ev.y
                     lastTouchX = ev.x
-                    autoPauseUntilMs = Long.MAX_VALUE
-                    parent?.requestDisallowInterceptTouchEvent(true)
+                    movedBeyondSlop = false
+                    dragging = false
+                    if (allowDrag && !allowTap) {
+                        dragging = true
+                        autoPauseUntilMs = Long.MAX_VALUE
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!dragging) return false
-                    val dx = ev.x - lastTouchX
-                    lastTouchX = ev.x
-                    offset = TitleScrollMath.wrapOffset(offset - dx, loopSpanPx)
-                    invalidate()
+                    val totalDx = ev.x - downX
+                    val totalDy = ev.y - downY
+                    if (!movedBeyondSlop && hypot(totalDx, totalDy) > touchSlop) {
+                        movedBeyondSlop = true
+                        if (allowDrag && abs(totalDx) >= abs(totalDy)) {
+                            dragging = true
+                            lastTouchX = ev.x
+                            autoPauseUntilMs = Long.MAX_VALUE
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                    }
+                    if (dragging) {
+                        val dx = ev.x - lastTouchX
+                        lastTouchX = ev.x
+                        offset = TitleScrollMath.wrapOffset(offset - dx, loopSpanPx)
+                        invalidate()
+                    }
                     return true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        dragging = false
+                        autoPauseUntilMs = SystemClock.uptimeMillis() + TitleScrollMath.RESUME_DELAY_MS
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                        updateTicker()
+                    } else if (!movedBeyondSlop && allowTap) {
+                        val edgeSlop = if (canScroll) dpf(6f) else dpf(16f)
+                        val contentX = TitleScrollMath.resolveContentX(
+                            touchX = ev.x,
+                            viewW = width.toFloat(),
+                            textW = textW,
+                            offset = offset,
+                            loopSpan = loopSpanPx,
+                            canScroll = canScroll,
+                            centerWhenFits = centerWhenFits,
+                            edgeSlopPx = edgeSlop,
+                        )
+                        if (contentX >= 0f) {
+                            val segIdx = TitleScrollMath.hitSegmentIndex(contentX, measuredSegments, dpf(8f))
+                            onTapText?.invoke(segIdx)
+                        }
+                    }
+                    movedBeyondSlop = false
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
                     if (dragging) {
                         dragging = false
                         autoPauseUntilMs = SystemClock.uptimeMillis() + TitleScrollMath.RESUME_DELAY_MS
                         parent?.requestDisallowInterceptTouchEvent(false)
                         updateTicker()
                     }
+                    movedBeyondSlop = false
                     return true
                 }
             }
@@ -3363,7 +3504,19 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         addView(xfOutArtist, flp(WRAP, WRAP))
         addView(title, flp(WRAP, WRAP))
         artist.isClickable = true
-        artist.setOnClickListener { if (expandP > 0.5f) Player.current?.let { s -> main.openArtistForSong(s) } }
+        artist.onTapText = { segIdx ->
+            if (expandP > 0.5f) {
+                if (Player.state == PState.ERROR && Player.isPremiumBlocked) {
+                    main.snack(Player.PREMIUM_UNSUPPORTED_MSG)
+                } else {
+                    Player.current?.let { s ->
+                        val hitRef = s.artists.getOrNull(segIdx)
+                        if (hitRef != null) main.openSpecificArtist(s, hitRef)
+                        else main.openArtistForSong(s)
+                    }
+                }
+            }
+        }
         addView(artist, flp(WRAP, WRAP))
         addView(seek, flp(MATCH, dp(44)))
 
@@ -4774,8 +4927,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         }
         if (targetASp != lastArtistSp) {
             lastArtistSp = targetASp
-            artist.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetASp)
-            artist.typeface = Fonts.weight(400, solid = false)
+            artist.textSizeSp = targetASp
             artistNeedLayout = true
         }
         val wantMarquee = (p <= 0.02f || (p >= 0.98f && inUnderRightP < 0.02f)) && !landSpring.isRunning && !drawerSpring.isRunning
@@ -4783,19 +4935,14 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         title.dragEnabled = p >= 0.90f && inUnderRightP < 0.02f
         title.centerWhenFits = false
         title.textShadow = isCoverCompact && p > 0.45f
-        if (artist.gravity != Gravity.START) {
-            artist.gravity = Gravity.START
-            artistNeedLayout = true
-        }
-        if (isCoverCompact && p > 0.45f) {
-            artist.setShadowLayer(dpf(2.5f), 0f, dpf(1f), 0x88000000.toInt())
-        } else {
-            artist.setShadowLayer(0f, 0f, 0f, 0)
-        }
+        artist.marqueeActive = wantMarquee
+        artist.dragEnabled = p >= 0.90f && inUnderRightP < 0.02f
+        artist.centerWhenFits = false
+        artist.textShadow = isCoverCompact && p > 0.45f
         val tCol = ColorMath.blend(appSch.onSurface, if (isCoverCompact) Color.WHITE else sch.onSurface, p)
         title.textColor = tCol
         val aCol = ColorMath.blend(appSch.onSurfaceVariant, if (isCoverCompact) 0xE6FFFFFF.toInt() else sch.onSurfaceVariant, p)
-        if (artist.currentTextColor != aCol) artist.setTextColor(aCol)
+        artist.textColor = aCol
 
         val tL = curTL.roundToInt(); val tT = curTT.roundToInt()
         if (titleNeedLayout || title.left != tL || title.top != tT || title.width != curTW) {
@@ -4806,7 +4953,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         val aT = curAT.roundToInt()
         if (artistNeedLayout || artist.left != tL || artist.top != aT || artist.width != curTW) {
             artistNeedLayout = false
-            artist.measure(MeasureSpec.makeMeasureSpec(curTW, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(dp(24), MeasureSpec.AT_MOST))
+            artist.measure(MeasureSpec.makeMeasureSpec(curTW, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(dp(26), MeasureSpec.AT_MOST))
             artist.layout(tL, aT, tL + curTW, aT + artist.measuredHeight)
         }
 
@@ -5940,6 +6087,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         private val press = Spring(0f, Motion.spatialFast) { invalidate() }
         var playing = false
             set(v) { if (field != v) { field = v; rebuildIcon(); invalidate() } }
+        var locked = false
+            set(v) { if (field != v) { field = v; rebuildIcon(); invalidate() } }
         var container = Color.WHITE
             set(v) { if (field != v) { field = v; invalidate() } }
         var iconColor = Color.BLACK
@@ -5975,7 +6124,13 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
         private var icon = IconDrawable(Ic.PLAY, iconColor, solidIconPx)
         init {
             isClickable = true
-            setOnClickListener { if (Player.current != null) Player.toggle() }
+            setOnClickListener {
+                if (locked) {
+                    main.snack(Player.PREMIUM_UNSUPPORTED_MSG)
+                } else if (Player.current != null) {
+                    Player.toggle()
+                }
+            }
             Press.attach(this, 0.92f) { d -> press.animateTo(if (d) 1f else 0f) }
             rebuildIcon()
         }
@@ -5988,7 +6143,12 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             val baseCol = ColorMath.blend(iconColor, solidIconTint, nonMat)
             val col = ColorMath.blend(baseCol, Color.WHITE, evRedW)
             drawnIconColor = col
-            icon = IconDrawable(if (playing) Ic.PAUSE else Ic.PLAY, col, solidIconPx)
+            val path = when {
+                locked -> Ic.LOCK
+                playing -> Ic.PAUSE
+                else -> Ic.PLAY
+            }
+            icon = IconDrawable(path, col, solidIconPx)
         }
         override fun onDraw(canvas: Canvas) {
             val miniPlain = miniBorderlessWeight()
@@ -6013,7 +6173,7 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
             val baseTargetPx = matIconPx * matPlainW + solidIconPx * solidFrac + leanIconPx * leanFrac + (matIconPx * 1.04f) * evFrac
             val sizeFit = (min(width, height).toFloat() / dpf(cs(74).toFloat()).coerceAtLeast(1f)).coerceIn(0.45f, 1f)
             val targetPx = lerp(baseTargetPx, solidIconPx.toFloat(), miniPlain) * sizeFit
-            val sc = targetPx / solidIconPx.toFloat()
+            val sc = (targetPx / solidIconPx.toFloat()) * (if (locked) 0.72f else 1f)
             canvas.save()
             canvas.scale(sc, sc, width * 0.5f, height * 0.5f)
             icon.setBounds((width - solidIconPx) / 2, (height - solidIconPx) / 2, (width + solidIconPx) / 2, (height + solidIconPx) / 2)
@@ -6360,7 +6520,8 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                     art.loadImmediate(null, playerArtPx())
                 }
                 if (title.text != "再生停止中") { title.text = "再生停止中"; titleNeedLayout = true }
-                if (artist.text != "曲を選択") { artist.text = "曲を選択"; artistNeedLayout = true }
+                if (artist.text != "曲を選択") { artist.text = "曲を選択"; artist.clickableSegments = emptyList(); artistNeedLayout = true }
+                playBtn.locked = false
                 playBtn.playing = false
                 seek.playing = false
                 seek.progress = 0f
@@ -6419,13 +6580,21 @@ class PlayerView(private val main: MainActivity, private val host: app.soniva.ui
                 title.springs.alpha.animateTo(1f, Motion.effectsDefault)
             }
         }
+        val isPremErr = Player.state == PState.ERROR && Player.isPremiumBlocked
         val subText = if (Player.state == PState.ERROR) (Player.error ?: "エラー") else song.artistText
+        artist.clickableSegments = if (Player.state == PState.ERROR) emptyList() else song.artists.map { it.name }
         if (artist.text != subText) {
             artist.text = subText
             artistNeedLayout = true
+            artist.marqueeActive = expandP <= 0.02f || expandP >= 0.98f
         }
         queueLabel.text = Player.queueTitle.ifEmpty { song.album?.name ?: "キュー" }
-        playBtn.playing = Player.isActive
+        playBtn.locked = isPremErr
+        playBtn.playing = !isPremErr && Player.isActive
+        if (Player.state == PState.ERROR && Player.errorSeq != lastNotifiedErrorSeq) {
+            lastNotifiedErrorSeq = Player.errorSeq
+            main.snack(Player.error ?: "再生できません")
+        }
         loader.fadeVisible(Player.state == PState.LOADING && expandP > 0.5f)
         seek.playing = Player.isPlaying
         syncWaveformData(animate = true)

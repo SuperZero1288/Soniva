@@ -55,6 +55,24 @@ interface PlayerListener {
 /** Playback engine: queue, AudioDeck (Real-Time PCM DSEE + MediaPlayer fallback), stream resolving and audio focus. Lives as a process singleton. */
 object Player : AudioManager.OnAudioFocusChangeListener {
     private const val TAG = "Player"
+    const val PREMIUM_UNSUPPORTED_MSG = "プレミアム楽曲は現在非対応です"
+
+    /** Pure-Kotlin detector for YouTube Music Premium / SoundCloud Go+ paywall rejection messages. */
+    fun isPremiumErrorMessage(msg: String?): Boolean {
+        if (msg.isNullOrBlank()) return false
+        val low = msg.lowercase()
+        return low.contains("music premium") ||
+            low.contains("youtube premium") ||
+            low.contains("premium のメンバー") ||
+            low.contains("premiumメンバー") ||
+            low.contains("premiumのみ") ||
+            low.contains("premium のみ") ||
+            low.contains("premium only") ||
+            low.contains("premium members") ||
+            low.contains("プレミアム") ||
+            low.contains("soundcloud go+") ||
+            low.contains("go+ only")
+    }
     private val ctx: Context get() = App.instance
 
     val queue = ArrayList<Song>()
@@ -68,6 +86,10 @@ object Player : AudioManager.OnAudioFocusChangeListener {
     var shuffle = false
         private set
     var error: String? = null
+        private set
+    var isPremiumBlocked: Boolean = false
+        private set
+    var errorSeq: Int = 0
         private set
     @Volatile var bufferedFraction: Float = 0f
         private set
@@ -380,6 +402,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         val myToken = token
         retried = false
         error = null
+        isPremiumBlocked = false
         releasePlayer(keepVideoId = song.videoId)
         playWhenReady = autoPlay
         state = PState.LOADING
@@ -1125,6 +1148,7 @@ object Player : AudioManager.OnAudioFocusChangeListener {
         playWhenReady = true
         retried = false
         error = null
+        isPremiumBlocked = false
         baseOffset = incomingBaseOff
         pendingSeek = -1L
         val now = SystemClock.uptimeMillis()
@@ -1540,10 +1564,14 @@ object Player : AudioManager.OnAudioFocusChangeListener {
 
     private fun failed(msg: String) {
         autoSkipTask?.let { App.main.removeCallbacks(it) }; autoSkipTask = null
-        error = msg
+        val premium = isPremiumErrorMessage(msg)
+        isPremiumBlocked = premium
+        error = if (premium) PREMIUM_UNSUPPORTED_MSG else msg
+        errorSeq++
         state = PState.ERROR
         releasePlayer()
         notifyState()
+        if (premium) return
         val failedToken = token
         if (++consecutiveErrors <= 3 && index < queue.size - 1) {
             val task = Runnable {

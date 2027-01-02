@@ -30,6 +30,7 @@ import app.soniva.model.Item
 import app.soniva.model.PinnedItem
 import app.soniva.model.PinnedStore
 import app.soniva.model.Playlist
+import app.soniva.model.Ref
 import app.soniva.model.Setlist
 import app.soniva.model.SetlistStore
 import app.soniva.model.Song
@@ -898,6 +899,30 @@ class MainActivity : Activity(), ItemHost, PlayerListener {
         if (q.isBlank()) return
         switchTab(1)
         (rootFor(1) as? SearchScreen)?.searchFor(q)
+    }
+
+    /** Opens a specific tapped [artistRef] directly (used by scrolling multi-artist hit-testing in PlayerView). */
+    fun openSpecificArtist(song: Song, artistRef: Ref) {
+        val id = artistRef.id?.trim().orEmpty()
+        if (id.isNotEmpty()) {
+            collapsePlayer()
+            openArtist(id, artistRef.name)
+            return
+        }
+        val name = artistRef.name.trim()
+        if (name.isEmpty()) { openArtistForSong(song); return }
+        if (SoundCloud.isTrack(song.videoId) || ServicePolicy.effectiveBrowseService() == ServicePolicy.SVC_SC) {
+            collapsePlayer()
+            openSearch(name)
+            return
+        }
+        App.bg({
+            YTM.search(name, "EgWKAQIgAWoKEAkQChAFEAMQBA==").items.filterIsInstance<Artist>().firstOrNull { it.browseId.isNotBlank() }
+        }) { r ->
+            val hit = r.getOrNull()
+            collapsePlayer()
+            if (hit != null) openArtist(hit.browseId, hit.title) else openSearch(name)
+        }
     }
 
     /** Opens the Artist screen for [song] (with bottom-sheet picker for multi-artist tracks, and search fallback if browseId is missing). */

@@ -1007,6 +1007,7 @@ object Snack {
 
     /** Infers a contextual icon for standard app notifications (Likes, Pins, Deletes, Warnings, etc.). */
     fun inferIcon(msg: String): String = when {
+        msg.contains("プレミアム") || msg.contains("非対応") -> Ic.LOCK
         msg.contains("失敗") || msg.contains("エラー") || msg.contains("できません") || msg.contains("ありません") -> Ic.WARNING
         msg.contains("高く評価しました") -> Ic.FAV
         msg.contains("高評価を取り消し") -> Ic.FAV_O
